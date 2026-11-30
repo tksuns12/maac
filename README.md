@@ -42,7 +42,7 @@ reports what a render sounds like in numbers: loudness per section, peaks,
 octave bands, buried or mistuned notes. A producer who cannot listen can
 still check a mix.
 
-**Status:** experimental, version 0.6.2. Tested on macOS and Linux, with
+**Status:** experimental, version 0.7.0. Tested on macOS and Linux, with
 prebuilt binaries for both. The [changelog](CHANGELOG.md) records what has
 changed.
 
@@ -151,9 +151,9 @@ need glibc 2.35 or newer (Ubuntu 22.04, Debian 12). Each archive holds
 `maac` and the examples, and has a `.sha256` checksum beside it. On a Mac:
 
 ```sh
-curl -LO https://github.com/tksuns12/maac/releases/download/v0.6.2/maac-v0.6.2-aarch64-apple-darwin.tar.gz
-tar -xzf maac-v0.6.2-aarch64-apple-darwin.tar.gz
-cd maac-v0.6.2-aarch64-apple-darwin
+curl -LO https://github.com/tksuns12/maac/releases/download/v0.7.0/maac-v0.7.0-aarch64-apple-darwin.tar.gz
+tar -xzf maac-v0.7.0-aarch64-apple-darwin.tar.gz
+cd maac-v0.7.0-aarch64-apple-darwin
 ./maac --version
 ```
 
@@ -250,6 +250,14 @@ Existing files are kept unless you pass `--force`. Long songs need
   pressure on overlapping notes.
 - **Analysis:** loudness, peaks, spectra, stereo image and per-note findings,
   plus spectrogram and piano-roll images ([analyze](docs/analyze.md)).
+- **Interactive playback & companion GUI:** the Rust library provides
+  checkpointed sessions, seamless looping, real-time mute/parameter overrides
+  and an optional Cranelift `jit` renderer
+  ([reference](docs/reference.md#interactive-sessions-and-playback)). A
+  companion native Rust GUI lives in [`studio/`](studio/README.md) as a
+  separate workspace (excluded from the core `maac` crate) with piano-roll,
+  drum-hit, automation and mixer editing, AI co-producer collaboration,
+  AUv2/CLAP/VST3 hosting with **Freeze → .maac**, and `.sf2`/`.sfz` import.
 
 The [feature tour](docs/features.md) walks through each with a runnable
 example, and the [capability matrix](docs/capabilities.md) gives exact
@@ -266,7 +274,8 @@ tempo and time as exact fractions, built-in synthesized instruments, and
 `maac analyze`, a report per section and per note for a producer, or an AI
 model, that cannot listen. Csound can measure loudness too (its `lufs`
 opcode). We did not find a per-note report like `maac analyze` in Csound, but
-we have not compared the two systematically. MaaC renders offline only.
+we have not compared the two systematically. The `maac` CLI renders offline; interactive playback and GUI authoring live in
+the library session API and the separate [`studio/`](studio/README.md) workspace.
 
 ## Documentation
 

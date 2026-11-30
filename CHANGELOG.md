@@ -5,6 +5,13 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-11-30
+
+Interactive playback and studio release. Adds bit-identical checkpointed and
+parallel rendering, live `Playback` sessions with seamless looping and
+real-time mute/parameter overrides, an optional Cranelift JIT renderer, and the
+companion **MaaC Studio** native GUI in `studio/`.
+
 ### Added
 
 - `maac render --preroll-frames K` (with `--start-frame`): a fast, approximate
@@ -69,11 +76,33 @@ promise of compatibility beyond the documented interfaces.
   until edits stay quiet for the given `Duration` (default `Duration::ZERO`)
   before starting a catch-up or preview, while keeping the ring fed with the
   current plan; `Playback::seek` bypasses the debounce.
+- Real-time in-place node mute and live parameter preview on `DspEngine` and
+  `Playback` (`set_muted_nodes`, `has_live_mutes`, `set_live_param`,
+  `clear_live_params`, `has_live_params`, and
+  `Playback::clear_live_params_from_generation`): smooth ~5 ms mute fades and
+  live parameter overrides with zero checkpoint invalidation and allocation-free
+  `Playback::read`.
+- `BundleEditContext::with_compiled_base` and
+  `BundleEditContext::take_compiled_artifact`: reuse an already-compiled base
+  `PlanArtifact` and return the candidate artifact from `checking_compile` edits
+  to avoid redundant full-song compiles during interactive editing.
 - Optional `jit` cargo feature (off by default): a Cranelift renderer for
   instrument graphs that produces output bit-identical to the interpreter.
+- **MaaC Studio (`studio/`):** a companion native Rust GUI (`maac-studio`, in
+  its own workspace so the core `maac` crate stays free of GUI and audio-device
+  dependencies) linking `maac` in-process with `iced` and `cpal`. Includes live
+  playback with bar-snapped seeking and seamless looping, piano-roll / drum-hit
+  / automation-curve / mixer & FX editing over `maac::editing` with undo/redo,
+  live `.maac` code and diff views, an AI co-producer collaboration panel with
+  review pins, audio telemetry and zero-stop A/B auditioning, external
+  AUv2/CLAP/VST3 plugin hosting with floating macOS Cocoa UI windows and
+  **Freeze → .maac**, and a pure-Rust SoundFont (`.sf2`) / SFZ (`.sfz`) sample
+  instrument importer.
 
 ### Fixed
 
+- `BundleEditContext` fx/extension bundle validation now honors the caller's
+  configured `PlanLimits` instead of falling back to default limits.
 - `Playback::read` freed the buffer of every chunk it finished, on the
   reader's (audio) thread. The buffers now go back to the producer for reuse,
   so a steady-state read neither frees nor allocates memory.
@@ -101,6 +130,10 @@ promise of compatibility beyond the documented interfaces.
 - `export::FrameRange` has a new public field `preroll_frames`; construct it
   with `FrameRange::new`. A render result with a preroll adds `approximate` and
   `render_start_frame`.
+- `Cargo.toml` excludes `studio/` from the published `maac` crate on crates.io.
+- Semantic analysis now models pitch forms once (`src/semantic/pitch.rs`) and
+  lowers directly in the compiler and editor, with no change to accepted syntax
+  or rendered output.
 - Development resumed on 2026-11-19; removed the unmaintained notice from the
   README and `Cargo.toml`.
 
