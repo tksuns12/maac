@@ -134,3 +134,101 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_roundtrips_all_padding_lengths_and_rejects_invalid_input() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"ab",
+            b"abc",
+            b"abcd",
+            b"MaaC Studio rack state!\x00\xff\x7f\x80",
+        ];
+        for &raw in cases {
+            let enc = base64_encode(raw);
+            let dec = base64_decode(&enc).expect("decode encoded bytes");
+            assert_eq!(dec, raw);
+        }
+        // Whitespace inside encoded text is ignored cleanly.
+        let with_ws = format!("  {}\n\t ", base64_encode(b"hello world"));
+        assert_eq!(base64_decode(&with_ws).unwrap(), b"hello world");
+
+        assert!(base64_decode("abc").is_err(), "length not multiple of 4");
+        assert!(base64_decode("ab*d").is_err(), "invalid base64 char");
+    }
+
+    #[test]
+    fn rack_file_save_load_and_empty_cleanup_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "maac_studio_rack_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let entry = dir.join("song.maac");
+        assert_eq!(rack_path_for(&entry), dir.join("song.maac-rack.json"));
+        assert!(load_rack_file(&entry).expect("missing ok").is_none());
+
+        let mut params = BTreeMap::new();
+        params.insert(0, 0.75);
+        params.insert(4, -3.5);
+        let rack = RackFile {
+            version: 1,
+            slots: vec![
+                RackSlotRecord {
+                    target: SlotTarget::TrackInstrument("piano".into()),
+                    plugin_id: "clap:demo.piano".into(),
+                    plugin_name: "Demo Piano".into(),
+                    format: PluginFormat::Clap,
+                    bypassed: false,
+                    params: params.clone(),
+                    state_b64: Some(base64_encode(b"\x01\x02\x03preset")),
+                },
+                RackSlotRecord {
+                    target: SlotTarget::MasterInsert,
+                    plugin_id: "vst3:demo.limiter".into(),
+                    plugin_name: "Demo Limiter".into(),
+                    format: PluginFormat::Vst3,
+                    bypassed: true,
+                    params: BTreeMap::new(),
+                    state_b64: None,
+                },
+            ],
+        };
+        save_rack_file(&entry, &rack).expect("save rack");
+        let loaded = load_rack_file(&entry)
+            .expect("load rack")
+            .expect("rack present");
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.slots.len(), 2);
+        assert_eq!(loaded.slots[0].plugin_id, "clap:demo.piano");
+        assert_eq!(loaded.slots[0].params, params);
+        assert_eq!(
+            base64_decode(loaded.slots[0].state_b64.as_deref().unwrap()).unwrap(),
+            b"\x01\x02\x03preset"
+        );
+        assert!(loaded.slots[1].bypassed);
+        assert_eq!(loaded.slots[1].format, PluginFormat::Vst3);
+
+        // Saving an empty rack removes the sidecar file cleanly.
+        save_rack_file(&entry, &RackFile::default()).expect("save empty rack");
+        assert!(!rack_path_for(&entry).exists());
+        assert!(load_rack_file(&entry)
+            .expect("missing after clean")
+            .is_none());
+
+        // Malformed JSON returns an explicit error.
+        std::fs::write(rack_path_for(&entry), b"{not valid json").expect("write bad json");
+        assert!(load_rack_file(&entry).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

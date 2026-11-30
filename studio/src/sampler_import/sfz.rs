@@ -399,3 +399,47 @@ pub fn parse_sfz(path: &Path) -> Result<ImportedInstrument, String> {
         warnings,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_key_token_handles_midi_numbers_accidentals_and_bounds() {
+        assert_eq!(parse_key_token("60"), Some(60));
+        assert_eq!(parse_key_token("0"), Some(0));
+        assert_eq!(parse_key_token("127"), Some(127));
+        assert_eq!(parse_key_token("128"), None);
+        assert_eq!(parse_key_token("C4"), Some(60));
+        assert_eq!(parse_key_token("c#4"), Some(61));
+        assert_eq!(parse_key_token("Db4"), Some(61));
+        assert_eq!(parse_key_token("A4"), Some(69));
+        assert_eq!(parse_key_token("C-1"), Some(0));
+        assert_eq!(parse_key_token("G9"), Some(127));
+        assert_eq!(parse_key_token("G#9"), None);
+        assert_eq!(parse_key_token("H4"), None);
+        assert_eq!(parse_key_token(""), None);
+    }
+
+    #[test]
+    fn expand_includes_rejects_recursive_cycles() {
+        let dir = std::env::temp_dir().join(format!(
+            "maac_studio_sfz_cycle_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let a = dir.join("a.sfz");
+        let b = dir.join("b.sfz");
+        std::fs::write(&a, "#include \"b.sfz\"\n").expect("write a");
+        std::fs::write(&b, "#include \"a.sfz\"\n").expect("write b");
+
+        let err = expand_includes(&a, 0).expect_err("must reject include cycle");
+        assert!(err.contains("recursion limit"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -473,3 +473,23 @@ pub fn parse_sf2_preset(
         warnings: Vec::new(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sf2_bytes_rejects_invalid_headers() {
+        assert!(parse_sf2_bytes(b"").is_err());
+        assert!(parse_sf2_bytes(b"RIFF\x00\x00\x00\x00WAVE").is_err());
+        assert!(parse_sf2_bytes(b"NOT_A_RIFF_FILE").is_err());
+    }
+
+    #[test]
+    fn read_ascii_20_stops_at_nul_and_trims() {
+        let mut raw = [b' '; 20];
+        raw[..10].copy_from_slice(b" Warm Pad\0");
+        raw[10..15].copy_from_slice(b"junk!");
+        assert_eq!(read_ascii_20(&raw), "Warm Pad");
+    }
+}

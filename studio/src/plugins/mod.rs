@@ -547,3 +547,207 @@ impl HostProcessor for HostRack {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockPlugin {
+        desc: PluginDescriptor,
+        params: Vec<PluginParamDescriptor>,
+        gain: f32,
+        ui_open: bool,
+        resets: usize,
+    }
+
+    impl MockPlugin {
+        fn new(id: &str, kind: PluginKind, gain: f32) -> Self {
+            Self {
+                desc: PluginDescriptor {
+                    id: id.into(),
+                    name: id.into(),
+                    vendor: "Mock".into(),
+                    format: PluginFormat::Clap,
+                    kind,
+                    path: None,
+                },
+                params: vec![PluginParamDescriptor {
+                    id: 1,
+                    name: "Gain".into(),
+                    unit_label: "".into(),
+                    min: 0.0,
+                    max: 2.0,
+                    default: 1.0,
+                    logarithmic: false,
+                }],
+                gain,
+                ui_open: false,
+                resets: 0,
+            }
+        }
+    }
+
+    impl PluginInstance for MockPlugin {
+        fn descriptor(&self) -> &PluginDescriptor {
+            &self.desc
+        }
+        fn activate(&mut self, _sample_rate: f64, _max_block_frames: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn reset(&mut self) {
+            self.resets += 1;
+        }
+        fn params(&self) -> &[PluginParamDescriptor] {
+            &self.params
+        }
+        fn get_param(&self, param_id: u32) -> Option<f32> {
+            (param_id == 1).then_some(self.gain)
+        }
+        fn set_param(&mut self, param_id: u32, value: f32) {
+            if param_id == 1 {
+                self.gain = value;
+            }
+        }
+        fn process_instrument(
+            &mut self,
+            _ctx: HostBlockContext,
+            events: &[HostNoteEvent],
+            _channels: usize,
+            out: &mut [f64],
+        ) {
+            let level = if events.is_empty() { 0.25 } else { 0.5 } * self.gain as f64;
+            for sample in out.iter_mut() {
+                *sample = level;
+            }
+        }
+        fn process_effect(&mut self, _ctx: HostBlockContext, _channels: usize, io: &mut [f64]) {
+            for sample in io.iter_mut() {
+                *sample *= self.gain as f64;
+            }
+        }
+        fn save_state(&self) -> Result<Vec<u8>, String> {
+            Ok(self.gain.to_le_bytes().to_vec())
+        }
+        fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+            if bytes.len() == 4 {
+                self.gain = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            }
+            Ok(())
+        }
+        fn has_native_ui(&self) -> bool {
+            true
+        }
+        fn is_native_ui_open(&self) -> bool {
+            self.ui_open
+        }
+        fn open_native_ui(&mut self, _title: &str) -> Result<(), String> {
+            self.ui_open = true;
+            Ok(())
+        }
+        fn close_native_ui(&mut self) {
+            self.ui_open = false;
+        }
+    }
+
+    #[test]
+    fn param_descriptor_maps_linear_and_logarithmic_sliders() {
+        let lin = PluginParamDescriptor {
+            id: 0,
+            name: "Mix".into(),
+            unit_label: "%".into(),
+            min: 0.0,
+            max: 100.0,
+            default: 50.0,
+            logarithmic: false,
+        };
+        assert!((lin.to_slider_pos(50.0) - 0.5).abs() < 1e-6);
+        assert!((lin.value_at_slider_pos(0.25) - 25.0).abs() < 1e-5);
+        assert_eq!(lin.format_value(50.0), "50.0 %");
+
+        let log = PluginParamDescriptor {
+            id: 1,
+            name: "Cutoff".into(),
+            unit_label: "Hz".into(),
+            min: 20.0,
+            max: 20_000.0,
+            default: 1_000.0,
+            logarithmic: true,
+        };
+        let pos = log.to_slider_pos(200.0);
+        let roundtrip = log.value_at_slider_pos(pos);
+        assert!((roundtrip - 200.0).abs() < 1e-3);
+        // Out-of-bounds values clamp cleanly.
+        assert_eq!(log.to_slider_pos(1.0), 0.0);
+        assert_eq!(log.to_slider_pos(50_000.0), 1.0);
+    }
+
+    #[test]
+    fn host_rack_routes_audio_bypass_params_and_serializes_rack_file() {
+        let mut rack = HostRack::new(48_000.0, 512);
+        assert!(rack.is_empty());
+        assert!(!rack.has_any_active());
+
+        rack.slots.push(HostedSlot {
+            slot_id: 1,
+            target: SlotTarget::TrackInstrument("piano".into()),
+            bypassed: false,
+            instance: Box::new(MockPlugin::new("mock.inst", PluginKind::Instrument, 1.0)),
+        });
+        rack.slots.push(HostedSlot {
+            slot_id: 2,
+            target: SlotTarget::NodeInsert("piano".into()),
+            bypassed: false,
+            instance: Box::new(MockPlugin::new("mock.fx", PluginKind::Effect, 0.5)),
+        });
+        rack.slots.push(HostedSlot {
+            slot_id: 3,
+            target: SlotTarget::MasterInsert,
+            bypassed: false,
+            instance: Box::new(MockPlugin::new("mock.master", PluginKind::Effect, 2.0)),
+        });
+        rack.next_slot_id = 4;
+
+        assert!(rack.has_any_active());
+        assert!(rack.has_instrument_override("piano"));
+        assert!(rack.has_node_insert("piano"));
+        assert!(rack.has_master_insert());
+
+        let ctx = HostBlockContext {
+            start_frame: 0,
+            frames: 4,
+            sample_rate_hz: 48_000.0,
+            tempo_bpm: 120.0,
+        };
+        let mut buf = [0.0f64; 8];
+        rack.process_instrument("piano", ctx, &[], 2, &mut buf);
+        assert!((buf[0] - 0.25).abs() < 1e-9);
+
+        rack.process_node_insert("piano", ctx, 2, &mut buf);
+        assert!((buf[0] - 0.125).abs() < 1e-9);
+
+        rack.process_master_insert(ctx, 2, &mut buf);
+        assert!((buf[0] - 0.25).abs() < 1e-9);
+
+        // Bypass skips effect processing and updates active flags.
+        rack.set_bypassed(2, true);
+        assert!(!rack.has_node_insert("piano"));
+        rack.set_param(3, 1, 1.5);
+        assert!(rack.toggle_native_ui(3).expect("open ui"));
+        assert!(rack
+            .summaries()
+            .iter()
+            .any(|s| s.slot_id == 3 && s.native_ui_open));
+
+        let saved = rack.to_rack_file();
+        assert_eq!(saved.version, 1);
+        assert_eq!(saved.slots.len(), 3);
+        assert!(saved.slots[1].bypassed);
+        assert_eq!(saved.slots[2].params.get(&1), Some(&1.5));
+        assert!(saved.slots[2].state_b64.is_some());
+
+        assert!(rack.remove_slot(2));
+        assert!(!rack.remove_slot(999));
+        rack.clear();
+        assert!(rack.is_empty());
+    }
+}

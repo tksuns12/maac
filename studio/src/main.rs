@@ -12,13 +12,17 @@ mod sampler_import;
 mod timeline;
 mod watcher;
 
+#[cfg(target_os = "macos")]
 use std::borrow::Cow;
 use std::path::PathBuf;
 
-use iced::{Font, Size};
+#[cfg(target_os = "macos")]
+use iced::Font;
+use iced::Size;
 
 fn main() -> iced::Result {
     let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut app = iced::application(
         app::StudioApp::title,
         app::StudioApp::update,

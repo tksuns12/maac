@@ -1,0 +1,661 @@
+//! Top-level view, transport bar, empty state, and workspace layout.
+
+use iced::widget::column;
+
+use super::*;
+
+impl StudioApp {
+    pub fn view(&self) -> Element<'_, Message> {
+        let top_bar = self.view_transport_bar();
+        let body: Element<'_, Message> = match &self.project {
+            Some(proj) => self.view_workspace(proj),
+            None => self.view_empty_state(),
+        };
+
+        let root = column![top_bar, body]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        container(root)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.070, 0.078, 0.098))),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_transport_bar(&self) -> Element<'_, Message> {
+        let open_btn = button(text("Open .maac").size(12.5))
+            .padding([5, 10])
+            .style(studio_button_style)
+            .on_press(Message::OpenDialog);
+        let playing = self.audio.is_playing();
+        let play_btn = button(text(if playing { "Pause" } else { "Play" }).size(12.5))
+            .padding([5, 12])
+            .style(move |theme, status| {
+                if playing {
+                    accent_button_style(Color::from_rgb(0.16, 0.68, 0.46), theme, status)
+                } else {
+                    accent_button_style(Color::from_rgb(0.24, 0.48, 0.86), theme, status)
+                }
+            })
+            .on_press_maybe(self.project.is_some().then_some(Message::TogglePlay));
+        let stop_btn = button(text("Start").size(12.5))
+            .padding([5, 10])
+            .style(studio_button_style)
+            .on_press_maybe(self.project.is_some().then_some(Message::StopToStart));
+
+        let loop_on = self.loop_range.is_some();
+        let loop_label = if loop_on { "Loop: ON" } else { "Loop: OFF" };
+        let loop_btn = button(text(loop_label).size(12.5))
+            .padding([5, 10])
+            .style(move |theme, status| {
+                if loop_on {
+                    accent_button_style(Color::from_rgb(0.84, 0.60, 0.14), theme, status)
+                } else {
+                    studio_button_style(theme, status)
+                }
+            })
+            .on_press_maybe(self.project.is_some().then_some(Message::ToggleLoop));
+
+        let time_display = match &self.project {
+            Some(proj) => {
+                let bar_str = proj.format_bar_position(self.playhead_frame);
+                if bar_str.is_empty() {
+                    format!(
+                        "{} / {}",
+                        format_time(self.playhead_frame, proj.sample_rate_hz),
+                        format_time(proj.total_frames, proj.sample_rate_hz)
+                    )
+                } else {
+                    format!(
+                        "{bar_str}  ·  {} / {}",
+                        format_time(self.playhead_frame, proj.sample_rate_hz),
+                        format_time(proj.total_frames, proj.sample_rate_hz)
+                    )
+                }
+            }
+            None => "--:--.- / --:--.-".into(),
+        };
+
+        let (badge_text, badge_color) =
+            if self.compile_error.is_some() || self.playback_error.is_some() {
+                ("ERROR", Color::from_rgb(0.92, 0.30, 0.32))
+            } else if self.compiling || self.editing {
+                ("COMPILING", Color::from_rgb(0.55, 0.62, 0.96))
+            } else if self.approximate {
+                ("APPROX", Color::from_rgb(0.95, 0.72, 0.22))
+            } else if self.stale {
+                ("CATCHING UP", Color::from_rgb(0.32, 0.76, 0.96))
+            } else if self.project.is_some() {
+                ("EXACT", Color::from_rgb(0.24, 0.80, 0.56))
+            } else {
+                ("IDLE", Color::from_rgb(0.48, 0.52, 0.60))
+            };
+
+        let status_badge = container(text(badge_text).size(11).color(Color::BLACK))
+            .padding([3, 8])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(badge_color)),
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+
+        let ckpt_text = match &self.project {
+            Some(proj) => {
+                let pct = if proj.total_frames > 0 {
+                    ((self.checkpoint_frame as f64 / proj.total_frames as f64) * 100.0).min(100.0)
+                } else {
+                    0.0
+                };
+                let suffix = if self.worker_busy { "..." } else { "" };
+                format!(
+                    "Ckpt: {} ({pct:.0}%{suffix})  UR: {}",
+                    self.checkpoint_count, self.underruns
+                )
+            }
+            None => String::new(),
+        };
+
+        let dirty = self.is_dirty();
+        let can_undo = !self.undo_stack.is_empty() && !self.editing;
+        let can_redo = !self.redo_stack.is_empty() && !self.editing;
+        let undo_btn = button(text("Undo").size(12))
+            .padding([5, 8])
+            .style(studio_button_style)
+            .on_press_maybe(can_undo.then_some(Message::Undo));
+        let redo_btn = button(text("Redo").size(12))
+            .padding([5, 8])
+            .style(studio_button_style)
+            .on_press_maybe(can_redo.then_some(Message::Redo));
+        let save_btn = button(text(if dirty { "Save*" } else { "Save" }).size(12))
+            .padding([5, 9])
+            .style(move |theme, status| {
+                if dirty {
+                    accent_button_style(Color::from_rgb(0.84, 0.54, 0.16), theme, status)
+                } else {
+                    studio_button_style(theme, status)
+                }
+            })
+            .on_press_maybe(dirty.then_some(Message::SaveToDisk));
+
+        let meter_text = format!(
+            "L {:>3.0}% R {:>3.0}%",
+            (self.peaks.0 * 100.0).min(100.0),
+            (self.peaks.1 * 100.0).min(100.0)
+        );
+
+        let vol_slider = slider(0.0..=1.2_f32, self.audio.gain(), Message::GainChanged)
+            .step(0.01_f32)
+            .width(Length::Fixed(72.0));
+
+        let watch_toggle = toggler(self.auto_watch)
+            .label("Watch")
+            .on_toggle(Message::ToggleWatch)
+            .size(16.0);
+
+        let export_btn = button(
+            text(if self.exporting {
+                "Exporting..."
+            } else {
+                "Export WAV"
+            })
+            .size(12),
+        )
+        .padding([5, 8])
+        .style(studio_button_style)
+        .on_press_maybe(
+            (self.project.is_some() && !self.exporting)
+                .then_some(Message::ExportWav { loop_only: false }),
+        );
+
+        let jit_tag = if cfg!(feature = "jit") { "JIT" } else { "INT" };
+        let sidebar_btn = button(
+            text(if self.show_sidebar {
+                "Hide Panel"
+            } else {
+                "Panel"
+            })
+            .size(12),
+        )
+        .padding([5, 8])
+        .style(studio_button_style)
+        .on_press(Message::ToggleSidebar);
+
+        let bar = row![
+            open_btn,
+            play_btn,
+            stop_btn,
+            loop_btn,
+            Space::with_width(4),
+            text(time_display).size(13),
+            Space::with_width(4),
+            status_badge,
+            Space::with_width(4),
+            text(ckpt_text)
+                .size(11)
+                .color(Color::from_rgb(0.66, 0.72, 0.80)),
+            horizontal_space(),
+            undo_btn,
+            redo_btn,
+            save_btn,
+            Space::with_width(4),
+            text(meter_text)
+                .size(11)
+                .color(Color::from_rgb(0.55, 0.85, 0.72)),
+            vol_slider,
+            watch_toggle,
+            export_btn,
+            text(jit_tag)
+                .size(11)
+                .color(Color::from_rgb(0.56, 0.66, 0.82)),
+            sidebar_btn,
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center)
+        .padding([8, 12]);
+
+        container(bar)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.105, 0.118, 0.148))),
+                border: Border {
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_empty_state(&self) -> Element<'_, Message> {
+        let mut col = Column::new()
+            .spacing(12)
+            .align_x(Alignment::Center)
+            .push(text("MaaC Studio").size(28))
+            .push(
+                text("Open a .maac project to play, loop, visualize, and live-reload edits from an AI or editor.")
+                    .size(14)
+                    .color(Color::from_rgb(0.68, 0.74, 0.84)),
+            )
+            .push(
+                button(text("Open .maac Project").size(15))
+                    .padding([8, 16])
+                    .style(|t, s| accent_button_style(Color::from_rgb(0.24, 0.48, 0.86), t, s))
+                    .on_press(Message::OpenDialog),
+            )
+            .push(
+                text(self.audio.device_summary())
+                    .size(12)
+                    .color(Color::from_rgb(0.54, 0.60, 0.70)),
+            );
+
+        if let Some(err) = &self.compile_error {
+            col = col.push(
+                container(text(err).size(12).color(Color::from_rgb(0.98, 0.56, 0.56)))
+                    .padding(12)
+                    .max_width(760),
+            );
+        }
+
+        container(col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
+    }
+
+    fn view_workspace<'a>(&'a self, proj: &'a ProjectData) -> Element<'a, Message> {
+        let audible_tracks = self.audible_track_flags(proj);
+        let any_mix_filter = !self.muted_tracks.is_empty() || !self.solo_tracks.is_empty();
+
+        // Track chips with integrated M (Mute) / S (Solo) audio controls
+        let mut track_row = Row::new().spacing(6).align_y(Alignment::Center);
+        for (idx, tr) in proj.tracks.iter().enumerate() {
+            let visible = self.visible_tracks.get(idx).copied().unwrap_or(true);
+            let is_muted = self.muted_tracks.contains(&tr.name);
+            let is_solo = self.solo_tracks.contains(&tr.name);
+            let audible = audible_tracks.get(idx).copied().unwrap_or(true);
+            let c = track_color(idx);
+            let label = format!(
+                "{} ({})",
+                tr.name,
+                if tr.note_count > 0 {
+                    tr.note_count
+                } else {
+                    tr.hit_count
+                }
+            );
+            let chip_color = if visible && audible {
+                c
+            } else {
+                Color::from_rgb(0.42, 0.46, 0.54)
+            };
+
+            let name_btn = button(text(label).size(11).color(chip_color))
+                .padding([3, 7])
+                .style(move |theme, status| track_chip_style(c, visible && audible, theme, status))
+                .on_press(Message::ToggleTrackVisible(idx));
+
+            let m_btn = button(text("M").size(10))
+                .padding([3, 5])
+                .style(move |theme, status| {
+                    if is_muted {
+                        accent_button_style(Color::from_rgb(0.80, 0.26, 0.30), theme, status)
+                    } else {
+                        studio_button_style(theme, status)
+                    }
+                })
+                .on_press(Message::ToggleTrackMute(idx));
+
+            let s_btn = button(text("S").size(10))
+                .padding([3, 5])
+                .style(move |theme, status| {
+                    if is_solo {
+                        accent_button_style(Color::from_rgb(0.84, 0.62, 0.14), theme, status)
+                    } else {
+                        studio_button_style(theme, status)
+                    }
+                })
+                .on_press(Message::ToggleTrackSolo(idx));
+
+            track_row = track_row.push(
+                row![name_btn, m_btn, s_btn]
+                    .spacing(2)
+                    .align_y(Alignment::Center),
+            );
+        }
+        if any_mix_filter {
+            track_row = track_row.push(
+                button(text("All").size(10.5))
+                    .padding([3, 7])
+                    .style(studio_button_style)
+                    .on_press(Message::ClearSoloMute),
+            );
+        }
+
+        let snap_on = self.snap_to_bar;
+        let follow_on = self.auto_follow;
+        let mixer_on = self.show_mixer;
+        let code_on = self.show_code;
+        let has_ext = self.external_change.is_some();
+        let diff_changes = self.cached_unsaved_diff.added + self.cached_unsaved_diff.removed;
+        let code_label = if has_ext && !code_on {
+            "Code · AI!".to_owned()
+        } else if diff_changes > 0 {
+            format!("Code (±{diff_changes})")
+        } else {
+            "Code (C)".to_owned()
+        };
+        let mut zoom_controls = row![
+            button(text(if mixer_on { "Piano Roll" } else { "Mixer (M)" }).size(11.5))
+                .padding([3, 8])
+                .style(move |theme, status| {
+                    if mixer_on {
+                        accent_button_style(Color::from_rgb(0.42, 0.34, 0.78), theme, status)
+                    } else {
+                        studio_button_style(theme, status)
+                    }
+                })
+                .on_press(Message::ToggleMixer),
+            button(text(code_label).size(11.5))
+                .padding([3, 8])
+                .style(move |theme, status| {
+                    if has_ext && !code_on {
+                        accent_button_style(Color::from_rgb(0.14, 0.56, 0.58), theme, status)
+                    } else if code_on {
+                        accent_button_style(Color::from_rgb(0.24, 0.44, 0.74), theme, status)
+                    } else {
+                        studio_button_style(theme, status)
+                    }
+                })
+                .on_press(Message::ToggleCodePanel),
+            {
+                let collab_on = self.show_sidebar && self.show_collab;
+                let open_pins = self.collab_pins.iter().filter(|p| !p.resolved).count();
+                let ab_active = self.ab_comparison.is_some();
+                let collab_lbl = if self.agent_running {
+                    "AI · Thinking...".to_owned()
+                } else if ab_active {
+                    "AI · A/B!".to_owned()
+                } else if open_pins > 0 {
+                    format!("AI Collab ({open_pins})")
+                } else {
+                    "AI Collab (G)".to_owned()
+                };
+                button(text(collab_lbl).size(11.5))
+                    .padding([3, 8])
+                    .style(move |theme, status| {
+                        if ab_active {
+                            accent_button_style(Color::from_rgb(0.14, 0.62, 0.68), theme, status)
+                        } else if collab_on {
+                            accent_button_style(Color::from_rgb(0.16, 0.54, 0.62), theme, status)
+                        } else {
+                            studio_button_style(theme, status)
+                        }
+                    })
+                    .on_press(Message::ToggleCollabPanel)
+            },
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        if !proj.automations.is_empty() {
+            let auto_on = self.show_automation;
+            zoom_controls = zoom_controls.push(
+                button(text("Auto").size(11.5))
+                    .padding([3, 7])
+                    .style(move |theme, status| {
+                        if auto_on {
+                            accent_button_style(Color::from_rgb(0.76, 0.54, 0.16), theme, status)
+                        } else {
+                            studio_button_style(theme, status)
+                        }
+                    })
+                    .on_press(Message::ToggleAutomation),
+            );
+        }
+
+        zoom_controls = zoom_controls
+            .push(
+                button(text(if snap_on { "Snap: Bar" } else { "Snap: Free" }).size(11.5))
+                    .padding([3, 7])
+                    .style(move |theme, status| {
+                        if snap_on {
+                            accent_button_style(Color::from_rgb(0.22, 0.50, 0.66), theme, status)
+                        } else {
+                            studio_button_style(theme, status)
+                        }
+                    })
+                    .on_press(Message::ToggleSnap),
+            )
+            .push(
+                button(text("Follow").size(11.5))
+                    .padding([3, 7])
+                    .style(move |theme, status| {
+                        if follow_on {
+                            accent_button_style(Color::from_rgb(0.20, 0.56, 0.48), theme, status)
+                        } else {
+                            studio_button_style(theme, status)
+                        }
+                    })
+                    .on_press(Message::ToggleFollow),
+            )
+            .push(Space::with_width(4))
+            .push(
+                button(text("-").size(12))
+                    .padding([3, 7])
+                    .style(studio_button_style)
+                    .on_press(Message::ZoomDelta {
+                        delta: -1.0,
+                        anchor: 0.5,
+                    }),
+            )
+            .push(
+                button(text("Fit").size(11.5))
+                    .padding([3, 7])
+                    .style(studio_button_style)
+                    .on_press(Message::ZoomFit),
+            )
+            .push(
+                button(text("+").size(12))
+                    .padding([3, 7])
+                    .style(studio_button_style)
+                    .on_press(Message::ZoomDelta {
+                        delta: 1.0,
+                        anchor: 0.5,
+                    }),
+            )
+            .push(
+                text(format!("{:.1}x", self.zoom))
+                    .size(11)
+                    .color(Color::from_rgb(0.66, 0.72, 0.80)),
+            )
+            .push(Space::with_width(4))
+            .push(
+                button(text("Recompile").size(11.5))
+                    .padding([3, 8])
+                    .style(studio_button_style)
+                    .on_press(Message::RecompileNow),
+            );
+
+        if self.loop_range.is_some() {
+            zoom_controls = zoom_controls.push(
+                button(text("Export Loop").size(11.5))
+                    .padding([3, 8])
+                    .style(studio_button_style)
+                    .on_press_maybe(
+                        (!self.exporting).then_some(Message::ExportWav { loop_only: true }),
+                    ),
+            );
+        }
+
+        let sub_bar = container(
+            row![
+                scrollable(track_row).width(Length::Fill).direction(
+                    scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::new().width(4).scroller_width(4),
+                    )
+                ),
+                zoom_controls,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .padding([6, 12]),
+        )
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.090, 0.100, 0.125))),
+            ..Default::default()
+        });
+
+        let main_pane: Element<'a, Message> = if self.show_mixer {
+            self.view_mixer_console(proj)
+        } else {
+            let selected_source_path = self
+                .selected_note_address
+                .as_deref()
+                .and_then(|addr| {
+                    proj.notes
+                        .iter()
+                        .find(|n| n.address == addr)
+                        .map(|n| n.source_path.as_slice())
+                })
+                .or_else(|| {
+                    self.selected_hit_address.as_deref().and_then(|addr| {
+                        proj.hits
+                            .iter()
+                            .find(|h| h.address == addr)
+                            .map(|h| h.source_path.as_slice())
+                    })
+                });
+
+            Element::from(
+                canvas(TimelineView {
+                    project: proj,
+                    visible_tracks: &self.visible_tracks,
+                    audible_tracks,
+                    selected_notes: &self.selected_notes,
+                    selected_source_path,
+                    selected_hit_address: self.selected_hit_address.as_deref(),
+                    show_automation: self.show_automation,
+                    active_auto_lane: self.active_auto_lane,
+                    selected_auto_point: self.selected_auto_point,
+                    playhead_frame: self.playhead_frame,
+                    checkpoint_frame: self.checkpoint_frame,
+                    loop_range: self.loop_range,
+                    snap_to_bar: self.snap_to_bar,
+                    approximate: self.approximate,
+                    stale: self.stale,
+                    zoom: self.zoom,
+                    scroll: self.scroll,
+                    review_pins: &self.collab_pins,
+                    ai_highlight: self.ab_comparison.as_ref().map(|ab| &ab.highlight),
+                })
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
+            .map(Message::Timeline)
+        };
+
+        let mut left_col = column![sub_bar]
+            .width(Length::FillPortion(3))
+            .height(Length::Fill);
+
+        if let Some(ab) = &self.ab_comparison {
+            left_col = left_col.push(self.view_ab_banner(proj, ab));
+        }
+
+        if self.show_code {
+            let top_wrap = container(main_pane)
+                .width(Length::Fill)
+                .height(Length::FillPortion(5));
+            let code_wrap = container(self.view_code_panel(proj))
+                .width(Length::Fill)
+                .height(Length::FillPortion(3));
+            left_col = left_col.push(top_wrap);
+            if !self.show_mixer && self.zoom > 1.01 {
+                let max_scroll = (1.0 - 1.0 / self.zoom).max(0.001);
+                let pan_bar = container(
+                    slider(0.0_f32..=max_scroll, self.scroll, Message::ScrollChanged)
+                        .step(0.002_f32)
+                        .width(Length::Fill),
+                )
+                .padding([2, 12]);
+                left_col = left_col.push(pan_bar);
+            }
+            left_col = left_col.push(code_wrap);
+        } else {
+            left_col = left_col.push(main_pane);
+            if !self.show_mixer && self.zoom > 1.01 {
+                let max_scroll = (1.0 - 1.0 / self.zoom).max(0.001);
+                let pan_bar = container(
+                    slider(0.0_f32..=max_scroll, self.scroll, Message::ScrollChanged)
+                        .step(0.002_f32)
+                        .width(Length::Fill),
+                )
+                .padding([2, 12]);
+                left_col = left_col.push(pan_bar);
+            }
+        }
+
+        // Bottom status strip
+        let loop_desc = match self.loop_range {
+            Some(span) => format!(
+                "Loop {}–{} ({}–{}) · Right-click to clear",
+                proj.format_bar_position(span.start),
+                proj.format_bar_position(span.end.saturating_sub(1)),
+                format_time(span.start, proj.sample_rate_hz),
+                format_time(span.end, proj.sample_rate_hz)
+            ),
+            None => {
+                "Click/⌘-click/⌘-drag notes · Double-click empty roll to add note · Drag ruler / Shift+drag to loop"
+                    .into()
+            }
+        };
+        let reload_note = self.last_reload_note.as_deref().unwrap_or("");
+        let footer = container(
+            row![
+                text(loop_desc)
+                    .size(11)
+                    .color(Color::from_rgb(0.64, 0.70, 0.80)),
+                horizontal_space(),
+                text(reload_note)
+                    .size(11)
+                    .color(Color::from_rgb(0.48, 0.80, 0.68)),
+                Space::with_width(12),
+                text(self.audio.device_summary())
+                    .size(11)
+                    .color(Color::from_rgb(0.55, 0.60, 0.70)),
+            ]
+            .align_y(Alignment::Center)
+            .padding([5, 12]),
+        )
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.095, 0.105, 0.132))),
+            ..Default::default()
+        });
+
+        let main_split: Element<'a, Message> = if self.show_sidebar {
+            row![left_col, self.view_sidebar(proj)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            left_col.into()
+        };
+
+        column![main_split, footer]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+}
