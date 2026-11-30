@@ -658,24 +658,43 @@ mod tests {
     }
 
     #[test]
-    fn low_latency_live_mute_and_param_sweep_on_ferry() {
-        use maac::dsp::{BackgroundSession, PlaybackConfig, SessionPolicy};
+    fn live_mute_unmute_and_param_sweep_on_ferry() {
+        use maac::dsp::{BackgroundSession, Playback, PlaybackConfig, SessionPolicy};
         use std::time::Duration;
+
+        fn read_frames(play: &Playback, frames: usize) -> Vec<f64> {
+            let channels = play.channels();
+            let mut out = Vec::with_capacity(frames * channels);
+            let mut chunk = vec![0.0_f64; 512 * channels];
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while out.len() < frames * channels {
+                let want = 512.min(frames - out.len() / channels);
+                let got = play.read(&mut chunk[..want * channels]);
+                if got > 0 {
+                    out.extend_from_slice(&chunk[..got * channels]);
+                } else {
+                    assert!(
+                        Instant::now() < deadline,
+                        "playback stalled: {:?}",
+                        play.status()
+                    );
+                    assert!(play.status().last_error.is_none(), "{:?}", play.status());
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            out
+        }
 
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/ferry/ferry.maac");
         let data = load_and_compile(&path).expect("compile ferry.maac");
         let rate = data.sample_rate_hz as u64;
-        let channels = data.channels;
         let policy = SessionPolicy::new(rate * 4)
             .with_render_threads(2)
             .with_prerender_threads(1);
         let session = BackgroundSession::new(&data.plan, &data.limits, policy).expect("session");
-        // Start at frame 0 (no approximate-start chase contending for the
-        // shared worker pool) to measure pure live mute/param-sweep latency.
-        let start = 0;
         let play = session
             .play(
-                start,
+                0,
                 PlaybackConfig {
                     lead_frames: 3_072,
                     chunk_frames: 512,
@@ -689,9 +708,102 @@ mod tests {
             )
             .expect("playback");
 
-        // Wait until the ring has warmed close to lead before starting real-time reads.
+        // 1. Confirm audible signal before mute.
+        let before = read_frames(&play, 8_192);
+        let peak_before = before.iter().map(|s| s.abs()).fold(0.0_f64, f64::max);
+        assert!(
+            peak_before > 1e-4,
+            "expected audible signal before mute, got peak {peak_before}"
+        );
+
+        // 2. Mute all tracks & mixer nodes in place: silence must arrive within
+        //    lead (3072) + chunk (512) + 5 ms ramp (~240) frames, with 0 plan switches.
+        let switches_before = play.status().switches.len();
+        let mut mutes: HashSet<String> = data.tracks.iter().map(|t| t.name.clone()).collect();
+        for node in &data.mixer_nodes {
+            mutes.insert(node.id.clone());
+        }
+        play.set_muted_nodes(mutes);
+
+        let mut muted_frames_until_silence: Option<usize> = None;
+        for step in 0..16usize {
+            let slice = read_frames(&play, 512);
+            let peak = slice.iter().map(|s| s.abs()).fold(0.0_f64, f64::max);
+            if peak < 1e-9 {
+                muted_frames_until_silence = Some((step + 1) * 512);
+                break;
+            }
+        }
+        let frames_to_silence = muted_frames_until_silence
+            .expect("expected live mute to reach silence within 8192 frames");
+        assert!(
+            frames_to_silence <= 5_120,
+            "expected silence within lead + chunk + ramp (<= 5120 frames), got {frames_to_silence}"
+        );
+
+        // 3. Unmute in place and confirm signal returns.
+        play.set_muted_nodes(HashSet::new());
+        let _transition = read_frames(&play, 4_096);
+        let after_unmute = read_frames(&play, 4_096);
+        let peak_after = after_unmute.iter().map(|s| s.abs()).fold(0.0_f64, f64::max);
+        assert!(
+            peak_after > 1e-4,
+            "expected audible signal after unmute, got peak {peak_after}"
+        );
+
+        // 4. Live continuous mixer slider sweep on `hall.mix` (0.10 -> 0.55) + clear.
+        for step in 0..10u32 {
+            let frac = step as f64 / 9.0;
+            play.set_live_param("hall", "mix", 0.10 + frac * 0.45);
+            let _ = read_frames(&play, 512);
+        }
+        play.clear_live_params();
+        let _ = read_frames(&play, 1_024);
+
+        let st = play.status();
+        assert!(st.last_error.is_none(), "{st:?}");
+        assert_eq!(
+            st.switches.len(),
+            switches_before,
+            "live mute/param sweep must not trigger spurious plan switches: {:?}",
+            st.switches
+        );
+    }
+
+    #[test]
+    #[ignore = "real-time wall-clock benchmark; run locally with --release -- --ignored"]
+    fn bench_low_latency_realtime_streaming_on_ferry() {
+        use maac::dsp::{BackgroundSession, PlaybackConfig, SessionPolicy};
+        use std::time::Duration;
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/ferry/ferry.maac");
+        let data = load_and_compile(&path).expect("compile ferry.maac");
+        let rate = data.sample_rate_hz as u64;
+        let channels = data.channels;
+        let policy = SessionPolicy::new(rate * 4)
+            .with_render_threads(4)
+            .with_prerender_threads(1);
+        let session = BackgroundSession::new(&data.plan, &data.limits, policy).expect("session");
+        // Start mid-song (bar 17) where all tracks are active.
+        let start = data.bars.get(16).map_or(rate * 20, |b| b.frame);
+        let play = session
+            .play(
+                start,
+                PlaybackConfig {
+                    lead_frames: 3_072,
+                    chunk_frames: 512,
+                    pause_prerender: false,
+                    preview_preroll_frames: rate / 4,
+                    approximate_start: true,
+                    render_threads: Some(4),
+                    loop_range: None,
+                    edit_debounce: Duration::from_millis(20),
+                },
+            )
+            .expect("playback");
+
         let warm_start = Instant::now();
-        while play.status().buffered_frames < 2_560 {
+        while play.status().buffered_frames < 1_536 {
             assert!(
                 warm_start.elapsed() < Duration::from_secs(10),
                 "timed out warming ferry playback: {:?}",
@@ -707,7 +819,6 @@ mod tests {
         let all_tracks: HashSet<String> = data.tracks.iter().map(|t| t.name.clone()).collect();
         let switches_before = play.status().switches.len();
 
-        // Stream ~1.6 seconds (150 chunks of 512 frames @ 48 kHz = 10.67 ms each) at real-time pace.
         let stream_origin = Instant::now();
         for step in 0..150u64 {
             let target_time = Duration::from_micros(step * 10_667);
@@ -722,8 +833,6 @@ mod tests {
             }
 
             if step == 30 {
-                // Mute ALL tracks in place: reverb tail decays, then wait for silence.
-                // Also mute the master/output nodes to measure raw mute-to-silence latency.
                 let mut mutes = all_tracks.clone();
                 for node in &data.mixer_nodes {
                     mutes.insert(node.id.clone());
@@ -737,12 +846,10 @@ mod tests {
             }
 
             if step == 70 {
-                // Unmute everything cleanly in place.
                 play.set_muted_nodes(HashSet::new());
             }
 
             if (90..120).contains(&step) {
-                // Live continuous mixer slider drag on `hall.mix` (0.10 -> 0.55).
                 let frac = (step - 90) as f64 / 29.0;
                 play.set_live_param("hall", "mix", 0.10 + frac * 0.45);
             }
