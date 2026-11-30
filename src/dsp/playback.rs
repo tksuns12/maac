@@ -981,7 +981,13 @@ fn start_approximately(ctx: &mut Ctx, setup: &Setup) -> Result<Next> {
         generation: setup.generation,
     };
     match catch_up(ctx, None, None, &mut pos, 0, target)? {
-        Caught::Swap(restore) => {
+        Caught::Swap {
+            restore,
+            loop_checkpoint,
+        } => {
+            if let Some((loop_start, cp)) = loop_checkpoint {
+                ctx.loop_cache = Some((setup.generation, loop_start, cp));
+            }
             record_switch(ctx, pos, setup.generation, None);
             Ok(Next::Again(Box::new(Setup {
                 plan: setup.plan.clone(),
@@ -1628,7 +1634,13 @@ fn play_engine(
                             total,
                             target_plan,
                         )? {
-                            Caught::Swap(restore) => {
+                            Caught::Swap {
+                                restore,
+                                loop_checkpoint,
+                            } => {
+                                if let Some((loop_start, cp)) = loop_checkpoint {
+                                    ctx.loop_cache = Some((synced.generation, loop_start, cp));
+                                }
                                 record_switch(ctx, pos, synced.generation, None);
                                 return Ok(Next::Again(Box::new(Setup {
                                     plan: synced.plan,
@@ -1707,8 +1719,12 @@ fn play_engine(
 }
 
 enum Caught {
-    /// The new plan is at the playhead; this is its state there.
-    Swap(Option<Checkpoint>),
+    /// The new plan is at the playhead; this is its state there, plus any
+    /// exact checkpoint taken if the chase crossed the active loop's start.
+    Swap {
+        restore: Option<Checkpoint>,
+        loop_checkpoint: Option<(u64, Checkpoint)>,
+    },
     Exit,
     Seek(Next),
     Superseded,
@@ -1752,7 +1768,10 @@ impl Drop for AbortGuard<'_> {
 }
 
 enum Chase {
-    Ready(Option<Checkpoint>),
+    Ready {
+        state: Option<Checkpoint>,
+        loop_checkpoint: Option<Checkpoint>,
+    },
     Aborted {
         loop_checkpoint: Option<Checkpoint>,
         progress: Option<Checkpoint>,
@@ -1800,7 +1819,10 @@ fn chase(
             // The producer sets `hold` after its last move of `target`.
             if target.load(Ordering::Acquire) == at {
                 let state = (at > 0).then(|| engine.chunk_checkpoint()).transpose()?;
-                return Ok(Chase::Ready(state));
+                return Ok(Chase::Ready {
+                    state,
+                    loop_checkpoint,
+                });
             }
         } else {
             std::thread::sleep(Duration::from_micros(300));
@@ -1905,7 +1927,10 @@ fn catch_up(
                 }
                 if *pos >= new_total {
                     // The new plan ends before the playhead: it takes over there.
-                    return Ok(Done::Caught(Caught::Swap(None)));
+                    return Ok(Done::Caught(Caught::Swap {
+                        restore: None,
+                        loop_checkpoint: None,
+                    }));
                 }
                 if old.is_some() && !live && *pos >= total {
                     if new_total > total {
@@ -2035,14 +2060,22 @@ fn catch_up(
                 loop_checkpoint,
                 progress,
             }),
-            Chase::Ready(_) => Ok(Caught::LoopWrap {
+            Chase::Ready {
+                loop_checkpoint, ..
+            } => Ok(Caught::LoopWrap {
                 loop_start,
-                loop_checkpoint: None,
+                loop_checkpoint,
                 progress: None,
             }),
         },
         Done::Hold => match chased? {
-            Chase::Ready(state) => Ok(Caught::Swap(state)),
+            Chase::Ready {
+                state,
+                loop_checkpoint,
+            } => Ok(Caught::Swap {
+                restore: state,
+                loop_checkpoint: chase_loop_start.zip(loop_checkpoint),
+            }),
             Chase::Aborted { .. } => Ok(Caught::Superseded),
         },
     }

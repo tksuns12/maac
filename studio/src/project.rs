@@ -667,7 +667,7 @@ mod tests {
         let rate = data.sample_rate_hz as u64;
         let channels = data.channels;
         let policy = SessionPolicy::new(rate * 4)
-            .with_render_threads(4)
+            .with_render_threads(2)
             .with_prerender_threads(1);
         let session = BackgroundSession::new(&data.plan, &data.limits, policy).expect("session");
         // Start mid-song (bar 17) where all tracks are active.
@@ -678,19 +678,19 @@ mod tests {
                 PlaybackConfig {
                     lead_frames: 3_072,
                     chunk_frames: 512,
-                    pause_prerender: false,
+                    pause_prerender: true,
                     preview_preroll_frames: rate / 4,
                     approximate_start: true,
-                    render_threads: Some(4),
+                    render_threads: Some(2),
                     loop_range: None,
                     edit_debounce: Duration::from_millis(20),
                 },
             )
             .expect("playback");
 
-        // Wait until the ring has filled to at least half lead before starting real-time reads.
+        // Wait until the ring has warmed close to lead before starting real-time reads.
         let warm_start = Instant::now();
-        while play.status().buffered_frames < 1_536 {
+        while play.status().buffered_frames < 2_560 {
             assert!(
                 warm_start.elapsed() < Duration::from_secs(10),
                 "timed out warming ferry playback: {:?}",

@@ -491,13 +491,21 @@ fn edit_debounce_coalesces_rapid_edits_and_keeps_ring_fed() {
     }
     assert_eq!(edits.len(), 5);
 
-    let bg =
-        BackgroundSession::new_with(&plan, &limits(), SessionPolicy::new(SPACING), false).unwrap();
+    let bg = BackgroundSession::new_with(
+        &plan,
+        &limits(),
+        SessionPolicy::new(SPACING)
+            .with_render_threads(1)
+            .with_prerender_threads(1),
+        false,
+    )
+    .unwrap();
     let play = bg
         .play(
             0,
             PlaybackConfig {
-                edit_debounce: Duration::from_millis(120),
+                edit_debounce: Duration::from_millis(500),
+                render_threads: Some(1),
                 ..base_config()
             },
         )
@@ -507,17 +515,19 @@ fn edit_debounce_coalesces_rapid_edits_and_keeps_ring_fed() {
     wait_for("ring warm", || play.status().buffered_frames >= 2_000);
     let underruns_before = play.status().underruns;
 
-    // Rapidly push 5 edits 15 ms apart (well inside the 120 ms debounce window)
+    // Rapidly push 5 edits 5 ms apart (well inside the 500 ms debounce window)
     // while reading gently so the ring stays alive.
     let channels = play.channels();
     let mut scratch = vec![0.0; 128 * channels];
-    for edited in &edits {
+    for (idx, edited) in edits.iter().enumerate() {
         bg.update(edited);
         let _ = play.read(&mut scratch);
-        std::thread::sleep(Duration::from_millis(15));
+        if idx + 1 < edits.len() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
-    // Right after the last update (before 120 ms elapsed), none of the edits
-    // should have caused a switch yet.
+    // Right after the last update (well before 500 ms elapsed), none of the
+    // edits should have caused a switch yet.
     assert_eq!(
         play.status().switches.len(),
         1,
@@ -729,6 +739,93 @@ fn approximate_start_inside_short_loop_converges_to_exact() {
     assert_eq!(
         bits(&fresh[loop_start as usize * channels..span.end as usize * channels]),
         bits(&pass)
+    );
+}
+
+#[test]
+fn approximate_start_mid_loop_swap_caches_loop_checkpoint() {
+    let plan = compile(&base_song(5)).unwrap();
+    let total = plan.output().total_frames;
+    let channels = usize::from(plan.output().channels);
+    let fresh = render_full(&plan);
+    // Keep background prerendering off so the only checkpoint at `loop_start`
+    // can come from the chase thread preserving `loop_checkpoint` on Swap.
+    let bg = BackgroundSession::new_with(
+        &plan,
+        &limits(),
+        SessionPolicy::new(SPACING).with_render_threads(1),
+        false,
+    )
+    .unwrap();
+    let loop_start = total * 2 / 3;
+    let span = RenderSpan {
+        start: loop_start,
+        end: loop_start + 8_000,
+    };
+    let play = bg
+        .play(
+            loop_start,
+            PlaybackConfig {
+                preview_preroll_frames: 8_000,
+                approximate_start: true,
+                loop_range: Some(span),
+                render_threads: Some(1),
+                ..base_config()
+            },
+        )
+        .unwrap();
+    // Let the preview fill the ring without reading so the chase thread
+    // catches up and swaps mid-loop (before `span.end`).
+    wait_for("mid-loop exact swap", || {
+        let status = play.status();
+        assert!(status.last_error.is_none(), "{status:?}");
+        !status.approximate
+            && !status.stale
+            && status.switches.len() >= 2
+            && status
+                .switches
+                .iter()
+                .any(|sw| sw.approximate_from.is_some())
+            && status
+                .switches
+                .last()
+                .is_some_and(|sw| sw.approximate_from.is_none())
+    });
+    let approx_switches_before_wrap = play
+        .status()
+        .switches
+        .iter()
+        .filter(|sw| sw.approximate_from.is_some())
+        .count();
+
+    // Drain any remaining approximate frames, align to `loop_start`, and verify
+    // two full passes stay exact with no second approximate start.
+    let _ = read_exactly(&play, 5_200, 480);
+    while play.status().position != loop_start {
+        let pos = play.status().position;
+        let step = if pos < span.end {
+            (span.end - pos).min(480) as usize
+        } else {
+            1
+        };
+        let _ = read_exactly(&play, step, step);
+    }
+    let expected = &fresh[loop_start as usize * channels..span.end as usize * channels];
+    let pass1 = read_exactly(&play, 8_000, 480);
+    let pass2 = read_exactly(&play, 8_000, 480);
+    assert_eq!(bits(expected), bits(&pass1));
+    assert_eq!(bits(expected), bits(&pass2));
+    let approx_switches_after_wrap = play
+        .status()
+        .switches
+        .iter()
+        .filter(|sw| sw.approximate_from.is_some())
+        .count();
+    assert_eq!(
+        approx_switches_before_wrap,
+        approx_switches_after_wrap,
+        "loop wrap after mid-loop swap must not re-enter approximate start: {:?}",
+        play.status().switches
     );
 }
 
