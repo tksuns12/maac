@@ -670,8 +670,9 @@ mod tests {
             .with_render_threads(2)
             .with_prerender_threads(1);
         let session = BackgroundSession::new(&data.plan, &data.limits, policy).expect("session");
-        // Start mid-song (bar 17) where all tracks are active.
-        let start = data.bars.get(16).map_or(rate * 20, |b| b.frame);
+        // Start at frame 0 (no approximate-start chase contending for the
+        // shared worker pool) to measure pure live mute/param-sweep latency.
+        let start = 0;
         let play = session
             .play(
                 start,
@@ -679,8 +680,8 @@ mod tests {
                     lead_frames: 3_072,
                     chunk_frames: 512,
                     pause_prerender: true,
-                    preview_preroll_frames: rate / 4,
-                    approximate_start: true,
+                    preview_preroll_frames: 0,
+                    approximate_start: false,
                     render_threads: Some(2),
                     loop_range: None,
                     edit_debounce: Duration::from_millis(20),
@@ -700,6 +701,7 @@ mod tests {
         }
 
         let mut buf = vec![0.0_f64; 512 * channels];
+        let mut peak_before_mute = 0.0_f64;
         let mut mute_sent_at: Option<Instant> = None;
         let mut silence_heard_ms: Option<f64> = None;
         let all_tracks: HashSet<String> = data.tracks.iter().map(|t| t.name.clone()).collect();
@@ -715,6 +717,9 @@ mod tests {
             let got = play.read(&mut buf);
             assert_eq!(got, 512, "short read at step {step}: {:?}", play.status());
             let peak = buf.iter().map(|s| s.abs()).fold(0.0_f64, f64::max);
+            if step < 30 {
+                peak_before_mute = peak_before_mute.max(peak);
+            }
 
             if step == 30 {
                 // Mute ALL tracks in place: reverb tail decays, then wait for silence.
@@ -747,6 +752,10 @@ mod tests {
         }
 
         let st = play.status();
+        assert!(
+            peak_before_mute > 1e-4,
+            "expected audible signal before mute, got peak {peak_before_mute}"
+        );
         let lat_ms = silence_heard_ms.expect("expected live mute to reach silence promptly");
         eprintln!(
             "[ferry low-latency bench] mute-to-silence={lat_ms:.1} ms, underruns={}, switches={}, stale={}",
