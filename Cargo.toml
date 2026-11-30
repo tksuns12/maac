@@ -13,7 +13,7 @@ default-run = "maac"
 # crates.io rejects uploads over 10 MB. They stay in the repository and the
 # README links to them there. The companion studio GUI lives in `studio/` as
 # its own workspace so core `maac` stays free of audio-device and GUI deps.
-exclude = ["docs/assets/audio/", "studio/"]
+exclude = ["/docs/assets/audio/", "/studio/"]
 
 [lib]
 name = "maac"
