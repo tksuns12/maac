@@ -477,6 +477,99 @@ impl HostRack {
         }
         warnings
     }
+
+    /// Render a short stereo preview clip from an active hosted AU/CLAP/VST3
+    /// instrument mounted on `node_id` (passing through any active node inserts).
+    /// Returns `None` if no active external instrument is hosted on `node_id`.
+    pub fn render_instrument_preview(
+        &mut self,
+        node_id: &str,
+        midi: u8,
+        velocity: f32,
+        hold_frames: usize,
+        total_frames: usize,
+    ) -> Option<(u32, Vec<[f64; 2]>)> {
+        let inst_idx = self.slots.iter().position(|s| {
+            !s.bypassed && matches!(&s.target, SlotTarget::TrackInstrument(id) if id == node_id)
+        })?;
+        let sr = self.sample_rate.max(8_000.0);
+        let block = self.max_block_frames.clamp(64, 512);
+        let pitch_hz = 440.0 * 2.0_f64.powf((f64::from(midi) - 69.0) / 12.0);
+        let hold = hold_frames.min(total_frames.saturating_sub(1));
+
+        self.slots[inst_idx].instance.reset();
+        let mut out = Vec::with_capacity(total_frames);
+        let mut scratch = vec![0.0_f64; block * 2];
+        let mut frame_cursor = 0usize;
+        let mut silent_tail = 0usize;
+
+        while frame_cursor < total_frames {
+            let n = block.min(total_frames - frame_cursor);
+            let slice = &mut scratch[..n * 2];
+            slice.fill(0.0);
+
+            let mut evs = Vec::new();
+            if frame_cursor == 0 {
+                evs.push(HostNoteEvent {
+                    frame_offset: 0,
+                    is_note_on: true,
+                    midi_note: midi,
+                    velocity: velocity.clamp(0.05, 1.0),
+                    pitch_hz,
+                });
+            }
+            if hold >= frame_cursor && hold < frame_cursor + n {
+                evs.push(HostNoteEvent {
+                    frame_offset: hold - frame_cursor,
+                    is_note_on: false,
+                    midi_note: midi,
+                    velocity: 0.0,
+                    pitch_hz,
+                });
+            }
+
+            let ctx = HostBlockContext {
+                start_frame: frame_cursor as u64,
+                frames: n,
+                sample_rate_hz: sr,
+                tempo_bpm: 120.0,
+            };
+            self.slots[inst_idx]
+                .instance
+                .process_instrument(ctx, &evs, 2, slice);
+            for slot in &mut self.slots {
+                if !slot.bypassed
+                    && matches!(&slot.target, SlotTarget::NodeInsert(id) if id == node_id)
+                {
+                    slot.instance.process_effect(ctx, 2, slice);
+                }
+            }
+
+            let mut block_peak = 0.0_f64;
+            for f in 0..n {
+                let l = slice[f * 2];
+                let r = slice[f * 2 + 1];
+                let l = if l.is_finite() { l } else { 0.0 };
+                let r = if r.is_finite() { r } else { 0.0 };
+                block_peak = block_peak.max(l.abs()).max(r.abs());
+                out.push([l, r]);
+            }
+            frame_cursor += n;
+
+            if frame_cursor > hold + (sr as usize / 10) {
+                if block_peak < 1e-4 {
+                    silent_tail += n;
+                    if silent_tail >= (sr as usize / 12) {
+                        break;
+                    }
+                } else {
+                    silent_tail = 0;
+                }
+            }
+        }
+        self.slots[inst_idx].instance.reset();
+        Some((sr.round() as u32, out))
+    }
 }
 
 impl HostProcessor for HostRack {
@@ -749,5 +842,34 @@ mod tests {
         assert!(!rack.remove_slot(999));
         rack.clear();
         assert!(rack.is_empty());
+    }
+
+    #[test]
+    fn host_rack_renders_instrument_preview_through_node_inserts() {
+        let mut rack = HostRack::new(48_000.0, 256);
+        assert!(rack
+            .render_instrument_preview("piano", 60, 0.8, 1_024, 2_048)
+            .is_none());
+
+        rack.slots.push(HostedSlot {
+            slot_id: 1,
+            target: SlotTarget::TrackInstrument("piano".into()),
+            bypassed: false,
+            instance: Box::new(MockPlugin::new("mock.inst", PluginKind::Instrument, 1.0)),
+        });
+        rack.slots.push(HostedSlot {
+            slot_id: 2,
+            target: SlotTarget::NodeInsert("piano".into()),
+            bypassed: false,
+            instance: Box::new(MockPlugin::new("mock.fx", PluginKind::Effect, 0.5)),
+        });
+
+        let (sr, samples) = rack
+            .render_instrument_preview("piano", 60, 0.8, 512, 1_024)
+            .expect("hosted instrument preview renders");
+        assert_eq!(sr, 48_000);
+        assert_eq!(samples.len(), 1_024);
+        // MockPlugin outputs 0.5 on event block * 0.5 node FX gain = 0.25.
+        assert!((samples[0][0] - 0.25).abs() < 1e-6);
     }
 }

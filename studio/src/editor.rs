@@ -576,6 +576,327 @@ pub fn add_note_at_score_pos(
     ))
 }
 
+/// One note to insert during an atomic batch recording commit (e.g. live MIDI overdub).
+#[derive(Clone, Copy, Debug)]
+pub struct BatchInsertNote {
+    pub score_q: f64,
+    pub dur_q: f64,
+    pub midi_pitch: i32,
+    pub velocity: f32,
+}
+
+/// Insert a batch of recorded notes into `track_name`'s editable leaf patterns
+/// in one single atomic `maac::editing::Transaction`.
+pub fn add_notes_batch_at_score_pos(
+    bundle: &SourceBundle,
+    track_name: &str,
+    notes: &[BatchInsertNote],
+    limits: &PlanLimits,
+    base_plan: Option<&PlanArtifact>,
+) -> Result<(EditedBundle, Vec<Vec<String>>, String), String> {
+    if notes.is_empty() {
+        return Err("no recorded notes to insert".into());
+    }
+    let entry_src = bundle
+        .sources
+        .get(&bundle.entry)
+        .ok_or_else(|| "missing entry source in bundle".to_string())?;
+    let mut doc =
+        SourceDocument::parse(entry_src).map_err(|err| format!("{}: {}", err.code, err.message))?;
+
+    let tree = doc.authored().tree().clone();
+    let objects = tree
+        .get("objects")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "missing objects map".to_string())?;
+
+    let track_ids: BTreeSet<String> = objects
+        .iter()
+        .filter_map(|(id, obj)| {
+            if obj.get("kind")?.as_str()? != "track" {
+                return None;
+            }
+            let target_node = obj
+                .pointer("/fields/target/path/0")
+                .and_then(|v| v.as_str())?;
+            (target_node == track_name).then(|| id.clone())
+        })
+        .collect();
+    if track_ids.is_empty() {
+        return Err(format!(
+            "no editable track targeting `{track_name}` in entry document"
+        ));
+    }
+
+    let mut per_pat_used: std::collections::HashMap<String, BTreeSet<String>> =
+        std::collections::HashMap::new();
+    let mut ops = Vec::with_capacity(notes.len());
+    let mut new_paths = Vec::with_capacity(notes.len());
+
+    for note in notes {
+        let mut chosen: Option<(String, f64, i32)> = None;
+        let mut nearest: Option<(f64, String, f64, i32)> = None;
+        for obj in objects.values() {
+            if obj.get("kind").and_then(|k| k.as_str()) != Some("place") {
+                continue;
+            }
+            let Some(trk_id) = obj.pointer("/fields/track/path/0").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !track_ids.contains(trk_id) {
+                continue;
+            }
+            let Some(pat_id) = obj
+                .pointer("/fields/pattern/path/0")
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            let Some(pat_len) = pattern_length_f64(objects, pat_id) else {
+                continue;
+            };
+            let place_at = obj
+                .pointer("/fields/at")
+                .and_then(read_quantity_q)
+                .map(frac_to_f64)
+                .unwrap_or(0.0);
+            let count = obj
+                .pointer("/fields/count")
+                .and_then(read_number_f32)
+                .map(|c| c.round().max(1.0) as i64)
+                .unwrap_or(1);
+            let place_tr = obj
+                .pointer("/fields/transpose")
+                .and_then(read_transpose_semitones)
+                .unwrap_or(0);
+            let total_len = pat_len * (count as f64);
+            if note.score_q >= place_at - 0.01 && note.score_q < place_at + total_len - 0.01 {
+                let local_q = (note.score_q - place_at).rem_euclid(pat_len);
+                chosen = Some((pat_id.to_owned(), local_q, place_tr));
+                break;
+            }
+            let dist = if note.score_q < place_at {
+                place_at - note.score_q
+            } else {
+                note.score_q - (place_at + total_len)
+            };
+            if nearest.as_ref().is_none_or(|n| dist < n.0) {
+                let clamped = (note.score_q - place_at).clamp(0.0, (pat_len - 0.125).max(0.0));
+                nearest = Some((dist, pat_id.to_owned(), clamped, place_tr));
+            }
+        }
+
+        let Some((mut pat_id, mut local_q, mut transpose_semis)) =
+            chosen.or_else(|| nearest.map(|(_, p, q, t)| (p, q, t)))
+        else {
+            continue;
+        };
+
+        for _ in 0..8 {
+            let Some(pat_obj) = objects.get(&pat_id) else {
+                break;
+            };
+            let Some(children) = pat_obj.get("children").and_then(|v| v.as_object()) else {
+                break;
+            };
+            let matching_use = children.values().find_map(|child| {
+                if child.get("kind").and_then(|k| k.as_str()) != Some("use") {
+                    return None;
+                }
+                let target_pat = child
+                    .pointer("/fields/pattern/path/0")
+                    .and_then(|v| v.as_str())?;
+                let child_len = pattern_length_f64(objects, target_pat)?;
+                let use_at = child
+                    .pointer("/fields/at")
+                    .and_then(read_quantity_q)
+                    .map(frac_to_f64)
+                    .unwrap_or(0.0);
+                let count = child
+                    .pointer("/fields/count")
+                    .and_then(read_number_f32)
+                    .map(|c| c.round().max(1.0) as i64)
+                    .unwrap_or(1);
+                let total = child_len * (count as f64);
+                if local_q >= use_at - 0.01 && local_q < use_at + total - 0.01 {
+                    let inner_q = (local_q - use_at).rem_euclid(child_len);
+                    let use_tr = child
+                        .pointer("/fields/transpose")
+                        .and_then(read_transpose_semitones)
+                        .unwrap_or(0);
+                    Some((target_pat.to_owned(), inner_q, use_tr))
+                } else {
+                    None
+                }
+            });
+            if let Some((next_pat, next_q, next_tr)) = matching_use {
+                pat_id = next_pat;
+                local_q = next_q;
+                transpose_semis += next_tr;
+            } else {
+                break;
+            }
+        }
+
+        let Some(leaf_pat) = objects
+            .get(&pat_id)
+            .filter(|o| o.get("kind").and_then(|k| k.as_str()) == Some("pattern"))
+        else {
+            continue;
+        };
+        let pat_len_q = leaf_pat
+            .pointer("/fields/length")
+            .and_then(read_quantity_q)
+            .unwrap_or((4, 1));
+        let pat_len_f = frac_to_f64(pat_len_q);
+        // Quantize to 1/8q (32nd-note resolution) so Free, 1/16, 1/8, and 1/4 all remain exact.
+        let max_q8 = ((pat_len_f * 8.0) - 1.0).max(0.0);
+        let at_q8 = (local_q * 8.0).round().clamp(0.0, max_q8) as i64;
+        let max_dur_q8 = ((pat_len_f * 8.0) as i64 - at_q8).max(1);
+        let dur_q8 = (note.dur_q * 8.0).round().clamp(1.0, max_dur_q8 as f64) as i64;
+        let (at_n, at_d) = reduce_frac(at_q8, 8);
+        let (dur_n, dur_d) = reduce_frac(dur_q8, 8);
+
+        let authored_midi = (note.midi_pitch - transpose_semis).clamp(12, 119);
+        let pitch_sym = midi_to_pitch_symbol(authored_midi);
+        let pct = (note.velocity.clamp(0.05, 1.0) * 100.0).round() as i64;
+        let (vn, vd) = reduce_frac(pct, 100);
+
+        let used = per_pat_used.entry(pat_id.clone()).or_insert_with(|| {
+            leaf_pat
+                .get("children")
+                .and_then(|v| v.as_object())
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default()
+        });
+        let mut suffix = 1usize;
+        let new_id = loop {
+            let candidate = format!("rec_{suffix}");
+            if used.insert(candidate.clone()) {
+                break candidate;
+            }
+            suffix += 1;
+        };
+
+        let note_obj = json!({
+            "kind": "note",
+            "fields": {
+                "at": quantity_q_json(at_n, at_d),
+                "dur": quantity_q_json(dur_n, dur_d),
+                "pitch": { "t": "symbol", "v": pitch_sym },
+                "velocity": { "t": "number", "n": vn.to_string(), "d": vd.to_string() }
+            },
+            "children": {}
+        });
+        ops.push(Operation::InsertObject {
+            parent: vec![pat_id.clone()],
+            id: new_id.clone(),
+            object_value: note_obj,
+        });
+        new_paths.push(vec![pat_id, new_id]);
+    }
+
+    if ops.is_empty() {
+        return Err(format!(
+            "no editable placement found for track `{track_name}`"
+        ));
+    }
+
+    let count = ops.len();
+    let tx = Transaction::new(doc.revision().to_owned(), ops)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let context = build_edit_context(bundle, &doc, limits, base_plan)?;
+    doc.apply(&tx, &context)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let compiled_plan = context.take_compiled_artifact(doc.authored());
+
+    let mut updated = bundle.clone();
+    updated
+        .sources
+        .insert(updated.entry.clone(), doc.source().to_owned());
+    let summary = format!("Recorded {count} MIDI note(s) into `{track_name}`");
+    Ok((
+        EditedBundle {
+            bundle: updated,
+            compiled_plan,
+        },
+        new_paths,
+        summary,
+    ))
+}
+
+/// Generate a clean, ready-to-play 4-bar starter `.maac` project template.
+pub fn create_starter_project_source(project_name: &str) -> String {
+    let mut id: String = project_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if id.is_empty() || !id.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        id = format!("song_{id}");
+    }
+    format!(
+        r#"maac 1;
+
+project {id} {{
+  score = [0q, 16q];
+  rate = 48000Hz;
+  tail = 2s;
+  tempo = &clock;
+  meter = &metre;
+  output = &mix:out;
+}}
+
+tempo clock {{ points = [(0q, 110bpm, step)]; }}
+meter metre {{ points = [(0q, 4, 4)]; }}
+
+import studio {{ builtin = "std/studio/1.2.0"; }}
+
+node piano {{ instrument = &studio.piano; config = {{ voices = 16; }}; }}
+node drums {{ instrument = &studio.drums; }}
+node mix {{ type = "core.sum/1"; config = {{ channels = 2; }}; }}
+
+connect piano_mix {{ from = &piano:out; to = &mix:in; }}
+connect drums_mix {{ from = &drums:out; to = &mix:in; }}
+
+region loop_a {{ span = [0q, 16q]; label = "Main Loop"; }}
+
+pattern melody {{ length = 16q;
+  note n1 {{ at = 0q; dur = 2q; pitch = C4; velocity = 0.72; }}
+  note n2 {{ at = 2q; dur = 2q; pitch = E4; velocity = 0.68; }}
+  note n3 {{ at = 4q; dur = 2q; pitch = G4; velocity = 0.74; }}
+  note n4 {{ at = 6q; dur = 2q; pitch = B4; velocity = 0.66; }}
+  note n5 {{ at = 8q; dur = 2q; pitch = A4; velocity = 0.72; }}
+  note n6 {{ at = 10q; dur = 2q; pitch = G4; velocity = 0.68; }}
+  note n7 {{ at = 12q; dur = 2q; pitch = E4; velocity = 0.70; }}
+  note n8 {{ at = 14q; dur = 2q; pitch = D4; velocity = 0.65; }}
+}}
+
+pattern beat {{ length = 4q;
+  hit kick1  {{ at = 0q;   key = "kick";  velocity = 0.78; }}
+  hit hat1   {{ at = 1/2q; key = "hat";   velocity = 0.40; }}
+  hit snare1 {{ at = 1q;   key = "snare"; velocity = 0.66; }}
+  hit hat2   {{ at = 3/2q; key = "hat";   velocity = 0.42; }}
+  hit kick2  {{ at = 2q;   key = "kick";  velocity = 0.75; }}
+  hit hat3   {{ at = 5/2q; key = "hat";   velocity = 0.40; }}
+  hit snare2 {{ at = 3q;   key = "snare"; velocity = 0.68; }}
+  hit hat4   {{ at = 7/2q; key = "hat";   velocity = 0.44; }}
+}}
+
+track keys {{ target = &piano:events; }}
+track kit {{ target = &drums:events; }}
+
+place main_keys {{ pattern = &melody; track = &keys; at = 0q; count = 1; }}
+place main_kit  {{ pattern = &beat;   track = &kit;  at = 0q; count = 4; }}
+"#
+    )
+}
+
 /// Insert a new drum `hit` into the entry document's leaf `pattern` covering
 /// `(track_name, score_q)`.
 pub fn add_hit_at_score_pos(
@@ -1268,5 +1589,51 @@ mod tests {
         let recompiled = load_from_edited(data.entry_path, data.project_root, b2)
             .expect("load ferry with added hit");
         assert!(recompiled.hits.len() > data.hits.len());
+    }
+
+    #[test]
+    fn batch_inserts_recorded_midi_notes_and_starter_template_compiles() {
+        let src = create_starter_project_source("My New Idea!");
+        let mut bundle = maac::SourceBundle::new("starter.maac", src);
+        let tmp_dir = std::env::temp_dir().join("maac_studio_starter_test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let entry = tmp_dir.join("starter.maac");
+        std::fs::write(&entry, bundle.sources.get(&bundle.entry).unwrap()).unwrap();
+        bundle.entry = "starter.maac".into();
+
+        let data = crate::project::load_from_bundle(entry.clone(), tmp_dir.clone(), bundle)
+            .expect("starter template compiles cleanly");
+        assert_eq!(data.notes.len(), 8);
+        assert_eq!(data.hits.len(), 32);
+
+        let batch = vec![
+            BatchInsertNote {
+                score_q: 1.0,
+                dur_q: 0.5,
+                midi_pitch: 62,
+                velocity: 0.82,
+            },
+            BatchInsertNote {
+                score_q: 1.5,
+                dur_q: 0.75,
+                midi_pitch: 65,
+                velocity: 0.76,
+            },
+        ];
+        let (edited, paths, summary) = add_notes_batch_at_score_pos(
+            &data.bundle,
+            "piano",
+            &batch,
+            &data.limits,
+            Some(&data.plan),
+        )
+        .expect("batch insert MIDI notes");
+        assert_eq!(paths.len(), 2);
+        assert!(summary.contains("2 MIDI note(s)"));
+        assert!(edited.compiled_plan.is_some());
+        let after =
+            load_from_edited(entry, tmp_dir.clone(), edited).expect("recompile after batch");
+        assert_eq!(after.notes.len(), 10);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -31,6 +31,10 @@ impl StudioApp {
             .padding([5, 10])
             .style(studio_button_style)
             .on_press(Message::OpenDialog);
+        let new_btn = button(text("New").size(12.5))
+            .padding([5, 9])
+            .style(studio_button_style)
+            .on_press(Message::NewProjectDialog);
         let playing = self.audio.is_playing();
         let play_btn = button(text(if playing { "Pause" } else { "Play" }).size(12.5))
             .padding([5, 12])
@@ -59,6 +63,18 @@ impl StudioApp {
                 }
             })
             .on_press_maybe(self.project.is_some().then_some(Message::ToggleLoop));
+
+        let click_on = self.audio.metronome_enabled();
+        let click_btn = button(text(if click_on { "Click: ON" } else { "Click" }).size(12))
+            .padding([5, 9])
+            .style(move |theme, status| {
+                if click_on {
+                    accent_button_style(Color::from_rgb(0.20, 0.58, 0.66), theme, status)
+                } else {
+                    studio_button_style(theme, status)
+                }
+            })
+            .on_press_maybe(self.project.is_some().then_some(Message::ToggleMetronome));
 
         let time_display = match &self.project {
             Some(proj) => {
@@ -189,9 +205,11 @@ impl StudioApp {
 
         let bar = row![
             open_btn,
+            new_btn,
             play_btn,
             stop_btn,
             loop_btn,
+            click_btn,
             Space::new().width(4),
             text(time_display).size(13),
             Space::new().width(4),
@@ -245,10 +263,20 @@ impl StudioApp {
                     .color(Color::from_rgb(0.68, 0.74, 0.84)),
             )
             .push(
-                button(text("Open .maac Project").size(15))
-                    .padding([8, 16])
-                    .style(|t, s| accent_button_style(Color::from_rgb(0.24, 0.48, 0.86), t, s))
-                    .on_press(Message::OpenDialog),
+                row![
+                    button(text("Open .maac Project").size(15))
+                        .padding([8, 16])
+                        .style(|t, s| {
+                            accent_button_style(Color::from_rgb(0.24, 0.48, 0.86), t, s)
+                        })
+                        .on_press(Message::OpenDialog),
+                    button(text("New Starter Project").size(15))
+                        .padding([8, 16])
+                        .style(studio_button_style)
+                        .on_press(Message::NewProjectDialog),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
             )
             .push(
                 text(self.audio.device_summary())
@@ -348,15 +376,15 @@ impl StudioApp {
         let has_ext = self.external_change.is_some();
         let diff_changes = self.cached_unsaved_diff.added + self.cached_unsaved_diff.removed;
         let code_label = if has_ext && !code_on {
-            "Code · AI!".to_owned()
+            "Code AI!".to_owned()
         } else if diff_changes > 0 {
-            format!("Code (±{diff_changes})")
+            format!("Code ±{diff_changes}")
         } else {
-            "Code (C)".to_owned()
+            "Code".to_owned()
         };
         let mut zoom_controls = row![
-            button(text(if mixer_on { "Piano Roll" } else { "Mixer (M)" }).size(11.5))
-                .padding([3, 8])
+            button(text(if mixer_on { "Roll" } else { "Mixer" }).size(11))
+                .padding([3, 6])
                 .style(move |theme, status| {
                     if mixer_on {
                         accent_button_style(Color::from_rgb(0.42, 0.34, 0.78), theme, status)
@@ -365,8 +393,8 @@ impl StudioApp {
                     }
                 })
                 .on_press(Message::ToggleMixer),
-            button(text(code_label).size(11.5))
-                .padding([3, 8])
+            button(text(code_label).size(11))
+                .padding([3, 6])
                 .style(move |theme, status| {
                     if has_ext && !code_on {
                         accent_button_style(Color::from_rgb(0.14, 0.56, 0.58), theme, status)
@@ -382,16 +410,16 @@ impl StudioApp {
                 let open_pins = self.collab_pins.iter().filter(|p| !p.resolved).count();
                 let ab_active = self.ab_comparison.is_some();
                 let collab_lbl = if self.agent_running {
-                    "AI · Thinking...".to_owned()
+                    "AI...".to_owned()
                 } else if ab_active {
-                    "AI · A/B!".to_owned()
+                    "AI A/B!".to_owned()
                 } else if open_pins > 0 {
-                    format!("AI Collab ({open_pins})")
+                    format!("AI ({open_pins})")
                 } else {
-                    "AI Collab (G)".to_owned()
+                    "AI".to_owned()
                 };
-                button(text(collab_lbl).size(11.5))
-                    .padding([3, 8])
+                button(text(collab_lbl).size(11))
+                    .padding([3, 6])
                     .style(move |theme, status| {
                         if ab_active {
                             accent_button_style(Color::from_rgb(0.14, 0.62, 0.68), theme, status)
@@ -404,14 +432,30 @@ impl StudioApp {
                     .on_press(Message::ToggleCollabPanel)
             },
         ]
-        .spacing(4)
+        .spacing(3)
         .align_y(Alignment::Center);
+
+        if !proj.notes.is_empty() {
+            let vel_on = self.show_velocity;
+            zoom_controls = zoom_controls.push(
+                button(text("Vel").size(11))
+                    .padding([3, 6])
+                    .style(move |theme, status| {
+                        if vel_on {
+                            accent_button_style(Color::from_rgb(0.26, 0.56, 0.78), theme, status)
+                        } else {
+                            studio_button_style(theme, status)
+                        }
+                    })
+                    .on_press(Message::ToggleVelocityLane),
+            );
+        }
 
         if !proj.automations.is_empty() {
             let auto_on = self.show_automation;
             zoom_controls = zoom_controls.push(
-                button(text("Auto").size(11.5))
-                    .padding([3, 7])
+                button(text("Auto").size(11))
+                    .padding([3, 6])
                     .style(move |theme, status| {
                         if auto_on {
                             accent_button_style(Color::from_rgb(0.76, 0.54, 0.16), theme, status)
@@ -423,34 +467,37 @@ impl StudioApp {
             );
         }
 
-        let audition_on = self.audition_enabled;
+        let audition_mode = self.audition_mode;
         let midi_connected = self.midi.connected_port_name().is_some();
         let midi_label = match (self.midi.connected_port_name(), self.midi_last_note) {
-            (Some(_), Some(n)) => format!("MIDI: {}", midi_to_pitch_symbol(i32::from(n))),
+            (Some(_), Some(n)) => format!("MIDI:{}", midi_to_pitch_symbol(i32::from(n))),
             (Some(name), None) => {
-                let short: String = name.chars().take(12).collect();
-                format!("MIDI: {short}")
+                let short: String = name.chars().take(8).collect();
+                format!("MIDI:{short}")
             }
-            (None, _) => "MIDI: Off".to_owned(),
+            (None, _) => "MIDI".to_owned(),
         };
-        let midi_rec_on = self.midi_step_record;
+        let rec_mode = self.midi_record_mode;
 
         zoom_controls = zoom_controls
+            .push(Space::new().width(2))
             .push(
-                button(text(if audition_on { "Audition" } else { "Aud: Off" }).size(11.5))
-                    .padding([3, 7])
-                    .style(move |theme, status| {
-                        if audition_on {
-                            accent_button_style(Color::from_rgb(0.42, 0.34, 0.72), theme, status)
-                        } else {
-                            studio_button_style(theme, status)
+                button(text(audition_mode.label()).size(11))
+                    .padding([3, 6])
+                    .style(move |theme, status| match audition_mode {
+                        AuditionMode::TrackTimbre => {
+                            accent_button_style(Color::from_rgb(0.42, 0.34, 0.74), theme, status)
                         }
+                        AuditionMode::BuiltinSynth => {
+                            accent_button_style(Color::from_rgb(0.28, 0.44, 0.68), theme, status)
+                        }
+                        AuditionMode::Off => studio_button_style(theme, status),
                     })
-                    .on_press(Message::ToggleAudition),
+                    .on_press(Message::CycleAuditionMode),
             )
             .push(
-                button(text(midi_label).size(11.5))
-                    .padding([3, 7])
+                button(text(midi_label).size(11))
+                    .padding([3, 6])
                     .style(move |theme, status| {
                         if midi_connected {
                             accent_button_style(Color::from_rgb(0.18, 0.56, 0.42), theme, status)
@@ -461,28 +508,35 @@ impl StudioApp {
                     .on_press(Message::CycleMidiPort),
             )
             .push(
-                button(
-                    text(if midi_rec_on {
-                        "MIDI Rec ●"
-                    } else {
-                        "MIDI Rec"
+                button(text(rec_mode.label()).size(11))
+                    .padding([3, 6])
+                    .style(move |theme, status| match rec_mode {
+                        MidiRecordMode::Live => {
+                            accent_button_style(Color::from_rgb(0.84, 0.20, 0.24), theme, status)
+                        }
+                        MidiRecordMode::Step => {
+                            accent_button_style(Color::from_rgb(0.76, 0.44, 0.16), theme, status)
+                        }
+                        MidiRecordMode::Off => studio_button_style(theme, status),
                     })
-                    .size(11.5),
-                )
-                .padding([3, 7])
-                .style(move |theme, status| {
-                    if midi_rec_on {
-                        accent_button_style(Color::from_rgb(0.78, 0.22, 0.24), theme, status)
-                    } else {
-                        studio_button_style(theme, status)
-                    }
-                })
-                .on_press(Message::ToggleMidiStepRecord),
-            )
-            .push(Space::new().width(4))
+                    .on_press(Message::CycleMidiRecordMode),
+            );
+
+        if rec_mode == MidiRecordMode::Live {
+            let q_label = self.quantize_grid.label();
+            zoom_controls = zoom_controls.push(
+                button(text(q_label).size(11))
+                    .padding([3, 6])
+                    .style(studio_button_style)
+                    .on_press(Message::CycleQuantizeGrid),
+            );
+        }
+
+        zoom_controls = zoom_controls
+            .push(Space::new().width(2))
             .push(
-                button(text(if snap_on { "Snap: Bar" } else { "Snap: Free" }).size(11.5))
-                    .padding([3, 7])
+                button(text(if snap_on { "Snap" } else { "Free" }).size(11))
+                    .padding([3, 6])
                     .style(move |theme, status| {
                         if snap_on {
                             accent_button_style(Color::from_rgb(0.22, 0.50, 0.66), theme, status)
@@ -493,8 +547,8 @@ impl StudioApp {
                     .on_press(Message::ToggleSnap),
             )
             .push(
-                button(text("Follow").size(11.5))
-                    .padding([3, 7])
+                button(text("Follow").size(11))
+                    .padding([3, 6])
                     .style(move |theme, status| {
                         if follow_on {
                             accent_button_style(Color::from_rgb(0.20, 0.56, 0.48), theme, status)
@@ -504,10 +558,10 @@ impl StudioApp {
                     })
                     .on_press(Message::ToggleFollow),
             )
-            .push(Space::new().width(4))
+            .push(Space::new().width(2))
             .push(
-                button(text("-").size(12))
-                    .padding([3, 7])
+                button(text("-").size(11.5))
+                    .padding([3, 6])
                     .style(studio_button_style)
                     .on_press(Message::ZoomDelta {
                         delta: -1.0,
@@ -515,14 +569,14 @@ impl StudioApp {
                     }),
             )
             .push(
-                button(text("Fit").size(11.5))
-                    .padding([3, 7])
+                button(text("Fit").size(11))
+                    .padding([3, 6])
                     .style(studio_button_style)
                     .on_press(Message::ZoomFit),
             )
             .push(
-                button(text("+").size(12))
-                    .padding([3, 7])
+                button(text("+").size(11.5))
+                    .padding([3, 6])
                     .style(studio_button_style)
                     .on_press(Message::ZoomDelta {
                         delta: 1.0,
@@ -531,13 +585,13 @@ impl StudioApp {
             )
             .push(
                 text(format!("{:.1}x", self.zoom))
-                    .size(11)
+                    .size(10.5)
                     .color(Color::from_rgb(0.66, 0.72, 0.80)),
             )
-            .push(Space::new().width(4))
+            .push(Space::new().width(2))
             .push(
-                button(text("Recompile").size(11.5))
-                    .padding([3, 8])
+                button(text("Reload").size(11))
+                    .padding([3, 6])
                     .style(studio_button_style)
                     .on_press(Message::RecompileNow),
             );
@@ -601,6 +655,7 @@ impl StudioApp {
                     selected_notes: &self.selected_notes,
                     selected_source_path,
                     selected_hit_address: self.selected_hit_address.as_deref(),
+                    show_velocity: self.show_velocity,
                     show_automation: self.show_automation,
                     active_auto_lane: self.active_auto_lane,
                     selected_auto_point: self.selected_auto_point,
@@ -614,6 +669,7 @@ impl StudioApp {
                     scroll: self.scroll,
                     review_pins: &self.collab_pins,
                     ai_highlight: self.ab_comparison.as_ref().map(|ab| &ab.highlight),
+                    live_recorded_notes: &self.live_recorded_preview,
                 })
                 .width(Length::Fill)
                 .height(Length::Fill),

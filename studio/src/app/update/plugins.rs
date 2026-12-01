@@ -63,6 +63,7 @@ impl StudioApp {
                         self.selected_plugin_slot = Some(slot_id);
                         self.edit_error = None;
                         self.refresh_plugin_slots();
+                        self.preview_service.invalidate_cache();
                         self.last_reload_note = Some(format!(
                             "Loaded [{}] {} ({})",
                             descriptor.format.label(),
@@ -115,6 +116,7 @@ impl StudioApp {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .toggle_bypass(slot_id);
                 self.refresh_plugin_slots();
+                self.preview_service.invalidate_cache();
                 Task::none()
             }
 
@@ -127,6 +129,7 @@ impl StudioApp {
                     self.selected_plugin_slot = None;
                 }
                 self.refresh_plugin_slots();
+                self.preview_service.invalidate_cache();
                 Task::none()
             }
 
@@ -139,6 +142,7 @@ impl StudioApp {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .set_param(slot_id, param_id, value);
+                self.preview_service.invalidate_cache();
                 if let Some(slot) = self.plugin_slots.iter_mut().find(|s| s.slot_id == slot_id) {
                     if let Some(entry) =
                         slot.param_values.iter_mut().find(|(id, _)| *id == param_id)

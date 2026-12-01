@@ -19,7 +19,8 @@ impl StudioApp {
                 if let (Some(proj), Some(a)) = (&self.project, &self.selected_note_address) {
                     if let Some(note) = proj.notes.iter().find(|n| &n.address == a) {
                         let midi = note.midi_pitch.round().clamp(0.0, 127.0) as u8;
-                        self.audition_note_if_enabled(midi, note.velocity);
+                        let track_name = proj.tracks.get(note.track_idx).map(|t| t.name.clone());
+                        self.audition_note_on_track(track_name, midi, note.velocity, false);
                     }
                 }
                 Task::none()
@@ -33,6 +34,17 @@ impl StudioApp {
                 self.selected_hit_address = addr;
                 self.edit_error = None;
                 self.refresh_selected_note_info();
+                if let (Some(proj), Some(a)) = (&self.project, &self.selected_hit_address) {
+                    if let Some(hit) = proj.hits.iter().find(|h| &h.address == a) {
+                        if let Some(track) = proj.tracks.get(hit.track_idx) {
+                            self.audition_hit_on_track(
+                                track.name.clone(),
+                                hit.key.clone(),
+                                hit.velocity,
+                            );
+                        }
+                    }
+                }
                 Task::none()
             }
 
@@ -66,6 +78,7 @@ impl StudioApp {
                             .and_then(|k| k.first().cloned())
                     })
                     .unwrap_or_else(|| "kick".into());
+                self.audition_hit_on_track(track_name.clone(), key.clone(), velocity);
                 let score_q = proj.frame_to_score_q(frame);
                 let bundle = proj.bundle.clone();
                 let base_plan = proj.plan.clone();
@@ -628,7 +641,6 @@ impl StudioApp {
             }
 
             Message::AddNoteAt { frame, midi_pitch } => {
-                self.audition_note_if_enabled(midi_pitch.clamp(0, 127) as u8, 0.8);
                 if self.editing {
                     return Task::none();
                 }
@@ -638,41 +650,13 @@ impl StudioApp {
                 let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
                     return Task::none();
                 };
-                // Pick target track: selected note's track -> selected mixer track -> first visible audible melodic track.
-                let audible = self.audible_track_flags(proj);
-                let target_track = self
-                    .selected_note_address
-                    .as_deref()
-                    .and_then(|addr| proj.notes.iter().find(|n| n.address == addr))
-                    .and_then(|n| proj.tracks.get(n.track_idx))
-                    .map(|t| t.name.clone())
-                    .or_else(|| {
-                        self.selected_node_id
-                            .as_deref()
-                            .filter(|id| {
-                                proj.tracks
-                                    .iter()
-                                    .any(|t| t.name == *id && t.note_count > 0)
-                            })
-                            .map(str::to_owned)
-                    })
-                    .or_else(|| {
-                        proj.tracks
-                            .iter()
-                            .enumerate()
-                            .find(|(idx, t)| {
-                                t.note_count > 0
-                                    && self.visible_tracks.get(*idx).copied().unwrap_or(true)
-                                    && audible.get(*idx).copied().unwrap_or(true)
-                            })
-                            .map(|(_, t)| t.name.clone())
-                    })
-                    .or_else(|| {
-                        proj.tracks
-                            .iter()
-                            .find(|t| t.note_count > 0)
-                            .map(|t| t.name.clone())
-                    });
+                let target_track = self.active_note_track_name();
+                self.audition_note_on_track(
+                    target_track.clone(),
+                    midi_pitch.clamp(0, 127) as u8,
+                    0.8,
+                    false,
+                );
                 let Some(track_name) = target_track else {
                     self.edit_error = Some("No melodic track available to insert a note".into());
                     return Task::none();
@@ -937,7 +921,7 @@ impl StudioApp {
                 if pitch_semis != 0 {
                     if let Some(midi) = info.pitch_midi {
                         let next_midi = (midi + pitch_semis).clamp(0, 127);
-                        self.audition_note_if_enabled(next_midi as u8, 0.8);
+                        self.audition_note_on_track(None, next_midi as u8, 0.8, false);
                         return self.update(Message::ApplyNoteEdit {
                             source_path: info.path,
                             edit: NoteEdit::SetPitchMidi(next_midi),
@@ -1148,6 +1132,106 @@ impl StudioApp {
                         },
                     },
                 )
+            }
+
+            Message::CommitRecordedMidiNotes => {
+                let recorded = self.live_recorder.flush(self.playhead_frame);
+                self.live_recorded_preview.clear();
+                if recorded.is_empty() || self.editing {
+                    return Task::none();
+                }
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
+                    return Task::none();
+                };
+                let Some(track_name) = self.active_note_track_name() else {
+                    self.edit_error = Some("No melodic track available for MIDI recording".into());
+                    return Task::none();
+                };
+                let grid = self.quantize_grid;
+                let batch: Vec<BatchInsertNote> = recorded
+                    .into_iter()
+                    .map(|rn| {
+                        let raw_on = proj.frame_to_score_q(rn.start_frame);
+                        let raw_off = proj.frame_to_score_q(rn.end_frame);
+                        let q_on = grid.snap_score_q(raw_on);
+                        let dur = (raw_off - raw_on).max(grid.min_dur_q());
+                        BatchInsertNote {
+                            score_q: q_on,
+                            dur_q: dur,
+                            midi_pitch: i32::from(rn.midi),
+                            velocity: rn.velocity,
+                        }
+                    })
+                    .collect();
+
+                let bundle = proj.bundle.clone();
+                let base_plan = proj.plan.clone();
+                let entry_path = proj.entry_path.clone();
+                let project_root = proj.project_root.clone();
+                let limits = proj.limits;
+                self.editing = true;
+                self.edit_error = None;
+                self.last_reload_note = Some(format!(
+                    "Committing {} recorded MIDI note(s)...",
+                    batch.len()
+                ));
+                Task::perform(
+                    async move {
+                        let handle = std::thread::spawn(move || {
+                            let started = Instant::now();
+                            let (edited, _paths, summary) = add_notes_batch_at_score_pos(
+                                &bundle,
+                                &track_name,
+                                &batch,
+                                &limits,
+                                Some(&base_plan),
+                            )?;
+                            let mut recompiled =
+                                load_from_edited(entry_path, project_root, edited)?;
+                            recompiled.compile_ms = started.elapsed().as_millis() as u64;
+                            Ok((Box::new(recompiled), summary))
+                        });
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("MIDI record commit worker panicked".into()))
+                    },
+                    move |res| match res {
+                        Ok((data, summary)) => Message::RecordedMidiNotesApplied {
+                            prev_source: prev_source.clone(),
+                            summary,
+                            result: Ok(data),
+                        },
+                        Err(err) => Message::RecordedMidiNotesApplied {
+                            prev_source: prev_source.clone(),
+                            summary: String::new(),
+                            result: Err(err),
+                        },
+                    },
+                )
+            }
+
+            Message::RecordedMidiNotesApplied {
+                prev_source,
+                summary,
+                result,
+            } => {
+                self.editing = false;
+                match result {
+                    Ok(data) => {
+                        self.edit_error = None;
+                        self.undo_stack.push(prev_source);
+                        self.redo_stack.clear();
+                        let ms = data.compile_ms;
+                        return self.apply_in_memory_project(*data, format!("{summary} ({ms} ms)"));
+                    }
+                    Err(err) => {
+                        self.edit_error = Some(err);
+                    }
+                }
+                Task::none()
             }
 
             _ => unreachable!("dispatched by update::mod"),

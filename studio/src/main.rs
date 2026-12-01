@@ -8,6 +8,7 @@ mod editor;
 mod midi;
 mod mixer;
 mod plugins;
+mod preview;
 mod project;
 mod sampler_import;
 mod timeline;

@@ -11,10 +11,12 @@ use maac::dsp::RenderSpan;
 
 use crate::collab::{AiEditHighlight, ReviewPin};
 use crate::editor::midi_to_pitch_symbol;
+use crate::midi::RecordedNote;
 use crate::mixer::format_param_value;
 use crate::project::{format_time, ProjectData, RollHit, RollNote};
 
 pub const RULER_HEIGHT: f32 = 38.0;
+const VELOCITY_LANE_HEIGHT: f32 = 54.0;
 const AUTO_LANE_HEIGHT: f32 = 64.0;
 const DRUM_STRIP_HEIGHT: f32 = 56.0;
 const CHECKPOINT_BAR_HEIGHT: f32 = 5.0;
@@ -83,6 +85,12 @@ pub enum TimelineAction {
         source_path: Vec<String>,
         delta_quarter_16ths: i64,
     },
+    DragNoteVelocity {
+        source_path: Vec<String>,
+        velocity: f32,
+        track_idx: usize,
+        midi: u8,
+    },
     Zoom {
         delta: f32,
         anchor: f32,
@@ -90,6 +98,7 @@ pub enum TimelineAction {
     Pan(f32),
     JumpToPin(u64),
     AuditionPitch {
+        track_idx: Option<usize>,
         midi: u8,
         velocity: f32,
     },
@@ -104,6 +113,7 @@ enum NoteDragMode {
 #[derive(Clone, Debug)]
 struct NoteDrag {
     source_path: Vec<String>,
+    track_idx: usize,
     mode: NoteDragMode,
     start_pos: Point,
     current_pos: Point,
@@ -112,6 +122,16 @@ struct NoteDrag {
     last_audition_midi: u8,
     orig_on: u64,
     orig_off: u64,
+    moved: bool,
+}
+
+#[derive(Clone, Debug)]
+struct VelDrag {
+    source_path: Vec<String>,
+    track_idx: usize,
+    midi: u8,
+    on_frame: u64,
+    current_vel: f32,
     moved: bool,
 }
 
@@ -140,6 +160,7 @@ pub struct InteractionState {
     drag_moved: bool,
     marquee: Option<(Point, Point)>,
     note_drag: Option<NoteDrag>,
+    vel_drag: Option<VelDrag>,
     hit_drag: Option<HitDrag>,
     auto_drag: Option<AutoPointDrag>,
     shift_held: bool,
@@ -156,6 +177,7 @@ pub struct TimelineView<'a> {
     pub selected_notes: &'a HashSet<String>,
     pub selected_source_path: Option<&'a [String]>,
     pub selected_hit_address: Option<&'a str>,
+    pub show_velocity: bool,
     pub show_automation: bool,
     pub active_auto_lane: usize,
     pub selected_auto_point: Option<(usize, usize)>,
@@ -169,6 +191,7 @@ pub struct TimelineView<'a> {
     pub scroll: f32,
     pub review_pins: &'a [ReviewPin],
     pub ai_highlight: Option<&'a AiEditHighlight>,
+    pub live_recorded_notes: &'a [RecordedNote],
 }
 
 impl<'a> TimelineView<'a> {
@@ -202,6 +225,10 @@ impl<'a> TimelineView<'a> {
         }
     }
 
+    fn has_vel_lane(&self) -> bool {
+        self.show_velocity && !self.project.notes.is_empty()
+    }
+
     fn has_auto_lane(&self) -> bool {
         self.show_automation && !self.project.automations.is_empty()
     }
@@ -209,25 +236,42 @@ impl<'a> TimelineView<'a> {
     fn roll_bounds(&self, h: f32) -> (f32, f32, f32, f32) {
         let has_hits = !self.project.hits.is_empty();
         let drum_h = if has_hits { DRUM_STRIP_HEIGHT } else { 0.0 };
+        let vel_h = if self.has_vel_lane() {
+            VELOCITY_LANE_HEIGHT
+        } else {
+            0.0
+        };
         let auto_h = if self.has_auto_lane() {
             AUTO_LANE_HEIGHT
         } else {
             0.0
         };
         let roll_top = RULER_HEIGHT;
-        let roll_bottom = (h - auto_h - drum_h - CHECKPOINT_BAR_HEIGHT).max(roll_top + 20.0);
+        let roll_bottom =
+            (h - vel_h - auto_h - drum_h - CHECKPOINT_BAR_HEIGHT).max(roll_top + 20.0);
         let roll_h = roll_bottom - roll_top;
         let pitch_span = (self.project.max_pitch - self.project.min_pitch).max(1.0);
         let note_h = ((roll_h / pitch_span) * 0.85).clamp(2.5, 11.0);
         (roll_top, roll_bottom, roll_h, note_h)
     }
 
+    fn vel_bounds(&self, h: f32) -> Option<(f32, f32)> {
+        if !self.has_vel_lane() {
+            return None;
+        }
+        let (_, roll_bottom, _, _) = self.roll_bounds(h);
+        Some((roll_bottom, roll_bottom + VELOCITY_LANE_HEIGHT))
+    }
+
     fn auto_bounds(&self, h: f32) -> Option<(f32, f32)> {
         if !self.has_auto_lane() {
             return None;
         }
-        let (_, roll_bottom, _, _) = self.roll_bounds(h);
-        Some((roll_bottom, roll_bottom + AUTO_LANE_HEIGHT))
+        let top = match self.vel_bounds(h) {
+            Some((_, vb)) => vb,
+            None => self.roll_bounds(h).1,
+        };
+        Some((top, top + AUTO_LANE_HEIGHT))
     }
 
     fn drum_bounds(&self, h: f32) -> Option<(f32, f32)> {
@@ -236,9 +280,53 @@ impl<'a> TimelineView<'a> {
         }
         let top = match self.auto_bounds(h) {
             Some((_, ab)) => ab,
-            None => self.roll_bounds(h).1,
+            None => match self.vel_bounds(h) {
+                Some((_, vb)) => vb,
+                None => self.roll_bounds(h).1,
+            },
         };
         Some((top, top + DRUM_STRIP_HEIGHT))
+    }
+
+    fn vel_y_to_val(&self, y: f32, top: f32, bottom: f32) -> f32 {
+        let inner_top = top + 14.0;
+        let inner_bot = bottom - 4.0;
+        ((inner_bot - y) / (inner_bot - inner_top).max(1.0)).clamp(0.05, 1.0)
+    }
+
+    fn hit_test_vel_note(&self, pos: Point, w: f32, h: f32) -> Option<&RollNote> {
+        let (top, bottom) = self.vel_bounds(h)?;
+        if pos.y < top || pos.y > bottom {
+            return None;
+        }
+        let (v0, v1) = self.view_window();
+        let mut best: Option<(f32, &RollNote)> = None;
+        for note in &self.project.notes {
+            if !self
+                .visible_tracks
+                .get(note.track_idx)
+                .copied()
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            if (note.on_frame as f64) < v0 || (note.on_frame as f64) > v1 {
+                continue;
+            }
+            let x = self.frame_to_x(note.on_frame, w);
+            let dx = (pos.x - x).abs();
+            // Prefer already-selected notes if multiple notes share an onset (chords).
+            let bias = if self.selected_notes.contains(&note.address) {
+                0.0
+            } else {
+                1.5
+            };
+            let score = dx + bias;
+            if dx <= 7.0 && best.is_none_or(|(d, _)| score < d) {
+                best = Some((score, note));
+            }
+        }
+        best.map(|(_, n)| n)
     }
 
     fn auto_val_to_y(&self, v: f32, top: f32, bottom: f32, min_v: f32, max_v: f32) -> f32 {
@@ -503,6 +591,7 @@ impl TimelineView<'_> {
                         let orig_midi_u8 = note.midi_pitch.round().clamp(0.0, 127.0) as u8;
                         state.note_drag = Some(NoteDrag {
                             source_path: note.source_path.clone(),
+                            track_idx: note.track_idx,
                             mode,
                             start_pos: pos,
                             current_pos: pos,
@@ -517,12 +606,37 @@ impl TimelineView<'_> {
                             return (
                                 true,
                                 Some(TimelineAction::AuditionPitch {
+                                    track_idx: Some(note.track_idx),
                                     midi: orig_midi_u8,
                                     velocity: note.velocity,
                                 }),
                             );
                         }
                         return (true, Some(TimelineAction::SelectNote(Some(addr))));
+                    }
+
+                    // 0. Hit-test piano-roll velocity lane stems for direct vertical velocity dragging.
+                    if let Some((vel_top, vel_bot)) = self.vel_bounds(bounds.height) {
+                        if pos.y >= vel_top && pos.y <= vel_bot {
+                            if let Some(note) =
+                                self.hit_test_vel_note(pos, bounds.width, bounds.height)
+                            {
+                                let addr = note.address.clone();
+                                let new_vel = self.vel_y_to_val(pos.y, vel_top, vel_bot);
+                                state.last_empty_click = None;
+                                state.vel_drag = Some(VelDrag {
+                                    source_path: note.source_path.clone(),
+                                    track_idx: note.track_idx,
+                                    midi: note.midi_pitch.round().clamp(0.0, 127.0) as u8,
+                                    on_frame: note.on_frame,
+                                    current_vel: new_vel,
+                                    moved: true,
+                                });
+                                return (true, Some(TimelineAction::SelectNote(Some(addr))));
+                            }
+                            let frame = self.snap_if_enabled(raw_frame, state.alt_held);
+                            return (true, Some(TimelineAction::Seek(frame)));
+                        }
                     }
 
                     // Shift+drag on empty roll drags a loop range.
@@ -666,6 +780,15 @@ impl TimelineView<'_> {
                 }
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                if let Some(drag) = state.vel_drag.as_mut() {
+                    if let (Some(pos), Some((vel_top, vel_bot))) =
+                        (cursor.position_in(bounds), self.vel_bounds(bounds.height))
+                    {
+                        drag.current_vel = self.vel_y_to_val(pos.y, vel_top, vel_bot);
+                        drag.moved = true;
+                        return (true, None);
+                    }
+                }
                 if let Some(drag) = state.auto_drag.as_mut() {
                     if let Some(pos) = cursor.position_in(bounds) {
                         if (pos.y - drag.start_pos.y).abs() > 3.0 {
@@ -715,6 +838,7 @@ impl TimelineView<'_> {
                                     return (
                                         true,
                                         Some(TimelineAction::AuditionPitch {
+                                            track_idx: Some(drag.track_idx),
                                             midi: target_midi,
                                             velocity: drag.orig_velocity,
                                         }),
@@ -738,6 +862,20 @@ impl TimelineView<'_> {
                 }
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if let Some(drag) = state.vel_drag.take() {
+                    if drag.moved {
+                        return (
+                            true,
+                            Some(TimelineAction::DragNoteVelocity {
+                                source_path: drag.source_path,
+                                velocity: drag.current_vel,
+                                track_idx: drag.track_idx,
+                                midi: drag.midi,
+                            }),
+                        );
+                    }
+                    return (true, None);
+                }
                 if let Some(drag) = state.auto_drag.take() {
                     if drag.moved {
                         if let (Some((auto_top, auto_bot)), Some(lane)) = (
@@ -1246,6 +1384,123 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                 size: iced::Pixels(11.0),
                 ..Text::default()
             });
+        }
+
+        // 4c. Live MIDI overdub recording preview notes.
+        if !self.live_recorded_notes.is_empty() {
+            let rec_fill = Color::from_rgba(0.98, 0.30, 0.34, 0.85);
+            let rec_border = Color::from_rgba(1.0, 0.82, 0.82, 0.95);
+            for rn in self.live_recorded_notes {
+                if (rn.end_frame as f64) < v0 || (rn.start_frame as f64) > v1 {
+                    continue;
+                }
+                let x0 = self.frame_to_x(rn.start_frame, w);
+                let x1 = self.frame_to_x(rn.end_frame, w);
+                let nw = (x1 - x0).max(5.0);
+                let norm = ((f32::from(rn.midi) - min_p) / pitch_span).clamp(0.0, 1.0);
+                let y = (roll_bottom - norm * roll_h - note_h * 0.5)
+                    .clamp(roll_top, roll_bottom - note_h);
+                frame.fill_rectangle(Point::new(x0, y), Size::new(nw, note_h), rec_fill);
+                frame.stroke(
+                    &Path::rectangle(Point::new(x0, y), Size::new(nw, note_h)),
+                    Stroke::default().with_color(rec_border).with_width(1.2),
+                );
+            }
+        }
+
+        // 5a0. Piano-roll Velocity Lane (collapsible stem editor).
+        if let Some((vel_top, vel_bot)) = self.vel_bounds(h) {
+            let vel_h = vel_bot - vel_top;
+            let inner_top = vel_top + 14.0;
+            let inner_bot = vel_bot - 4.0;
+            let inner_h = (inner_bot - inner_top).max(6.0);
+            frame.fill_rectangle(
+                Point::new(0.0, vel_top),
+                Size::new(w, vel_h),
+                Color::from_rgb(0.070, 0.078, 0.100),
+            );
+            frame.stroke(
+                &Path::line(Point::new(0.0, vel_top), Point::new(w, vel_top)),
+                Stroke::default()
+                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.16))
+                    .with_width(1.0),
+            );
+            // Midline guide at 0.5 velocity.
+            let mid_y = inner_bot - 0.5 * inner_h;
+            frame.stroke(
+                &Path::line(Point::new(0.0, mid_y), Point::new(w, mid_y)),
+                Stroke::default()
+                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.06))
+                    .with_width(1.0),
+            );
+            frame.fill_text(Text {
+                content: "VELOCITY (click / drag stems)".into(),
+                position: Point::new(6.0, vel_top + 2.0),
+                color: Color::from_rgba(0.66, 0.74, 0.86, 0.62),
+                size: iced::Pixels(9.5),
+                ..Text::default()
+            });
+
+            for note in &self.project.notes {
+                if !self
+                    .visible_tracks
+                    .get(note.track_idx)
+                    .copied()
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                if (note.on_frame as f64) < v0 || (note.on_frame as f64) > v1 {
+                    continue;
+                }
+                let x = self.frame_to_x(note.on_frame, w);
+                let is_selected = self.selected_notes.contains(&note.address);
+                let audible = self
+                    .audible_tracks
+                    .get(note.track_idx)
+                    .copied()
+                    .unwrap_or(true);
+                let stem_h = (note.velocity.clamp(0.05, 1.0) * inner_h).max(2.0);
+                let y_top = inner_bot - stem_h;
+                let base = track_color(note.track_idx);
+                let alpha = if is_selected {
+                    1.0
+                } else if audible {
+                    0.78
+                } else {
+                    0.18
+                };
+                let color = Color::from_rgba(base.r, base.g, base.b, alpha);
+                frame.stroke(
+                    &Path::line(Point::new(x, inner_bot), Point::new(x, y_top)),
+                    Stroke::default()
+                        .with_color(color)
+                        .with_width(if is_selected { 2.6 } else { 1.8 }),
+                );
+                frame.fill(
+                    &Path::circle(Point::new(x, y_top), if is_selected { 3.5 } else { 2.4 }),
+                    if is_selected { Color::WHITE } else { color },
+                );
+            }
+
+            if let Some(drag) = state.vel_drag.as_ref().filter(|d| d.moved) {
+                let gx = self.frame_to_x(drag.on_frame, w);
+                let stem_h = (drag.current_vel.clamp(0.05, 1.0) * inner_h).max(2.0);
+                let gy = inner_bot - stem_h;
+                let accent = Color::from_rgb(0.45, 0.92, 1.0);
+                frame.stroke(
+                    &Path::line(Point::new(gx, inner_bot), Point::new(gx, gy)),
+                    Stroke::default().with_color(accent).with_width(3.0),
+                );
+                frame.fill(&Path::circle(Point::new(gx, gy), 4.0), Color::WHITE);
+                frame.fill_text(Text {
+                    content: format!("vel {:.2}", drag.current_vel),
+                    position: Point::new((gx + 7.0).min(w - 58.0), vel_top + 2.0),
+                    color: Color::WHITE,
+                    size: iced::Pixels(10.0),
+                    ..Text::default()
+                });
+            }
         }
 
         // 5a. Automation curve lane (when enabled and project declares automation).

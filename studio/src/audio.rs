@@ -1,12 +1,12 @@
 //! Real-time audio device output (`cpal`) pulling from `maac::dsp::Playback`,
-//! plus an allocation-free 16-voice polyphonic preview synth for instant
-//! piano-roll note auditioning and live MIDI keyboard playing.
+//! plus an allocation-free 16-voice polyphonic preview synth, 8-voice stereo
+//! track-timbre clip player, and bar-synchronized metronome click.
 //!
 //! The audio callback never allocates, never blocks on the UI thread (`try_lock`),
-//! and publishes stereo peak levels atomically for the 60fps UI meter.
+//! and publishes stereo peak levels and the exact audio clock frame atomically.
 
 use std::f64::consts::TAU;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -16,8 +16,24 @@ use maac::dsp::Playback;
 const SCRATCH_FRAMES: usize = 4_096;
 const PREVIEW_QUEUE_CAP: usize = 64;
 const MAX_PREVIEW_VOICES: usize = 16;
+const MAX_CLIP_VOICES: usize = 8;
 
-#[derive(Clone, Copy, Debug)]
+/// A pre-rendered stereo audio clip (e.g. a real MaaC track note, drum hit,
+/// or hosted plugin preview) played inside the audio callback with zero allocs.
+#[derive(Clone, Debug)]
+pub struct PreviewClip {
+    pub sample_rate: u32,
+    pub samples: Arc<Vec<[f64; 2]>>,
+}
+
+/// One precomputed beat position for the audio-callback metronome.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MetronomeBeat {
+    pub frame: u64,
+    pub accent: bool,
+}
+
+#[derive(Clone, Debug)]
 enum PreviewCmd {
     None,
     Audition {
@@ -32,6 +48,11 @@ enum PreviewCmd {
     NoteOff {
         midi: u8,
     },
+    PlayClip {
+        clip: PreviewClip,
+        tag: u8,
+        sustained: bool,
+    },
     AllNotesOff,
 }
 
@@ -45,7 +66,7 @@ struct PreviewQueue {
 impl PreviewQueue {
     fn new() -> Self {
         Self {
-            buf: [PreviewCmd::None; PREVIEW_QUEUE_CAP],
+            buf: std::array::from_fn(|_| PreviewCmd::None),
             head: 0,
             tail: 0,
             len: 0,
@@ -54,6 +75,7 @@ impl PreviewQueue {
 
     fn push(&mut self, cmd: PreviewCmd) {
         if self.len == PREVIEW_QUEUE_CAP {
+            self.buf[self.head] = PreviewCmd::None;
             self.head = (self.head + 1) % PREVIEW_QUEUE_CAP;
             self.len -= 1;
         }
@@ -66,10 +88,208 @@ impl PreviewQueue {
         if self.len == 0 {
             return None;
         }
-        let cmd = self.buf[self.head];
+        let cmd = std::mem::replace(&mut self.buf[self.head], PreviewCmd::None);
         self.head = (self.head + 1) % PREVIEW_QUEUE_CAP;
         self.len -= 1;
         Some(cmd)
+    }
+}
+
+struct ClipVoice {
+    active: bool,
+    tag: u8,
+    sustained: bool,
+    age: u64,
+    pos: f64,
+    step: f64,
+    env: f64,
+    releasing: bool,
+    samples: Option<Arc<Vec<[f64; 2]>>>,
+}
+
+impl ClipVoice {
+    fn empty() -> Self {
+        Self {
+            active: false,
+            tag: 255,
+            sustained: false,
+            age: 0,
+            pos: 0.0,
+            step: 1.0,
+            env: 1.0,
+            releasing: false,
+            samples: None,
+        }
+    }
+}
+
+pub(crate) struct PreviewClipPlayer {
+    rate: f64,
+    release_mul: f64,
+    seq: u64,
+    voices: [ClipVoice; MAX_CLIP_VOICES],
+}
+
+impl PreviewClipPlayer {
+    pub(crate) fn new(sample_rate: u32) -> Self {
+        let rate = sample_rate.max(8_000) as f64;
+        Self {
+            rate,
+            release_mul: (-1.0 / (rate * 0.035)).exp(),
+            seq: 0,
+            voices: std::array::from_fn(|_| ClipVoice::empty()),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.voices.iter().any(|v| v.active)
+    }
+
+    fn trigger(&mut self, clip: PreviewClip, tag: u8, sustained: bool) {
+        if clip.samples.is_empty() {
+            return;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let step = (clip.sample_rate.max(8_000) as f64) / self.rate;
+        let slot = if tag < 128 {
+            self.voices
+                .iter()
+                .position(|v| v.active && v.tag == tag && v.sustained == sustained)
+        } else {
+            None
+        }
+        .or_else(|| self.voices.iter().position(|v| !v.active))
+        .unwrap_or_else(|| {
+            self.voices
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, v)| v.age)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        });
+
+        self.voices[slot] = ClipVoice {
+            active: true,
+            tag,
+            sustained,
+            age: self.seq,
+            pos: 0.0,
+            step,
+            env: 1.0,
+            releasing: false,
+            samples: Some(clip.samples),
+        };
+    }
+
+    fn note_off(&mut self, midi: u8) {
+        for v in &mut self.voices {
+            if v.active && v.sustained && v.tag == midi {
+                v.releasing = true;
+            }
+        }
+    }
+
+    fn all_notes_off(&mut self) {
+        for v in &mut self.voices {
+            if v.active {
+                v.releasing = true;
+            }
+        }
+    }
+
+    fn next_frame(&mut self) -> [f64; 2] {
+        let mut sum_l = 0.0_f64;
+        let mut sum_r = 0.0_f64;
+        for v in &mut self.voices {
+            if !v.active {
+                continue;
+            }
+            let Some(buf) = v.samples.as_ref() else {
+                v.active = false;
+                continue;
+            };
+            let idx = v.pos as usize;
+            if idx >= buf.len() {
+                v.active = false;
+                v.samples = None;
+                continue;
+            }
+            if v.releasing {
+                v.env *= self.release_mul;
+                if v.env < 1e-4 {
+                    v.active = false;
+                    v.samples = None;
+                    continue;
+                }
+            }
+            let s0 = buf[idx];
+            let s1 = buf.get(idx + 1).copied().unwrap_or([0.0, 0.0]);
+            let frac = v.pos - (idx as f64);
+            let l = s0[0] + (s1[0] - s0[0]) * frac;
+            let r = s0[1] + (s1[1] - s0[1]) * frac;
+            sum_l += l * v.env;
+            sum_r += r * v.env;
+            v.pos += v.step;
+        }
+        [sum_l, sum_r]
+    }
+}
+
+pub(crate) struct MetronomeSynth {
+    rate: f64,
+    active: bool,
+    phase: f64,
+    phase_inc: f64,
+    env: f64,
+    decay_mul: f64,
+    gain: f64,
+}
+
+impl MetronomeSynth {
+    pub(crate) fn new(sample_rate: u32) -> Self {
+        let rate = sample_rate.max(8_000) as f64;
+        Self {
+            rate,
+            active: false,
+            phase: 0.0,
+            phase_inc: 0.0,
+            env: 0.0,
+            decay_mul: 0.99,
+            gain: 0.0,
+        }
+    }
+
+    pub(crate) fn trigger(&mut self, accent: bool) {
+        let freq = if accent { 1480.0 } else { 980.0 };
+        let decay_s = if accent { 0.018 } else { 0.013 };
+        self.active = true;
+        self.phase = 0.0;
+        self.phase_inc = TAU * freq / self.rate;
+        self.env = 1.0;
+        self.decay_mul = (-1.0 / (self.rate * decay_s)).exp();
+        self.gain = if accent { 0.24 } else { 0.14 };
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn next_sample(&mut self) -> f64 {
+        if !self.active {
+            return 0.0;
+        }
+        let p = self.phase;
+        let tone = p.sin() + 0.30 * (2.0 * p).sin();
+        let out = tone * self.gain * self.env;
+        self.phase += self.phase_inc;
+        if self.phase >= TAU {
+            self.phase -= TAU;
+        }
+        self.env *= self.decay_mul;
+        if self.env < 1e-4 {
+            self.active = false;
+        }
+        out
     }
 }
 
@@ -160,6 +380,7 @@ impl PreviewSynth {
                     }
                 }
             }
+            PreviewCmd::PlayClip { .. } => {}
         }
     }
 
@@ -243,12 +464,22 @@ struct AudioState {
     playback: Mutex<Option<Arc<Playback>>>,
     preview_queue: Mutex<PreviewQueue>,
     has_preview_cmds: AtomicBool,
+    midi_direct_synth: AtomicBool,
     playing: AtomicBool,
     gain_bits: AtomicU32,
     peak_left_bits: AtomicU32,
     peak_right_bits: AtomicU32,
     plan_rate: AtomicU32,
     plan_channels: AtomicUsize,
+    // Metronome & audio-clock synchronization (zero-alloc on callback thread).
+    metronome_enabled: AtomicBool,
+    metronome_beats: Mutex<Arc<Vec<MetronomeBeat>>>,
+    metronome_beats_gen: AtomicU64,
+    transport_sync_frame: AtomicU64,
+    transport_sync_gen: AtomicU64,
+    current_audio_frame: AtomicU64,
+    loop_start: AtomicU64,
+    loop_end: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -273,6 +504,15 @@ impl PreviewHandle {
         });
     }
 
+    /// Trigger a pre-rendered stereo audio clip (real track timbre / drum hit / plugin).
+    pub fn play_clip(&self, clip: PreviewClip, tag: u8, sustained: bool) {
+        self.push_preview_cmd(PreviewCmd::PlayClip {
+            clip,
+            tag,
+            sustained,
+        });
+    }
+
     /// Trigger a sustained preview voice for live MIDI keyboard Note On.
     pub fn midi_note_on(&self, midi: u8, velocity: f32) {
         self.push_preview_cmd(PreviewCmd::NoteOn {
@@ -281,7 +521,7 @@ impl PreviewHandle {
         });
     }
 
-    /// Release a sustained preview voice for live MIDI keyboard Note Off.
+    /// Release a sustained preview voice (both synth and clip player) for MIDI Note Off.
     pub fn midi_note_off(&self, midi: u8) {
         self.push_preview_cmd(PreviewCmd::NoteOff {
             midi: midi.min(127),
@@ -291,6 +531,21 @@ impl PreviewHandle {
     /// Smoothly release all sounding preview voices.
     pub fn midi_all_notes_off(&self) {
         self.push_preview_cmd(PreviewCmd::AllNotesOff);
+    }
+
+    /// Whether incoming MIDI NoteOn should fire the built-in zero-latency preview synth
+    /// directly on the MIDI callback thread (false when Track-Timbre preview handles audio).
+    pub fn midi_direct_synth(&self) -> bool {
+        self.state.midi_direct_synth.load(Ordering::Acquire)
+    }
+
+    /// Current playback clock frame reported directly by the audio callback.
+    pub fn audio_frame(&self) -> u64 {
+        self.state.current_audio_frame.load(Ordering::Acquire)
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.state.playing.load(Ordering::Acquire)
     }
 }
 
@@ -309,12 +564,21 @@ impl AudioEngine {
             playback: Mutex::new(None),
             preview_queue: Mutex::new(PreviewQueue::new()),
             has_preview_cmds: AtomicBool::new(false),
+            midi_direct_synth: AtomicBool::new(false),
             playing: AtomicBool::new(false),
             gain_bits: AtomicU32::new(0.85_f32.to_bits()),
             peak_left_bits: AtomicU32::new(0.0_f32.to_bits()),
             peak_right_bits: AtomicU32::new(0.0_f32.to_bits()),
             plan_rate: AtomicU32::new(preferred_rate.max(1)),
             plan_channels: AtomicUsize::new(2),
+            metronome_enabled: AtomicBool::new(false),
+            metronome_beats: Mutex::new(Arc::new(Vec::new())),
+            metronome_beats_gen: AtomicU64::new(0),
+            transport_sync_frame: AtomicU64::new(0),
+            transport_sync_gen: AtomicU64::new(0),
+            current_audio_frame: AtomicU64::new(0),
+            loop_start: AtomicU64::new(0),
+            loop_end: AtomicU64::new(0),
         });
 
         match open_stream(Arc::clone(&state), preferred_rate) {
@@ -349,6 +613,52 @@ impl AudioEngine {
     pub fn audition_note(&self, midi: u8, velocity: f32, duration_ms: u32) {
         self.preview_handle()
             .audition_note(midi, velocity, duration_ms);
+    }
+
+    pub fn set_midi_direct_synth(&self, enabled: bool) {
+        self.state
+            .midi_direct_synth
+            .store(enabled, Ordering::Release);
+    }
+
+    pub fn set_metronome_enabled(&self, enabled: bool) {
+        self.state
+            .metronome_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    pub fn metronome_enabled(&self) -> bool {
+        self.state.metronome_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_metronome_beats(&self, beats: Vec<MetronomeBeat>) {
+        if let Ok(mut guard) = self.state.metronome_beats.lock() {
+            *guard = Arc::new(beats);
+            self.state
+                .metronome_beats_gen
+                .fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn sync_transport(&self, frame: u64, loop_range: Option<(u64, u64)>) {
+        let (ls, le) = loop_range.unwrap_or((0, 0));
+        self.state.loop_start.store(ls, Ordering::Release);
+        self.state.loop_end.store(le, Ordering::Release);
+        self.state
+            .transport_sync_frame
+            .store(frame, Ordering::Release);
+        self.state
+            .current_audio_frame
+            .store(frame, Ordering::Release);
+        self.state
+            .transport_sync_gen
+            .fetch_add(1, Ordering::Release);
+    }
+
+    pub fn set_loop_bounds(&self, loop_range: Option<(u64, u64)>) {
+        let (ls, le) = loop_range.unwrap_or((0, 0));
+        self.state.loop_start.store(ls, Ordering::Release);
+        self.state.loop_end.store(le, Ordering::Release);
     }
 
     pub fn set_playback(&self, playback: Option<Arc<Playback>>, rate: u32, channels: usize) {
@@ -495,6 +805,13 @@ struct CallbackRunner {
     dev_channels: usize,
     scratch: Vec<f64>,
     preview: PreviewSynth,
+    clips: PreviewClipPlayer,
+    metronome: MetronomeSynth,
+    metronome_beats: Arc<Vec<MetronomeBeat>>,
+    metronome_beats_gen: u64,
+    metronome_cursor: usize,
+    local_frame: u64,
+    seen_sync_gen: u64,
     // Smooth 5 ms de-click envelope on play/pause transitions.
     env: f64,
     env_step: f64,
@@ -517,6 +834,13 @@ impl CallbackRunner {
             // Pre-allocated for up to 8 channels * SCRATCH_FRAMES: zero allocs in callback.
             scratch: vec![0.0; SCRATCH_FRAMES * 8],
             preview: PreviewSynth::new(rate),
+            clips: PreviewClipPlayer::new(rate),
+            metronome: MetronomeSynth::new(rate),
+            metronome_beats: Arc::new(Vec::new()),
+            metronome_beats_gen: 0,
+            metronome_cursor: 0,
+            local_frame: 0,
+            seen_sync_gen: 0,
             env: 0.0,
             env_step: 1.0 / fade_frames,
             frac_pos: 1.0,
@@ -533,23 +857,126 @@ impl CallbackRunner {
         }
         if let Ok(mut q) = self.state.preview_queue.try_lock() {
             while let Some(cmd) = q.pop() {
-                self.preview.apply_cmd(cmd);
+                match cmd {
+                    PreviewCmd::PlayClip {
+                        clip,
+                        tag,
+                        sustained,
+                    } => {
+                        self.clips.trigger(clip, tag, sustained);
+                    }
+                    PreviewCmd::NoteOff { midi } => {
+                        self.preview.apply_cmd(PreviewCmd::NoteOff { midi });
+                        self.clips.note_off(midi);
+                    }
+                    PreviewCmd::AllNotesOff => {
+                        self.preview.apply_cmd(PreviewCmd::AllNotesOff);
+                        self.clips.all_notes_off();
+                    }
+                    other => {
+                        self.preview.apply_cmd(other);
+                    }
+                }
             }
             self.state.has_preview_cmds.store(false, Ordering::Release);
         }
     }
 
+    fn sync_metronome_state(&mut self) {
+        let beats_gen = self.state.metronome_beats_gen.load(Ordering::Acquire);
+        if beats_gen != self.metronome_beats_gen {
+            if let Ok(guard) = self.state.metronome_beats.try_lock() {
+                self.metronome_beats = Arc::clone(&guard);
+                self.metronome_beats_gen = beats_gen;
+                self.metronome_cursor = self
+                    .metronome_beats
+                    .partition_point(|b| b.frame < self.local_frame);
+            }
+        }
+        let sync_gen = self.state.transport_sync_gen.load(Ordering::Acquire);
+        if sync_gen != self.seen_sync_gen {
+            self.local_frame = self.state.transport_sync_frame.load(Ordering::Acquire);
+            self.seen_sync_gen = sync_gen;
+            self.metronome_cursor = self
+                .metronome_beats
+                .partition_point(|b| b.frame < self.local_frame);
+        }
+    }
+
+    #[inline]
+    fn advance_plan_frame(
+        metronome: &mut MetronomeSynth,
+        metronome_beats: &[MetronomeBeat],
+        metronome_cursor: &mut usize,
+        local_frame: &mut u64,
+        metronome_on: bool,
+        loop_start: u64,
+        loop_end: u64,
+    ) {
+        if metronome_on && !metronome_beats.is_empty() {
+            while let Some(&beat) = metronome_beats.get(*metronome_cursor) {
+                if beat.frame == *local_frame {
+                    metronome.trigger(beat.accent);
+                    *metronome_cursor += 1;
+                } else if beat.frame < *local_frame {
+                    *metronome_cursor += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        *local_frame = local_frame.saturating_add(1);
+        if loop_end > loop_start && *local_frame >= loop_end {
+            *local_frame = loop_start;
+            *metronome_cursor = metronome_beats.partition_point(|b| b.frame < *local_frame);
+        }
+    }
+
+    #[inline]
+    fn next_overlay_frame(
+        preview: &mut PreviewSynth,
+        clips: &mut PreviewClipPlayer,
+        metronome: &mut MetronomeSynth,
+        gain: f64,
+        want_play: bool,
+        metronome_on: bool,
+    ) -> [f64; 2] {
+        let mut l = 0.0_f64;
+        let mut r = 0.0_f64;
+        if preview.is_active() {
+            let s = preview.next_sample() * gain;
+            l += s;
+            r += s;
+        }
+        if clips.is_active() {
+            let c = clips.next_frame();
+            l += c[0] * gain;
+            r += c[1] * gain;
+        }
+        if (want_play && metronome_on) || metronome.is_active() {
+            let m = metronome.next_sample() * gain;
+            l += m;
+            r += m;
+        }
+        [l, r]
+    }
+
     fn fill_f32(&mut self, out: &mut [f32]) {
         self.drain_preview_cmds();
+        self.sync_metronome_state();
 
         let want_play = self.state.playing.load(Ordering::Acquire);
-        let preview_active = self.preview.is_active();
-        if !want_play && self.env <= 0.0 && !preview_active {
+        let metronome_on = self.state.metronome_enabled.load(Ordering::Acquire);
+        let overlay_active =
+            self.preview.is_active() || self.clips.is_active() || self.metronome.is_active();
+        if !want_play && self.env <= 0.0 && !overlay_active {
             out.fill(0.0);
             return;
         }
 
         let gain = f32::from_bits(self.state.gain_bits.load(Ordering::Relaxed)) as f64;
+        let loop_start = self.state.loop_start.load(Ordering::Acquire);
+        let loop_end = self.state.loop_end.load(Ordering::Acquire);
         let dev_ch = self.dev_channels;
         let out_frames = out.len() / dev_ch;
 
@@ -578,6 +1005,17 @@ impl CallbackRunner {
                                 } else {
                                     (self.env - self.env_step).max(0.0)
                                 };
+                                if want_play {
+                                    Self::advance_plan_frame(
+                                        &mut self.metronome,
+                                        &self.metronome_beats,
+                                        &mut self.metronome_cursor,
+                                        &mut self.local_frame,
+                                        metronome_on,
+                                        loop_start,
+                                        loop_end,
+                                    );
+                                }
                                 let eff_gain = gain * self.env;
                                 let base = f * plan_ch;
                                 let l = slice[base] * eff_gain;
@@ -586,13 +1024,16 @@ impl CallbackRunner {
                                 } else {
                                     l
                                 };
-                                let pv = if preview_active {
-                                    self.preview.next_sample() * gain
-                                } else {
-                                    0.0
-                                };
-                                let lf = (l + pv).clamp(-1.0, 1.0) as f32;
-                                let rf = (r + pv).clamp(-1.0, 1.0) as f32;
+                                let ov = Self::next_overlay_frame(
+                                    &mut self.preview,
+                                    &mut self.clips,
+                                    &mut self.metronome,
+                                    gain,
+                                    want_play,
+                                    metronome_on,
+                                );
+                                let lf = (l + ov[0]).clamp(-1.0, 1.0) as f32;
+                                let rf = (r + ov[1]).clamp(-1.0, 1.0) as f32;
                                 peak_l = peak_l.max(lf.abs());
                                 peak_r = peak_r.max(rf.abs());
                                 let dst = (offset + f) * dev_ch;
@@ -621,6 +1062,17 @@ impl CallbackRunner {
                                 let _ = playback.read(slice);
                                 self.curr_l = slice[0];
                                 self.curr_r = if plan_ch >= 2 { slice[1] } else { slice[0] };
+                                if want_play {
+                                    Self::advance_plan_frame(
+                                        &mut self.metronome,
+                                        &self.metronome_beats,
+                                        &mut self.metronome_cursor,
+                                        &mut self.local_frame,
+                                        metronome_on,
+                                        loop_start,
+                                        loop_end,
+                                    );
+                                }
                             }
                             self.env = if want_play {
                                 (self.env + self.env_step).min(1.0)
@@ -631,13 +1083,16 @@ impl CallbackRunner {
                             let t = self.frac_pos;
                             let l = (self.prev_l + (self.curr_l - self.prev_l) * t) * eff_gain;
                             let r = (self.prev_r + (self.curr_r - self.prev_r) * t) * eff_gain;
-                            let pv = if preview_active {
-                                self.preview.next_sample() * gain
-                            } else {
-                                0.0
-                            };
-                            let lf = (l + pv).clamp(-1.0, 1.0) as f32;
-                            let rf = (r + pv).clamp(-1.0, 1.0) as f32;
+                            let ov = Self::next_overlay_frame(
+                                &mut self.preview,
+                                &mut self.clips,
+                                &mut self.metronome,
+                                gain,
+                                want_play,
+                                metronome_on,
+                            );
+                            let lf = (l + ov[0]).clamp(-1.0, 1.0) as f32;
+                            let rf = (r + ov[1]).clamp(-1.0, 1.0) as f32;
                             self.frac_pos += ratio;
                             peak_l = peak_l.max(lf.abs());
                             peak_r = peak_r.max(rf.abs());
@@ -653,25 +1108,37 @@ impl CallbackRunner {
                             }
                         }
                     }
+                    self.state
+                        .current_audio_frame
+                        .store(self.local_frame, Ordering::Release);
                 } else {
                     self.env = 0.0;
                 }
             }
         }
 
-        // 2. If transport is stopped/unavailable, still render preview voices cleanly.
+        // 2. If transport is stopped/unavailable, still render preview voices & clips cleanly.
         if !rendered_transport {
-            if preview_active {
+            if overlay_active {
                 for f in 0..out_frames {
-                    let s = (self.preview.next_sample() * gain).clamp(-1.0, 1.0) as f32;
-                    peak_l = peak_l.max(s.abs());
-                    peak_r = peak_r.max(s.abs());
+                    let ov = Self::next_overlay_frame(
+                        &mut self.preview,
+                        &mut self.clips,
+                        &mut self.metronome,
+                        gain,
+                        false,
+                        false,
+                    );
+                    let lf = ov[0].clamp(-1.0, 1.0) as f32;
+                    let rf = ov[1].clamp(-1.0, 1.0) as f32;
+                    peak_l = peak_l.max(lf.abs());
+                    peak_r = peak_r.max(rf.abs());
                     let dst = f * dev_ch;
                     if dev_ch == 1 {
-                        out[dst] = s;
+                        out[dst] = 0.5 * (lf + rf);
                     } else {
-                        out[dst] = s;
-                        out[dst + 1] = s;
+                        out[dst] = lf;
+                        out[dst + 1] = rf;
                         for extra in 2..dev_ch {
                             out[dst + extra] = 0.0;
                         }
@@ -757,5 +1224,54 @@ mod tests {
             !synth.is_active(),
             "all_notes_off should silence all voices"
         );
+    }
+
+    #[test]
+    fn preview_clip_player_plays_stereo_clips_and_releases_on_note_off() {
+        let mut player = PreviewClipPlayer::new(48_000);
+        assert!(!player.is_active());
+        let samples = Arc::new(vec![[0.5, -0.4]; 24_000]);
+        player.trigger(
+            PreviewClip {
+                sample_rate: 48_000,
+                samples,
+            },
+            64,
+            true,
+        );
+        assert!(player.is_active());
+        let f0 = player.next_frame();
+        assert!((f0[0] - 0.5).abs() < 1e-6 && (f0[1] + 0.4).abs() < 1e-6);
+
+        player.note_off(64);
+        for _ in 0..24_000 {
+            let frame = player.next_frame();
+            assert!(frame[0].is_finite() && frame[1].is_finite());
+        }
+        assert!(
+            !player.is_active(),
+            "sustained clip should decay to silence after note_off"
+        );
+    }
+
+    #[test]
+    fn metronome_synth_triggers_accent_and_sub_beats_and_decays() {
+        let mut metro = MetronomeSynth::new(48_000);
+        assert!(!metro.is_active());
+        metro.trigger(true);
+        assert!(metro.is_active());
+        let mut peak_accent = 0.0_f64;
+        for _ in 0..9_600 {
+            peak_accent = peak_accent.max(metro.next_sample().abs());
+        }
+        assert!(peak_accent > 0.15, "expected audible accent click");
+        assert!(!metro.is_active(), "click should finish within 200ms");
+
+        metro.trigger(false);
+        let mut peak_beat = 0.0_f64;
+        for _ in 0..9_600 {
+            peak_beat = peak_beat.max(metro.next_sample().abs());
+        }
+        assert!(peak_beat > 0.08 && peak_beat < peak_accent);
     }
 }

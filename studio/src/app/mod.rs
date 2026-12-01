@@ -40,11 +40,14 @@ use crate::collab::{
     DetectedAgent, PinAuthor, ReviewPin, SharedFocusContext,
 };
 use crate::editor::{
-    add_hit_at_score_pos, add_note_at_score_pos, apply_batch_note_edit, apply_note_edit, format_q,
-    inspect_note_in_bundle, materialize_note_placement, midi_to_pitch_symbol, BatchNoteEdit,
-    NoteEdit, NoteSourceInfo,
+    add_hit_at_score_pos, add_note_at_score_pos, add_notes_batch_at_score_pos,
+    apply_batch_note_edit, apply_note_edit, create_starter_project_source, format_q,
+    inspect_note_in_bundle, materialize_note_placement, midi_to_pitch_symbol, BatchInsertNote,
+    BatchNoteEdit, NoteEdit, NoteSourceInfo,
 };
-use crate::midi::{MidiEvent, MidiInputManager};
+use crate::midi::{
+    LiveRecorder, MidiEvent, MidiInputManager, MidiRecordMode, QuantizeGrid, RecordedNote,
+};
 use crate::mixer::{
     apply_node_param_edit, apply_node_param_reset, format_param_value, MixerNodeInfo, NodeCategory,
     NodeParamInfo,
@@ -54,6 +57,7 @@ use crate::plugins::rack_file::{load_rack_file, save_rack_file};
 use crate::plugins::{
     scan_installed_plugins, HostRack, PluginDescriptor, PluginKind, PluginSlotSummary, SlotTarget,
 };
+use crate::preview::{AuditionMode, TrackPreviewService};
 use crate::project::{
     format_time, load_and_compile, load_from_bundle, load_from_edited, ProjectData,
 };
@@ -87,6 +91,8 @@ struct ExternalChange {
 pub enum Message {
     OpenDialog,
     FilePicked(Option<PathBuf>),
+    NewProjectDialog,
+    NewProjectPathPicked(Option<PathBuf>),
     ProjectCompiled {
         path: PathBuf,
         is_reload: bool,
@@ -291,9 +297,18 @@ pub enum Message {
     RunAnalysis,
     AnalysisFinished(Result<AnalysisSummary, String>),
     ToggleSidebar,
-    ToggleAudition,
+    ToggleMetronome,
+    ToggleVelocityLane,
+    CycleAuditionMode,
     CycleMidiPort,
-    ToggleMidiStepRecord,
+    CycleMidiRecordMode,
+    CycleQuantizeGrid,
+    CommitRecordedMidiNotes,
+    RecordedMidiNotesApplied {
+        prev_source: String,
+        summary: String,
+        result: Result<Box<ProjectData>, String>,
+    },
     Tick,
     Timeline(TimelineAction),
 }
@@ -393,13 +408,19 @@ pub struct StudioApp {
     // Export
     exporting: bool,
 
-    // Audition & MIDI keyboard input
-    audition_enabled: bool,
+    // Audition, Metronome, Velocity Lane, & MIDI keyboard input / Live Recording
+    audition_mode: AuditionMode,
+    preview_service: TrackPreviewService,
+    preview_plan_id: u64,
+    show_velocity: bool,
     midi: MidiInputManager,
     midi_ports: Vec<String>,
     midi_port_idx: Option<usize>,
-    midi_step_record: bool,
+    midi_record_mode: MidiRecordMode,
+    quantize_grid: QuantizeGrid,
     midi_last_note: Option<u8>,
+    live_recorder: LiveRecorder,
+    live_recorded_preview: Vec<RecordedNote>,
 
     // Analysis sidebar
     show_sidebar: bool,
@@ -413,8 +434,15 @@ impl StudioApp {
         let detected_agents = detect_local_agents();
         let selected_agent = detected_agents.first().map(|a| a.kind);
         let midi_ports = MidiInputManager::list_ports().unwrap_or_default();
+        let audio = AudioEngine::new(48_000);
+        let host_rack = Arc::new(Mutex::new(HostRack::new(
+            48_000.0,
+            PLAYBACK_CHUNK_FRAMES as usize,
+        )));
+        let preview_service =
+            TrackPreviewService::new(audio.preview_handle(), Arc::clone(&host_rack));
         let app = Self {
-            audio: AudioEngine::new(48_000),
+            audio,
             project: None,
             session: None,
             playback: None,
@@ -442,10 +470,7 @@ impl StudioApp {
             show_mixer: false,
             selected_node_id: None,
             param_drafts: HashMap::new(),
-            host_rack: Arc::new(Mutex::new(HostRack::new(
-                48_000.0,
-                PLAYBACK_CHUNK_FRAMES as usize,
-            ))),
+            host_rack,
             plugin_catalog: Vec::new(),
             plugin_slots: Vec::new(),
             selected_plugin_slot: None,
@@ -493,12 +518,18 @@ impl StudioApp {
             scroll: 0.0,
             peaks: (0.0, 0.0),
             exporting: false,
-            audition_enabled: true,
+            audition_mode: AuditionMode::TrackTimbre,
+            preview_service,
+            preview_plan_id: 0,
+            show_velocity: false,
             midi: MidiInputManager::new(),
             midi_ports,
             midi_port_idx: None,
-            midi_step_record: false,
+            midi_record_mode: MidiRecordMode::Off,
+            quantize_grid: QuantizeGrid::Sixteenth,
             midi_last_note: None,
+            live_recorder: LiveRecorder::new(),
+            live_recorded_preview: Vec::new(),
             show_sidebar: true,
             analyzing: false,
             analysis: None,
@@ -662,6 +693,12 @@ impl StudioApp {
                     }
                     Key::Character(ref c) if c.eq_ignore_ascii_case("a") => {
                         Some(Message::RunAnalysis)
+                    }
+                    Key::Character(ref c) if c.eq_ignore_ascii_case("k") => {
+                        Some(Message::ToggleMetronome)
+                    }
+                    Key::Character(ref c) if c.eq_ignore_ascii_case("v") => {
+                        Some(Message::ToggleVelocityLane)
                     }
                     _ => None,
                 }
@@ -830,9 +867,68 @@ impl StudioApp {
             }
         }
         self.project = Some(data);
+        self.sync_preview_project();
         self.apply_live_mutes();
         self.refresh_selected_note_info();
         Task::none()
+    }
+
+    fn sync_preview_project(&mut self) {
+        self.preview_plan_id = self.preview_plan_id.wrapping_add(1);
+        if let Some(proj) = &self.project {
+            self.preview_service.update_project(
+                self.preview_plan_id,
+                proj.plan_json.clone(),
+                proj.limits,
+                proj.sample_rate_hz,
+            );
+            self.audio.set_metronome_beats(proj.build_metronome_beats());
+        } else {
+            self.preview_service.update_project(
+                self.preview_plan_id,
+                None,
+                maac::plan::PlanLimits::song(),
+                48_000,
+            );
+            self.audio.set_metronome_beats(Vec::new());
+        }
+    }
+
+    fn active_note_track_name(&self) -> Option<String> {
+        let proj = self.project.as_ref()?;
+        let audible = self.audible_track_flags(proj);
+        self.selected_note_address
+            .as_deref()
+            .and_then(|addr| proj.notes.iter().find(|n| n.address == addr))
+            .and_then(|n| proj.tracks.get(n.track_idx))
+            .map(|t| t.name.clone())
+            .or_else(|| {
+                self.selected_node_id
+                    .as_deref()
+                    .filter(|id| {
+                        proj.tracks
+                            .iter()
+                            .any(|t| t.name == *id && t.note_count > 0)
+                    })
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                proj.tracks
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, t)| {
+                        t.note_count > 0
+                            && self.visible_tracks.get(*idx).copied().unwrap_or(true)
+                            && audible.get(*idx).copied().unwrap_or(true)
+                    })
+                    .map(|(_, t)| t.name.clone())
+            })
+            .or_else(|| {
+                proj.tracks
+                    .iter()
+                    .find(|t| t.note_count > 0)
+                    .map(|t| t.name.clone())
+            })
     }
 
     fn effective_muted_nodes(&self, proj: &ProjectData) -> HashSet<String> {
@@ -862,9 +958,39 @@ impl StudioApp {
         pb.set_muted_nodes(self.effective_muted_nodes(proj));
     }
 
-    fn audition_note_if_enabled(&self, midi: u8, velocity: f32) {
-        if self.audition_enabled {
-            self.audio.audition_note(midi, velocity, 220);
+    fn audition_note_on_track(
+        &self,
+        track_name: Option<String>,
+        midi: u8,
+        velocity: f32,
+        sustained: bool,
+    ) {
+        match self.audition_mode {
+            AuditionMode::Off => {}
+            AuditionMode::BuiltinSynth => {
+                if sustained {
+                    self.audio.preview_handle().midi_note_on(midi, velocity);
+                } else {
+                    self.audio.audition_note(midi, velocity, 220);
+                }
+            }
+            AuditionMode::TrackTimbre => {
+                let target = track_name.or_else(|| self.active_note_track_name());
+                if let Some(tr) = target {
+                    self.preview_service
+                        .audition_note(tr, midi, velocity, sustained, true);
+                } else if sustained {
+                    self.audio.preview_handle().midi_note_on(midi, velocity);
+                } else {
+                    self.audio.audition_note(midi, velocity, 220);
+                }
+            }
+        }
+    }
+
+    fn audition_hit_on_track(&self, track_name: String, key: String, velocity: f32) {
+        if self.audition_mode.is_enabled() {
+            self.preview_service.audition_hit(track_name, key, velocity);
         }
     }
 
@@ -1006,6 +1132,7 @@ impl StudioApp {
                 }
             }
             self.project = Some(data);
+            self.sync_preview_project();
             self.apply_live_mutes();
             self.refresh_selected_note_info();
             return Task::none();
@@ -1100,9 +1227,13 @@ impl StudioApp {
         self.analysis_error = None;
         self.last_reload_note = Some(format!("Loaded in {compile_ms} ms"));
         self.project = Some(data);
+        self.live_recorder.clear();
+        self.live_recorded_preview.clear();
+        self.sync_preview_project();
         self.refresh_code_cache();
 
         self.ensure_playback_started();
+        self.audio.sync_transport(0, None);
         if was_playing {
             self.audio.set_playing(true);
         }
@@ -1134,6 +1265,7 @@ impl StudioApp {
             }
         }
         self.project = Some(data);
+        self.sync_preview_project();
         self.apply_live_mutes();
         self.refresh_selected_note_info();
         self.refresh_code_cache();
@@ -1164,6 +1296,8 @@ impl StudioApp {
                 let pb = Arc::new(pb);
                 self.audio
                     .set_playback(Some(Arc::clone(&pb)), proj.sample_rate_hz, proj.channels);
+                self.audio
+                    .sync_transport(start, self.loop_range.map(|r| (r.start, r.end)));
                 self.playback = Some(pb);
                 self.playback_error = None;
             }
@@ -1179,6 +1313,8 @@ impl StudioApp {
         };
         let clamped = frame.min(proj.total_frames.saturating_sub(1));
         self.playhead_frame = clamped;
+        self.audio
+            .sync_transport(clamped, self.loop_range.map(|r| (r.start, r.end)));
         if let Some(pb) = &self.playback {
             pb.seek(clamped);
         } else {
@@ -1191,6 +1327,7 @@ impl StudioApp {
             self.last_loop_range = Some(span);
         }
         self.loop_range = range;
+        self.audio.set_loop_bounds(range.map(|r| (r.start, r.end)));
         if let Some(pb) = &self.playback {
             if let Err(err) = pb.set_loop(range) {
                 self.playback_error = Some(format!("{err:?}"));

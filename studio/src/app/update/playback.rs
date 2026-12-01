@@ -20,6 +20,39 @@ impl StudioApp {
             }
             Message::FilePicked(None) => Task::none(),
 
+            Message::NewProjectDialog => Task::perform(
+                async {
+                    rfd::FileDialog::new()
+                        .set_file_name("untitled.maac")
+                        .add_filter("MaaC Score", &["maac"])
+                        .save_file()
+                },
+                Message::NewProjectPathPicked,
+            ),
+
+            Message::NewProjectPathPicked(Some(path)) => {
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "song".into());
+                let source = create_starter_project_source(&stem);
+                match std::fs::write(&path, source) {
+                    Ok(()) => {
+                        self.compiling = true;
+                        self.compile_error = None;
+                        self.last_reload_note =
+                            Some(format!("Created starter project {}", path.display()));
+                        spawn_compile(path, false)
+                    }
+                    Err(err) => {
+                        self.compile_error =
+                            Some(format!("Failed to create {}: {err}", path.display()));
+                        Task::none()
+                    }
+                }
+            }
+            Message::NewProjectPathPicked(None) => Task::none(),
+
             Message::RecompileNow => {
                 if let Some(proj) = &self.project {
                     if !self.compiling {
@@ -55,8 +88,15 @@ impl StudioApp {
                 }
                 if self.audio.is_playing() {
                     self.audio.set_playing(false);
+                    if self.live_recorder.has_notes() {
+                        return self.update(Message::CommitRecordedMidiNotes);
+                    }
                 } else {
                     self.ensure_playback_started();
+                    self.audio.sync_transport(
+                        self.playhead_frame,
+                        self.loop_range.map(|r| (r.start, r.end)),
+                    );
                     self.audio.set_playing(true);
                 }
                 Task::none()
@@ -64,9 +104,14 @@ impl StudioApp {
 
             Message::StopToStart => {
                 self.audio.set_playing(false);
+                let commit_task = if self.live_recorder.has_notes() {
+                    self.update(Message::CommitRecordedMidiNotes)
+                } else {
+                    Task::none()
+                };
                 let target = self.loop_range.map_or(0, |r| r.start);
                 self.seek_to(target);
-                Task::none()
+                commit_task
             }
 
             Message::Seek(frame) => {
@@ -412,11 +457,31 @@ impl StudioApp {
                 Task::none()
             }
 
-            Message::ToggleAudition => {
-                self.audition_enabled = !self.audition_enabled;
-                if !self.audition_enabled {
+            Message::ToggleMetronome => {
+                let next = !self.audio.metronome_enabled();
+                self.audio.set_metronome_enabled(next);
+                if next {
+                    self.audio.sync_transport(
+                        self.playhead_frame,
+                        self.loop_range.map(|r| (r.start, r.end)),
+                    );
+                }
+                Task::none()
+            }
+
+            Message::ToggleVelocityLane => {
+                self.show_velocity = !self.show_velocity;
+                Task::none()
+            }
+
+            Message::CycleAuditionMode => {
+                self.audition_mode = self.audition_mode.next();
+                self.audio
+                    .set_midi_direct_synth(self.audition_mode == AuditionMode::BuiltinSynth);
+                if !self.audition_mode.is_enabled() {
                     self.audio.preview_handle().midi_all_notes_off();
                 }
+                self.last_reload_note = Some(format!("Audition: {}", self.audition_mode.label()));
                 Task::none()
             }
 
@@ -435,48 +500,92 @@ impl StudioApp {
                     Some(_) => None,
                 };
                 match next_idx {
-                    Some(idx) => match self.midi.connect(Some(idx), self.audio.preview_handle()) {
-                        Ok(name) => {
-                            self.midi_port_idx = Some(idx);
-                            self.last_reload_note = Some(format!("MIDI connected: {name}"));
+                    Some(idx) => {
+                        self.audio.set_midi_direct_synth(
+                            self.audition_mode == AuditionMode::BuiltinSynth,
+                        );
+                        match self.midi.connect(Some(idx), self.audio.preview_handle()) {
+                            Ok(name) => {
+                                self.midi_port_idx = Some(idx);
+                                self.last_reload_note = Some(format!("MIDI connected: {name}"));
+                            }
+                            Err(err) => {
+                                self.midi_port_idx = None;
+                                self.edit_error = Some(err);
+                            }
                         }
-                        Err(err) => {
-                            self.midi_port_idx = None;
-                            self.edit_error = Some(err);
-                        }
-                    },
+                    }
                     None => {
                         self.midi.disconnect();
                         self.midi_port_idx = None;
-                        self.midi_step_record = false;
+                        self.midi_record_mode = MidiRecordMode::Off;
                         self.midi_last_note = None;
                         self.audio.preview_handle().midi_all_notes_off();
                         self.last_reload_note = Some("MIDI disconnected".into());
+                        if self.live_recorder.has_notes() {
+                            return self.update(Message::CommitRecordedMidiNotes);
+                        }
                     }
                 }
                 Task::none()
             }
 
-            Message::ToggleMidiStepRecord => {
-                self.midi_step_record = !self.midi_step_record;
-                if self.midi_step_record && self.midi.connected_port_name().is_none() {
+            Message::CycleMidiRecordMode => {
+                let prev = self.midi_record_mode;
+                self.midi_record_mode = prev.next();
+                if prev == MidiRecordMode::Live && self.live_recorder.has_notes() {
+                    return self.update(Message::CommitRecordedMidiNotes);
+                }
+                if self.midi_record_mode != MidiRecordMode::Off
+                    && self.midi.connected_port_name().is_none()
+                {
                     self.midi_ports = MidiInputManager::list_ports().unwrap_or_default();
                     if !self.midi_ports.is_empty() {
+                        self.audio.set_midi_direct_synth(
+                            self.audition_mode == AuditionMode::BuiltinSynth,
+                        );
                         match self.midi.connect(Some(0), self.audio.preview_handle()) {
                             Ok(name) => {
                                 self.midi_port_idx = Some(0);
-                                self.last_reload_note =
-                                    Some(format!("MIDI step-input armed ({name})"));
+                                self.last_reload_note = Some(format!(
+                                    "{} armed ({name})",
+                                    self.midi_record_mode.label()
+                                ));
                             }
                             Err(err) => {
                                 self.edit_error = Some(err);
                             }
                         }
                     } else {
-                        self.last_reload_note =
-                            Some("MIDI step-input armed (connect a MIDI keyboard)".into());
+                        self.last_reload_note = Some(match self.midi_record_mode {
+                            MidiRecordMode::Live => {
+                                "Live MIDI overdub armed — connect a MIDI keyboard & press Play"
+                                    .into()
+                            }
+                            MidiRecordMode::Step => {
+                                "MIDI step-input armed — connect a MIDI keyboard".into()
+                            }
+                            MidiRecordMode::Off => "MIDI recording off".into(),
+                        });
                     }
+                } else {
+                    self.last_reload_note = Some(match self.midi_record_mode {
+                        MidiRecordMode::Live => {
+                            "Live MIDI overdub armed — press Play (Space) to record".into()
+                        }
+                        MidiRecordMode::Step => {
+                            "MIDI step-input armed — play notes to advance beat-by-beat".into()
+                        }
+                        MidiRecordMode::Off => "MIDI recording off".into(),
+                    });
                 }
+                Task::none()
+            }
+
+            Message::CycleQuantizeGrid => {
+                self.quantize_grid = self.quantize_grid.next();
+                self.last_reload_note =
+                    Some(format!("MIDI Quantize: {}", self.quantize_grid.label()));
                 Task::none()
             }
 
@@ -582,13 +691,40 @@ impl StudioApp {
                         edit: NoteEdit::ShiftDurQuarter16ths(delta_quarter_16ths),
                     })
                 }
+                TimelineAction::DragNoteVelocity {
+                    source_path,
+                    velocity,
+                    track_idx,
+                    midi,
+                } => {
+                    let track_name = self
+                        .project
+                        .as_ref()
+                        .and_then(|p| p.tracks.get(track_idx))
+                        .map(|t| t.name.clone());
+                    self.audition_note_on_track(track_name, midi, velocity, false);
+                    self.update(Message::ApplyNoteEdit {
+                        source_path,
+                        edit: NoteEdit::SetVelocity(velocity),
+                    })
+                }
                 TimelineAction::Zoom { delta, anchor } => {
                     self.update(Message::ZoomDelta { delta, anchor })
                 }
                 TimelineAction::Pan(delta) => self.update(Message::PanDelta(delta)),
                 TimelineAction::JumpToPin(pin_id) => self.update(Message::JumpToReviewPin(pin_id)),
-                TimelineAction::AuditionPitch { midi, velocity } => {
-                    self.audition_note_if_enabled(midi, velocity);
+                TimelineAction::AuditionPitch {
+                    track_idx,
+                    midi,
+                    velocity,
+                } => {
+                    let track_name = track_idx.and_then(|idx| {
+                        self.project
+                            .as_ref()
+                            .and_then(|p| p.tracks.get(idx))
+                            .map(|t| t.name.clone())
+                    });
+                    self.audition_note_on_track(track_name, midi, velocity, false);
                     Task::none()
                 }
             },
@@ -601,6 +737,7 @@ impl StudioApp {
                     self.checkpoint_count = s.checkpoints;
                     self.worker_busy = s.busy;
                 }
+                let mut playback_ended = false;
                 if let Some(playback) = &self.playback {
                     let st = playback.status();
                     self.playhead_frame = st.position;
@@ -610,29 +747,61 @@ impl StudioApp {
                     self.playback_error = st.last_error;
                     if st.ended && self.audio.is_playing() {
                         self.audio.set_playing(false);
+                        playback_ended = true;
                     }
                 }
                 self.peaks = self.audio.peaks();
 
-                // 1a. Drain live MIDI keyboard events (preview audio already fired on MIDI thread).
+                // 1a. Drain live MIDI keyboard events (audio-clock-stamped on the MIDI thread).
                 let mut midi_step_note: Option<u8> = None;
-                for ev in self.midi.drain_events() {
-                    match ev {
-                        MidiEvent::NoteOn { midi, .. } => {
+                let playing_now = self.audio.is_playing();
+                for timed in self.midi.drain_events() {
+                    match timed.event {
+                        MidiEvent::NoteOn { midi, velocity, .. } => {
                             self.midi_last_note = Some(midi);
-                            if self.midi_step_record && midi_step_note.is_none() {
-                                midi_step_note = Some(midi);
+                            if self.audition_mode == AuditionMode::TrackTimbre {
+                                self.audition_note_on_track(None, midi, velocity, true);
+                            }
+                            match self.midi_record_mode {
+                                MidiRecordMode::Step => {
+                                    if midi_step_note.is_none() {
+                                        midi_step_note = Some(midi);
+                                    }
+                                }
+                                MidiRecordMode::Live if playing_now => {
+                                    self.live_recorder.on_note_on(
+                                        midi,
+                                        velocity,
+                                        timed.audio_frame,
+                                    );
+                                }
+                                _ => {}
                             }
                         }
                         MidiEvent::NoteOff { midi, .. } => {
                             if self.midi_last_note == Some(midi) {
                                 self.midi_last_note = None;
                             }
+                            if self.midi_record_mode == MidiRecordMode::Live {
+                                self.live_recorder.on_note_off(midi, timed.audio_frame);
+                            }
                         }
                         MidiEvent::AllNotesOff => {
                             self.midi_last_note = None;
+                            if self.midi_record_mode == MidiRecordMode::Live {
+                                self.live_recorder.on_all_notes_off(timed.audio_frame);
+                            }
                         }
                     }
+                }
+                if self.live_recorder.has_notes() {
+                    self.live_recorded_preview =
+                        self.live_recorder.preview_notes(self.playhead_frame);
+                } else if !self.live_recorded_preview.is_empty() {
+                    self.live_recorded_preview.clear();
+                }
+                if playback_ended && self.live_recorder.has_notes() {
+                    return self.update(Message::CommitRecordedMidiNotes);
                 }
                 if let Some(midi) = midi_step_note {
                     if !self.editing {

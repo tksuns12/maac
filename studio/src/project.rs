@@ -147,6 +147,36 @@ impl ProjectData {
         format!("Bar {}.{}", cur.bar, beat)
     }
 
+    /// Build sorted metronome beat positions (`accent = true` on bar downbeats)
+    /// from the tempo-aware bar grid.
+    pub fn build_metronome_beats(&self) -> Vec<crate::audio::MetronomeBeat> {
+        let mut beats = Vec::new();
+        for (idx, bar) in self.bars.iter().enumerate() {
+            let next_frame = self
+                .bars
+                .get(idx + 1)
+                .map_or(self.total_frames, |b| b.frame);
+            let span = next_frame.saturating_sub(bar.frame);
+            let count = bar.beats.max(1);
+            for b in 0..count {
+                let frame = if b == 0 {
+                    bar.frame
+                } else {
+                    bar.frame + ((span as f64) * (b as f64 / count as f64)).round() as u64
+                };
+                if frame < self.total_frames {
+                    beats.push(crate::audio::MetronomeBeat {
+                        frame,
+                        accent: b == 0,
+                    });
+                }
+            }
+        }
+        beats.sort_by_key(|b| b.frame);
+        beats.dedup_by_key(|b| b.frame);
+        beats
+    }
+
     /// Convert an audio frame back into an approximate score quarter position
     /// using the precomputed tempo-aware bar grid.
     pub fn frame_to_score_q(&self, frame: u64) -> f64 {
@@ -884,5 +914,18 @@ mod tests {
             "live mute/param sweep must not trigger spurious plan switches: {:?}",
             st.switches
         );
+    }
+
+    #[test]
+    fn builds_bar_aligned_metronome_beats_on_hello() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/hello.maac");
+        let data = load_and_compile(&path).expect("compile hello");
+        let beats = data.build_metronome_beats();
+        assert!(beats.len() >= 16, "expected 4 bars * 4 beats = 16+ beats");
+        assert!(beats[0].accent, "bar 1 beat 1 must be accented");
+        assert_eq!(beats[0].frame, 0);
+        assert!(!beats[1].accent, "beat 2 must not be accented");
+        assert!(beats[4].accent, "bar 2 beat 1 must be accented");
+        assert!(beats.windows(2).all(|w| w[0].frame < w[1].frame));
     }
 }

@@ -46,7 +46,9 @@ impl StudioApp {
             | Message::DismissExternalChange
             | Message::NodeParamDraft { .. }
             | Message::CommitNodeParam { .. }
-            | Message::ResetNodeParam { .. } => self.update_editing(message),
+            | Message::ResetNodeParam { .. }
+            | Message::CommitRecordedMidiNotes
+            | Message::RecordedMidiNotesApplied { .. } => self.update_editing(message),
             Message::PluginScanReady(..)
             | Message::OpenPluginPicker { .. }
             | Message::ClosePluginPicker
