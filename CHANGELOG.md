@@ -5,6 +5,44 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-01
+
+Patch release fixing checkpoint preservation across approximate-start loop wraps
+and crates.io packaging of `stdlib/studio/`, plus major **MaaC Studio** updates
+including `iced 0.14`, piano-roll note audition, MIDI keyboard input, and
+prebuilt macOS `MaaC Studio.app` release archives.
+
+### Added
+
+- **MaaC Studio (`studio/`):**
+  - 16-voice allocation-free polyphonic preview synth inside `AudioEngine` for
+    instant piano-roll note audition on click, vertical pitch drag, double-click
+    insert, and arrow-key pitch nudges (`Audition` toolbar toggle).
+  - Real-time MIDI keyboard input (`midir 0.11`) for low-latency live playing
+    and `MIDI Rec` step-input note authoring at the playhead with automatic beat
+    advance and Undo/Redo.
+  - Prebuilt macOS Apple silicon `MaaC Studio.app` archive
+    (`maac-studio-v<version>-aarch64-apple-darwin.tar.gz`) built and uploaded by
+    the release workflow via `studio/scripts/bundle_macos_app.sh`.
+
+### Fixed
+
+- `Playback` catch-up (`src/dsp/playback.rs`): `Chase::Ready` and `Caught::Swap`
+  now preserve any `loop_checkpoint` captured while crossing `loop.start` into
+  the playback's loop cache, preventing subsequent loop wraps after a mid-loop
+  swap from re-entering `start_approximately` when background prerendering is
+  paused or slow.
+- `Cargo.toml`: anchored `exclude` entries to the package root
+  (`["/docs/assets/audio/", "/studio/"]`) so `stdlib/studio/` is always
+  included in crates.io source packages.
+
+### Changed
+
+- Migrated `maac-studio` from `iced 0.13` to `iced 0.14` (`wgpu 27`,
+  `cryoglyph 0.1`, `lru 0.16.4`, resolving `GHSA-rhfx-m35p-ff5j`) and split
+  `studio/src/app/update.rs` into domain submodules (`playback`, `editing`,
+  `plugins`, `collab`).
+
 ## [0.7.0] — 2026-11-30
 
 Interactive playback and studio release. Adds bit-identical checkpointed and
