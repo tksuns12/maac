@@ -5,6 +5,33 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.7.2] — 2026-12-01
+
+Patch release packaging the **MaaC Studio** performance, recording, and editing
+UX upgrades into the prebuilt macOS `MaaC Studio.app` archive (core `maac` DSP
+and compiler output remain unchanged from `0.7.1`).
+
+### Added
+
+- **MaaC Studio (`studio/`):**
+  - **Track-timbre & plugin audition (`studio/src/preview.rs`, `Aud:Track` /
+    `Aud:Synth` / `Aud:Off`):** piano-roll notes, drum hits, and live MIDI
+    keyboard playing now audition through the active track's actual MaaC
+    instrument / drum kit or mounted AU/CLAP/VST3 instrument via an LRU-cached
+    background renderer feeding a zero-allocation 8-voice stereo clip player in
+    `AudioEngine`.
+  - **Real-time MIDI overdub recording & quantize (`Live ●`):** audio-clock-stamped
+    polyphonic MIDI capture during playback with selectable quantize grid
+    (`1/16`, `1/8`, `1/4`, `Free`), live piano-roll recording preview overlay,
+    and single-transaction atomic commit into `.maac` with full Undo/Redo.
+  - **Bar-synchronized metronome (`Click`, shortcut `K`):** allocation-free
+    downbeat-accented click synthesizer synced to `MeterMap` bars, seeks, and
+    loop wraps.
+  - **Piano-roll Velocity Lane (`Vel`, shortcut `V`) & starter project creator
+    (`New`):** collapsible vertical velocity stem editor with live drag audition,
+    one-click starter `.maac` project creation, and a more compact workspace
+    sub-bar layout.
+
 ## [0.7.1] — 2026-12-01
 
 Patch release fixing checkpoint preservation across approximate-start loop wraps

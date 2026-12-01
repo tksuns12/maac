@@ -30,7 +30,7 @@ To build a standalone macOS `MaaC Studio.app` release archive locally:
 
 ```sh
 cargo build --manifest-path studio/Cargo.toml --release --locked
-bash studio/scripts/bundle_macos_app.sh 0.7.1 studio/target/release/maac-studio studio/target/bundle
+bash studio/scripts/bundle_macos_app.sh 0.7.2 studio/target/release/maac-studio studio/target/bundle
 ```
 
 > On macOS with CLT 26.6 + leftover 27.0 SDK, export `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk` before running Cargo.
