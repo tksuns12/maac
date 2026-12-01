@@ -71,10 +71,10 @@ impl StudioApp {
                     format!("Lines {}–{} · {}", hl.start_line, hl.end_line, hl.label)
                 };
                 header = header
-                    .push(Space::with_width(8))
+                    .push(Space::new().width(8))
                     .push(text(loc).size(11).color(Color::from_rgb(0.54, 0.80, 0.98)));
                 let focused = self.code_focused_only;
-                header = header.push(Space::with_width(6)).push(
+                header = header.push(Space::new().width(6)).push(
                     button(text(if focused { "Focused" } else { "Full File" }).size(10.5))
                         .padding([2, 7])
                         .style(studio_button_style)
@@ -83,7 +83,7 @@ impl StudioApp {
             }
         }
 
-        header = header.push(horizontal_space());
+        header = header.push(space::horizontal());
 
         if tab == CodeTab::ExternalDiff {
             if self.external_change.is_some() {
@@ -351,7 +351,7 @@ impl StudioApp {
                         }),
                 );
             }
-            col = col.push(Space::with_height(6));
+            col = col.push(Space::new().height(6));
         }
 
         scrollable(col)

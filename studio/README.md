@@ -14,15 +14,23 @@ A native Rust companion studio GUI for [MaaC (Music as a Code)](../README.md), b
 - **Direct piano-roll authoring (`maac::editing`):** click or `⌘`-click/`⌘`-drag (marquee box) to select one or many notes, edit pitch/beat/duration/velocity or batch-transpose/shift/resize/delete in a single atomic transaction, double-click empty space on the piano roll to insert a new note directly into the active track's pattern, and click **Make Unique** (`prepare_materialize_instance`) to split a shared pattern placement into its own independent pattern. All edits validate via `SourceDocument` + `BundleEditContext::checking_compile` (preserving comments and formatting), flow live into playback, support full `Undo` (`Cmd+Z`) / `Redo` (`Cmd+Shift+Z`), and write to disk only on explicit `Save` (`Cmd+S`).
 - **Per-track live audio Solo / Mute:** `S` / `M` buttons on every track filter events through the exact synth, effect, and master chain while keeping transport running.
 - **Live collaboration with AI & external editors (`G`):** built-in **AI Co-Producer Collaboration Panel** (auto-detecting local `claude`, `agy`, `codex`, and `gemini` CLIs plus one-click `Copy Context`), **Shared Focus & Timeline Review Pins** (`<song>.maac-collab.json`), **Focused Audio Telemetry** (RMS/Peak/Crest/Stereo Width + Low/Mid/High energy balance + `maac analyze` summary attached to every agent turn), **Cyan AI Edit Timeline Highlights** with `Loop Changed`, and **Instant Zero-Stop Before/After A·B Auditioning** (`A: Before` / `B: After` / `Accept` / `Reject`). External file-watcher saves from AI agents also flow into playback without stopping transport and automatically open the A/B review banner.
+- **Piano-roll note audition & MIDI keyboard input (`midir`):** an allocation-free 16-voice polyphonic preview synth runs directly inside the `cpal` audio callback (even while transport is stopped) to audition notes immediately on click, vertical pitch drag, double-click insert, and arrow-key nudge (`Audition` toggle). Connect any class-compliant MIDI keyboard (`MIDI` button) for low-latency live playing, or arm `MIDI Rec` to step-record notes straight into the active `.maac` track at the playhead with automatic beat advance and full Undo/Redo.
 - **Piano roll, regions, `maac analyze`, & WAV export:** per-track colored piano roll, drum hit strip, declared region ruler, checkpoint frontier indicator, stereo peak meter, asynchronous `maac analyze` loudness/sections/findings sidebar, and one-click `Export WAV` / `Export Loop`.
 
-## Run
+## Run & Package
 
 From the repository root:
 
 ```sh
 cargo run --manifest-path studio/Cargo.toml -- examples/hello.maac
 cargo run --manifest-path studio/Cargo.toml --release -- examples/ferry/ferry.maac
+```
+
+To build a standalone macOS `MaaC Studio.app` release archive locally:
+
+```sh
+cargo build --manifest-path studio/Cargo.toml --release --locked
+bash studio/scripts/bundle_macos_app.sh 0.7.0 studio/target/release/maac-studio studio/target/bundle
 ```
 
 > On macOS with CLT 26.6 + leftover 27.0 SDK, export `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk` before running Cargo.

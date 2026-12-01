@@ -22,7 +22,7 @@ impl StudioApp {
             text(format!("{} · {summary}", ab.label))
                 .size(11)
                 .color(Color::from_rgb(0.84, 0.90, 0.96)),
-            horizontal_space(),
+            space::horizontal(),
             button(text("A: Before").size(10.5))
                 .padding([3, 8])
                 .style(move |t, s| {
@@ -153,7 +153,7 @@ impl StudioApp {
                 }
             })
             .on_press(Message::ToggleAutoLoopAiEdit),
-            horizontal_space(),
+            space::horizontal(),
             button(text("Copy Context").size(10))
                 .padding([2, 7])
                 .style(studio_button_style)
@@ -168,7 +168,7 @@ impl StudioApp {
                     text("AI CO-PRODUCER")
                         .size(11)
                         .color(Color::from_rgb(0.36, 0.90, 0.96)),
-                    horizontal_space(),
+                    space::horizontal(),
                     text(if self.agent_running {
                         "Running..."
                     } else {
@@ -227,7 +227,7 @@ impl StudioApp {
                     text("SHARED FOCUS & AUDIO")
                         .size(10.5)
                         .color(Color::from_rgb(0.68, 0.78, 0.90)),
-                    horizontal_space(),
+                    space::horizontal(),
                     button(
                         text(if self.audio_snapshot_busy {
                             "Measuring..."
@@ -323,7 +323,7 @@ impl StudioApp {
                                         }
                                     })
                                     .on_press(Message::JumpToReviewPin(id)),
-                                horizontal_space(),
+                                space::horizontal(),
                                 button(text(if resolved { "✓" } else { "○" }).size(10))
                                     .padding([1, 5])
                                     .style(studio_button_style)
@@ -362,7 +362,7 @@ impl StudioApp {
             text(format!("REVIEW PINS ({open_count} open)"))
                 .size(10.5)
                 .color(Color::from_rgb(0.96, 0.72, 0.34)),
-            horizontal_space(),
+            space::horizontal(),
         ]
         .align_y(Alignment::Center);
         if open_count > 0 {
@@ -437,7 +437,7 @@ impl StudioApp {
                 let mut bubble = Column::new().spacing(3).push(
                     row![
                         text(who).size(10).color(accent),
-                        horizontal_space(),
+                        space::horizontal(),
                         text(msg.detail.as_deref().unwrap_or(""))
                             .size(9.5)
                             .color(Color::from_rgb(0.56, 0.64, 0.74)),

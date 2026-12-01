@@ -1,0 +1,723 @@
+//! Project lifecycle, transport, viewport, export, timeline, and tick handlers.
+
+use super::super::*;
+
+impl StudioApp {
+    pub(super) fn update_playback(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::OpenDialog => Task::perform(
+                async {
+                    rfd::FileDialog::new()
+                        .add_filter("MaaC Score", &["maac"])
+                        .pick_file()
+                },
+                Message::FilePicked,
+            ),
+            Message::FilePicked(Some(path)) => {
+                self.compiling = true;
+                self.compile_error = None;
+                spawn_compile(path, false)
+            }
+            Message::FilePicked(None) => Task::none(),
+
+            Message::RecompileNow => {
+                if let Some(proj) = &self.project {
+                    if !self.compiling {
+                        self.compiling = true;
+                        return spawn_compile(proj.entry_path.clone(), true);
+                    }
+                }
+                Task::none()
+            }
+
+            Message::ProjectCompiled {
+                path,
+                is_reload,
+                result,
+            } => {
+                self.compiling = false;
+                match result {
+                    Ok(data) => {
+                        self.compile_error = None;
+                        return self.apply_compiled_project(*data, is_reload);
+                    }
+                    Err(err) => {
+                        self.compile_error =
+                            Some(format!("Compile failed ({}):\n{err}", path.display()));
+                    }
+                }
+                Task::none()
+            }
+
+            Message::TogglePlay => {
+                if self.project.is_none() {
+                    return Task::none();
+                }
+                if self.audio.is_playing() {
+                    self.audio.set_playing(false);
+                } else {
+                    self.ensure_playback_started();
+                    self.audio.set_playing(true);
+                }
+                Task::none()
+            }
+
+            Message::StopToStart => {
+                self.audio.set_playing(false);
+                let target = self.loop_range.map_or(0, |r| r.start);
+                self.seek_to(target);
+                Task::none()
+            }
+
+            Message::Seek(frame) => {
+                self.seek_to(frame);
+                Task::none()
+            }
+
+            Message::SetLoop(range) => {
+                self.apply_loop(range);
+                Task::none()
+            }
+
+            Message::LoopRegion(span) => {
+                self.apply_loop(Some(span));
+                self.seek_to(span.start);
+                if self.project.is_some() && !self.audio.is_playing() {
+                    self.ensure_playback_started();
+                    self.audio.set_playing(true);
+                }
+                Task::none()
+            }
+
+            Message::ToggleLoop => {
+                if self.loop_range.is_some() {
+                    self.last_loop_range = self.loop_range;
+                    self.apply_loop(None);
+                } else if let Some(prev) = self.last_loop_range {
+                    self.apply_loop(Some(prev));
+                } else if let Some(proj) = &self.project {
+                    let span = proj
+                        .regions
+                        .first()
+                        .map(|r| RenderSpan {
+                            start: r.start_frame,
+                            end: r.end_frame,
+                        })
+                        .unwrap_or(RenderSpan {
+                            start: 0,
+                            end: proj.total_frames.max(1),
+                        });
+                    self.apply_loop(Some(span));
+                }
+                Task::none()
+            }
+
+            Message::ToggleSnap => {
+                self.snap_to_bar = !self.snap_to_bar;
+                Task::none()
+            }
+
+            Message::ToggleFollow => {
+                self.auto_follow = !self.auto_follow;
+                Task::none()
+            }
+
+            Message::ToggleWatch(on) => {
+                self.auto_watch = on;
+                self.pending_watch_at = None;
+                Task::none()
+            }
+
+            Message::ToggleTrackVisible(idx) => {
+                if let Some(vis) = self.visible_tracks.get_mut(idx) {
+                    *vis = !*vis;
+                }
+                Task::none()
+            }
+
+            Message::ToggleTrackMute(idx) => {
+                if let Some(name) = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.tracks.get(idx))
+                    .map(|t| t.name.clone())
+                {
+                    if !self.muted_tracks.remove(&name) {
+                        self.muted_tracks.insert(name);
+                    }
+                    self.apply_live_mutes();
+                }
+                Task::none()
+            }
+
+            Message::ToggleTrackSolo(idx) => {
+                if let Some(name) = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.tracks.get(idx))
+                    .map(|t| t.name.clone())
+                {
+                    if !self.solo_tracks.remove(&name) {
+                        self.solo_tracks.insert(name);
+                    }
+                    self.apply_live_mutes();
+                }
+                Task::none()
+            }
+
+            Message::ClearSoloMute => {
+                if !self.muted_tracks.is_empty() || !self.solo_tracks.is_empty() {
+                    self.muted_tracks.clear();
+                    self.solo_tracks.clear();
+                    self.apply_live_mutes();
+                }
+                Task::none()
+            }
+
+            Message::ToggleMixer => {
+                self.show_mixer = !self.show_mixer;
+                if self.show_mixer && self.selected_node_id.is_none() {
+                    if let Some(proj) = &self.project {
+                        self.selected_node_id = proj
+                            .mixer_nodes
+                            .iter()
+                            .find(|n| n.category == NodeCategory::Effect)
+                            .or_else(|| proj.mixer_nodes.first())
+                            .map(|n| n.id.clone());
+                    }
+                }
+                self.refresh_code_cache();
+                Task::none()
+            }
+
+            Message::SelectMixerNode(id) => {
+                self.selected_node_id = id;
+                self.edit_error = None;
+                self.refresh_code_cache();
+                Task::none()
+            }
+
+            Message::ToggleCodePanel => {
+                self.show_code = !self.show_code;
+                if self.show_code {
+                    self.refresh_code_cache();
+                }
+                Task::none()
+            }
+
+            Message::SelectCodeTab(tab) => {
+                self.code_tab = tab;
+                self.show_code = true;
+                self.refresh_code_cache();
+                Task::none()
+            }
+
+            Message::ToggleCodeFocused => {
+                self.code_focused_only = !self.code_focused_only;
+                Task::none()
+            }
+
+            Message::GainChanged(g) => {
+                self.audio.set_gain(g);
+                Task::none()
+            }
+
+            Message::ZoomDelta { delta, anchor } => {
+                let old_zoom = self.zoom;
+                let factor = if delta > 0.0 {
+                    1.18_f32
+                } else {
+                    1.0 / 1.18_f32
+                };
+                let new_zoom = (old_zoom * factor).clamp(1.0, 40.0);
+                let old_vis = 1.0 / old_zoom;
+                let new_vis = 1.0 / new_zoom;
+                let cursor_frac = self.scroll + anchor * old_vis;
+                self.zoom = new_zoom;
+                self.scroll = (cursor_frac - anchor * new_vis).clamp(0.0, (1.0 - new_vis).max(0.0));
+                Task::none()
+            }
+
+            Message::ZoomFit => {
+                self.zoom = 1.0;
+                self.scroll = 0.0;
+                Task::none()
+            }
+
+            Message::PanDelta(delta) => {
+                let vis = 1.0 / self.zoom.max(1.0);
+                self.scroll = (self.scroll + delta * vis).clamp(0.0, (1.0 - vis).max(0.0));
+                Task::none()
+            }
+
+            Message::ScrollChanged(val) => {
+                let vis = 1.0 / self.zoom.max(1.0);
+                self.scroll = val.clamp(0.0, (1.0 - vis).max(0.0));
+                Task::none()
+            }
+
+            Message::ExportWav { loop_only } => {
+                if self.exporting {
+                    return Task::none();
+                }
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                let stem = proj
+                    .entry_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "export".into());
+                let default_name = if loop_only {
+                    format!("{stem}-loop.wav")
+                } else {
+                    format!("{stem}.wav")
+                };
+                let dir = proj.project_root.clone();
+                Task::perform(
+                    async move {
+                        rfd::FileDialog::new()
+                            .set_directory(dir)
+                            .set_file_name(default_name)
+                            .add_filter("WAV Audio", &["wav"])
+                            .save_file()
+                    },
+                    move |path| Message::ExportPathPicked { loop_only, path },
+                )
+            }
+
+            Message::ExportPathPicked {
+                loop_only,
+                path: Some(path),
+            } => {
+                let Some(proj) = self.project.clone() else {
+                    return Task::none();
+                };
+                let muted = self.effective_muted_nodes(&proj);
+                let limits = proj.limits;
+                let loop_span = if loop_only { self.loop_range } else { None };
+                let rate = proj.sample_rate_hz;
+                self.exporting = true;
+                self.last_reload_note = Some(format!(
+                    "Exporting {}...",
+                    path.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string())
+                ));
+                Task::perform(
+                    async move {
+                        let handle = std::thread::spawn(move || {
+                            let started = Instant::now();
+                            let plan = if muted.is_empty() {
+                                proj.plan.clone()
+                            } else {
+                                proj.plan_with_muted(&muted)?
+                            };
+                            let stats = match loop_span {
+                                Some(span) => {
+                                    let end = span.end.min(plan.output().total_frames);
+                                    let range = FrameRange::new(span.start, end);
+                                    render_wav_to_path_artifact_range_with_limits(
+                                        &plan,
+                                        &path,
+                                        WavFormat::Float32,
+                                        true,
+                                        range,
+                                        &limits,
+                                    )
+                                }
+                                None => render_wav_to_path_artifact_with_limits(
+                                    &plan,
+                                    &path,
+                                    WavFormat::Float32,
+                                    true,
+                                    &limits,
+                                ),
+                            }
+                            .map_err(|e| format!("Export failed: {e}"))?;
+                            let secs = started.elapsed().as_secs_f64();
+                            let name = path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            Ok(format!(
+                                "Exported {name} ({}) in {secs:.1}s",
+                                format_time(stats.frames, rate)
+                            ))
+                        });
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("export worker panicked".into()))
+                    },
+                    Message::ExportFinished,
+                )
+            }
+            Message::ExportPathPicked { path: None, .. } => Task::none(),
+
+            Message::ExportFinished(res) => {
+                self.exporting = false;
+                match res {
+                    Ok(msg) => self.last_reload_note = Some(msg),
+                    Err(err) => self.playback_error = Some(err),
+                }
+                Task::none()
+            }
+
+            Message::RunAnalysis => {
+                if self.analyzing {
+                    return Task::none();
+                }
+                let Some(proj) = self.project.clone() else {
+                    return Task::none();
+                };
+                self.analyzing = true;
+                self.analysis_error = None;
+                let muted = self.effective_muted_nodes(&proj);
+                let meter = proj.meter.clone();
+                let limits = proj.limits;
+                Task::perform(
+                    async move {
+                        let handle = std::thread::spawn(move || {
+                            let plan = if muted.is_empty() {
+                                proj.plan.clone()
+                            } else {
+                                proj.plan_with_muted(&muted)?
+                            };
+                            run_analysis(plan, meter, limits)
+                        });
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("analysis worker panicked".into()))
+                    },
+                    Message::AnalysisFinished,
+                )
+            }
+
+            Message::AnalysisFinished(res) => {
+                self.analyzing = false;
+                match res {
+                    Ok(summary) => {
+                        self.analysis = Some(summary);
+                        self.analysis_error = None;
+                    }
+                    Err(err) => {
+                        self.analysis_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+
+            Message::ToggleSidebar => {
+                self.show_sidebar = !self.show_sidebar;
+                Task::none()
+            }
+
+            Message::ToggleAudition => {
+                self.audition_enabled = !self.audition_enabled;
+                if !self.audition_enabled {
+                    self.audio.preview_handle().midi_all_notes_off();
+                }
+                Task::none()
+            }
+
+            Message::CycleMidiPort => {
+                self.midi_ports = MidiInputManager::list_ports().unwrap_or_default();
+                if self.midi_ports.is_empty() {
+                    self.midi.disconnect();
+                    self.midi_port_idx = None;
+                    self.midi_last_note = None;
+                    self.last_reload_note = Some("No MIDI input devices found".into());
+                    return Task::none();
+                }
+                let next_idx = match self.midi_port_idx {
+                    None => Some(0),
+                    Some(i) if i + 1 < self.midi_ports.len() => Some(i + 1),
+                    Some(_) => None,
+                };
+                match next_idx {
+                    Some(idx) => match self.midi.connect(Some(idx), self.audio.preview_handle()) {
+                        Ok(name) => {
+                            self.midi_port_idx = Some(idx);
+                            self.last_reload_note = Some(format!("MIDI connected: {name}"));
+                        }
+                        Err(err) => {
+                            self.midi_port_idx = None;
+                            self.edit_error = Some(err);
+                        }
+                    },
+                    None => {
+                        self.midi.disconnect();
+                        self.midi_port_idx = None;
+                        self.midi_step_record = false;
+                        self.midi_last_note = None;
+                        self.audio.preview_handle().midi_all_notes_off();
+                        self.last_reload_note = Some("MIDI disconnected".into());
+                    }
+                }
+                Task::none()
+            }
+
+            Message::ToggleMidiStepRecord => {
+                self.midi_step_record = !self.midi_step_record;
+                if self.midi_step_record && self.midi.connected_port_name().is_none() {
+                    self.midi_ports = MidiInputManager::list_ports().unwrap_or_default();
+                    if !self.midi_ports.is_empty() {
+                        match self.midi.connect(Some(0), self.audio.preview_handle()) {
+                            Ok(name) => {
+                                self.midi_port_idx = Some(0);
+                                self.last_reload_note =
+                                    Some(format!("MIDI step-input armed ({name})"));
+                            }
+                            Err(err) => {
+                                self.edit_error = Some(err);
+                            }
+                        }
+                    } else {
+                        self.last_reload_note =
+                            Some("MIDI step-input armed (connect a MIDI keyboard)".into());
+                    }
+                }
+                Task::none()
+            }
+
+            Message::Timeline(action) => match action {
+                TimelineAction::Seek(frame) => self.update(Message::Seek(frame)),
+                TimelineAction::SetLoop(range) => self.update(Message::SetLoop(range)),
+                TimelineAction::LoopRegion(span) => self.update(Message::LoopRegion(span)),
+                TimelineAction::SelectNote(addr) => self.update(Message::SelectNote(addr)),
+                TimelineAction::ToggleSelectNote(addr) => {
+                    self.update(Message::ToggleSelectNote(addr))
+                }
+                TimelineAction::SelectNotesBox(addrs) => {
+                    self.update(Message::SelectNotesBox(addrs))
+                }
+                TimelineAction::AddNoteAt { frame, midi_pitch } => {
+                    self.update(Message::AddNoteAt { frame, midi_pitch })
+                }
+                TimelineAction::SelectHit(addr) => self.update(Message::SelectHit(Some(addr))),
+                TimelineAction::DragHitVelocity {
+                    source_path,
+                    velocity,
+                } => self.update(Message::ApplyNoteEdit {
+                    source_path,
+                    edit: NoteEdit::SetVelocity(velocity),
+                }),
+                TimelineAction::AddHitAt { frame, velocity } => {
+                    self.update(Message::AddHitAt { frame, velocity })
+                }
+                TimelineAction::SelectAutoPoint {
+                    lane_idx,
+                    point_idx,
+                } => self.update(Message::SelectAutoPoint {
+                    lane_idx,
+                    point_idx,
+                }),
+                TimelineAction::DragAutoPointValue {
+                    lane_idx,
+                    point_idx,
+                    value,
+                } => self.update(Message::ApplyAutoPointEdit {
+                    lane_idx,
+                    point_idx,
+                    value: Some(value),
+                    shape: None,
+                }),
+                TimelineAction::AddAutoPoint {
+                    lane_idx,
+                    frame,
+                    value,
+                } => self.update(Message::AddAutoPoint {
+                    lane_idx,
+                    frame,
+                    value,
+                }),
+                TimelineAction::DragNotePitch {
+                    source_path,
+                    delta_semitones,
+                } => {
+                    if self.selected_notes.len() > 1 {
+                        return self.update(Message::ApplyBatchNoteEdit(
+                            BatchNoteEdit::ShiftPitchSemitones(delta_semitones),
+                        ));
+                    }
+                    let cur_midi = self
+                        .project
+                        .as_ref()
+                        .and_then(|proj| inspect_note_in_bundle(&proj.bundle, &source_path))
+                        .and_then(|info| info.pitch_midi);
+                    if let Some(midi) = cur_midi {
+                        self.update(Message::ApplyNoteEdit {
+                            source_path,
+                            edit: NoteEdit::SetPitchMidi(midi + delta_semitones),
+                        })
+                    } else {
+                        Task::none()
+                    }
+                }
+                TimelineAction::DragNoteTiming {
+                    source_path,
+                    delta_quarter_16ths,
+                } => {
+                    if self.selected_notes.len() > 1 {
+                        return self.update(Message::ApplyBatchNoteEdit(
+                            BatchNoteEdit::ShiftAtQuarter16ths(delta_quarter_16ths),
+                        ));
+                    }
+                    self.update(Message::ApplyNoteEdit {
+                        source_path,
+                        edit: NoteEdit::ShiftAtQuarter16ths(delta_quarter_16ths),
+                    })
+                }
+                TimelineAction::DragNoteDuration {
+                    source_path,
+                    delta_quarter_16ths,
+                } => {
+                    if self.selected_notes.len() > 1 {
+                        return self.update(Message::ApplyBatchNoteEdit(
+                            BatchNoteEdit::ShiftDurQuarter16ths(delta_quarter_16ths),
+                        ));
+                    }
+                    self.update(Message::ApplyNoteEdit {
+                        source_path,
+                        edit: NoteEdit::ShiftDurQuarter16ths(delta_quarter_16ths),
+                    })
+                }
+                TimelineAction::Zoom { delta, anchor } => {
+                    self.update(Message::ZoomDelta { delta, anchor })
+                }
+                TimelineAction::Pan(delta) => self.update(Message::PanDelta(delta)),
+                TimelineAction::JumpToPin(pin_id) => self.update(Message::JumpToReviewPin(pin_id)),
+                TimelineAction::AuditionPitch { midi, velocity } => {
+                    self.audition_note_if_enabled(midi, velocity);
+                    Task::none()
+                }
+            },
+
+            Message::Tick => {
+                // 1. Poll session & playback status.
+                if let Some(session) = &self.session {
+                    let s = session.status();
+                    self.checkpoint_frame = s.last_checkpoint;
+                    self.checkpoint_count = s.checkpoints;
+                    self.worker_busy = s.busy;
+                }
+                if let Some(playback) = &self.playback {
+                    let st = playback.status();
+                    self.playhead_frame = st.position;
+                    self.underruns = st.underruns;
+                    self.stale = st.stale;
+                    self.approximate = st.approximate;
+                    self.playback_error = st.last_error;
+                    if st.ended && self.audio.is_playing() {
+                        self.audio.set_playing(false);
+                    }
+                }
+                self.peaks = self.audio.peaks();
+
+                // 1a. Drain live MIDI keyboard events (preview audio already fired on MIDI thread).
+                let mut midi_step_note: Option<u8> = None;
+                for ev in self.midi.drain_events() {
+                    match ev {
+                        MidiEvent::NoteOn { midi, .. } => {
+                            self.midi_last_note = Some(midi);
+                            if self.midi_step_record && midi_step_note.is_none() {
+                                midi_step_note = Some(midi);
+                            }
+                        }
+                        MidiEvent::NoteOff { midi, .. } => {
+                            if self.midi_last_note == Some(midi) {
+                                self.midi_last_note = None;
+                            }
+                        }
+                        MidiEvent::AllNotesOff => {
+                            self.midi_last_note = None;
+                        }
+                    }
+                }
+                if let Some(midi) = midi_step_note {
+                    if !self.editing {
+                        if let Some(proj) = &self.project {
+                            let insert_frame = self.playhead_frame;
+                            let step_frames = proj
+                                .bars
+                                .windows(2)
+                                .find(|w| w[0].frame <= insert_frame && insert_frame < w[1].frame)
+                                .or_else(|| proj.bars.windows(2).next())
+                                .map(|w| {
+                                    let dq = (w[1].score_q - w[0].score_q).max(0.25);
+                                    ((w[1].frame.saturating_sub(w[0].frame)) as f64 / dq).round()
+                                        as u64
+                                })
+                                .unwrap_or_else(|| (proj.sample_rate_hz as u64) / 2)
+                                .max(1);
+                            let next_frame = (insert_frame + step_frames)
+                                .min(proj.total_frames.saturating_sub(1));
+                            self.seek_to(next_frame);
+                            return self.update(Message::AddNoteAt {
+                                frame: insert_frame,
+                                midi_pitch: i32::from(midi),
+                            });
+                        }
+                    }
+                }
+
+                // 1b. Pump hosted plugin main-thread callbacks & floating Cocoa UI windows.
+                let poll_res = self
+                    .host_rack
+                    .try_lock()
+                    .ok()
+                    .map(|mut rack| rack.poll_main_thread());
+                if let Some((any_ui_open, changed)) = poll_res {
+                    if changed {
+                        self.refresh_plugin_slots();
+                    } else if any_ui_open {
+                        self.plugin_ui_sync_tick = self.plugin_ui_sync_tick.wrapping_add(1);
+                        if self.plugin_ui_sync_tick.is_multiple_of(6) {
+                            self.refresh_plugin_slots();
+                        }
+                    }
+                }
+
+                // 2. Auto-follow playhead when zoomed in and playing.
+                if self.auto_follow && self.audio.is_playing() && self.zoom > 1.01 {
+                    if let Some(proj) = &self.project {
+                        let total = proj.total_frames.max(1) as f32;
+                        let pos_frac = self.playhead_frame as f32 / total;
+                        let vis = 1.0 / self.zoom;
+                        let max_scroll = (1.0 - vis).max(0.0);
+                        if pos_frac < self.scroll || pos_frac > self.scroll + vis * 0.88 {
+                            self.scroll = (pos_frac - vis * 0.12).clamp(0.0, max_scroll);
+                        }
+                    }
+                }
+
+                // 3. Poll project file watcher (debounced, suppressing our own saves).
+                if self.auto_watch {
+                    let suppress = self
+                        .last_self_save
+                        .is_some_and(|t| t.elapsed() < SELF_SAVE_SUPPRESS);
+                    if let Some(watcher) = &self.watcher {
+                        if let Some(at) = watcher.poll_latest() {
+                            if !suppress {
+                                self.pending_watch_at = Some(at);
+                            }
+                        }
+                    }
+                    if suppress {
+                        self.pending_watch_at = None;
+                    } else if let Some(at) = self.pending_watch_at {
+                        if at.elapsed() >= WATCH_DEBOUNCE && !self.compiling && !self.editing {
+                            self.pending_watch_at = None;
+                            if let Some(proj) = &self.project {
+                                self.compiling = true;
+                                return spawn_compile(proj.entry_path.clone(), true);
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            _ => unreachable!("handled by domain update dispatcher"),
+        }
+    }
+}

@@ -22,7 +22,7 @@ impl StudioApp {
             text("LIVE MIXER & FX CONSOLE")
                 .size(12)
                 .color(Color::from_rgb(0.76, 0.84, 0.96)),
-            Space::with_width(10),
+            Space::new().width(10),
             text(format!(
                 "{} Tracks · {} Bus / FX · {} AU/CLAP/VST3 Plugins",
                 instruments.len(),
@@ -31,7 +31,7 @@ impl StudioApp {
             ))
             .size(11)
             .color(Color::from_rgb(0.56, 0.64, 0.76)),
-            horizontal_space(),
+            space::horizontal(),
             button(text("+ Master FX").size(11))
                 .padding([3, 8])
                 .style(|t, s| accent_button_style(Color::from_rgb(0.42, 0.30, 0.72), t, s))
@@ -214,7 +214,7 @@ impl StudioApp {
         };
         let is_selected = self.selected_node_id.as_deref() == Some(node.id.as_str());
 
-        let top_stripe = container(Space::with_height(4))
+        let top_stripe = container(Space::new().height(4))
             .width(Length::Fill)
             .style(move |_| container::Style {
                 background: Some(Background::Color(accent)),
@@ -453,9 +453,9 @@ impl StudioApp {
             text("NODE / FX")
                 .size(10.5)
                 .color(Color::from_rgb(0.58, 0.66, 0.78)),
-            Space::with_width(6),
+            Space::new().width(6),
             text(&node.id).size(12).color(accent),
-            horizontal_space(),
+            space::horizontal(),
         ]
         .align_y(Alignment::Center);
 
@@ -475,7 +475,7 @@ impl StudioApp {
                         })
                         .on_press(Message::ToggleTrackMute(idx)),
                 )
-                .push(Space::with_width(2))
+                .push(Space::new().width(2))
                 .push(
                     button(text("S").size(9.5))
                         .padding([2, 5])
@@ -488,7 +488,7 @@ impl StudioApp {
                         })
                         .on_press(Message::ToggleTrackSolo(idx)),
                 )
-                .push(Space::with_width(4));
+                .push(Space::new().width(4));
         }
 
         header = header.push(
@@ -552,7 +552,7 @@ impl StudioApp {
             ))
             .size(10.5)
             .color(Color::from_rgb(0.76, 0.62, 0.98)),
-            horizontal_space(),
+            space::horizontal(),
             button(text("×").size(11))
                 .padding([1, 6])
                 .style(studio_button_style)
@@ -653,7 +653,7 @@ impl StudioApp {
             ))
             .size(11.5)
             .color(Color::from_rgb(0.84, 0.72, 0.99)),
-            horizontal_space(),
+            space::horizontal(),
             button(text("×").size(11))
                 .padding([1, 6])
                 .style(studio_button_style)
@@ -705,7 +705,7 @@ impl StudioApp {
                         .then_some(Message::FreezePluginTarget(slot.target.clone())),
                 ),
             )
-            .push(horizontal_space())
+            .push(space::horizontal())
             .push(
                 button(text("Remove").size(10.5))
                     .padding([3, 7])
@@ -739,7 +739,7 @@ impl StudioApp {
                             text(&p.name)
                                 .size(10.5)
                                 .color(Color::from_rgb(0.84, 0.88, 0.96)),
-                            horizontal_space(),
+                            space::horizontal(),
                             text(val_str)
                                 .size(10.5)
                                 .color(Color::from_rgb(0.58, 0.86, 0.78)),
@@ -811,7 +811,7 @@ impl StudioApp {
             text(format!("IMPORT SF2 · {fname}"))
                 .size(10.5)
                 .color(Color::from_rgb(0.42, 0.88, 0.78)),
-            horizontal_space(),
+            space::horizontal(),
             button(text("×").size(11))
                 .padding([1, 6])
                 .style(studio_button_style)
@@ -932,7 +932,7 @@ impl StudioApp {
             );
         }
 
-        top = top.push(horizontal_space()).push(
+        top = top.push(space::horizontal()).push(
             text(val_text)
                 .size(if compact { 10.5 } else { 11.0 })
                 .color(Color::from_rgb(0.55, 0.86, 0.78)),

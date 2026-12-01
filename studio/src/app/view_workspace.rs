@@ -192,19 +192,19 @@ impl StudioApp {
             play_btn,
             stop_btn,
             loop_btn,
-            Space::with_width(4),
+            Space::new().width(4),
             text(time_display).size(13),
-            Space::with_width(4),
+            Space::new().width(4),
             status_badge,
-            Space::with_width(4),
+            Space::new().width(4),
             text(ckpt_text)
                 .size(11)
                 .color(Color::from_rgb(0.66, 0.72, 0.80)),
-            horizontal_space(),
+            space::horizontal(),
             undo_btn,
             redo_btn,
             save_btn,
-            Space::with_width(4),
+            Space::new().width(4),
             text(meter_text)
                 .size(11)
                 .color(Color::from_rgb(0.55, 0.85, 0.72)),
@@ -423,7 +423,63 @@ impl StudioApp {
             );
         }
 
+        let audition_on = self.audition_enabled;
+        let midi_connected = self.midi.connected_port_name().is_some();
+        let midi_label = match (self.midi.connected_port_name(), self.midi_last_note) {
+            (Some(_), Some(n)) => format!("MIDI: {}", midi_to_pitch_symbol(i32::from(n))),
+            (Some(name), None) => {
+                let short: String = name.chars().take(12).collect();
+                format!("MIDI: {short}")
+            }
+            (None, _) => "MIDI: Off".to_owned(),
+        };
+        let midi_rec_on = self.midi_step_record;
+
         zoom_controls = zoom_controls
+            .push(
+                button(text(if audition_on { "Audition" } else { "Aud: Off" }).size(11.5))
+                    .padding([3, 7])
+                    .style(move |theme, status| {
+                        if audition_on {
+                            accent_button_style(Color::from_rgb(0.42, 0.34, 0.72), theme, status)
+                        } else {
+                            studio_button_style(theme, status)
+                        }
+                    })
+                    .on_press(Message::ToggleAudition),
+            )
+            .push(
+                button(text(midi_label).size(11.5))
+                    .padding([3, 7])
+                    .style(move |theme, status| {
+                        if midi_connected {
+                            accent_button_style(Color::from_rgb(0.18, 0.56, 0.42), theme, status)
+                        } else {
+                            studio_button_style(theme, status)
+                        }
+                    })
+                    .on_press(Message::CycleMidiPort),
+            )
+            .push(
+                button(
+                    text(if midi_rec_on {
+                        "MIDI Rec ●"
+                    } else {
+                        "MIDI Rec"
+                    })
+                    .size(11.5),
+                )
+                .padding([3, 7])
+                .style(move |theme, status| {
+                    if midi_rec_on {
+                        accent_button_style(Color::from_rgb(0.78, 0.22, 0.24), theme, status)
+                    } else {
+                        studio_button_style(theme, status)
+                    }
+                })
+                .on_press(Message::ToggleMidiStepRecord),
+            )
+            .push(Space::new().width(4))
             .push(
                 button(text(if snap_on { "Snap: Bar" } else { "Snap: Free" }).size(11.5))
                     .padding([3, 7])
@@ -448,7 +504,7 @@ impl StudioApp {
                     })
                     .on_press(Message::ToggleFollow),
             )
-            .push(Space::with_width(4))
+            .push(Space::new().width(4))
             .push(
                 button(text("-").size(12))
                     .padding([3, 7])
@@ -478,7 +534,7 @@ impl StudioApp {
                     .size(11)
                     .color(Color::from_rgb(0.66, 0.72, 0.80)),
             )
-            .push(Space::with_width(4))
+            .push(Space::new().width(4))
             .push(
                 button(text("Recompile").size(11.5))
                     .padding([3, 8])
@@ -626,11 +682,11 @@ impl StudioApp {
                 text(loop_desc)
                     .size(11)
                     .color(Color::from_rgb(0.64, 0.70, 0.80)),
-                horizontal_space(),
+                space::horizontal(),
                 text(reload_note)
                     .size(11)
                     .color(Color::from_rgb(0.48, 0.80, 0.68)),
-                Space::with_width(12),
+                Space::new().width(12),
                 text(self.audio.device_summary())
                     .size(11)
                     .color(Color::from_rgb(0.55, 0.60, 0.70)),

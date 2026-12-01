@@ -5,6 +5,7 @@ mod automation;
 mod code_view;
 mod collab;
 mod editor;
+mod midi;
 mod mixer;
 mod plugins;
 mod project;
@@ -24,10 +25,11 @@ fn main() -> iced::Result {
     let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut app = iced::application(
-        app::StudioApp::title,
+        move || app::StudioApp::new(initial_path.clone()),
         app::StudioApp::update,
         app::StudioApp::view,
     )
+    .title(app::StudioApp::title)
     .subscription(app::StudioApp::subscription)
     .theme(app::StudioApp::theme)
     .window_size(Size::new(1360.0, 840.0));
@@ -49,5 +51,5 @@ fn main() -> iced::Result {
         }
     }
 
-    app.run_with(move || app::StudioApp::new(initial_path))
+    app.run()
 }

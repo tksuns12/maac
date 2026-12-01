@@ -116,7 +116,7 @@ impl StudioApp {
                 text(format!("SELECTED NOTES ({})", self.selected_notes.len()))
                     .size(10.5)
                     .color(Color::from_rgb(0.45, 0.82, 0.98)),
-                horizontal_space(),
+                space::horizontal(),
                 button(text("×").size(11))
                     .padding([1, 6])
                     .style(studio_button_style)
@@ -219,7 +219,7 @@ impl StudioApp {
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
-                row![horizontal_space(), del_btn],
+                row![space::horizontal(), del_btn],
             ]
             .spacing(6);
 
@@ -252,9 +252,9 @@ impl StudioApp {
                 text("SELECTED NOTE")
                     .size(10.5)
                     .color(Color::from_rgb(0.58, 0.66, 0.78)),
-                Space::with_width(6),
+                Space::new().width(6),
                 text(track_name).size(11).color(track_col),
-                horizontal_space(),
+                space::horizontal(),
             ]
             .align_y(Alignment::Center);
             if note.shared_occurrences > 1 {
@@ -274,7 +274,7 @@ impl StudioApp {
                         ..Default::default()
                     }),
                 );
-                header = header.push(Space::with_width(4));
+                header = header.push(Space::new().width(4));
             }
             header = header.push(
                 button(text("×").size(11))
@@ -442,7 +442,7 @@ impl StudioApp {
                         source_path: sp,
                         edit: NoteEdit::Delete,
                     }));
-                card = card.push(row![dup_btn, horizontal_space(), del_btn].spacing(6));
+                card = card.push(row![dup_btn, space::horizontal(), del_btn].spacing(6));
 
                 if note.shared_occurrences > 1 {
                     card = card.push(
@@ -450,7 +450,7 @@ impl StudioApp {
                             text(format!("Shared ×{} occurrences", note.shared_occurrences))
                                 .size(10)
                                 .color(Color::from_rgb(0.84, 0.70, 0.36)),
-                            horizontal_space(),
+                            space::horizontal(),
                             button(text("Make Unique (Split)").size(10.5))
                                 .padding([3, 8])
                                 .style(|theme, status| {
@@ -506,11 +506,11 @@ impl StudioApp {
                 text("SELECTED HIT")
                     .size(10.5)
                     .color(Color::from_rgb(0.58, 0.66, 0.78)),
-                Space::with_width(6),
+                Space::new().width(6),
                 text(format!("{track_name} · {}", hit.key))
                     .size(11)
                     .color(track_col),
-                horizontal_space(),
+                space::horizontal(),
             ]
             .align_y(Alignment::Center);
             if hit.shared_occurrences > 1 {
@@ -530,7 +530,7 @@ impl StudioApp {
                         ..Default::default()
                     }),
                 );
-                header = header.push(Space::with_width(4));
+                header = header.push(Space::new().width(4));
             }
             header = header.push(
                 button(text("×").size(11))
@@ -653,7 +653,7 @@ impl StudioApp {
                         source_path: sp,
                         edit: NoteEdit::Delete,
                     }));
-                card = card.push(row![dup_btn, horizontal_space(), del_btn].spacing(6));
+                card = card.push(row![dup_btn, space::horizontal(), del_btn].spacing(6));
 
                 if hit.shared_occurrences > 1 {
                     card = card.push(
@@ -661,7 +661,7 @@ impl StudioApp {
                             text(format!("Shared ×{} occurrences", hit.shared_occurrences))
                                 .size(10)
                                 .color(Color::from_rgb(0.84, 0.70, 0.36)),
-                            horizontal_space(),
+                            space::horizontal(),
                             button(text("Make Unique (Split)").size(10.5))
                                 .padding([3, 8])
                                 .style(|theme, status| {
@@ -703,11 +703,11 @@ impl StudioApp {
                         text("AUTOMATION POINT")
                             .size(10.5)
                             .color(Color::from_rgb(0.58, 0.66, 0.78)),
-                        Space::with_width(6),
+                        Space::new().width(6),
                         text(format!("{}.{}", lane.target_node, lane.target_param))
                             .size(11)
                             .color(accent),
-                        horizontal_space(),
+                        space::horizontal(),
                         button(text("×").size(11))
                             .padding([1, 6])
                             .style(studio_button_style)
@@ -815,7 +815,7 @@ impl StudioApp {
 
                         if lane.points.len() > 1 {
                             card = card.push(row![
-                                horizontal_space(),
+                                space::horizontal(),
                                 button(text("Delete Point").size(11))
                                     .padding([3, 8])
                                     .style(|t, s| {
@@ -899,7 +899,7 @@ impl StudioApp {
                         text("BUS / FX NODES")
                             .size(10.5)
                             .color(Color::from_rgb(0.58, 0.66, 0.78)),
-                        horizontal_space(),
+                        space::horizontal(),
                         button(text("Open Mixer (M)").size(10))
                             .padding([2, 6])
                             .style(studio_button_style)
@@ -914,7 +914,7 @@ impl StudioApp {
             );
         }
 
-        col = col.push(Space::with_height(4));
+        col = col.push(Space::new().height(4));
         col = col.push(
             text("REGIONS")
                 .size(11)
@@ -944,7 +944,7 @@ impl StudioApp {
                             .padding([3, 8])
                             .style(studio_button_style)
                             .on_press(Message::Seek(r.start_frame)),
-                        horizontal_space(),
+                        space::horizontal(),
                         text(time_str)
                             .size(11)
                             .color(Color::from_rgb(0.60, 0.66, 0.75)),
@@ -960,13 +960,13 @@ impl StudioApp {
         }
 
         // Analysis section
-        col = col.push(Space::with_height(6));
+        col = col.push(Space::new().height(6));
         col = col.push(
             row![
                 text("MAAC ANALYZE")
                     .size(11)
                     .color(Color::from_rgb(0.58, 0.66, 0.78)),
-                horizontal_space(),
+                space::horizontal(),
                 button(
                     text(if self.analyzing {
                         "Running..."
@@ -1048,7 +1048,7 @@ impl StudioApp {
                                 .padding([2, 7])
                                 .style(studio_button_style)
                                 .on_press(Message::Seek(sec.start_frame)),
-                            horizontal_space(),
+                            space::horizontal(),
                             text(format!("{lufs_s}{peak_s}"))
                                 .size(10.5)
                                 .color(Color::from_rgb(0.76, 0.82, 0.90)),
@@ -1076,7 +1076,7 @@ impl StudioApp {
                     col = col.push(
                         row![
                             text(format!("{} [{}]", src.port, src.role)).size(11.5),
-                            horizontal_space(),
+                            space::horizontal(),
                             text(v).size(11.5).color(Color::from_rgb(0.76, 0.82, 0.90)),
                         ]
                         .align_y(Alignment::Center),

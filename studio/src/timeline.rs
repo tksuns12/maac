@@ -89,6 +89,10 @@ pub enum TimelineAction {
     },
     Pan(f32),
     JumpToPin(u64),
+    AuditionPitch {
+        midi: u8,
+        velocity: f32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +108,8 @@ struct NoteDrag {
     start_pos: Point,
     current_pos: Point,
     orig_midi: f32,
+    orig_velocity: f32,
+    last_audition_midi: u8,
     orig_on: u64,
     orig_off: u64,
     moved: bool,
@@ -404,41 +410,33 @@ impl<'a> TimelineView<'a> {
     }
 }
 
-impl canvas::Program<TimelineAction> for TimelineView<'_> {
-    type State = InteractionState;
-
-    fn update(
+impl TimelineView<'_> {
+    fn handle_event(
         &self,
-        state: &mut Self::State,
-        event: canvas::Event,
+        state: &mut InteractionState,
+        event: &canvas::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
-    ) -> (canvas::event::Status, Option<TimelineAction>) {
+    ) -> (bool, Option<TimelineAction>) {
         match event {
             canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
                 state.shift_held = mods.shift();
                 state.alt_held = mods.alt();
                 state.cmd_held = mods.command() || mods.control();
-                return (canvas::event::Status::Ignored, None);
+                return (false, None);
             }
             canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 if let Some(pos) = cursor.position_in(bounds) {
-                    let (dx, dy) = match delta {
+                    let (dx, dy) = match *delta {
                         mouse::ScrollDelta::Lines { x, y } => (x, y),
                         mouse::ScrollDelta::Pixels { x, y } => (x / 40.0, y / 40.0),
                     };
                     if state.shift_held || dx.abs() > dy.abs() {
                         let pan = if dx.abs() > 0.01 { -dx } else { -dy };
-                        return (
-                            canvas::event::Status::Captured,
-                            Some(TimelineAction::Pan(pan * 0.06)),
-                        );
+                        return (true, Some(TimelineAction::Pan(pan * 0.06)));
                     } else if dy.abs() > 0.01 {
                         let anchor = (pos.x / bounds.width.max(1.0)).clamp(0.0, 1.0);
-                        return (
-                            canvas::event::Status::Captured,
-                            Some(TimelineAction::Zoom { delta: dy, anchor }),
-                        );
+                        return (true, Some(TimelineAction::Zoom { delta: dy, anchor }));
                     }
                 }
             }
@@ -449,10 +447,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                     state.hit_drag = None;
                     state.auto_drag = None;
                     state.marquee = None;
-                    return (
-                        canvas::event::Status::Captured,
-                        Some(TimelineAction::SetLoop(None)),
-                    );
+                    return (true, Some(TimelineAction::SetLoop(None)));
                 }
             }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
@@ -464,10 +459,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                         for pin in self.review_pins {
                             let px = self.frame_to_x(pin.frame, bounds.width);
                             if (pos.x - px).abs() <= 14.0 && pos.y >= 18.0 {
-                                return (
-                                    canvas::event::Status::Captured,
-                                    Some(TimelineAction::JumpToPin(pin.id)),
-                                );
+                                return (true, Some(TimelineAction::JumpToPin(pin.id)));
                             }
                         }
                         let now = Instant::now();
@@ -482,7 +474,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                                     })
                                 {
                                     return (
-                                        canvas::event::Status::Captured,
+                                        true,
                                         Some(TimelineAction::LoopRegion(RenderSpan {
                                             start: region.start_frame,
                                             end: region.end_frame,
@@ -495,7 +487,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                         let frame = self.snap_if_enabled(raw_frame, state.alt_held);
                         state.dragging_loop = Some((frame, frame));
                         state.drag_moved = false;
-                        return (canvas::event::Status::Captured, None);
+                        return (true, None);
                     }
 
                     // Hit-test piano roll notes for direct selection & drag-editing.
@@ -504,30 +496,33 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                         let addr = note.address.clone();
                         state.last_empty_click = None;
                         if state.cmd_held || state.shift_held {
-                            return (
-                                canvas::event::Status::Captured,
-                                Some(TimelineAction::ToggleSelectNote(addr)),
-                            );
+                            return (true, Some(TimelineAction::ToggleSelectNote(addr)));
                         }
                         let already_in_multi =
                             self.selected_notes.len() > 1 && self.selected_notes.contains(&addr);
+                        let orig_midi_u8 = note.midi_pitch.round().clamp(0.0, 127.0) as u8;
                         state.note_drag = Some(NoteDrag {
                             source_path: note.source_path.clone(),
                             mode,
                             start_pos: pos,
                             current_pos: pos,
                             orig_midi: note.midi_pitch,
+                            orig_velocity: note.velocity,
+                            last_audition_midi: orig_midi_u8,
                             orig_on: note.on_frame,
                             orig_off: note.off_frame,
                             moved: false,
                         });
                         if already_in_multi {
-                            return (canvas::event::Status::Captured, None);
+                            return (
+                                true,
+                                Some(TimelineAction::AuditionPitch {
+                                    midi: orig_midi_u8,
+                                    velocity: note.velocity,
+                                }),
+                            );
                         }
-                        return (
-                            canvas::event::Status::Captured,
-                            Some(TimelineAction::SelectNote(Some(addr))),
-                        );
+                        return (true, Some(TimelineAction::SelectNote(Some(addr))));
                     }
 
                     // Shift+drag on empty roll drags a loop range.
@@ -535,13 +530,13 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                         let frame = self.snap_if_enabled(raw_frame, state.alt_held);
                         state.dragging_loop = Some((frame, frame));
                         state.drag_moved = false;
-                        return (canvas::event::Status::Captured, None);
+                        return (true, None);
                     }
 
                     // Cmd/Ctrl+drag on empty roll starts a marquee multi-note selection box.
                     if state.cmd_held {
                         state.marquee = Some((pos, pos));
-                        return (canvas::event::Status::Captured, None);
+                        return (true, None);
                     }
 
                     // 1. Hit-test automation lane control points & double-click to add point.
@@ -559,7 +554,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                                     moved: false,
                                 });
                                 return (
-                                    canvas::event::Status::Captured,
+                                    true,
                                     Some(TimelineAction::SelectAutoPoint {
                                         lane_idx,
                                         point_idx,
@@ -585,7 +580,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                                             lane.max_val,
                                         );
                                         return (
-                                            canvas::event::Status::Captured,
+                                            true,
                                             Some(TimelineAction::AddAutoPoint {
                                                 lane_idx,
                                                 frame: raw_frame,
@@ -597,10 +592,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                             }
                             state.last_empty_click = Some((now, pos));
                             let frame = self.snap_if_enabled(raw_frame, state.alt_held);
-                            return (
-                                canvas::event::Status::Captured,
-                                Some(TimelineAction::Seek(frame)),
-                            );
+                            return (true, Some(TimelineAction::Seek(frame)));
                         }
                     }
 
@@ -618,10 +610,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                                     orig_velocity: hit.velocity,
                                     moved: false,
                                 });
-                                return (
-                                    canvas::event::Status::Captured,
-                                    Some(TimelineAction::SelectHit(addr)),
-                                );
+                                return (true, Some(TimelineAction::SelectHit(addr)));
                             }
                             let now = Instant::now();
                             if let Some((prev_t, prev_p)) = state.last_empty_click {
@@ -634,7 +623,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                                     let vel = ((drum_bot - 4.0 - pos.y) / (drum_h - 14.0))
                                         .clamp(0.15, 1.0);
                                     return (
-                                        canvas::event::Status::Captured,
+                                        true,
                                         Some(TimelineAction::AddHitAt {
                                             frame: raw_frame,
                                             velocity: vel,
@@ -644,10 +633,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                             }
                             state.last_empty_click = Some((now, pos));
                             let frame = self.snap_if_enabled(raw_frame, state.alt_held);
-                            return (
-                                canvas::event::Status::Captured,
-                                Some(TimelineAction::Seek(frame)),
-                            );
+                            return (true, Some(TimelineAction::Seek(frame)));
                         }
                     }
 
@@ -663,7 +649,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                                 state.last_empty_click = None;
                                 let midi_pitch = self.y_to_midi(pos.y, bounds.height);
                                 return (
-                                    canvas::event::Status::Captured,
+                                    true,
                                     Some(TimelineAction::AddNoteAt {
                                         frame: raw_frame,
                                         midi_pitch,
@@ -676,10 +662,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
 
                     // Single-click empty space: seek playhead.
                     let frame = self.snap_if_enabled(raw_frame, state.alt_held);
-                    return (
-                        canvas::event::Status::Captured,
-                        Some(TimelineAction::Seek(frame)),
-                    );
+                    return (true, Some(TimelineAction::Seek(frame)));
                 }
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
@@ -689,7 +672,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                             drag.moved = true;
                         }
                         drag.current_pos = pos;
-                        return (canvas::event::Status::Captured, None);
+                        return (true, None);
                     }
                 }
                 if let Some(drag) = state.hit_drag.as_mut() {
@@ -700,13 +683,13 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                             drag.moved = true;
                         }
                         drag.current_pos = pos;
-                        return (canvas::event::Status::Captured, None);
+                        return (true, None);
                     }
                 }
                 if let Some((_, end)) = state.marquee.as_mut() {
                     if let Some(pos) = cursor.position_in(bounds) {
                         *end = pos;
-                        return (canvas::event::Status::Captured, None);
+                        return (true, None);
                     }
                 }
                 if let Some(drag) = state.note_drag.as_mut() {
@@ -717,7 +700,29 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                             drag.moved = true;
                         }
                         drag.current_pos = pos;
-                        return (canvas::event::Status::Captured, None);
+                        if matches!(drag.mode, NoteDragMode::Move) && drag.moved {
+                            let dx = drag.current_pos.x - drag.start_pos.x;
+                            let dy = drag.start_pos.y - drag.current_pos.y;
+                            if dy.abs() >= dx.abs() {
+                                let (_, _, roll_h, _) = self.roll_bounds(bounds.height);
+                                let pitch_span =
+                                    (self.project.max_pitch - self.project.min_pitch).max(1.0);
+                                let semis = ((dy / roll_h) * pitch_span).round() as i32;
+                                let target_midi =
+                                    (drag.orig_midi.round() as i32 + semis).clamp(0, 127) as u8;
+                                if target_midi != drag.last_audition_midi {
+                                    drag.last_audition_midi = target_midi;
+                                    return (
+                                        true,
+                                        Some(TimelineAction::AuditionPitch {
+                                            midi: target_midi,
+                                            velocity: drag.orig_velocity,
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                        return (true, None);
                     }
                 }
                 if let Some((anchor, _)) = state.dragging_loop {
@@ -728,7 +733,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                             state.drag_moved = true;
                         }
                         state.dragging_loop = Some((anchor, current));
-                        return (canvas::event::Status::Captured, None);
+                        return (true, None);
                     }
                 }
             }
@@ -747,7 +752,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                                 lane.max_val,
                             );
                             return (
-                                canvas::event::Status::Captured,
+                                true,
                                 Some(TimelineAction::DragAutoPointValue {
                                     lane_idx: drag.lane_idx,
                                     point_idx: drag.point_idx,
@@ -756,7 +761,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                             );
                         }
                     }
-                    return (canvas::event::Status::Captured, None);
+                    return (true, None);
                 }
                 if let Some(drag) = state.hit_drag.take() {
                     if drag.moved {
@@ -768,7 +773,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                                 let new_vel =
                                     (drag.orig_velocity + dy / (drum_h - 14.0)).clamp(0.05, 1.0);
                                 return (
-                                    canvas::event::Status::Captured,
+                                    true,
                                     Some(TimelineAction::DragHitVelocity {
                                         source_path: drag.source_path,
                                         velocity: new_vel,
@@ -781,7 +786,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                             let delta_q16 = (df / (self.quarter_frames() / 4.0)).round() as i64;
                             if delta_q16 != 0 {
                                 return (
-                                    canvas::event::Status::Captured,
+                                    true,
                                     Some(TimelineAction::DragNoteTiming {
                                         source_path: drag.source_path,
                                         delta_quarter_16ths: delta_q16,
@@ -790,21 +795,18 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                             }
                         }
                     }
-                    return (canvas::event::Status::Captured, None);
+                    return (true, None);
                 }
                 if let Some((a, b)) = state.marquee.take() {
                     if (a.x - b.x).abs() > 4.0 || (a.y - b.y).abs() > 4.0 {
                         let selected = self.notes_in_marquee(a, b, bounds.width, bounds.height);
-                        return (
-                            canvas::event::Status::Captured,
-                            Some(TimelineAction::SelectNotesBox(selected)),
-                        );
+                        return (true, Some(TimelineAction::SelectNotesBox(selected)));
                     }
-                    return (canvas::event::Status::Captured, None);
+                    return (true, None);
                 }
                 if let Some(drag) = state.note_drag.take() {
                     if !drag.moved {
-                        return (canvas::event::Status::Captured, None);
+                        return (true, None);
                     }
                     let (_, _, roll_h, _) = self.roll_bounds(bounds.height);
                     let pitch_span = (self.project.max_pitch - self.project.min_pitch).max(1.0);
@@ -818,7 +820,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                         NoteDragMode::ResizeRight => {
                             if delta_q16 != 0 {
                                 return (
-                                    canvas::event::Status::Captured,
+                                    true,
                                     Some(TimelineAction::DragNoteDuration {
                                         source_path: drag.source_path,
                                         delta_quarter_16ths: delta_q16,
@@ -831,7 +833,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                                 let semis = ((dy / roll_h) * pitch_span).round() as i32;
                                 if semis != 0 {
                                     return (
-                                        canvas::event::Status::Captured,
+                                        true,
                                         Some(TimelineAction::DragNotePitch {
                                             source_path: drag.source_path,
                                             delta_semitones: semis,
@@ -840,7 +842,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                                 }
                             } else if delta_q16 != 0 {
                                 return (
-                                    canvas::event::Status::Captured,
+                                    true,
                                     Some(TimelineAction::DragNoteTiming {
                                         source_path: drag.source_path,
                                         delta_quarter_16ths: delta_q16,
@@ -849,7 +851,7 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                             }
                         }
                     }
-                    return (canvas::event::Status::Captured, None);
+                    return (true, None);
                 }
 
                 if let Some((a, b)) = state.dragging_loop.take() {
@@ -861,20 +863,37 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                     }
                     if moved && end > start + 256 {
                         return (
-                            canvas::event::Status::Captured,
+                            true,
                             Some(TimelineAction::SetLoop(Some(RenderSpan { start, end }))),
                         );
                     } else {
-                        return (
-                            canvas::event::Status::Captured,
-                            Some(TimelineAction::Seek(start)),
-                        );
+                        return (true, Some(TimelineAction::Seek(start)));
                     }
                 }
             }
             _ => {}
         }
-        (canvas::event::Status::Ignored, None)
+        (false, None)
+    }
+}
+
+impl canvas::Program<TimelineAction> for TimelineView<'_> {
+    type State = InteractionState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<TimelineAction>> {
+        let (captured, action) = self.handle_event(state, event, bounds, cursor);
+        match (captured, action) {
+            (true, Some(msg)) => Some(canvas::Action::publish(msg).and_capture()),
+            (false, Some(msg)) => Some(canvas::Action::publish(msg)),
+            (true, None) => Some(canvas::Action::capture()),
+            (false, None) => None,
+        }
     }
 
     fn draw(

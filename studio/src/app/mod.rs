@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use iced::keyboard::{self, key::Named, Key};
 use iced::widget::{
-    button, canvas, container, horizontal_space, row, scrollable, slider, text, text_input,
-    toggler, Column, Row, Space,
+    button, canvas, container, row, scrollable, slider, space, text, text_input, toggler, Column,
+    Row, Space,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Subscription, Task, Theme,
@@ -44,6 +44,7 @@ use crate::editor::{
     inspect_note_in_bundle, materialize_note_placement, midi_to_pitch_symbol, BatchNoteEdit,
     NoteEdit, NoteSourceInfo,
 };
+use crate::midi::{MidiEvent, MidiInputManager};
 use crate::mixer::{
     apply_node_param_edit, apply_node_param_reset, format_param_value, MixerNodeInfo, NodeCategory,
     NodeParamInfo,
@@ -290,6 +291,9 @@ pub enum Message {
     RunAnalysis,
     AnalysisFinished(Result<AnalysisSummary, String>),
     ToggleSidebar,
+    ToggleAudition,
+    CycleMidiPort,
+    ToggleMidiStepRecord,
     Tick,
     Timeline(TimelineAction),
 }
@@ -389,6 +393,14 @@ pub struct StudioApp {
     // Export
     exporting: bool,
 
+    // Audition & MIDI keyboard input
+    audition_enabled: bool,
+    midi: MidiInputManager,
+    midi_ports: Vec<String>,
+    midi_port_idx: Option<usize>,
+    midi_step_record: bool,
+    midi_last_note: Option<u8>,
+
     // Analysis sidebar
     show_sidebar: bool,
     analyzing: bool,
@@ -400,6 +412,7 @@ impl StudioApp {
     pub fn new(initial_path: Option<PathBuf>) -> (Self, Task<Message>) {
         let detected_agents = detect_local_agents();
         let selected_agent = detected_agents.first().map(|a| a.kind);
+        let midi_ports = MidiInputManager::list_ports().unwrap_or_default();
         let app = Self {
             audio: AudioEngine::new(48_000),
             project: None,
@@ -480,6 +493,12 @@ impl StudioApp {
             scroll: 0.0,
             peaks: (0.0, 0.0),
             exporting: false,
+            audition_enabled: true,
+            midi: MidiInputManager::new(),
+            midi_ports,
+            midi_port_idx: None,
+            midi_step_record: false,
+            midi_last_note: None,
             show_sidebar: true,
             analyzing: false,
             analysis: None,
@@ -529,7 +548,15 @@ impl StudioApp {
         let tick = iced::time::every(Duration::from_millis(16)).map(|_| Message::Tick);
         let text_input_open = self.show_collab || self.plugin_picker.is_some();
         let keys = if text_input_open {
-            keyboard::on_key_press(|key, modifiers| {
+            iced::event::listen_with(|event, status, _id| {
+                if status == iced::event::Status::Captured {
+                    return None;
+                }
+                let iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) =
+                    event
+                else {
+                    return None;
+                };
                 if modifiers.command() || modifiers.control() {
                     return match key {
                         Key::Character(ref c) if c.eq_ignore_ascii_case("z") => {
@@ -555,7 +582,15 @@ impl StudioApp {
                 }
             })
         } else {
-            keyboard::on_key_press(|key, modifiers| {
+            iced::event::listen_with(|event, status, _id| {
+                if status == iced::event::Status::Captured {
+                    return None;
+                }
+                let iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) =
+                    event
+                else {
+                    return None;
+                };
                 if modifiers.alt() {
                     return None;
                 }
@@ -825,6 +860,12 @@ impl StudioApp {
             return;
         };
         pb.set_muted_nodes(self.effective_muted_nodes(proj));
+    }
+
+    fn audition_note_if_enabled(&self, midi: u8, velocity: f32) {
+        if self.audition_enabled {
+            self.audio.audition_note(midi, velocity, 220);
+        }
     }
 
     fn refresh_plugin_slots(&mut self) {

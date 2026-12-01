@@ -1,0 +1,90 @@
+//! Domain-split message handling (`StudioApp::update`) for MaaC Studio.
+
+mod collab;
+mod editing;
+mod playback;
+mod plugins;
+
+use super::*;
+
+impl StudioApp {
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::SelectNote(..)
+            | Message::SelectHit(..)
+            | Message::AddHitAt { .. }
+            | Message::HitAdded { .. }
+            | Message::ToggleAutomation
+            | Message::SelectAutoLane(..)
+            | Message::SelectAutoPoint { .. }
+            | Message::AutoValueSliderChanged(..)
+            | Message::CommitAutoPointValue
+            | Message::ApplyAutoPointEdit { .. }
+            | Message::AddAutoPoint { .. }
+            | Message::DeleteAutoPoint { .. }
+            | Message::ToggleSelectNote(..)
+            | Message::SelectNotesBox(..)
+            | Message::ClearSelection
+            | Message::VelocitySliderChanged(..)
+            | Message::CommitVelocity
+            | Message::ApplyBatchNoteEdit(..)
+            | Message::MaterializeSelectedNote
+            | Message::MaterializedApplied { .. }
+            | Message::AddNoteAt { .. }
+            | Message::NoteAdded { .. }
+            | Message::ApplyNoteEdit { .. }
+            | Message::NoteEditApplied { .. }
+            | Message::Undo
+            | Message::Redo
+            | Message::HistoryRestored { .. }
+            | Message::SaveToDisk
+            | Message::KeyboardNoteNudge { .. }
+            | Message::KeyboardDeleteNote
+            | Message::KeyboardDuplicateNote
+            | Message::DiscardUnsavedEdits
+            | Message::RevertExternalEdit
+            | Message::DismissExternalChange
+            | Message::NodeParamDraft { .. }
+            | Message::CommitNodeParam { .. }
+            | Message::ResetNodeParam { .. } => self.update_editing(message),
+            Message::PluginScanReady(..)
+            | Message::OpenPluginPicker { .. }
+            | Message::ClosePluginPicker
+            | Message::PluginSearchChanged(..)
+            | Message::AddPluginSlot { .. }
+            | Message::SelectPluginSlot(..)
+            | Message::TogglePluginNativeUi(..)
+            | Message::TogglePluginBypass(..)
+            | Message::RemovePluginSlot(..)
+            | Message::PluginParamChanged { .. }
+            | Message::FreezePluginTarget(..)
+            | Message::FreezeFinished { .. }
+            | Message::OpenSamplerImportDialog
+            | Message::SamplerFilePicked(..)
+            | Message::SelectSf2TargetTrack(..)
+            | Message::ImportSf2Preset { .. }
+            | Message::CloseSf2Picker
+            | Message::SamplerImported { .. } => self.update_plugins(message),
+            Message::ToggleCollabPanel
+            | Message::SetSidebarCollab(..)
+            | Message::SelectAgentBackend(..)
+            | Message::ToggleAutoLoopAiEdit
+            | Message::CollabPinDraftChanged(..)
+            | Message::AddReviewPin
+            | Message::TogglePinResolved(..)
+            | Message::DeleteReviewPin(..)
+            | Message::JumpToReviewPin(..)
+            | Message::RefreshAudioSnapshot
+            | Message::AudioSnapshotReady(..)
+            | Message::CopyCollabContext
+            | Message::CollabPromptChanged(..)
+            | Message::SendCollabPrompt(..)
+            | Message::AgentTurnFinished { .. }
+            | Message::SwitchAbSide(..)
+            | Message::JumpAndLoopAiEdit
+            | Message::AcceptAiEdit
+            | Message::RejectAiEdit => self.update_collab(message),
+            other => self.update_playback(other),
+        }
+    }
+}
