@@ -458,6 +458,7 @@ impl StudioApp {
                 self.velocity_draft = None;
                 self.bpm_edit_draft = None;
                 self.show_track_picker = false;
+                self.native_fx_picker_target = None;
                 self.edit_error = None;
                 self.refresh_code_cache();
                 Task::none()
@@ -1411,6 +1412,166 @@ impl StudioApp {
                 Task::none()
             }
 
+            Message::EditPlacementAt { place_id, delta_q } => self.spawn_simple_bundle_edit(
+                format!("Moving placement `{place_id}`..."),
+                move |bundle, limits, base_plan| {
+                    edit_placement_at_q(bundle, &place_id, delta_q, limits, Some(base_plan))
+                },
+            ),
+
+            Message::EditPlacementCount { place_id, delta } => self.spawn_simple_bundle_edit(
+                format!("Updating `{place_id}` repeats..."),
+                move |bundle, limits, base_plan| {
+                    edit_placement_count(bundle, &place_id, delta, limits, Some(base_plan))
+                },
+            ),
+
+            Message::DuplicatePlacement(place_id) => self.spawn_simple_bundle_edit(
+                format!("Duplicating `{place_id}`..."),
+                move |bundle, limits, base_plan| {
+                    duplicate_placement_after(bundle, &place_id, limits, Some(base_plan))
+                },
+            ),
+
+            Message::DeletePlacement(place_id) => self.spawn_simple_bundle_edit(
+                format!("Deleting `{place_id}`..."),
+                move |bundle, limits, base_plan| {
+                    delete_placement(bundle, &place_id, limits, Some(base_plan))
+                },
+            ),
+
+            Message::EditPatternLength {
+                pattern_id,
+                delta_q,
+            } => self.spawn_simple_bundle_edit(
+                format!("Resizing pattern `{pattern_id}`..."),
+                move |bundle, limits, base_plan| {
+                    edit_pattern_length_q(bundle, &pattern_id, delta_q, limits, Some(base_plan))
+                },
+            ),
+
+            Message::DeleteTrack(node_id) => {
+                if self.selected_node_id.as_deref() == Some(node_id.as_str()) {
+                    self.selected_node_id = None;
+                }
+                self.muted_tracks.remove(&node_id);
+                self.solo_tracks.remove(&node_id);
+                self.spawn_simple_bundle_edit(
+                    format!("Deleting track `{node_id}`..."),
+                    move |bundle, limits, base_plan| {
+                        delete_track_from_project(bundle, &node_id, limits, Some(base_plan))
+                    },
+                )
+            }
+
+            Message::OpenNativeFxPicker(after_node_id) => {
+                self.native_fx_picker_target = Some(after_node_id);
+                self.show_track_picker = false;
+                self.plugin_picker = None;
+                self.show_sidebar = true;
+                self.show_collab = false;
+                Task::none()
+            }
+
+            Message::CloseNativeFxPicker => {
+                self.native_fx_picker_target = None;
+                Task::none()
+            }
+
+            Message::InsertNativeFx {
+                after_node_id,
+                preset,
+            } => {
+                if self.editing {
+                    return Task::none();
+                }
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
+                    return Task::none();
+                };
+                let bundle = proj.bundle.clone();
+                let base_plan = proj.plan.clone();
+                let entry_path = proj.entry_path.clone();
+                let project_root = proj.project_root.clone();
+                let limits = proj.limits;
+                self.native_fx_picker_target = None;
+                self.editing = true;
+                self.edit_error = None;
+                self.last_reload_note = Some(format!("Inserting {}...", preset.label()));
+                Task::perform(
+                    async move {
+                        let handle = std::thread::spawn(move || {
+                            let started = Instant::now();
+                            let (edited, fx_id, summary) = insert_native_fx_after_node(
+                                &bundle,
+                                after_node_id.as_deref(),
+                                preset,
+                                &limits,
+                                Some(&base_plan),
+                            )?;
+                            let mut recompiled =
+                                load_from_edited(entry_path, project_root, edited)?;
+                            recompiled.compile_ms = started.elapsed().as_millis() as u64;
+                            Ok((Box::new(recompiled), fx_id, summary))
+                        });
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("insert native FX worker panicked".into()))
+                    },
+                    move |res| match res {
+                        Ok((data, fx_id, summary)) => Message::NativeFxInserted {
+                            prev_source: prev_source.clone(),
+                            fx_id,
+                            summary,
+                            result: Ok(data),
+                        },
+                        Err(err) => Message::NativeFxInserted {
+                            prev_source: prev_source.clone(),
+                            fx_id: String::new(),
+                            summary: String::new(),
+                            result: Err(err),
+                        },
+                    },
+                )
+            }
+
+            Message::NativeFxInserted {
+                prev_source,
+                fx_id,
+                summary,
+                result,
+            } => {
+                self.editing = false;
+                match result {
+                    Ok(data) => {
+                        self.edit_error = None;
+                        self.undo_stack.push(prev_source);
+                        self.redo_stack.clear();
+                        self.selected_node_id = Some(fx_id);
+                        let ms = data.compile_ms;
+                        return self.apply_in_memory_project(*data, format!("{summary} ({ms} ms)"));
+                    }
+                    Err(err) => {
+                        self.edit_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+
+            Message::RemoveNativeFx(fx_id) => {
+                if self.selected_node_id.as_deref() == Some(fx_id.as_str()) {
+                    self.selected_node_id = None;
+                }
+                self.spawn_simple_bundle_edit(
+                    format!("Removing FX `{fx_id}`..."),
+                    move |bundle, limits, base_plan| {
+                        remove_native_fx_node(bundle, &fx_id, limits, Some(base_plan))
+                    },
+                )
+            }
+
             Message::CommitRecordedMidiNotes => {
                 let recorded = self.live_recorder.flush(self.playhead_frame);
                 self.live_recorded_preview.clear();
@@ -1542,6 +1703,61 @@ impl StudioApp {
                 handle
                     .join()
                     .unwrap_or_else(|_| Err("BPM edit worker panicked".into()))
+            },
+            move |res| match res {
+                Ok((data, summary)) => Message::NoteEditApplied {
+                    prev_source: prev_source.clone(),
+                    summary,
+                    result: Ok(data),
+                },
+                Err(err) => Message::NoteEditApplied {
+                    prev_source: prev_source.clone(),
+                    summary: String::new(),
+                    result: Err(err),
+                },
+            },
+        )
+    }
+
+    fn spawn_simple_bundle_edit<F>(&mut self, status_note: String, edit_fn: F) -> Task<Message>
+    where
+        F: FnOnce(
+                &maac::bundle::SourceBundle,
+                &maac::plan::PlanLimits,
+                &maac::PlanArtifact,
+            ) -> Result<(crate::project::EditedBundle, String), String>
+            + Send
+            + 'static,
+    {
+        if self.editing {
+            return Task::none();
+        }
+        let Some(proj) = &self.project else {
+            return Task::none();
+        };
+        let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
+            return Task::none();
+        };
+        let bundle = proj.bundle.clone();
+        let base_plan = proj.plan.clone();
+        let entry_path = proj.entry_path.clone();
+        let project_root = proj.project_root.clone();
+        let limits = proj.limits;
+        self.editing = true;
+        self.edit_error = None;
+        self.last_reload_note = Some(status_note);
+        Task::perform(
+            async move {
+                let handle = std::thread::spawn(move || {
+                    let started = Instant::now();
+                    let (edited, summary) = edit_fn(&bundle, &limits, &base_plan)?;
+                    let mut recompiled = load_from_edited(entry_path, project_root, edited)?;
+                    recompiled.compile_ms = started.elapsed().as_millis() as u64;
+                    Ok((Box::new(recompiled), summary))
+                });
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("bundle edit worker panicked".into()))
             },
             move |res| match res {
                 Ok((data, summary)) => Message::NoteEditApplied {

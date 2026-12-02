@@ -32,6 +32,10 @@ impl StudioApp {
             .size(11)
             .color(Color::from_rgb(0.56, 0.64, 0.76)),
             space::horizontal(),
+            button(text("+ MaaC FX").size(11))
+                .padding([3, 8])
+                .style(|t, s| accent_button_style(Color::from_rgb(0.76, 0.48, 0.16), t, s))
+                .on_press_maybe((!self.editing).then_some(Message::OpenNativeFxPicker(None))),
             button(text("+ Master FX").size(11))
                 .padding([3, 8])
                 .style(|t, s| accent_button_style(Color::from_rgb(0.42, 0.30, 0.72), t, s))
@@ -150,13 +154,14 @@ impl StudioApp {
             );
         }
 
+        let can_delete_track = proj.tracks.len() > 1;
         if !instruments.is_empty() {
             let mut inst_row = Row::new()
                 .spacing(10)
                 .padding([2, 0])
                 .align_y(Alignment::Start);
             for node in &instruments {
-                inst_row = inst_row.push(self.view_mixer_strip(node));
+                inst_row = inst_row.push(self.view_mixer_strip(node, can_delete_track));
             }
             body = body.push(
                 text(format!("INSTRUMENTS ({})", instruments.len()))
@@ -176,7 +181,7 @@ impl StudioApp {
                 .padding([2, 0])
                 .align_y(Alignment::Start);
             for node in &bus_fx {
-                fx_row = fx_row.push(self.view_mixer_strip(node));
+                fx_row = fx_row.push(self.view_mixer_strip(node, can_delete_track));
             }
             body = body.push(
                 text(format!("BUS / FX / MASTER ({})", bus_fx.len()))
@@ -203,7 +208,11 @@ impl StudioApp {
             .into()
     }
 
-    fn view_mixer_strip<'a>(&'a self, node: &'a MixerNodeInfo) -> Element<'a, Message> {
+    fn view_mixer_strip<'a>(
+        &'a self,
+        node: &'a MixerNodeInfo,
+        can_delete_track: bool,
+    ) -> Element<'a, Message> {
         let accent = match node.track_idx {
             Some(idx) => track_color(idx),
             None => match node.category {
@@ -318,6 +327,39 @@ impl StudioApp {
                 }),
         );
         strip = strip.push(ext_actions);
+
+        if node.editable_in_entry {
+            let busy = self.editing;
+            let mut native_row = Row::new().spacing(4).push(
+                button(text("+ MaaC FX").size(9.5))
+                    .padding([2, 6])
+                    .width(Length::FillPortion(2))
+                    .style(|t, s| accent_button_style(Color::from_rgb(0.62, 0.40, 0.14), t, s))
+                    .on_press_maybe(
+                        (!busy).then_some(Message::OpenNativeFxPicker(Some(node.id.clone()))),
+                    ),
+            );
+            if node.category == NodeCategory::Effect {
+                native_row = native_row.push(
+                    button(text("Del").size(9.5))
+                        .padding([2, 6])
+                        .width(Length::FillPortion(1))
+                        .style(|t, s| accent_button_style(Color::from_rgb(0.58, 0.20, 0.22), t, s))
+                        .on_press_maybe(
+                            (!busy).then_some(Message::RemoveNativeFx(node.id.clone())),
+                        ),
+                );
+            } else if node.track_idx.is_some() && can_delete_track {
+                native_row = native_row.push(
+                    button(text("Del").size(9.5))
+                        .padding([2, 6])
+                        .width(Length::FillPortion(1))
+                        .style(|t, s| accent_button_style(Color::from_rgb(0.58, 0.20, 0.22), t, s))
+                        .on_press_maybe((!busy).then_some(Message::DeleteTrack(node.id.clone()))),
+                );
+            }
+            strip = strip.push(native_row);
+        }
 
         if let Some(slot) = ext_inst {
             let is_sel = self.selected_plugin_slot == Some(slot.slot_id);
@@ -444,6 +486,7 @@ impl StudioApp {
     pub(super) fn view_node_inspector_card<'a>(
         &'a self,
         node: &'a MixerNodeInfo,
+        can_delete_track: bool,
     ) -> Element<'a, Message> {
         let accent = match node.track_idx {
             Some(idx) => track_color(idx),
@@ -512,7 +555,35 @@ impl StudioApp {
             card = card.push(self.view_param_slider_row(node, param, false));
         }
 
-        if !node.editable_in_entry {
+        if node.editable_in_entry {
+            let busy = self.editing;
+            let mut actions = Row::new().spacing(5).align_y(Alignment::Center).push(
+                button(text("+ MaaC FX").size(10))
+                    .padding([3, 7])
+                    .style(|t, s| accent_button_style(Color::from_rgb(0.62, 0.40, 0.14), t, s))
+                    .on_press_maybe(
+                        (!busy).then_some(Message::OpenNativeFxPicker(Some(node.id.clone()))),
+                    ),
+            );
+            if node.category == NodeCategory::Effect {
+                actions = actions.push(
+                    button(text("Remove FX").size(10))
+                        .padding([3, 7])
+                        .style(|t, s| accent_button_style(Color::from_rgb(0.62, 0.22, 0.24), t, s))
+                        .on_press_maybe(
+                            (!busy).then_some(Message::RemoveNativeFx(node.id.clone())),
+                        ),
+                );
+            } else if node.track_idx.is_some() && can_delete_track {
+                actions = actions.push(
+                    button(text("Del Track").size(10))
+                        .padding([3, 7])
+                        .style(|t, s| accent_button_style(Color::from_rgb(0.62, 0.22, 0.24), t, s))
+                        .on_press_maybe((!busy).then_some(Message::DeleteTrack(node.id.clone()))),
+                );
+            }
+            card = card.push(actions);
+        } else {
             card = card.push(
                 text("Node defined outside entry file (read-only)")
                     .size(10)
@@ -527,6 +598,69 @@ impl StudioApp {
                 background: Some(Background::Color(Color::from_rgb(0.112, 0.128, 0.164))),
                 border: Border {
                     color: Color::from_rgba(0.92, 0.68, 0.26, 0.38),
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    pub(super) fn view_native_fx_picker_card<'a>(
+        &'a self,
+        after_node_id: Option<&'a str>,
+    ) -> Element<'a, Message> {
+        let busy = self.editing;
+        let target_lbl = match after_node_id {
+            Some(id) => format!("after `{id}`"),
+            None => "Master Chain".into(),
+        };
+        let header = row![
+            text(format!("ADD NATIVE MAAC FX · {target_lbl}"))
+                .size(10.5)
+                .color(Color::from_rgb(0.96, 0.74, 0.32)),
+            space::horizontal(),
+            button(text("×").size(11))
+                .padding([1, 6])
+                .style(studio_button_style)
+                .on_press(Message::CloseNativeFxPicker),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut body = Column::new().spacing(6).push(header).push(
+            text("100% bit-identical native MaaC DSP · auto-spliced into graph.")
+                .size(10)
+                .color(Color::from_rgb(0.58, 0.64, 0.74)),
+        );
+
+        for chunk in NATIVE_FX_PRESETS.chunks(2) {
+            let mut pair = Row::new().spacing(4);
+            for &preset in chunk {
+                let target_owned = after_node_id.map(str::to_owned);
+                pair = pair.push(
+                    button(text(preset.short_label()).size(10.5))
+                        .width(Length::FillPortion(1))
+                        .padding([4, 6])
+                        .style(studio_button_style)
+                        .on_press_maybe((!busy).then_some(Message::InsertNativeFx {
+                            after_node_id: target_owned,
+                            preset,
+                        })),
+                );
+            }
+            if chunk.len() == 1 {
+                pair = pair.push(Space::new().width(Length::FillPortion(1)));
+            }
+            body = body.push(pair);
+        }
+
+        container(body)
+            .padding(9)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.140, 0.120, 0.095))),
+                border: Border {
+                    color: Color::from_rgba(0.94, 0.66, 0.24, 0.52),
                     width: 1.0,
                     radius: 5.0.into(),
                 },

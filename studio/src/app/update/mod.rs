@@ -58,6 +58,17 @@ impl StudioApp {
             | Message::ToggleTrackPicker
             | Message::AddStdlibTrack(..)
             | Message::TrackAdded { .. }
+            | Message::EditPlacementAt { .. }
+            | Message::EditPlacementCount { .. }
+            | Message::DuplicatePlacement(..)
+            | Message::DeletePlacement(..)
+            | Message::EditPatternLength { .. }
+            | Message::DeleteTrack(..)
+            | Message::OpenNativeFxPicker(..)
+            | Message::CloseNativeFxPicker
+            | Message::InsertNativeFx { .. }
+            | Message::NativeFxInserted { .. }
+            | Message::RemoveNativeFx(..)
             | Message::CommitRecordedMidiNotes
             | Message::RecordedMidiNotesApplied { .. } => self.update_editing(message),
             Message::PluginScanReady(..)

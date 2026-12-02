@@ -42,7 +42,9 @@ use crate::collab::{
 use crate::editor::{
     add_hit_at_score_pos, add_note_at_score_pos, add_notes_batch_at_score_pos,
     add_region_to_project, add_stdlib_track_to_project, apply_batch_note_edit, apply_note_edit,
-    create_starter_project_source, delete_region_from_project, format_q, inspect_note_in_bundle,
+    create_starter_project_source, delete_placement, delete_region_from_project,
+    delete_track_from_project, duplicate_placement_after, edit_pattern_length_q,
+    edit_placement_at_q, edit_placement_count, format_q, inspect_note_in_bundle,
     materialize_note_placement, midi_to_pitch_symbol, set_project_bpm, BatchInsertNote,
     BatchNoteEdit, NoteEdit, NoteSourceInfo, StdlibInstrumentPreset, STDLIB_TRACK_PRESETS,
 };
@@ -51,8 +53,9 @@ use crate::midi::{
 };
 use crate::midi_file::{export_project_to_midi, midi_bytes_to_maac_source};
 use crate::mixer::{
-    apply_node_param_edit, apply_node_param_reset, format_param_value, MixerNodeInfo, NodeCategory,
-    NodeParamInfo,
+    apply_node_param_edit, apply_node_param_reset, format_param_value, insert_native_fx_after_node,
+    remove_native_fx_node, MixerNodeInfo, NativeFxPreset, NodeCategory, NodeParamInfo,
+    NATIVE_FX_PRESETS,
 };
 use crate::plugins::freeze::{freeze_target_to_maac, FreezeOutcome};
 use crate::plugins::rack_file::{load_rack_file, save_rack_file};
@@ -331,6 +334,34 @@ pub enum Message {
         summary: String,
         result: Result<Box<ProjectData>, String>,
     },
+    EditPlacementAt {
+        place_id: String,
+        delta_q: (i64, i64),
+    },
+    EditPlacementCount {
+        place_id: String,
+        delta: i32,
+    },
+    DuplicatePlacement(String),
+    DeletePlacement(String),
+    EditPatternLength {
+        pattern_id: String,
+        delta_q: (i64, i64),
+    },
+    DeleteTrack(String),
+    OpenNativeFxPicker(Option<String>),
+    CloseNativeFxPicker,
+    InsertNativeFx {
+        after_node_id: Option<String>,
+        preset: NativeFxPreset,
+    },
+    NativeFxInserted {
+        prev_source: String,
+        fx_id: String,
+        summary: String,
+        result: Result<Box<ProjectData>, String>,
+    },
+    RemoveNativeFx(String),
     CycleAuditionMode,
     CycleMidiPort,
     CycleMidiRecordMode,
@@ -448,6 +479,7 @@ pub struct StudioApp {
     bpm_edit_draft: Option<String>,
     region_name_draft: String,
     show_track_picker: bool,
+    native_fx_picker_target: Option<Option<String>>,
     count_in_enabled: bool,
     count_in: Option<CountInState>,
     midi: MidiInputManager,
@@ -562,6 +594,7 @@ impl StudioApp {
             bpm_edit_draft: None,
             region_name_draft: String::new(),
             show_track_picker: false,
+            native_fx_picker_target: None,
             count_in_enabled: true,
             count_in: None,
             midi: MidiInputManager::new(),
@@ -1275,6 +1308,7 @@ impl StudioApp {
         self.count_in = None;
         self.bpm_edit_draft = None;
         self.show_track_picker = false;
+        self.native_fx_picker_target = None;
         self.sync_preview_project();
         self.refresh_code_cache();
 

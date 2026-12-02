@@ -15,6 +15,7 @@ use maac::{parse_rational, PlanArtifact};
 use num_traits::ToPrimitive;
 
 use crate::automation::{extract_automations, AutomationLane};
+use crate::editor::{extract_placements_by_node, PlacementInfo};
 use crate::mixer::{extract_mixer_nodes, MixerNodeInfo};
 
 #[derive(Clone, Debug)]
@@ -83,6 +84,7 @@ pub struct ProjectData {
     pub hits: Vec<RollHit>,
     pub tracks: Vec<TrackInfo>,
     pub track_hit_keys: BTreeMap<usize, Vec<String>>,
+    pub track_placements: BTreeMap<String, Vec<PlacementInfo>>,
     pub mixer_nodes: Vec<MixerNodeInfo>,
     pub automations: Vec<AutomationLane>,
     pub min_pitch: f32,
@@ -490,6 +492,8 @@ pub fn load_from_bundle_with_plan(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Untitled".into());
 
+    let track_placements = extract_placements_by_node(&bundle);
+
     Ok(ProjectData {
         entry_path: canonical_entry,
         project_root,
@@ -509,6 +513,7 @@ pub fn load_from_bundle_with_plan(
         hits,
         tracks,
         track_hit_keys,
+        track_placements,
         mixer_nodes,
         automations,
         min_pitch: (min_pitch - 2.0).max(0.0),
