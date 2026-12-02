@@ -456,6 +456,8 @@ impl StudioApp {
                 self.auto_value_draft = None;
                 self.selected_note_info = None;
                 self.velocity_draft = None;
+                self.bpm_edit_draft = None;
+                self.show_track_picker = false;
                 self.edit_error = None;
                 self.refresh_code_cache();
                 Task::none()
@@ -1134,6 +1136,281 @@ impl StudioApp {
                 )
             }
 
+            Message::StepBpm(delta) => {
+                if self.editing {
+                    return Task::none();
+                }
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                let target_bpm = (proj.tempo_bpm + delta).clamp(30.0, 280.0);
+                self.spawn_bpm_update(target_bpm)
+            }
+
+            Message::OpenBpmEditor => {
+                if let Some(proj) = &self.project {
+                    self.bpm_edit_draft = Some(format!("{:.0}", proj.tempo_bpm.round()));
+                }
+                Task::none()
+            }
+
+            Message::BpmInputChanged(val) => {
+                self.bpm_edit_draft = Some(val);
+                Task::none()
+            }
+
+            Message::CancelBpmEditor => {
+                self.bpm_edit_draft = None;
+                Task::none()
+            }
+
+            Message::CommitBpmInput => {
+                let Some(raw) = self.bpm_edit_draft.take() else {
+                    return Task::none();
+                };
+                match raw.trim().parse::<f32>() {
+                    Ok(bpm) if bpm.is_finite() => self.spawn_bpm_update(bpm.clamp(30.0, 280.0)),
+                    _ => {
+                        self.edit_error = Some(format!("Invalid BPM value: `{raw}`"));
+                        Task::none()
+                    }
+                }
+            }
+
+            Message::RegionNameDraftChanged(s) => {
+                self.region_name_draft = s;
+                Task::none()
+            }
+
+            Message::AddRegionFromLoop => {
+                if self.editing {
+                    return Task::none();
+                }
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
+                    return Task::none();
+                };
+                let (start_q, end_q) = if let Some(span) = self.loop_range {
+                    (
+                        proj.frame_to_score_q(span.start),
+                        proj.frame_to_score_q(span.end),
+                    )
+                } else {
+                    let s = proj.frame_to_score_q(self.playhead_frame);
+                    let bar_q = proj.beats_per_bar_at(self.playhead_frame) as f64;
+                    (s, s + bar_q * 4.0)
+                };
+                let label = if self.region_name_draft.trim().is_empty() {
+                    format!("Section {}", proj.regions.len() + 1)
+                } else {
+                    self.region_name_draft.trim().to_owned()
+                };
+                self.region_name_draft.clear();
+                let bundle = proj.bundle.clone();
+                let base_plan = proj.plan.clone();
+                let entry_path = proj.entry_path.clone();
+                let project_root = proj.project_root.clone();
+                let limits = proj.limits;
+                self.editing = true;
+                self.edit_error = None;
+                Task::perform(
+                    async move {
+                        let handle = std::thread::spawn(move || {
+                            let started = Instant::now();
+                            let (edited, summary) = add_region_to_project(
+                                &bundle,
+                                start_q,
+                                end_q,
+                                &label,
+                                &limits,
+                                Some(&base_plan),
+                            )?;
+                            let mut recompiled =
+                                load_from_edited(entry_path, project_root, edited)?;
+                            recompiled.compile_ms = started.elapsed().as_millis() as u64;
+                            Ok((Box::new(recompiled), summary))
+                        });
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("region add worker panicked".into()))
+                    },
+                    move |res| match res {
+                        Ok((data, summary)) => Message::NoteEditApplied {
+                            prev_source: prev_source.clone(),
+                            summary,
+                            result: Ok(data),
+                        },
+                        Err(err) => Message::NoteEditApplied {
+                            prev_source: prev_source.clone(),
+                            summary: String::new(),
+                            result: Err(err),
+                        },
+                    },
+                )
+            }
+
+            Message::DeleteRegion(region_id) => {
+                if self.editing {
+                    return Task::none();
+                }
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
+                    return Task::none();
+                };
+                let bundle = proj.bundle.clone();
+                let base_plan = proj.plan.clone();
+                let entry_path = proj.entry_path.clone();
+                let project_root = proj.project_root.clone();
+                let limits = proj.limits;
+                self.editing = true;
+                self.edit_error = None;
+                Task::perform(
+                    async move {
+                        let handle = std::thread::spawn(move || {
+                            let started = Instant::now();
+                            let (edited, summary) = delete_region_from_project(
+                                &bundle,
+                                &region_id,
+                                &limits,
+                                Some(&base_plan),
+                            )?;
+                            let mut recompiled =
+                                load_from_edited(entry_path, project_root, edited)?;
+                            recompiled.compile_ms = started.elapsed().as_millis() as u64;
+                            Ok((Box::new(recompiled), summary))
+                        });
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("region delete worker panicked".into()))
+                    },
+                    move |res| match res {
+                        Ok((data, summary)) => Message::NoteEditApplied {
+                            prev_source: prev_source.clone(),
+                            summary,
+                            result: Ok(data),
+                        },
+                        Err(err) => Message::NoteEditApplied {
+                            prev_source: prev_source.clone(),
+                            summary: String::new(),
+                            result: Err(err),
+                        },
+                    },
+                )
+            }
+
+            Message::ToggleTrackPicker => {
+                self.show_track_picker = !self.show_track_picker;
+                if self.show_track_picker {
+                    self.show_sidebar = true;
+                    self.show_collab = false;
+                }
+                Task::none()
+            }
+
+            Message::AddStdlibTrack(preset) => {
+                if self.editing {
+                    return Task::none();
+                }
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
+                    return Task::none();
+                };
+                let bundle = proj.bundle.clone();
+                let base_plan = proj.plan.clone();
+                let entry_path = proj.entry_path.clone();
+                let project_root = proj.project_root.clone();
+                let limits = proj.limits;
+                self.show_track_picker = false;
+                self.editing = true;
+                self.edit_error = None;
+                self.last_reload_note = Some(format!("Adding {} track...", preset.label));
+                Task::perform(
+                    async move {
+                        let handle = std::thread::spawn(move || {
+                            let started = Instant::now();
+                            let (edited, node_id, summary) = add_stdlib_track_to_project(
+                                &bundle,
+                                preset,
+                                &limits,
+                                Some(&base_plan),
+                            )?;
+                            let mut recompiled =
+                                load_from_edited(entry_path, project_root, edited)?;
+                            recompiled.compile_ms = started.elapsed().as_millis() as u64;
+                            Ok((Box::new(recompiled), node_id, summary))
+                        });
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("add track worker panicked".into()))
+                    },
+                    move |res| match res {
+                        Ok((data, node_id, summary)) => Message::TrackAdded {
+                            prev_source: prev_source.clone(),
+                            node_id,
+                            preset,
+                            summary,
+                            result: Ok(data),
+                        },
+                        Err(err) => Message::TrackAdded {
+                            prev_source: prev_source.clone(),
+                            node_id: String::new(),
+                            preset,
+                            summary: String::new(),
+                            result: Err(err),
+                        },
+                    },
+                )
+            }
+
+            Message::TrackAdded {
+                prev_source,
+                node_id,
+                preset,
+                summary,
+                result,
+            } => {
+                self.editing = false;
+                match result {
+                    Ok(data) => {
+                        self.edit_error = None;
+                        self.undo_stack.push(prev_source);
+                        self.redo_stack.clear();
+                        self.selected_node_id = Some(node_id.clone());
+                        let ms = data.compile_ms;
+                        let task =
+                            self.apply_in_memory_project(*data, format!("{summary} ({ms} ms)"));
+                        if preset.is_kit {
+                            self.audition_hit_on_track(
+                                node_id,
+                                preset.starter_pitch.to_owned(),
+                                0.78,
+                            );
+                        } else {
+                            let midi = match preset.starter_pitch {
+                                "C2" => 36,
+                                "C3" => 48,
+                                "E3" => 52,
+                                "E4" => 64,
+                                "G4" => 67,
+                                _ => 60,
+                            };
+                            self.audition_note_on_track(Some(node_id), midi, 0.75, false);
+                        }
+                        return task;
+                    }
+                    Err(err) => {
+                        self.edit_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+
             Message::CommitRecordedMidiNotes => {
                 let recorded = self.live_recorder.flush(self.playhead_frame);
                 self.live_recorded_preview.clear();
@@ -1236,5 +1513,48 @@ impl StudioApp {
 
             _ => unreachable!("dispatched by update::mod"),
         }
+    }
+
+    fn spawn_bpm_update(&mut self, target_bpm: f32) -> Task<Message> {
+        let Some(proj) = &self.project else {
+            return Task::none();
+        };
+        let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
+            return Task::none();
+        };
+        let bundle = proj.bundle.clone();
+        let base_plan = proj.plan.clone();
+        let entry_path = proj.entry_path.clone();
+        let project_root = proj.project_root.clone();
+        let limits = proj.limits;
+        self.editing = true;
+        self.edit_error = None;
+        Task::perform(
+            async move {
+                let handle = std::thread::spawn(move || {
+                    let started = Instant::now();
+                    let (edited, summary) =
+                        set_project_bpm(&bundle, target_bpm, &limits, Some(&base_plan))?;
+                    let mut recompiled = load_from_edited(entry_path, project_root, edited)?;
+                    recompiled.compile_ms = started.elapsed().as_millis() as u64;
+                    Ok((Box::new(recompiled), summary))
+                });
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("BPM edit worker panicked".into()))
+            },
+            move |res| match res {
+                Ok((data, summary)) => Message::NoteEditApplied {
+                    prev_source: prev_source.clone(),
+                    summary,
+                    result: Ok(data),
+                },
+                Err(err) => Message::NoteEditApplied {
+                    prev_source: prev_source.clone(),
+                    summary: String::new(),
+                    result: Err(err),
+                },
+            },
+        )
     }
 }

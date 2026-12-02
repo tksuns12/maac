@@ -27,17 +27,17 @@ impl StudioApp {
     }
 
     fn view_transport_bar(&self) -> Element<'_, Message> {
-        let open_btn = button(text("Open .maac").size(12.5))
-            .padding([5, 10])
+        let open_btn = button(text("Open").size(12.5))
+            .padding([5, 9])
             .style(studio_button_style)
             .on_press(Message::OpenDialog);
         let new_btn = button(text("New").size(12.5))
-            .padding([5, 9])
+            .padding([5, 8])
             .style(studio_button_style)
             .on_press(Message::NewProjectDialog);
         let playing = self.audio.is_playing();
         let play_btn = button(text(if playing { "Pause" } else { "Play" }).size(12.5))
-            .padding([5, 12])
+            .padding([5, 11])
             .style(move |theme, status| {
                 if playing {
                     accent_button_style(Color::from_rgb(0.16, 0.68, 0.46), theme, status)
@@ -47,14 +47,13 @@ impl StudioApp {
             })
             .on_press_maybe(self.project.is_some().then_some(Message::TogglePlay));
         let stop_btn = button(text("Start").size(12.5))
-            .padding([5, 10])
+            .padding([5, 9])
             .style(studio_button_style)
             .on_press_maybe(self.project.is_some().then_some(Message::StopToStart));
 
         let loop_on = self.loop_range.is_some();
-        let loop_label = if loop_on { "Loop: ON" } else { "Loop: OFF" };
-        let loop_btn = button(text(loop_label).size(12.5))
-            .padding([5, 10])
+        let loop_btn = button(text("Loop").size(12))
+            .padding([5, 9])
             .style(move |theme, status| {
                 if loop_on {
                     accent_button_style(Color::from_rgb(0.84, 0.60, 0.14), theme, status)
@@ -65,7 +64,7 @@ impl StudioApp {
             .on_press_maybe(self.project.is_some().then_some(Message::ToggleLoop));
 
         let click_on = self.audio.metronome_enabled();
-        let click_btn = button(text(if click_on { "Click: ON" } else { "Click" }).size(12))
+        let click_btn = button(text("Click").size(12))
             .padding([5, 9])
             .style(move |theme, status| {
                 if click_on {
@@ -75,6 +74,57 @@ impl StudioApp {
                 }
             })
             .on_press_maybe(self.project.is_some().then_some(Message::ToggleMetronome));
+
+        let bpm_control: Element<'_, Message> = if let Some(draft) = &self.bpm_edit_draft {
+            row![
+                text_input("BPM", draft)
+                    .on_input(Message::BpmInputChanged)
+                    .on_submit(Message::CommitBpmInput)
+                    .size(11.5)
+                    .padding([4, 6])
+                    .width(Length::Fixed(52.0)),
+                button(text("✓").size(11.5))
+                    .padding([4, 6])
+                    .style(|t, s| accent_button_style(Color::from_rgb(0.18, 0.58, 0.42), t, s))
+                    .on_press(Message::CommitBpmInput),
+                button(text("×").size(11.5))
+                    .padding([4, 6])
+                    .style(studio_button_style)
+                    .on_press(Message::CancelBpmEditor),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            let bpm_label = match &self.project {
+                Some(p) => {
+                    if (p.tempo_bpm.fract()).abs() < 0.05 {
+                        format!("{:.0} BPM", p.tempo_bpm.round())
+                    } else {
+                        format!("{:.1} BPM", p.tempo_bpm)
+                    }
+                }
+                None => "--- BPM".into(),
+            };
+            let can_edit_bpm = self.project.is_some() && !self.editing;
+            row![
+                button(text("-").size(11.5))
+                    .padding([4, 6])
+                    .style(studio_button_style)
+                    .on_press_maybe(can_edit_bpm.then_some(Message::StepBpm(-5.0))),
+                button(text(bpm_label).size(11.5))
+                    .padding([4, 7])
+                    .style(studio_button_style)
+                    .on_press_maybe(can_edit_bpm.then_some(Message::OpenBpmEditor)),
+                button(text("+").size(11.5))
+                    .padding([4, 6])
+                    .style(studio_button_style)
+                    .on_press_maybe(can_edit_bpm.then_some(Message::StepBpm(5.0))),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center)
+            .into()
+        };
 
         let time_display = match &self.project {
             Some(proj) => {
@@ -96,20 +146,24 @@ impl StudioApp {
             None => "--:--.- / --:--.-".into(),
         };
 
-        let (badge_text, badge_color) =
-            if self.compile_error.is_some() || self.playback_error.is_some() {
-                ("ERROR", Color::from_rgb(0.92, 0.30, 0.32))
-            } else if self.compiling || self.editing {
-                ("COMPILING", Color::from_rgb(0.55, 0.62, 0.96))
-            } else if self.approximate {
-                ("APPROX", Color::from_rgb(0.95, 0.72, 0.22))
-            } else if self.stale {
-                ("CATCHING UP", Color::from_rgb(0.32, 0.76, 0.96))
-            } else if self.project.is_some() {
-                ("EXACT", Color::from_rgb(0.24, 0.80, 0.56))
-            } else {
-                ("IDLE", Color::from_rgb(0.48, 0.52, 0.60))
-            };
+        let (badge_text, badge_color): (String, Color) = if let Some(ci) = self.count_in {
+            (
+                format!("COUNT {}/{}", ci.beats_fired, ci.beats_total),
+                Color::from_rgb(0.98, 0.62, 0.18),
+            )
+        } else if self.compile_error.is_some() || self.playback_error.is_some() {
+            ("ERROR".into(), Color::from_rgb(0.92, 0.30, 0.32))
+        } else if self.compiling || self.editing {
+            ("COMPILING".into(), Color::from_rgb(0.55, 0.62, 0.96))
+        } else if self.approximate {
+            ("APPROX".into(), Color::from_rgb(0.95, 0.72, 0.22))
+        } else if self.stale {
+            ("CATCHING UP".into(), Color::from_rgb(0.32, 0.76, 0.96))
+        } else if self.project.is_some() {
+            ("EXACT".into(), Color::from_rgb(0.24, 0.80, 0.56))
+        } else {
+            ("IDLE".into(), Color::from_rgb(0.48, 0.52, 0.60))
+        };
 
         let status_badge = container(text(badge_text).size(11).color(Color::BLACK))
             .padding([3, 8])
@@ -168,7 +222,7 @@ impl StudioApp {
 
         let vol_slider = slider(0.0..=1.2_f32, self.audio.gain(), Message::GainChanged)
             .step(0.01_f32)
-            .width(Length::Fixed(72.0));
+            .width(Length::Fixed(64.0));
 
         let watch_toggle = toggler(self.auto_watch)
             .label("Watch")
@@ -179,7 +233,7 @@ impl StudioApp {
             text(if self.exporting {
                 "Exporting..."
             } else {
-                "Export WAV"
+                "Export"
             })
             .size(12),
         )
@@ -191,17 +245,17 @@ impl StudioApp {
         );
 
         let jit_tag = if cfg!(feature = "jit") { "JIT" } else { "INT" };
-        let sidebar_btn = button(
-            text(if self.show_sidebar {
-                "Hide Panel"
-            } else {
-                "Panel"
+        let show_sidebar = self.show_sidebar;
+        let sidebar_btn = button(text("Panel").size(12))
+            .padding([5, 8])
+            .style(move |theme, status| {
+                if show_sidebar {
+                    accent_button_style(Color::from_rgb(0.24, 0.36, 0.56), theme, status)
+                } else {
+                    studio_button_style(theme, status)
+                }
             })
-            .size(12),
-        )
-        .padding([5, 8])
-        .style(studio_button_style)
-        .on_press(Message::ToggleSidebar);
+            .on_press(Message::ToggleSidebar);
 
         let bar = row![
             open_btn,
@@ -210,11 +264,9 @@ impl StudioApp {
             stop_btn,
             loop_btn,
             click_btn,
-            Space::new().width(4),
-            text(time_display).size(13),
-            Space::new().width(4),
+            bpm_control,
+            text(time_display).size(12.5),
             status_badge,
-            Space::new().width(4),
             text(ckpt_text)
                 .size(11)
                 .color(Color::from_rgb(0.66, 0.72, 0.80)),
@@ -222,7 +274,6 @@ impl StudioApp {
             undo_btn,
             redo_btn,
             save_btn,
-            Space::new().width(4),
             text(meter_text)
                 .size(11)
                 .color(Color::from_rgb(0.55, 0.85, 0.72)),
@@ -236,7 +287,7 @@ impl StudioApp {
         ]
         .spacing(5)
         .align_y(Alignment::Center)
-        .padding([8, 12]);
+        .padding([8, 10]);
 
         container(bar)
             .width(Length::Fill)
@@ -368,6 +419,19 @@ impl StudioApp {
                     .on_press(Message::ClearSoloMute),
             );
         }
+        let picker_on = self.show_track_picker;
+        track_row = track_row.push(
+            button(text("+ Track").size(10.5))
+                .padding([3, 7])
+                .style(move |theme, status| {
+                    if picker_on {
+                        accent_button_style(Color::from_rgb(0.22, 0.58, 0.44), theme, status)
+                    } else {
+                        studio_button_style(theme, status)
+                    }
+                })
+                .on_press(Message::ToggleTrackPicker),
+        );
 
         let snap_on = self.snap_to_bar;
         let follow_on = self.auto_follow;
@@ -524,12 +588,30 @@ impl StudioApp {
 
         if rec_mode == MidiRecordMode::Live {
             let q_label = self.quantize_grid.label();
-            zoom_controls = zoom_controls.push(
-                button(text(q_label).size(11))
-                    .padding([3, 6])
-                    .style(studio_button_style)
-                    .on_press(Message::CycleQuantizeGrid),
-            );
+            let ci_on = self.count_in_enabled;
+            zoom_controls = zoom_controls
+                .push(
+                    button(text(q_label).size(11))
+                        .padding([3, 6])
+                        .style(studio_button_style)
+                        .on_press(Message::CycleQuantizeGrid),
+                )
+                .push(
+                    button(text(if ci_on { "1-Bar" } else { "No CI" }).size(11))
+                        .padding([3, 6])
+                        .style(move |theme, status| {
+                            if ci_on {
+                                accent_button_style(
+                                    Color::from_rgb(0.20, 0.56, 0.64),
+                                    theme,
+                                    status,
+                                )
+                            } else {
+                                studio_button_style(theme, status)
+                            }
+                        })
+                        .on_press(Message::ToggleCountIn),
+                );
         }
 
         zoom_controls = zoom_controls

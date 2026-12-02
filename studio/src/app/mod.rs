@@ -41,9 +41,10 @@ use crate::collab::{
 };
 use crate::editor::{
     add_hit_at_score_pos, add_note_at_score_pos, add_notes_batch_at_score_pos,
-    apply_batch_note_edit, apply_note_edit, create_starter_project_source, format_q,
-    inspect_note_in_bundle, materialize_note_placement, midi_to_pitch_symbol, BatchInsertNote,
-    BatchNoteEdit, NoteEdit, NoteSourceInfo,
+    add_region_to_project, add_stdlib_track_to_project, apply_batch_note_edit, apply_note_edit,
+    create_starter_project_source, delete_region_from_project, format_q, inspect_note_in_bundle,
+    materialize_note_placement, midi_to_pitch_symbol, set_project_bpm, BatchInsertNote,
+    BatchNoteEdit, NoteEdit, NoteSourceInfo, StdlibInstrumentPreset, STDLIB_TRACK_PRESETS,
 };
 use crate::midi::{
     LiveRecorder, MidiEvent, MidiInputManager, MidiRecordMode, QuantizeGrid, RecordedNote,
@@ -85,6 +86,14 @@ pub enum CodeTab {
 struct ExternalChange {
     prev_source: String,
     diff: DiffSummary,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CountInState {
+    beats_total: u32,
+    beats_fired: u32,
+    beat_duration: Duration,
+    next_beat_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -298,7 +307,25 @@ pub enum Message {
     AnalysisFinished(Result<AnalysisSummary, String>),
     ToggleSidebar,
     ToggleMetronome,
+    ToggleCountIn,
     ToggleVelocityLane,
+    StepBpm(f32),
+    OpenBpmEditor,
+    BpmInputChanged(String),
+    CommitBpmInput,
+    CancelBpmEditor,
+    RegionNameDraftChanged(String),
+    AddRegionFromLoop,
+    DeleteRegion(String),
+    ToggleTrackPicker,
+    AddStdlibTrack(StdlibInstrumentPreset),
+    TrackAdded {
+        prev_source: String,
+        node_id: String,
+        preset: StdlibInstrumentPreset,
+        summary: String,
+        result: Result<Box<ProjectData>, String>,
+    },
     CycleAuditionMode,
     CycleMidiPort,
     CycleMidiRecordMode,
@@ -413,6 +440,11 @@ pub struct StudioApp {
     preview_service: TrackPreviewService,
     preview_plan_id: u64,
     show_velocity: bool,
+    bpm_edit_draft: Option<String>,
+    region_name_draft: String,
+    show_track_picker: bool,
+    count_in_enabled: bool,
+    count_in: Option<CountInState>,
     midi: MidiInputManager,
     midi_ports: Vec<String>,
     midi_port_idx: Option<usize>,
@@ -522,6 +554,11 @@ impl StudioApp {
             preview_service,
             preview_plan_id: 0,
             show_velocity: false,
+            bpm_edit_draft: None,
+            region_name_draft: String::new(),
+            show_track_picker: false,
+            count_in_enabled: true,
+            count_in: None,
             midi: MidiInputManager::new(),
             midi_ports,
             midi_port_idx: None,
@@ -577,7 +614,8 @@ impl StudioApp {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let tick = iced::time::every(Duration::from_millis(16)).map(|_| Message::Tick);
-        let text_input_open = self.show_collab || self.plugin_picker.is_some();
+        let text_input_open =
+            self.show_collab || self.plugin_picker.is_some() || self.bpm_edit_draft.is_some();
         let keys = if text_input_open {
             iced::event::listen_with(|event, status, _id| {
                 if status == iced::event::Status::Captured {
@@ -1229,6 +1267,9 @@ impl StudioApp {
         self.project = Some(data);
         self.live_recorder.clear();
         self.live_recorded_preview.clear();
+        self.count_in = None;
+        self.bpm_edit_draft = None;
+        self.show_track_picker = false;
         self.sync_preview_project();
         self.refresh_code_cache();
 

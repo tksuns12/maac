@@ -47,6 +47,17 @@ impl StudioApp {
             | Message::NodeParamDraft { .. }
             | Message::CommitNodeParam { .. }
             | Message::ResetNodeParam { .. }
+            | Message::StepBpm(..)
+            | Message::OpenBpmEditor
+            | Message::BpmInputChanged(..)
+            | Message::CommitBpmInput
+            | Message::CancelBpmEditor
+            | Message::RegionNameDraftChanged(..)
+            | Message::AddRegionFromLoop
+            | Message::DeleteRegion(..)
+            | Message::ToggleTrackPicker
+            | Message::AddStdlibTrack(..)
+            | Message::TrackAdded { .. }
             | Message::CommitRecordedMidiNotes
             | Message::RecordedMidiNotesApplied { .. } => self.update_editing(message),
             Message::PluginScanReady(..)

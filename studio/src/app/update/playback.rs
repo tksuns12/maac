@@ -83,7 +83,12 @@ impl StudioApp {
             }
 
             Message::TogglePlay => {
-                if self.project.is_none() {
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                if self.count_in.is_some() {
+                    self.count_in = None;
+                    self.last_reload_note = Some("Count-in cancelled".into());
                     return Task::none();
                 }
                 if self.audio.is_playing() {
@@ -91,6 +96,23 @@ impl StudioApp {
                     if self.live_recorder.has_notes() {
                         return self.update(Message::CommitRecordedMidiNotes);
                     }
+                } else if self.midi_record_mode == MidiRecordMode::Live && self.count_in_enabled {
+                    let beats_total = proj.beats_per_bar_at(self.playhead_frame).clamp(1, 12);
+                    let bpm = proj.tempo_bpm.clamp(30.0, 280.0) as f64;
+                    let beat_duration = Duration::from_secs_f64(60.0 / bpm);
+                    self.ensure_playback_started();
+                    self.audio.sync_transport(
+                        self.playhead_frame,
+                        self.loop_range.map(|r| (r.start, r.end)),
+                    );
+                    self.audio.trigger_metronome_click(true);
+                    self.count_in = Some(CountInState {
+                        beats_total,
+                        beats_fired: 1,
+                        beat_duration,
+                        next_beat_at: Instant::now() + beat_duration,
+                    });
+                    self.last_reload_note = Some(format!("Count-in 1/{beats_total}..."));
                 } else {
                     self.ensure_playback_started();
                     self.audio.sync_transport(
@@ -103,6 +125,7 @@ impl StudioApp {
             }
 
             Message::StopToStart => {
+                self.count_in = None;
                 self.audio.set_playing(false);
                 let commit_task = if self.live_recorder.has_notes() {
                     self.update(Message::CommitRecordedMidiNotes)
@@ -469,6 +492,19 @@ impl StudioApp {
                 Task::none()
             }
 
+            Message::ToggleCountIn => {
+                self.count_in_enabled = !self.count_in_enabled;
+                if !self.count_in_enabled {
+                    self.count_in = None;
+                }
+                self.last_reload_note = Some(if self.count_in_enabled {
+                    "Recording count-in: 1 bar".into()
+                } else {
+                    "Recording count-in: Off".into()
+                });
+                Task::none()
+            }
+
             Message::ToggleVelocityLane => {
                 self.show_velocity = !self.show_velocity;
                 Task::none()
@@ -730,6 +766,30 @@ impl StudioApp {
             },
 
             Message::Tick => {
+                // 0. Advance 1-bar recording count-in if active.
+                if let Some(mut ci) = self.count_in {
+                    let now = Instant::now();
+                    if now >= ci.next_beat_at {
+                        if ci.beats_fired < ci.beats_total {
+                            self.audio.trigger_metronome_click(false);
+                            ci.beats_fired += 1;
+                            ci.next_beat_at += ci.beat_duration;
+                            self.count_in = Some(ci);
+                            self.last_reload_note =
+                                Some(format!("Count-in {}/{}...", ci.beats_fired, ci.beats_total));
+                        } else {
+                            self.count_in = None;
+                            self.ensure_playback_started();
+                            self.audio.sync_transport(
+                                self.playhead_frame,
+                                self.loop_range.map(|r| (r.start, r.end)),
+                            );
+                            self.audio.set_playing(true);
+                            self.last_reload_note = Some("Recording live MIDI...".into());
+                        }
+                    }
+                }
+
                 // 1. Poll session & playback status.
                 if let Some(session) = &self.session {
                     let s = session.status();

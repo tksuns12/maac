@@ -897,6 +897,720 @@ place main_kit  {{ pattern = &beat;   track = &kit;  at = 0q; count = 4; }}
     )
 }
 
+/// One curated stdlib instrument preset offered in Studio's `+ Track` picker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StdlibInstrumentPreset {
+    pub category: &'static str,
+    pub label: &'static str,
+    pub builtin: &'static str,
+    pub default_alias: &'static str,
+    pub instrument_name: &'static str,
+    pub default_node_id: &'static str,
+    pub starter_pitch: &'static str,
+    pub is_kit: bool,
+}
+
+pub const STDLIB_TRACK_PRESETS: &[StdlibInstrumentPreset] = &[
+    // Studio (std/studio/1.2.0)
+    StdlibInstrumentPreset {
+        category: "Studio",
+        label: "Piano",
+        builtin: "std/studio/1.2.0",
+        default_alias: "studio",
+        instrument_name: "piano",
+        default_node_id: "piano",
+        starter_pitch: "C4",
+        is_kit: false,
+    },
+    StdlibInstrumentPreset {
+        category: "Studio",
+        label: "Electric Piano",
+        builtin: "std/studio/1.2.0",
+        default_alias: "studio",
+        instrument_name: "electric_piano",
+        default_node_id: "epiano",
+        starter_pitch: "C4",
+        is_kit: false,
+    },
+    StdlibInstrumentPreset {
+        category: "Studio",
+        label: "Bass",
+        builtin: "std/studio/1.2.0",
+        default_alias: "studio",
+        instrument_name: "bass",
+        default_node_id: "bass",
+        starter_pitch: "C3",
+        is_kit: false,
+    },
+    StdlibInstrumentPreset {
+        category: "Studio",
+        label: "Warm Pad",
+        builtin: "std/studio/1.2.0",
+        default_alias: "studio",
+        instrument_name: "pad",
+        default_node_id: "pad",
+        starter_pitch: "C4",
+        is_kit: false,
+    },
+    StdlibInstrumentPreset {
+        category: "Studio",
+        label: "Electric Guitar",
+        builtin: "std/studio/1.2.0",
+        default_alias: "studio",
+        instrument_name: "electric_guitar",
+        default_node_id: "eguitar",
+        starter_pitch: "E4",
+        is_kit: false,
+    },
+    StdlibInstrumentPreset {
+        category: "Studio",
+        label: "Drum Kit",
+        builtin: "std/studio/1.2.0",
+        default_alias: "studio",
+        instrument_name: "drums",
+        default_node_id: "drums",
+        starter_pitch: "kick",
+        is_kit: true,
+    },
+    // Orchestra (std/orchestra/1.0.0)
+    StdlibInstrumentPreset {
+        category: "Orchestra",
+        label: "Violins",
+        builtin: "std/orchestra/1.0.0",
+        default_alias: "orchestra",
+        instrument_name: "violins",
+        default_node_id: "violins",
+        starter_pitch: "G4",
+        is_kit: false,
+    },
+    StdlibInstrumentPreset {
+        category: "Orchestra",
+        label: "Violas",
+        builtin: "std/orchestra/1.0.0",
+        default_alias: "orchestra",
+        instrument_name: "violas",
+        default_node_id: "violas",
+        starter_pitch: "C4",
+        is_kit: false,
+    },
+    StdlibInstrumentPreset {
+        category: "Orchestra",
+        label: "Cellos",
+        builtin: "std/orchestra/1.0.0",
+        default_alias: "orchestra",
+        instrument_name: "cellos",
+        default_node_id: "cellos",
+        starter_pitch: "C3",
+        is_kit: false,
+    },
+    StdlibInstrumentPreset {
+        category: "Orchestra",
+        label: "Double Basses",
+        builtin: "std/orchestra/1.0.0",
+        default_alias: "orchestra",
+        instrument_name: "basses",
+        default_node_id: "basses",
+        starter_pitch: "C2",
+        is_kit: false,
+    },
+    StdlibInstrumentPreset {
+        category: "Orchestra",
+        label: "Concert Harp",
+        builtin: "std/orchestra/1.0.0",
+        default_alias: "orchestra",
+        instrument_name: "concert_harp",
+        default_node_id: "harp",
+        starter_pitch: "C4",
+        is_kit: false,
+    },
+    // Acoustic (std/acoustic/1.0.0)
+    StdlibInstrumentPreset {
+        category: "Acoustic",
+        label: "Nylon Guitar",
+        builtin: "std/acoustic/1.0.0",
+        default_alias: "acoustic",
+        instrument_name: "nylon_guitar",
+        default_node_id: "nylon",
+        starter_pitch: "E4",
+        is_kit: false,
+    },
+    StdlibInstrumentPreset {
+        category: "Acoustic",
+        label: "Steel Guitar",
+        builtin: "std/acoustic/1.0.0",
+        default_alias: "acoustic",
+        instrument_name: "steel_guitar",
+        default_node_id: "steel",
+        starter_pitch: "E4",
+        is_kit: false,
+    },
+    StdlibInstrumentPreset {
+        category: "Acoustic",
+        label: "Muted Guitar",
+        builtin: "std/acoustic/1.0.0",
+        default_alias: "acoustic",
+        instrument_name: "muted_guitar",
+        default_node_id: "muted_gtr",
+        starter_pitch: "E3",
+        is_kit: false,
+    },
+];
+
+/// Update the entry document's project tempo (`tempo` object's `points` list)
+/// atomically via `maac::editing`. If multiple tempo points exist, scales all
+/// points proportionally so tempo ramps keep their relative shape.
+pub fn set_project_bpm(
+    bundle: &SourceBundle,
+    new_bpm: f32,
+    limits: &PlanLimits,
+    base_plan: Option<&PlanArtifact>,
+) -> Result<(EditedBundle, String), String> {
+    let clamped = new_bpm.clamp(30.0, 280.0);
+    let rounded_half = (clamped * 2.0).round() as i64;
+    let (target_n, target_d) = reduce_frac(rounded_half, 2);
+    let target_f = target_n as f64 / target_d as f64;
+
+    let entry_src = bundle
+        .sources
+        .get(&bundle.entry)
+        .ok_or_else(|| "missing entry source in bundle".to_string())?;
+    let mut doc =
+        SourceDocument::parse(entry_src).map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let tree = doc.authored().tree().clone();
+    let objects = tree
+        .get("objects")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "missing objects map".to_string())?;
+
+    let tempo_id = objects
+        .values()
+        .find(|o| o.get("kind").and_then(|k| k.as_str()) == Some("project"))
+        .and_then(|p| p.pointer("/fields/tempo/path/0"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            objects
+                .iter()
+                .find(|(_, o)| o.get("kind").and_then(|k| k.as_str()) == Some("tempo"))
+                .map(|(id, _)| id.as_str())
+        })
+        .ok_or_else(|| "no editable `tempo` object found in entry document".to_string())?
+        .to_owned();
+
+    let tempo_obj = objects
+        .get(&tempo_id)
+        .ok_or_else(|| format!("tempo object `{tempo_id}` not found in entry document"))?;
+    let mut points = tempo_obj
+        .pointer("/fields/points")
+        .cloned()
+        .ok_or_else(|| format!("tempo `{tempo_id}` has no `points` field"))?;
+
+    let items = points
+        .get_mut("items")
+        .and_then(|v| v.as_array_mut())
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| format!("tempo `{tempo_id}` has empty `points`"))?;
+
+    let old_bpm_0 = items[0]
+        .pointer("/items/1")
+        .and_then(read_quantity_bpm)
+        .unwrap_or(target_f)
+        .max(1.0);
+    let scale = target_f / old_bpm_0;
+
+    for (idx, pt) in items.iter_mut().enumerate() {
+        let Some(tuple_items) = pt.get_mut("items").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        if tuple_items.len() < 2 {
+            continue;
+        }
+        let (bn, bd) = if idx == 0 {
+            (target_n, target_d)
+        } else {
+            let cur = read_quantity_bpm(&tuple_items[1]).unwrap_or(old_bpm_0);
+            let scaled = (cur * scale).clamp(30.0, 280.0);
+            let half = (scaled * 2.0).round() as i64;
+            reduce_frac(half, 2)
+        };
+        tuple_items[1] = json!({
+            "t": "quantity",
+            "n": bn.to_string(),
+            "d": bd.to_string(),
+            "u": "bpm"
+        });
+    }
+
+    let op = Operation::Set {
+        object: vec![tempo_id],
+        field: vec!["points".into()],
+        value: points,
+        expect: None,
+        expect_absent: false,
+    };
+    let tx = Transaction::new(doc.revision().to_owned(), vec![op])
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let context = build_edit_context(bundle, &doc, limits, base_plan)?;
+    doc.apply(&tx, &context)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let compiled_plan = context.take_compiled_artifact(doc.authored());
+
+    let mut updated = bundle.clone();
+    updated
+        .sources
+        .insert(updated.entry.clone(), doc.source().to_owned());
+    let summary = if target_d == 1 {
+        format!("Tempo → {target_n} BPM")
+    } else {
+        format!("Tempo → {target_f:.1} BPM")
+    };
+    Ok((
+        EditedBundle {
+            bundle: updated,
+            compiled_plan,
+        },
+        summary,
+    ))
+}
+
+/// Insert a new declared `region` into the entry document covering `[start_q, end_q]`.
+pub fn add_region_to_project(
+    bundle: &SourceBundle,
+    start_q: f64,
+    end_q: f64,
+    label: &str,
+    limits: &PlanLimits,
+    base_plan: Option<&PlanArtifact>,
+) -> Result<(EditedBundle, String), String> {
+    let entry_src = bundle
+        .sources
+        .get(&bundle.entry)
+        .ok_or_else(|| "missing entry source in bundle".to_string())?;
+    let mut doc =
+        SourceDocument::parse(entry_src).map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let tree = doc.authored().tree().clone();
+    let objects = tree
+        .get("objects")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "missing objects map".to_string())?;
+
+    let (proj_start_q, proj_end_q) = project_score_bounds_q(objects).unwrap_or((0.0, 16.0));
+    let mut s_q = ((start_q * 4.0).round() / 4.0).clamp(proj_start_q, proj_end_q);
+    let mut e_q = ((end_q * 4.0).round() / 4.0).clamp(proj_start_q, proj_end_q);
+    if e_q <= s_q + 0.24 {
+        e_q = (s_q + 4.0).min(proj_end_q);
+    }
+    if e_q <= s_q {
+        s_q = proj_start_q;
+        e_q = proj_end_q;
+    }
+    let (sn, sd) = reduce_frac((s_q * 4.0).round() as i64, 4);
+    let (en, ed) = reduce_frac((e_q * 4.0).round() as i64, 4);
+
+    let trimmed = label.trim();
+    let clean_label = if trimmed.is_empty() {
+        "Section"
+    } else {
+        trimmed
+    };
+    let base_id = slugify_ident(clean_label, "region");
+    let region_id = unique_object_id(objects, &base_id);
+
+    let region_obj = json!({
+        "kind": "region",
+        "fields": {
+            "span": {
+                "t": "list",
+                "items": [quantity_q_json(sn, sd), quantity_q_json(en, ed)]
+            },
+            "label": { "t": "string", "v": clean_label }
+        },
+        "children": {}
+    });
+
+    let op = Operation::InsertObject {
+        parent: Vec::new(),
+        id: region_id.clone(),
+        object_value: region_obj,
+    };
+    let tx = Transaction::new(doc.revision().to_owned(), vec![op])
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let context = build_edit_context(bundle, &doc, limits, base_plan)?;
+    doc.apply(&tx, &context)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let compiled_plan = context.take_compiled_artifact(doc.authored());
+
+    let mut updated = bundle.clone();
+    updated
+        .sources
+        .insert(updated.entry.clone(), doc.source().to_owned());
+    let summary = format!(
+        "Added region \"{clean_label}\" [{}, {}]",
+        format_q(sn, sd),
+        format_q(en, ed)
+    );
+    Ok((
+        EditedBundle {
+            bundle: updated,
+            compiled_plan,
+        },
+        summary,
+    ))
+}
+
+/// Remove a declared `region` by object id from the entry document.
+pub fn delete_region_from_project(
+    bundle: &SourceBundle,
+    region_id: &str,
+    limits: &PlanLimits,
+    base_plan: Option<&PlanArtifact>,
+) -> Result<(EditedBundle, String), String> {
+    let entry_src = bundle
+        .sources
+        .get(&bundle.entry)
+        .ok_or_else(|| "missing entry source in bundle".to_string())?;
+    let mut doc =
+        SourceDocument::parse(entry_src).map_err(|err| format!("{}: {}", err.code, err.message))?;
+
+    let op = Operation::DeleteObject {
+        object: vec![region_id.to_owned()],
+        expect_object: None,
+    };
+    let tx = Transaction::new(doc.revision().to_owned(), vec![op])
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let context = build_edit_context(bundle, &doc, limits, base_plan)?;
+    doc.apply(&tx, &context)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let compiled_plan = context.take_compiled_artifact(doc.authored());
+
+    let mut updated = bundle.clone();
+    updated
+        .sources
+        .insert(updated.entry.clone(), doc.source().to_owned());
+    Ok((
+        EditedBundle {
+            bundle: updated,
+            compiled_plan,
+        },
+        format!("Removed region `{region_id}`"),
+    ))
+}
+
+/// Atomically add a new stdlib instrument track (`import` if needed, `node`,
+/// `connect` to the project's summing bus, starter `pattern`, `track`, `place`)
+/// into the entry `.maac` document.
+pub fn add_stdlib_track_to_project(
+    bundle: &SourceBundle,
+    preset: StdlibInstrumentPreset,
+    limits: &PlanLimits,
+    base_plan: Option<&PlanArtifact>,
+) -> Result<(EditedBundle, String, String), String> {
+    let entry_src = bundle
+        .sources
+        .get(&bundle.entry)
+        .ok_or_else(|| "missing entry source in bundle".to_string())?;
+    let mut doc =
+        SourceDocument::parse(entry_src).map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let tree = doc.authored().tree().clone();
+    let objects = tree
+        .get("objects")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "missing objects map".to_string())?;
+
+    let (bus_id, bus_port) = find_sum_bus_target(objects).ok_or_else(|| {
+        "cannot find a `core.sum/1` mix bus in the entry document to route the new track"
+            .to_string()
+    })?;
+
+    let mut ops = Vec::new();
+    let mut reserved: BTreeSet<String> = objects.keys().cloned().collect();
+
+    // 1. Reuse existing import for `preset.builtin`, or insert a new one.
+    let existing_alias = objects.iter().find_map(|(id, obj)| {
+        if obj.get("kind").and_then(|k| k.as_str()) != Some("import") {
+            return None;
+        }
+        let b = obj.pointer("/fields/builtin/v").and_then(|v| v.as_str())?;
+        (b == preset.builtin).then(|| id.clone())
+    });
+    let alias = match existing_alias {
+        Some(a) => a,
+        None => {
+            let a = reserve_unique_id(&mut reserved, preset.default_alias);
+            ops.push(Operation::InsertObject {
+                parent: Vec::new(),
+                id: a.clone(),
+                object_value: json!({
+                    "kind": "import",
+                    "fields": {
+                        "builtin": { "t": "string", "v": preset.builtin }
+                    },
+                    "children": {}
+                }),
+            });
+            a
+        }
+    };
+
+    // 2. Create instrument node + mix bus connection.
+    let node_id = reserve_unique_id(&mut reserved, preset.default_node_id);
+    let mut node_fields = serde_json::Map::new();
+    node_fields.insert(
+        "instrument".into(),
+        json!({ "t": "ref", "path": [alias, preset.instrument_name], "port": null }),
+    );
+    if !preset.is_kit {
+        node_fields.insert(
+            "config".into(),
+            json!({
+                "t": "record",
+                "fields": {
+                    "voices": { "t": "number", "n": "8", "d": "1" }
+                }
+            }),
+        );
+    }
+    ops.push(Operation::InsertObject {
+        parent: Vec::new(),
+        id: node_id.clone(),
+        object_value: json!({
+            "kind": "node",
+            "fields": Value::Object(node_fields),
+            "children": {}
+        }),
+    });
+
+    let conn_id = reserve_unique_id(&mut reserved, &format!("{node_id}_mix"));
+    ops.push(Operation::InsertObject {
+        parent: Vec::new(),
+        id: conn_id,
+        object_value: json!({
+            "kind": "connect",
+            "fields": {
+                "from": { "t": "ref", "path": [node_id], "port": "out" },
+                "to": { "t": "ref", "path": [bus_id], "port": bus_port }
+            },
+            "children": {}
+        }),
+    });
+
+    // 3. Create editable starter pattern (4q, with 1 starter note or drum hit so the track
+    //    immediately appears on the timeline and is ready for piano-roll / MIDI authoring).
+    let (proj_start_q, proj_end_q) = project_score_bounds_q(objects).unwrap_or((0.0, 16.0));
+    let pat_len_q = (proj_end_q - proj_start_q).clamp(4.0, 16.0).floor() as i64;
+    let pat_id = reserve_unique_id(&mut reserved, &format!("{node_id}_part"));
+    let starter_child = if preset.is_kit {
+        json!({
+            "h1": {
+                "kind": "hit",
+                "fields": {
+                    "at": quantity_q_json(0, 1),
+                    "key": { "t": "string", "v": preset.starter_pitch },
+                    "velocity": { "t": "number", "n": "7", "d": "10" }
+                },
+                "children": {}
+            }
+        })
+    } else {
+        json!({
+            "n1": {
+                "kind": "note",
+                "fields": {
+                    "at": quantity_q_json(0, 1),
+                    "dur": quantity_q_json(2, 1),
+                    "pitch": { "t": "symbol", "v": preset.starter_pitch },
+                    "velocity": { "t": "number", "n": "7", "d": "10" }
+                },
+                "children": {}
+            }
+        })
+    };
+    ops.push(Operation::InsertObject {
+        parent: Vec::new(),
+        id: pat_id.clone(),
+        object_value: json!({
+            "kind": "pattern",
+            "fields": {
+                "length": quantity_q_json(pat_len_q.max(4), 1)
+            },
+            "children": starter_child
+        }),
+    });
+
+    // 4. Create track & placement.
+    let track_id = reserve_unique_id(&mut reserved, &format!("{node_id}_trk"));
+    ops.push(Operation::InsertObject {
+        parent: Vec::new(),
+        id: track_id.clone(),
+        object_value: json!({
+            "kind": "track",
+            "fields": {
+                "target": { "t": "ref", "path": [node_id], "port": "events" }
+            },
+            "children": {}
+        }),
+    });
+
+    let place_id = reserve_unique_id(&mut reserved, &format!("{node_id}_place"));
+    let (start_n, start_d) = reduce_frac((proj_start_q * 4.0).round() as i64, 4);
+    ops.push(Operation::InsertObject {
+        parent: Vec::new(),
+        id: place_id,
+        object_value: json!({
+            "kind": "place",
+            "fields": {
+                "pattern": { "t": "ref", "path": [pat_id], "port": null },
+                "track": { "t": "ref", "path": [track_id], "port": null },
+                "at": quantity_q_json(start_n, start_d),
+                "count": { "t": "number", "n": "1", "d": "1" }
+            },
+            "children": {}
+        }),
+    });
+
+    let tx = Transaction::new(doc.revision().to_owned(), ops)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let context = build_edit_context(bundle, &doc, limits, base_plan)?;
+    doc.apply(&tx, &context)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let compiled_plan = context.take_compiled_artifact(doc.authored());
+
+    let mut updated = bundle.clone();
+    updated
+        .sources
+        .insert(updated.entry.clone(), doc.source().to_owned());
+    let summary = format!("Added {} track `{node_id}`", preset.label);
+    Ok((
+        EditedBundle {
+            bundle: updated,
+            compiled_plan,
+        },
+        node_id,
+        summary,
+    ))
+}
+
+fn read_quantity_bpm(value: &Value) -> Option<f64> {
+    if value.get("t")?.as_str()? != "quantity" {
+        return None;
+    }
+    if value.get("u")?.as_str()? != "bpm" {
+        return None;
+    }
+    let n: f64 = value.get("n")?.as_str()?.parse().ok()?;
+    let d: f64 = value.get("d")?.as_str()?.parse().ok()?;
+    (d > 0.0).then_some(n / d)
+}
+
+fn project_score_bounds_q(objects: &serde_json::Map<String, Value>) -> Option<(f64, f64)> {
+    let proj = objects
+        .values()
+        .find(|o| o.get("kind").and_then(|k| k.as_str()) == Some("project"))?;
+    let items = proj.pointer("/fields/score/items")?.as_array()?;
+    let a = read_quantity_q(items.first()?)?;
+    let b = read_quantity_q(items.get(1)?)?;
+    Some((frac_to_f64(a), frac_to_f64(b)))
+}
+
+fn slugify_ident(label: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut prev_us = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else if trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        trimmed.to_owned()
+    } else {
+        format!("{fallback}_{trimmed}")
+    }
+}
+
+fn unique_object_id(objects: &serde_json::Map<String, Value>, base: &str) -> String {
+    if !objects.contains_key(base) {
+        return base.to_owned();
+    }
+    for n in 2..1000 {
+        let cand = format!("{base}_{n}");
+        if !objects.contains_key(&cand) {
+            return cand;
+        }
+    }
+    format!("{base}_new")
+}
+
+fn reserve_unique_id(reserved: &mut BTreeSet<String>, base: &str) -> String {
+    if reserved.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    for n in 2..1000 {
+        let cand = format!("{base}_{n}");
+        if reserved.insert(cand.clone()) {
+            return cand;
+        }
+    }
+    let cand = format!("{base}_new");
+    reserved.insert(cand.clone());
+    cand
+}
+
+fn find_sum_bus_target(objects: &serde_json::Map<String, Value>) -> Option<(String, String)> {
+    let is_sum = |id: &str| {
+        objects.get(id).is_some_and(|o| {
+            o.get("kind").and_then(|k| k.as_str()) == Some("node")
+                && o.pointer("/fields/type/v").and_then(|v| v.as_str()) == Some("core.sum/1")
+        })
+    };
+
+    // Walk upstream from `project.output` to find the primary mix sum bus.
+    if let Some(out_node) = objects
+        .values()
+        .find(|o| o.get("kind").and_then(|k| k.as_str()) == Some("project"))
+        .and_then(|p| p.pointer("/fields/output/path/0"))
+        .and_then(|v| v.as_str())
+    {
+        let mut queue = std::collections::VecDeque::from([out_node.to_owned()]);
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = queue.pop_front() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if is_sum(&cur) {
+                return Some((cur, "in".to_owned()));
+            }
+            for obj in objects.values() {
+                if obj.get("kind").and_then(|k| k.as_str()) != Some("connect") {
+                    continue;
+                }
+                if obj.pointer("/fields/to/path/0").and_then(|v| v.as_str()) == Some(cur.as_str()) {
+                    if let Some(from_id) =
+                        obj.pointer("/fields/from/path/0").and_then(|v| v.as_str())
+                    {
+                        queue.push_back(from_id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: any `core.sum/1` node declared in the entry document.
+    objects
+        .keys()
+        .find(|id| is_sum(id))
+        .map(|id| (id.clone(), "in".to_owned()))
+}
+
 /// Insert a new drum `hit` into the entry document's leaf `pattern` covering
 /// `(track_name, score_q)`.
 pub fn add_hit_at_score_pos(
@@ -1635,5 +2349,76 @@ mod tests {
             load_from_edited(entry, tmp_dir.clone(), edited).expect("recompile after batch");
         assert_eq!(after.notes.len(), 10);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn edits_bpm_adds_and_deletes_regions_and_adds_stdlib_tracks_on_hello() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/hello.maac");
+        let data = load_and_compile(&path).expect("compile hello");
+        assert!((data.tempo_bpm - 84.0).abs() < 0.1);
+
+        // 1. Change BPM atomically from 84 -> 112.
+        let (b_bpm, bpm_summary) =
+            set_project_bpm(&data.bundle, 112.0, &data.limits, Some(&data.plan))
+                .expect("set BPM to 112");
+        assert!(bpm_summary.contains("112 BPM"));
+        let d1 = load_from_edited(data.entry_path.clone(), data.project_root.clone(), b_bpm)
+            .expect("recompile after BPM edit");
+        assert!((d1.tempo_bpm - 112.0).abs() < 0.1);
+
+        // 2. Add a declared region and then delete it cleanly.
+        let (b_reg, _) =
+            add_region_to_project(&d1.bundle, 0.0, 8.0, "Verse A", &d1.limits, Some(&d1.plan))
+                .expect("add region");
+        let d2 = load_from_edited(d1.entry_path.clone(), d1.project_root.clone(), b_reg)
+            .expect("recompile with region");
+        assert_eq!(d2.regions.len(), 1);
+        assert_eq!(d2.regions[0].label.as_deref(), Some("Verse A"));
+
+        let reg_id = d2.regions[0].id.clone();
+        let (b_del, _) =
+            delete_region_from_project(&d2.bundle, &reg_id, &d2.limits, Some(&d2.plan))
+                .expect("delete region");
+        let d3 = load_from_edited(d2.entry_path.clone(), d2.project_root.clone(), b_del)
+            .expect("recompile after region delete");
+        assert!(d3.regions.is_empty());
+
+        // 3. Add a Studio Bass track (reuses existing `studio` import) AND an Orchestra Violins track (adds `orchestra` import).
+        let bass_preset = STDLIB_TRACK_PRESETS
+            .iter()
+            .copied()
+            .find(|p| p.instrument_name == "bass")
+            .unwrap();
+        let (b_bass, bass_id, _) =
+            add_stdlib_track_to_project(&d3.bundle, bass_preset, &d3.limits, Some(&d3.plan))
+                .expect("add studio bass track");
+        assert_eq!(bass_id, "bass");
+        let d4 = load_from_edited(d3.entry_path.clone(), d3.project_root.clone(), b_bass)
+            .expect("recompile with bass track");
+        assert!(d4.tracks.iter().any(|t| t.name == "bass"));
+
+        let violins_preset = STDLIB_TRACK_PRESETS
+            .iter()
+            .copied()
+            .find(|p| p.instrument_name == "violins")
+            .unwrap();
+        let (b_vln, vln_id, _) =
+            add_stdlib_track_to_project(&d4.bundle, violins_preset, &d4.limits, Some(&d4.plan))
+                .expect("add orchestra violins track");
+        assert_eq!(vln_id, "violins");
+        let d5 = load_from_edited(d4.entry_path.clone(), d4.project_root.clone(), b_vln)
+            .expect("recompile with violins track");
+        assert!(d5.tracks.iter().any(|t| t.name == "violins"));
+        assert_eq!(d5.tracks.len(), data.tracks.len() + 2);
+
+        // 4. Verify every remaining curated preset (including kit `drums` and `std/acoustic/1.0.0`)
+        //    inserts and compiles cleanly onto a fresh copy of `hello.maac`.
+        for &preset in STDLIB_TRACK_PRESETS {
+            let (edited, node_id, _) =
+                add_stdlib_track_to_project(&data.bundle, preset, &data.limits, Some(&data.plan))
+                    .unwrap_or_else(|e| panic!("preset `{}` failed: {e}", preset.label));
+            assert!(edited.compiled_plan.is_some());
+            assert!(!node_id.is_empty());
+        }
     }
 }

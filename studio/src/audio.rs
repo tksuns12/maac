@@ -53,6 +53,9 @@ enum PreviewCmd {
         tag: u8,
         sustained: bool,
     },
+    MetronomeClick {
+        accent: bool,
+    },
     AllNotesOff,
 }
 
@@ -380,7 +383,7 @@ impl PreviewSynth {
                     }
                 }
             }
-            PreviewCmd::PlayClip { .. } => {}
+            PreviewCmd::PlayClip { .. } | PreviewCmd::MetronomeClick { .. } => {}
         }
     }
 
@@ -533,6 +536,11 @@ impl PreviewHandle {
         self.push_preview_cmd(PreviewCmd::AllNotesOff);
     }
 
+    /// Fire a standalone metronome click (used for 1-bar recording count-in while stopped).
+    pub fn trigger_metronome_click(&self, accent: bool) {
+        self.push_preview_cmd(PreviewCmd::MetronomeClick { accent });
+    }
+
     /// Whether incoming MIDI NoteOn should fire the built-in zero-latency preview synth
     /// directly on the MIDI callback thread (false when Track-Timbre preview handles audio).
     pub fn midi_direct_synth(&self) -> bool {
@@ -629,6 +637,10 @@ impl AudioEngine {
 
     pub fn metronome_enabled(&self) -> bool {
         self.state.metronome_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn trigger_metronome_click(&self, accent: bool) {
+        self.preview_handle().trigger_metronome_click(accent);
     }
 
     pub fn set_metronome_beats(&self, beats: Vec<MetronomeBeat>) {
@@ -864,6 +876,9 @@ impl CallbackRunner {
                         sustained,
                     } => {
                         self.clips.trigger(clip, tag, sustained);
+                    }
+                    PreviewCmd::MetronomeClick { accent } => {
+                        self.metronome.trigger(accent);
                     }
                     PreviewCmd::NoteOff { midi } => {
                         self.preview.apply_cmd(PreviewCmd::NoteOff { midi });

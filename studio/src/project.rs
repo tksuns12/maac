@@ -76,6 +76,7 @@ pub struct ProjectData {
     pub total_frames: u64,
     pub sample_rate_hz: u32,
     pub channels: usize,
+    pub tempo_bpm: f32,
     pub regions: Vec<RegionSpan>,
     pub bars: Vec<BarTick>,
     pub notes: Vec<RollNote>,
@@ -145,6 +146,15 @@ impl ProjectData {
         let frac = (frame.saturating_sub(cur.frame) as f64 / span as f64).clamp(0.0, 0.9999);
         let beat = (frac * cur.beats.max(1) as f64).floor() as u32 + 1;
         format!("Bar {}.{}", cur.bar, beat)
+    }
+
+    /// Beats per bar at `frame` (defaulting to 4 when no meter is declared).
+    pub fn beats_per_bar_at(&self, frame: u64) -> u32 {
+        if self.bars.is_empty() {
+            return 4;
+        }
+        let idx = self.bars.partition_point(|b| b.frame <= frame);
+        self.bars[idx.saturating_sub(1)].beats.max(1)
     }
 
     /// Build sorted metronome beat positions (`accent = true` on bar downbeats)
@@ -466,6 +476,15 @@ pub fn load_from_bundle_with_plan(
         None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
     };
 
+    let tempo_bpm = plan_json
+        .as_deref()
+        .and_then(|j| j.pointer("/tempo/points/0/bpm"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| parse_rational(s).ok())
+        .and_then(|r| r.to_f32())
+        .filter(|b| b.is_finite() && *b > 1.0)
+        .unwrap_or(120.0);
+
     let title = canonical_entry
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -483,6 +502,7 @@ pub fn load_from_bundle_with_plan(
         total_frames,
         sample_rate_hz,
         channels,
+        tempo_bpm,
         regions,
         bars,
         notes,

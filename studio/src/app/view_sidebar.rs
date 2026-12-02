@@ -852,7 +852,10 @@ impl StudioApp {
             );
         }
 
-        // External AU / CLAP Plugin Picker, SF2 Preset Picker, and Hosted Plugin Inspector
+        // External AU / CLAP Plugin Picker, SF2 Preset Picker, Stdlib Track Picker, and Hosted Plugin Inspector
+        if self.show_track_picker {
+            col = col.push(self.view_track_picker_card());
+        }
         if let Some((target, kind)) = &self.plugin_picker {
             col = col.push(self.view_plugin_picker_card(target, *kind));
         }
@@ -915,10 +918,34 @@ impl StudioApp {
         }
 
         col = col.push(Space::new().height(4));
+        let busy = self.editing;
+        let add_reg_lbl = if self.loop_range.is_some() {
+            "+ From Loop"
+        } else {
+            "+ 4 Bars"
+        };
         col = col.push(
-            text("REGIONS")
-                .size(11)
-                .color(Color::from_rgb(0.58, 0.66, 0.78)),
+            row![
+                text("REGIONS")
+                    .size(11)
+                    .color(Color::from_rgb(0.58, 0.66, 0.78)),
+                space::horizontal(),
+                button(text(add_reg_lbl).size(10.5))
+                    .padding([2, 7])
+                    .style(studio_button_style)
+                    .on_press_maybe((!busy).then_some(Message::AddRegionFromLoop)),
+            ]
+            .align_y(Alignment::Center),
+        );
+        col = col.push(
+            text_input(
+                "New region name (e.g. Verse, Chorus)",
+                &self.region_name_draft,
+            )
+            .on_input(Message::RegionNameDraftChanged)
+            .on_submit(Message::AddRegionFromLoop)
+            .size(11)
+            .padding([4, 7]),
         );
         if proj.regions.is_empty() {
             col = col.push(
@@ -933,6 +960,7 @@ impl StudioApp {
                     start: r.start_frame,
                     end: r.end_frame,
                 };
+                let reg_id = r.id.clone();
                 let time_str = format!(
                     "{}–{}",
                     format_time(r.start_frame, proj.sample_rate_hz),
@@ -952,8 +980,12 @@ impl StudioApp {
                             .padding([2, 7])
                             .style(studio_button_style)
                             .on_press(Message::LoopRegion(span)),
+                        button(text("×").size(11))
+                            .padding([2, 6])
+                            .style(studio_button_style)
+                            .on_press_maybe((!busy).then_some(Message::DeleteRegion(reg_id))),
                     ]
-                    .spacing(6)
+                    .spacing(4)
                     .align_y(Alignment::Center),
                 );
             }
@@ -1134,6 +1166,77 @@ impl StudioApp {
                     color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
                     width: 1.0,
                     radius: 0.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_track_picker_card(&self) -> Element<'_, Message> {
+        let busy = self.editing;
+        let header = row![
+            text("ADD INSTRUMENT TRACK")
+                .size(10.5)
+                .color(Color::from_rgb(0.45, 0.88, 0.72)),
+            space::horizontal(),
+            button(text("×").size(11))
+                .padding([1, 6])
+                .style(studio_button_style)
+                .on_press(Message::ToggleTrackPicker),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut body = Column::new().spacing(6);
+        body = body.push(header);
+        body = body.push(
+            text("Inserts import, node, mix-bus connect, starter pattern, track & place.")
+                .size(10)
+                .color(Color::from_rgb(0.56, 0.62, 0.72)),
+        );
+
+        for category in ["Studio", "Orchestra", "Acoustic"] {
+            body = body.push(
+                text(category.to_uppercase())
+                    .size(9.5)
+                    .color(Color::from_rgb(0.58, 0.68, 0.80)),
+            );
+            let presets: Vec<StdlibInstrumentPreset> = STDLIB_TRACK_PRESETS
+                .iter()
+                .copied()
+                .filter(|p| p.category == category)
+                .collect();
+            for chunk in presets.chunks(2) {
+                let mut pair = Row::new().spacing(4);
+                for &preset in chunk {
+                    let badge = if preset.is_kit {
+                        format!("{} (Kit)", preset.label)
+                    } else {
+                        preset.label.to_owned()
+                    };
+                    pair = pair.push(
+                        button(text(badge).size(10.5))
+                            .width(Length::FillPortion(1))
+                            .padding([4, 6])
+                            .style(studio_button_style)
+                            .on_press_maybe((!busy).then_some(Message::AddStdlibTrack(preset))),
+                    );
+                }
+                if chunk.len() == 1 {
+                    pair = pair.push(Space::new().width(Length::FillPortion(1)));
+                }
+                body = body.push(pair);
+            }
+        }
+
+        container(body)
+            .padding(9)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.105, 0.132, 0.145))),
+                border: Border {
+                    color: Color::from_rgba(0.32, 0.76, 0.62, 0.48),
+                    width: 1.0,
+                    radius: 5.0.into(),
                 },
                 ..Default::default()
             })
