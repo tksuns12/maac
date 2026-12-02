@@ -1037,7 +1037,7 @@ pub fn run_agent_turn(
 }
 
 /// Copy text to the system clipboard (`pbcopy` on macOS; `wl-copy`, `xclip`, or
-/// `xsel` on Linux).
+/// `xsel` on Linux; PowerShell `Set-Clipboard` or `clip.exe` on Windows).
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -1094,12 +1094,13 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
             .stdin(Stdio::piped())
             .spawn()
         {
-            if let Some(mut stdin) = child.stdin.take() {
-                if stdin.write_all(text.as_bytes()).is_ok()
-                    && child.wait().is_ok_and(|st| st.success())
-                {
-                    return Ok(());
-                }
+            // Drop `stdin` before waiting so `[Console]::In.ReadToEnd()` sees EOF.
+            let wrote = child
+                .stdin
+                .take()
+                .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+            if wrote && child.wait().is_ok_and(|st| st.success()) {
+                return Ok(());
             }
         }
         let mut child = Command::new("clip")
