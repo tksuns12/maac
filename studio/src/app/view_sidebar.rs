@@ -219,7 +219,20 @@ impl StudioApp {
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
-                row![space::horizontal(), del_btn],
+                row![
+                    button(text("Quantize (Q)").size(10.5))
+                        .padding([3, 7])
+                        .style(studio_button_style)
+                        .on_press_maybe((!busy).then_some(Message::QuantizeSelectedNotes)),
+                    button(text("Copy (⌘C)").size(10.5))
+                        .padding([3, 7])
+                        .style(studio_button_style)
+                        .on_press(Message::CopySelectedNotes),
+                    space::horizontal(),
+                    del_btn,
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
             ]
             .spacing(6);
 
@@ -426,15 +439,23 @@ impl StudioApp {
                     .align_y(Alignment::Center),
                 );
 
-                let dup_btn = button(text("Duplicate (⌘D)").size(11))
-                    .padding([3, 8])
+                let quant_btn = button(text("Quant (Q)").size(10.5))
+                    .padding([3, 7])
+                    .style(studio_button_style)
+                    .on_press_maybe((!busy).then_some(Message::QuantizeSelectedNotes));
+                let copy_btn = button(text("Copy").size(10.5))
+                    .padding([3, 7])
+                    .style(studio_button_style)
+                    .on_press(Message::CopySelectedNotes);
+                let dup_btn = button(text("Dup (⌘D)").size(10.5))
+                    .padding([3, 7])
                     .style(studio_button_style)
                     .on_press_maybe((!busy).then_some(Message::ApplyNoteEdit {
                         source_path: sp.clone(),
                         edit: NoteEdit::Duplicate,
                     }));
-                let del_btn = button(text("Delete (⌫)").size(11))
-                    .padding([3, 8])
+                let del_btn = button(text("Del (⌫)").size(10.5))
+                    .padding([3, 7])
                     .style(|theme, status| {
                         accent_button_style(Color::from_rgb(0.68, 0.22, 0.26), theme, status)
                     })
@@ -442,7 +463,11 @@ impl StudioApp {
                         source_path: sp,
                         edit: NoteEdit::Delete,
                     }));
-                card = card.push(row![dup_btn, space::horizontal(), del_btn].spacing(6));
+                card = card.push(
+                    row![quant_btn, copy_btn, dup_btn, space::horizontal(), del_btn]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                );
 
                 if note.shared_occurrences > 1 {
                     card = card.push(
@@ -637,15 +662,22 @@ impl StudioApp {
                     .align_y(Alignment::Center),
                 );
 
-                let dup_btn = button(text("Duplicate (⌘D)").size(11))
-                    .padding([3, 8])
+                let quant_btn = button(text("Quant 1/16").size(10.5))
+                    .padding([3, 7])
+                    .style(studio_button_style)
+                    .on_press_maybe((!busy).then_some(Message::ApplyNoteEdit {
+                        source_path: sp.clone(),
+                        edit: NoteEdit::QuantizeAt(4),
+                    }));
+                let dup_btn = button(text("Duplicate (⌘D)").size(10.5))
+                    .padding([3, 7])
                     .style(studio_button_style)
                     .on_press_maybe((!busy).then_some(Message::ApplyNoteEdit {
                         source_path: sp.clone(),
                         edit: NoteEdit::Duplicate,
                     }));
-                let del_btn = button(text("Delete (⌫)").size(11))
-                    .padding([3, 8])
+                let del_btn = button(text("Delete (⌫)").size(10.5))
+                    .padding([3, 7])
                     .style(|theme, status| {
                         accent_button_style(Color::from_rgb(0.68, 0.22, 0.26), theme, status)
                     })
@@ -653,7 +685,11 @@ impl StudioApp {
                         source_path: sp,
                         edit: NoteEdit::Delete,
                     }));
-                card = card.push(row![dup_btn, space::horizontal(), del_btn].spacing(6));
+                card = card.push(
+                    row![quant_btn, dup_btn, space::horizontal(), del_btn]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                );
 
                 if hit.shared_occurrences > 1 {
                     card = card.push(

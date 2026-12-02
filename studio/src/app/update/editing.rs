@@ -1137,6 +1137,133 @@ impl StudioApp {
                 )
             }
 
+            Message::CopySelectedNotes => {
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                if self.selected_notes.is_empty() {
+                    return Task::none();
+                }
+                let mut picked: Vec<(f64, f64, i32, f32)> = proj
+                    .notes
+                    .iter()
+                    .filter(|n| self.selected_notes.contains(&n.address))
+                    .map(|n| {
+                        let on_q = proj.frame_to_score_q(n.on_frame);
+                        let off_q = proj.frame_to_score_q(n.off_frame);
+                        let dur_q = (off_q - on_q).max(0.25);
+                        (
+                            on_q,
+                            dur_q,
+                            n.midi_pitch.round() as i32,
+                            n.velocity.clamp(0.05, 1.0),
+                        )
+                    })
+                    .collect();
+                if picked.is_empty() {
+                    return Task::none();
+                }
+                picked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+                let origin_q = picked[0].0;
+                self.note_clipboard = picked
+                    .into_iter()
+                    .map(|(on_q, dur_q, midi, velocity)| CopiedNote {
+                        offset_q: (on_q - origin_q).max(0.0),
+                        dur_q,
+                        midi,
+                        velocity,
+                    })
+                    .collect();
+                self.last_reload_note = Some(format!(
+                    "Copied {} note(s) — press ⌘V to paste at playhead",
+                    self.note_clipboard.len()
+                ));
+                Task::none()
+            }
+
+            Message::PasteNotesAtPlayhead => {
+                if self.editing || self.note_clipboard.is_empty() {
+                    return Task::none();
+                }
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
+                    return Task::none();
+                };
+                let Some(track_name) = self.active_note_track_name() else {
+                    self.edit_error = Some("No melodic track available for paste".into());
+                    return Task::none();
+                };
+                let base_q = proj.frame_to_score_q(self.playhead_frame);
+                let batch: Vec<BatchInsertNote> = self
+                    .note_clipboard
+                    .iter()
+                    .map(|n| BatchInsertNote {
+                        score_q: base_q + n.offset_q,
+                        dur_q: n.dur_q,
+                        midi_pitch: n.midi,
+                        velocity: n.velocity,
+                    })
+                    .collect();
+                let count = batch.len();
+                let bundle = proj.bundle.clone();
+                let base_plan = proj.plan.clone();
+                let entry_path = proj.entry_path.clone();
+                let project_root = proj.project_root.clone();
+                let limits = proj.limits;
+                self.editing = true;
+                self.edit_error = None;
+                self.last_reload_note = Some(format!("Pasting {count} note(s)..."));
+                Task::perform(
+                    async move {
+                        let handle = std::thread::spawn(move || {
+                            let started = Instant::now();
+                            let (edited, _, summary) = add_notes_batch_at_score_pos(
+                                &bundle,
+                                &track_name,
+                                &batch,
+                                &limits,
+                                Some(&base_plan),
+                            )?;
+                            let mut recompiled =
+                                load_from_edited(entry_path, project_root, edited)?;
+                            recompiled.compile_ms = started.elapsed().as_millis() as u64;
+                            Ok((Box::new(recompiled), summary))
+                        });
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("paste worker panicked".into()))
+                    },
+                    move |res| match res {
+                        Ok((data, summary)) => Message::NoteEditApplied {
+                            prev_source: prev_source.clone(),
+                            summary: summary.replace("Recorded", "Pasted"),
+                            result: Ok(data),
+                        },
+                        Err(err) => Message::NoteEditApplied {
+                            prev_source: prev_source.clone(),
+                            summary: String::new(),
+                            result: Err(err),
+                        },
+                    },
+                )
+            }
+
+            Message::QuantizeSelectedNotes => {
+                if self.editing || self.selected_notes.is_empty() {
+                    return Task::none();
+                }
+                let subdiv = match self.quantize_grid {
+                    QuantizeGrid::Quarter => 1,
+                    QuantizeGrid::Eighth => 2,
+                    QuantizeGrid::Sixteenth | QuantizeGrid::Free => 4,
+                };
+                self.update(Message::ApplyBatchNoteEdit(BatchNoteEdit::QuantizeAt(
+                    subdiv,
+                )))
+            }
+
             Message::StepBpm(delta) => {
                 if self.editing {
                     return Task::none();

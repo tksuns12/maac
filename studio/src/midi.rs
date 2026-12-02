@@ -366,6 +366,35 @@ impl MidiInputManager {
     }
 }
 
+/// Standard DAW QWERTY-to-MIDI musical typing layout (1.5 octaves):
+/// - White keys: `A`(C), `S`(D), `D`(E), `F`(F), `G`(G), `H`(A), `J`(B), `K`(C+1), `L`(D+1), `;`(E+1)
+/// - Black keys: `W`(C#), `E`(D#), `T`(F#), `Y`(G#), `U`(A#), `O`(C#+1), `P`(D#+1)
+pub fn musical_typing_key_to_midi(key: char, base_octave: i32) -> Option<u8> {
+    let offset: i32 = match key.to_ascii_lowercase() {
+        'a' => 0,
+        'w' => 1,
+        's' => 2,
+        'e' => 3,
+        'd' => 4,
+        'f' => 5,
+        't' => 6,
+        'g' => 7,
+        'y' => 8,
+        'h' => 9,
+        'u' => 10,
+        'j' => 11,
+        'k' => 12,
+        'o' => 13,
+        'l' => 14,
+        'p' => 15,
+        ';' => 16,
+        _ => return None,
+    };
+    let base_c = (base_octave.clamp(1, 6) + 1) * 12; // octave 4 => C4 = 60
+    let midi = base_c + offset;
+    (12..=119).contains(&midi).then_some(midi as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +470,15 @@ mod tests {
         assert!((QuantizeGrid::Eighth.snap_score_q(0.62) - 0.5).abs() < 1e-6);
         assert!((QuantizeGrid::Quarter.snap_score_q(1.7) - 2.0).abs() < 1e-6);
         assert!((QuantizeGrid::Free.snap_score_q(0.36) - 0.375).abs() < 1e-6);
+    }
+
+    #[test]
+    fn musical_typing_maps_qwerty_keys_and_octaves() {
+        assert_eq!(musical_typing_key_to_midi('a', 4), Some(60)); // C4
+        assert_eq!(musical_typing_key_to_midi('w', 4), Some(61)); // C#4
+        assert_eq!(musical_typing_key_to_midi('k', 4), Some(72)); // C5
+        assert_eq!(musical_typing_key_to_midi(';', 4), Some(76)); // E5
+        assert_eq!(musical_typing_key_to_midi('A', 3), Some(48)); // C3
+        assert_eq!(musical_typing_key_to_midi('z', 4), None);
     }
 }

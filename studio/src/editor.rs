@@ -38,6 +38,7 @@ pub enum NoteEdit {
     SetHitKey(String),
     ShiftAtQuarter16ths(i64),
     ShiftDurQuarter16ths(i64),
+    QuantizeAt(i64),
     SetVelocity(f32),
     Duplicate,
     Delete,
@@ -48,6 +49,7 @@ pub enum BatchNoteEdit {
     ShiftPitchSemitones(i32),
     ShiftAtQuarter16ths(i64),
     ShiftDurQuarter16ths(i64),
+    QuantizeAt(i64),
     SetVelocity(f32),
     Delete,
 }
@@ -230,6 +232,7 @@ pub fn apply_batch_note_edit(
             }
             BatchNoteEdit::ShiftAtQuarter16ths(d) => NoteEdit::ShiftAtQuarter16ths(*d),
             BatchNoteEdit::ShiftDurQuarter16ths(d) => NoteEdit::ShiftDurQuarter16ths(*d),
+            BatchNoteEdit::QuantizeAt(subdiv) => NoteEdit::QuantizeAt(*subdiv),
             BatchNoteEdit::SetVelocity(v) => NoteEdit::SetVelocity(*v),
             BatchNoteEdit::Delete => NoteEdit::Delete,
         };
@@ -253,6 +256,9 @@ pub fn apply_batch_note_edit(
         BatchNoteEdit::ShiftPitchSemitones(d) => format!("Transposed {touched} notes ({d:+})"),
         BatchNoteEdit::ShiftAtQuarter16ths(d) => format!("Shifted {touched} notes ({d:+}/4q)"),
         BatchNoteEdit::ShiftDurQuarter16ths(d) => format!("Resized {touched} notes ({d:+}/4q)"),
+        BatchNoteEdit::QuantizeAt(subdiv) => {
+            format!("Quantized {touched} notes to 1/{}", (subdiv * 4).max(4))
+        }
         BatchNoteEdit::SetVelocity(v) => format!("Set velocity {:.2} on {touched} notes", v),
         BatchNoteEdit::Delete => format!("Deleted {touched} notes"),
     };
@@ -2634,6 +2640,27 @@ fn build_operations(
             };
             Ok((vec![op], format!("Dur → {}", format_q(num, den))))
         }
+        NoteEdit::QuantizeAt(subdiv_per_q) => {
+            let subdiv = subdiv_per_q.clamp(1, 16);
+            let q_f = frac_to_f64(info.at_q);
+            let snapped_ticks = (q_f * subdiv as f64).round().max(0.0) as i64;
+            let (mut num, mut den) = reduce_frac(snapped_ticks, subdiv);
+            if let Some(len) = info.pattern_length_q {
+                let max_at = add_frac(len, (-1, subdiv.max(4)));
+                if max_at.0 >= 0 && cmp_frac((num, den), max_at) > 0 {
+                    num = max_at.0;
+                    den = max_at.1;
+                }
+            }
+            let op = Operation::Set {
+                object: info.path.clone(),
+                field: vec!["at".into()],
+                value: quantity_q_json(num, den),
+                expect: None,
+                expect_absent: false,
+            };
+            Ok((vec![op], format!("Quantized → {}", format_q(num, den))))
+        }
         NoteEdit::SetVelocity(vel) => {
             let pct = (vel.clamp(0.05, 1.0) * 100.0).round() as i64;
             let (n, d) = reduce_frac(pct, 100);
@@ -3207,6 +3234,53 @@ mod tests {
         assert!(
             delete_track_from_project(&d6.bundle, "piano", &d6.limits, Some(&d6.plan)).is_err(),
             "must refuse to delete last track"
+        );
+    }
+
+    #[test]
+    fn batch_quantizes_off_grid_notes_atomically() {
+        let src = create_starter_project_source("QuantizeTest");
+        let mut sources = std::collections::BTreeMap::new();
+        sources.insert("quant.maac".into(), src);
+        let bundle = SourceBundle {
+            entry: "quant.maac".into(),
+            sources,
+            assets: std::collections::BTreeMap::new(),
+        };
+        let proj = crate::project::load_from_bundle(
+            std::path::PathBuf::from("quant.maac"),
+            std::path::PathBuf::from("."),
+            bundle,
+        )
+        .expect("compile starter");
+
+        // Nudge first note +1/4q off the beat (0q -> 1/4q), then quantize to 1/4-note grid (subdiv=1) -> back to 0q.
+        let n1_path = vec!["melody".to_owned(), "n1".to_owned()];
+        let (b_off, _) = apply_note_edit(
+            &proj.bundle,
+            &n1_path,
+            NoteEdit::ShiftAtQuarter16ths(1),
+            &proj.limits,
+            Some(&proj.plan),
+        )
+        .expect("nudge note off grid");
+        assert_eq!(
+            inspect_note_in_bundle(&b_off.bundle, &n1_path)
+                .unwrap()
+                .at_q,
+            (1, 4)
+        );
+        let (b_q, _) = apply_batch_note_edit(
+            &b_off.bundle,
+            std::slice::from_ref(&n1_path),
+            BatchNoteEdit::QuantizeAt(1),
+            &proj.limits,
+            b_off.compiled_plan.as_ref(),
+        )
+        .expect("quantize note back to beat");
+        assert_eq!(
+            inspect_note_in_bundle(&b_q.bundle, &n1_path).unwrap().at_q,
+            (0, 1)
         );
     }
 }

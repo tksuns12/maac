@@ -38,6 +38,102 @@ pub fn track_color(index: usize) -> Color {
     TRACK_PALETTE[index % TRACK_PALETTE.len()]
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScaleKind {
+    #[default]
+    Off,
+    Major,
+    Minor,
+    PentatonicMajor,
+    PentatonicMinor,
+    Dorian,
+}
+
+impl ScaleKind {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Major,
+            Self::Major => Self::Minor,
+            Self::Minor => Self::PentatonicMajor,
+            Self::PentatonicMajor => Self::PentatonicMinor,
+            Self::PentatonicMinor => Self::Dorian,
+            Self::Dorian => Self::Off,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "Scale",
+            Self::Major => "Maj",
+            Self::Minor => "Min",
+            Self::PentatonicMajor => "Pent",
+            Self::PentatonicMinor => "MinP",
+            Self::Dorian => "Dor",
+        }
+    }
+
+    pub fn intervals(self) -> &'static [u8] {
+        match self {
+            Self::Off => &[],
+            Self::Major => &[0, 2, 4, 5, 7, 9, 11],
+            Self::Minor => &[0, 2, 3, 5, 7, 8, 10],
+            Self::PentatonicMajor => &[0, 2, 4, 7, 9],
+            Self::PentatonicMinor => &[0, 3, 5, 7, 10],
+            Self::Dorian => &[0, 2, 3, 5, 7, 9, 10],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScaleGuide {
+    /// Pitch class root `0..=11` (`0 = C`, `9 = A`, etc.)
+    pub root: u8,
+    pub kind: ScaleKind,
+}
+
+impl ScaleGuide {
+    pub const ROOT_NAMES: [&'static str; 12] = [
+        "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+    ];
+
+    pub fn is_active(self) -> bool {
+        self.kind != ScaleKind::Off
+    }
+
+    pub fn root_name(self) -> &'static str {
+        Self::ROOT_NAMES[(self.root % 12) as usize]
+    }
+
+    pub fn contains_midi(self, midi: i32) -> bool {
+        if !self.is_active() {
+            return true;
+        }
+        let pc = ((midi - i32::from(self.root)).rem_euclid(12)) as u8;
+        self.kind.intervals().contains(&pc)
+    }
+
+    pub fn is_tonic(self, midi: i32) -> bool {
+        self.is_active() && (midi.rem_euclid(12) as u8) == (self.root % 12)
+    }
+
+    /// Snap a MIDI pitch to the nearest in-scale note when the guide is active.
+    pub fn snap_midi(self, midi: i32) -> i32 {
+        let clamped = midi.clamp(12, 119);
+        if !self.is_active() || self.contains_midi(clamped) {
+            return clamped;
+        }
+        for delta in 1..=6 {
+            if clamped + delta <= 119 && self.contains_midi(clamped + delta) {
+                return clamped + delta;
+            }
+            if clamped - delta >= 12 && self.contains_midi(clamped - delta) {
+                return clamped - delta;
+            }
+        }
+        clamped
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum TimelineAction {
     Seek(u64),
@@ -192,6 +288,7 @@ pub struct TimelineView<'a> {
     pub review_pins: &'a [ReviewPin],
     pub ai_highlight: Option<&'a AiEditHighlight>,
     pub live_recorded_notes: &'a [RecordedNote],
+    pub scale_guide: ScaleGuide,
 }
 
 impl<'a> TimelineView<'a> {
@@ -761,7 +858,9 @@ impl TimelineView<'_> {
                                 && (pos.y - prev_p.y).abs() < 10.0
                             {
                                 state.last_empty_click = None;
-                                let midi_pitch = self.y_to_midi(pos.y, bounds.height);
+                                let midi_pitch = self
+                                    .scale_guide
+                                    .snap_midi(self.y_to_midi(pos.y, bounds.height));
                                 return (
                                     true,
                                     Some(TimelineAction::AddNoteAt {
@@ -1150,10 +1249,39 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
             }
         }
 
-        // 2. Piano roll horizontal octave grid lines (every C: MIDI % 12 == 0).
+        // 2. Piano roll scale/key row highlights + horizontal octave grid lines (every C: MIDI % 12 == 0).
         let min_p = self.project.min_pitch;
         let max_p = self.project.max_pitch;
         let pitch_span = (max_p - min_p).max(1.0);
+        if self.scale_guide.is_active() {
+            let row_h = (roll_h / pitch_span).max(1.5);
+            let lo_midi = (min_p.floor() as i32).max(12);
+            let hi_midi = (max_p.ceil() as i32).min(119);
+            for m in lo_midi..=hi_midi {
+                if !self.scale_guide.contains_midi(m) {
+                    continue;
+                }
+                let norm = (m as f32 - min_p) / pitch_span;
+                let y = (roll_bottom - norm * roll_h - row_h * 0.5).clamp(roll_top, roll_bottom);
+                let h_clamped = row_h.min(roll_bottom - y).max(1.0);
+                let fill = if self.scale_guide.is_tonic(m) {
+                    Color::from_rgba(0.24, 0.72, 0.78, 0.14)
+                } else {
+                    Color::from_rgba(0.56, 0.72, 0.96, 0.055)
+                };
+                frame.fill_rectangle(Point::new(0.0, y), Size::new(w, h_clamped), fill);
+                if self.scale_guide.is_tonic(m) && (m.rem_euclid(12) != 0) {
+                    let octave = (m / 12) - 1;
+                    frame.fill_text(Text {
+                        content: format!("{}{octave}", self.scale_guide.root_name()),
+                        position: Point::new(4.0, (y + h_clamped * 0.5 - 5.5).max(roll_top)),
+                        color: Color::from_rgba(0.36, 0.84, 0.90, 0.72),
+                        size: iced::Pixels(9.5),
+                        ..Text::default()
+                    });
+                }
+            }
+        }
         let first_oct = ((min_p / 12.0).ceil() as i32) * 12;
         let mut midi = first_oct;
         while (midi as f32) <= max_p {
@@ -1913,4 +2041,31 @@ fn choose_bar_stride(visible_bars: usize) -> i64 {
         }
     }
     32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_guide_identifies_and_snaps_notes_cleanly() {
+        let c_maj = ScaleGuide {
+            root: 0,
+            kind: ScaleKind::Major,
+        };
+        assert!(c_maj.contains_midi(60)); // C4
+        assert!(c_maj.is_tonic(60));
+        assert!(!c_maj.contains_midi(61)); // C#4
+        assert_eq!(c_maj.snap_midi(61), 62); // snaps to D4
+        assert_eq!(c_maj.snap_midi(64), 64); // E4 unchanged
+
+        let a_min = ScaleGuide {
+            root: 9,
+            kind: ScaleKind::Minor,
+        };
+        assert!(a_min.contains_midi(69)); // A4
+        assert!(a_min.contains_midi(72)); // C5
+        assert!(!a_min.contains_midi(70)); // Bb4
+        assert_eq!(a_min.snap_midi(70), 71); // B4
+    }
 }

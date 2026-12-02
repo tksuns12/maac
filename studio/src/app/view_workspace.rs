@@ -525,6 +525,41 @@ impl StudioApp {
                     })
                     .on_press(Message::ToggleVelocityLane),
             );
+            let scale_on = self.scale_guide.is_active();
+            if scale_on {
+                zoom_controls = zoom_controls
+                    .push(
+                        button(text(self.scale_guide.root_name()).size(11))
+                            .padding([3, 5])
+                            .style(|theme, status| {
+                                accent_button_style(
+                                    Color::from_rgb(0.18, 0.54, 0.62),
+                                    theme,
+                                    status,
+                                )
+                            })
+                            .on_press(Message::CycleScaleRoot),
+                    )
+                    .push(
+                        button(text(self.scale_guide.kind.short_label()).size(11))
+                            .padding([3, 5])
+                            .style(|theme, status| {
+                                accent_button_style(
+                                    Color::from_rgb(0.18, 0.54, 0.62),
+                                    theme,
+                                    status,
+                                )
+                            })
+                            .on_press(Message::CycleScaleKind),
+                    );
+            } else {
+                zoom_controls = zoom_controls.push(
+                    button(text("Scale").size(11))
+                        .padding([3, 6])
+                        .style(studio_button_style)
+                        .on_press(Message::CycleScaleKind),
+                );
+            }
         }
 
         if !proj.automations.is_empty() {
@@ -583,6 +618,24 @@ impl StudioApp {
                     })
                     .on_press(Message::CycleMidiPort),
             )
+            .push({
+                let keys_on = self.musical_typing;
+                let keys_lbl = if keys_on {
+                    format!("Keys:C{}", self.typing_octave)
+                } else {
+                    "Keys".to_owned()
+                };
+                button(text(keys_lbl).size(11))
+                    .padding([3, 6])
+                    .style(move |theme, status| {
+                        if keys_on {
+                            accent_button_style(Color::from_rgb(0.16, 0.60, 0.46), theme, status)
+                        } else {
+                            studio_button_style(theme, status)
+                        }
+                    })
+                    .on_press(Message::ToggleMusicalTyping)
+            })
             .push(
                 button(text(rec_mode.label()).size(11))
                     .padding([3, 6])
@@ -764,6 +817,7 @@ impl StudioApp {
                     review_pins: &self.collab_pins,
                     ai_highlight: self.ab_comparison.as_ref().map(|ab| &ab.highlight),
                     live_recorded_notes: &self.live_recorded_preview,
+                    scale_guide: self.scale_guide,
                 })
                 .width(Length::Fill)
                 .height(Length::Fill),
@@ -813,17 +867,24 @@ impl StudioApp {
         }
 
         // Bottom status strip
-        let loop_desc = match self.loop_range {
-            Some(span) => format!(
-                "Loop {}–{} ({}–{}) · Right-click to clear",
-                proj.format_bar_position(span.start),
-                proj.format_bar_position(span.end.saturating_sub(1)),
-                format_time(span.start, proj.sample_rate_hz),
-                format_time(span.end, proj.sample_rate_hz)
-            ),
-            None => {
-                "Click/⌘-click/⌘-drag notes · Double-click empty roll to add note · Drag ruler / Shift+drag to loop"
-                    .into()
+        let loop_desc = if self.musical_typing {
+            format!(
+                "Musical Typing ON (C{}): A–L/; white · W E T Y U O P black · Z/X octave · Esc exit",
+                self.typing_octave
+            )
+        } else {
+            match self.loop_range {
+                Some(span) => format!(
+                    "Loop {}–{} ({}–{}) · Right-click to clear",
+                    proj.format_bar_position(span.start),
+                    proj.format_bar_position(span.end.saturating_sub(1)),
+                    format_time(span.start, proj.sample_rate_hz),
+                    format_time(span.end, proj.sample_rate_hz)
+                ),
+                None => {
+                    "Click/⌘-click/⌘-drag notes · ⌘C/⌘V copy-paste · Q quantize · Double-click empty roll to add"
+                        .into()
+                }
             }
         };
         let reload_note = self.last_reload_note.as_deref().unwrap_or("");

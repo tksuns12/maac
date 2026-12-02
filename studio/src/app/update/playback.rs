@@ -601,6 +601,132 @@ impl StudioApp {
                 Task::none()
             }
 
+            Message::CycleScaleKind => {
+                self.scale_guide.kind = self.scale_guide.kind.next();
+                self.last_reload_note = Some(if self.scale_guide.is_active() {
+                    format!(
+                        "Scale guide: {} {} (double-click snaps to scale)",
+                        self.scale_guide.root_name(),
+                        self.scale_guide.kind.short_label()
+                    )
+                } else {
+                    "Scale guide: Off".into()
+                });
+                Task::none()
+            }
+
+            Message::CycleScaleRoot => {
+                self.scale_guide.root = (self.scale_guide.root + 1) % 12;
+                if self.scale_guide.is_active() {
+                    self.last_reload_note = Some(format!(
+                        "Scale guide: {} {}",
+                        self.scale_guide.root_name(),
+                        self.scale_guide.kind.short_label()
+                    ));
+                }
+                Task::none()
+            }
+
+            Message::ToggleMusicalTyping => {
+                self.musical_typing = !self.musical_typing;
+                if !self.musical_typing {
+                    // Release any currently held typing notes cleanly.
+                    let held: Vec<u8> = self.typing_held_keys.drain().map(|(_, m)| m).collect();
+                    let now_frame = self.playhead_frame;
+                    for midi in held {
+                        self.audio.preview_handle().midi_note_off(midi);
+                        if self.midi_record_mode == MidiRecordMode::Live {
+                            self.live_recorder.on_note_off(midi, now_frame);
+                        }
+                    }
+                    self.midi_last_note = None;
+                    self.last_reload_note = Some("Musical Typing: Off".into());
+                } else {
+                    self.last_reload_note = Some(format!(
+                        "Musical Typing ON (C{}): A–L white · W E T Y U O P black · Z/X octave · Esc exit",
+                        self.typing_octave
+                    ));
+                }
+                Task::none()
+            }
+
+            Message::ShiftTypingOctave(delta) => {
+                let next = (self.typing_octave + delta).clamp(1, 6);
+                if next != self.typing_octave {
+                    self.typing_octave = next;
+                    self.last_reload_note = Some(format!("Musical Typing octave → C{next}"));
+                }
+                Task::none()
+            }
+
+            Message::MusicalKeyDown(ch) => {
+                let key = ch.to_ascii_lowercase();
+                if self.typing_held_keys.contains_key(&key) {
+                    return Task::none(); // Ignore OS key-repeat while held
+                }
+                let Some(midi) = musical_typing_key_to_midi(key, self.typing_octave) else {
+                    return Task::none();
+                };
+                self.typing_held_keys.insert(key, midi);
+                self.midi_last_note = Some(midi);
+                let velocity = 0.80_f32;
+                match self.audition_mode {
+                    AuditionMode::TrackTimbre => {
+                        self.audition_note_on_track(None, midi, velocity, true);
+                    }
+                    AuditionMode::BuiltinSynth => {
+                        self.audio.preview_handle().midi_note_on(midi, velocity);
+                    }
+                    AuditionMode::Off => {}
+                }
+                match self.midi_record_mode {
+                    MidiRecordMode::Live if self.audio.is_playing() => {
+                        self.live_recorder
+                            .on_note_on(midi, velocity, self.playhead_frame);
+                    }
+                    MidiRecordMode::Step if !self.editing => {
+                        if let Some(proj) = &self.project {
+                            let insert_frame = self.playhead_frame;
+                            let step_frames = proj
+                                .bars
+                                .windows(2)
+                                .find(|w| w[0].frame <= insert_frame && insert_frame < w[1].frame)
+                                .or_else(|| proj.bars.windows(2).next())
+                                .map(|w| {
+                                    let dq = (w[1].score_q - w[0].score_q).max(0.25);
+                                    ((w[1].frame.saturating_sub(w[0].frame)) as f64 / dq).round()
+                                        as u64
+                                })
+                                .unwrap_or_else(|| (proj.sample_rate_hz as u64) / 2)
+                                .max(1);
+                            let next_frame = (insert_frame + step_frames)
+                                .min(proj.total_frames.saturating_sub(1));
+                            self.seek_to(next_frame);
+                            return self.update(Message::AddNoteAt {
+                                frame: insert_frame,
+                                midi_pitch: i32::from(midi),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+
+            Message::MusicalKeyUp(ch) => {
+                let key = ch.to_ascii_lowercase();
+                if let Some(midi) = self.typing_held_keys.remove(&key) {
+                    if self.midi_last_note == Some(midi) {
+                        self.midi_last_note = None;
+                    }
+                    self.audio.preview_handle().midi_note_off(midi);
+                    if self.midi_record_mode == MidiRecordMode::Live {
+                        self.live_recorder.on_note_off(midi, self.playhead_frame);
+                    }
+                }
+                Task::none()
+            }
+
             Message::CycleAuditionMode => {
                 self.audition_mode = self.audition_mode.next();
                 self.audio

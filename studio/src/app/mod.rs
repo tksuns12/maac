@@ -49,7 +49,8 @@ use crate::editor::{
     BatchNoteEdit, NoteEdit, NoteSourceInfo, StdlibInstrumentPreset, STDLIB_TRACK_PRESETS,
 };
 use crate::midi::{
-    LiveRecorder, MidiEvent, MidiInputManager, MidiRecordMode, QuantizeGrid, RecordedNote,
+    musical_typing_key_to_midi, LiveRecorder, MidiEvent, MidiInputManager, MidiRecordMode,
+    QuantizeGrid, RecordedNote,
 };
 use crate::midi_file::{export_project_to_midi, midi_bytes_to_maac_source};
 use crate::mixer::{
@@ -69,7 +70,7 @@ use crate::project::{
 use crate::sampler_import::emit_maac::{emit_maac_library, wire_imported_library_into_bundle};
 use crate::sampler_import::sf2::{list_sf2_presets, parse_sf2_preset, Sf2PresetInfo};
 use crate::sampler_import::sfz::parse_sfz;
-use crate::timeline::{track_color, TimelineAction, TimelineView};
+use crate::timeline::{track_color, ScaleGuide, TimelineAction, TimelineView};
 use crate::watcher::ProjectWatcher;
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -98,6 +99,14 @@ struct CountInState {
     beats_fired: u32,
     beat_duration: Duration,
     next_beat_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CopiedNote {
+    offset_q: f64,
+    dur_q: f64,
+    midi: i32,
+    velocity: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +214,15 @@ pub enum Message {
     },
     KeyboardDeleteNote,
     KeyboardDuplicateNote,
+    CopySelectedNotes,
+    PasteNotesAtPlayhead,
+    QuantizeSelectedNotes,
+    ToggleMusicalTyping,
+    MusicalKeyDown(char),
+    MusicalKeyUp(char),
+    ShiftTypingOctave(i32),
+    CycleScaleKind,
+    CycleScaleRoot,
     ToggleMixer,
     SelectMixerNode(Option<String>),
     NodeParamDraft {
@@ -490,6 +508,11 @@ pub struct StudioApp {
     midi_last_note: Option<u8>,
     live_recorder: LiveRecorder,
     live_recorded_preview: Vec<RecordedNote>,
+    note_clipboard: Vec<CopiedNote>,
+    musical_typing: bool,
+    typing_octave: i32,
+    typing_held_keys: HashMap<char, u8>,
+    scale_guide: ScaleGuide,
 
     // Analysis sidebar
     show_sidebar: bool,
@@ -605,6 +628,11 @@ impl StudioApp {
             midi_last_note: None,
             live_recorder: LiveRecorder::new(),
             live_recorded_preview: Vec::new(),
+            note_clipboard: Vec::new(),
+            musical_typing: false,
+            typing_octave: 4,
+            typing_held_keys: HashMap::new(),
+            scale_guide: ScaleGuide::default(),
             show_sidebar: true,
             analyzing: false,
             analysis: None,
@@ -688,6 +716,73 @@ impl StudioApp {
                     _ => None,
                 }
             })
+        } else if self.musical_typing {
+            iced::event::listen_with(|event, status, _id| {
+                if status == iced::event::Status::Captured {
+                    return None;
+                }
+                match event {
+                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                        key, modifiers, ..
+                    }) => {
+                        if modifiers.alt() {
+                            return None;
+                        }
+                        if modifiers.command() || modifiers.control() {
+                            return match key {
+                                Key::Character(ref c) if c.eq_ignore_ascii_case("z") => {
+                                    if modifiers.shift() {
+                                        Some(Message::Redo)
+                                    } else {
+                                        Some(Message::Undo)
+                                    }
+                                }
+                                Key::Character(ref c) if c.eq_ignore_ascii_case("y") => {
+                                    Some(Message::Redo)
+                                }
+                                Key::Character(ref c) if c.eq_ignore_ascii_case("s") => {
+                                    Some(Message::SaveToDisk)
+                                }
+                                Key::Character(ref c) if c.eq_ignore_ascii_case("c") => {
+                                    Some(Message::CopySelectedNotes)
+                                }
+                                Key::Character(ref c) if c.eq_ignore_ascii_case("v") => {
+                                    Some(Message::PasteNotesAtPlayhead)
+                                }
+                                Key::Character(ref c) if c.eq_ignore_ascii_case("g") => {
+                                    Some(Message::ToggleCollabPanel)
+                                }
+                                _ => None,
+                            };
+                        }
+                        match key {
+                            Key::Named(Named::Space) => Some(Message::TogglePlay),
+                            Key::Named(Named::Home) => Some(Message::StopToStart),
+                            Key::Named(Named::Escape) => Some(Message::ToggleMusicalTyping),
+                            Key::Character(ref c) => {
+                                let ch = c.chars().next()?;
+                                match ch.to_ascii_lowercase() {
+                                    'z' => Some(Message::ShiftTypingOctave(-1)),
+                                    'x' => Some(Message::ShiftTypingOctave(1)),
+                                    other if musical_typing_key_to_midi(other, 4).is_some() => {
+                                        Some(Message::MusicalKeyDown(other))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    iced::Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => {
+                        let Key::Character(ref c) = key else {
+                            return None;
+                        };
+                        let ch = c.chars().next()?.to_ascii_lowercase();
+                        musical_typing_key_to_midi(ch, 4).map(|_| Message::MusicalKeyUp(ch))
+                    }
+                    _ => None,
+                }
+            })
         } else {
             iced::event::listen_with(|event, status, _id| {
                 if status == iced::event::Status::Captured {
@@ -713,6 +808,12 @@ impl StudioApp {
                         Key::Character(ref c) if c.eq_ignore_ascii_case("y") => Some(Message::Redo),
                         Key::Character(ref c) if c.eq_ignore_ascii_case("s") => {
                             Some(Message::SaveToDisk)
+                        }
+                        Key::Character(ref c) if c.eq_ignore_ascii_case("c") => {
+                            Some(Message::CopySelectedNotes)
+                        }
+                        Key::Character(ref c) if c.eq_ignore_ascii_case("v") => {
+                            Some(Message::PasteNotesAtPlayhead)
                         }
                         Key::Character(ref c) if c.eq_ignore_ascii_case("d") => {
                             Some(Message::KeyboardDuplicateNote)
@@ -746,6 +847,9 @@ impl StudioApp {
                         pitch_semis: 0,
                         at_q16: if modifiers.shift() { -4 } else { -1 },
                     }),
+                    Key::Character(ref c) if c.eq_ignore_ascii_case("q") => {
+                        Some(Message::QuantizeSelectedNotes)
+                    }
                     Key::Character(ref c) if c.eq_ignore_ascii_case("l") => {
                         Some(Message::ToggleLoop)
                     }

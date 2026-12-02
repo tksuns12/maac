@@ -41,6 +41,9 @@ impl StudioApp {
             | Message::KeyboardNoteNudge { .. }
             | Message::KeyboardDeleteNote
             | Message::KeyboardDuplicateNote
+            | Message::CopySelectedNotes
+            | Message::PasteNotesAtPlayhead
+            | Message::QuantizeSelectedNotes
             | Message::DiscardUnsavedEdits
             | Message::RevertExternalEdit
             | Message::DismissExternalChange
