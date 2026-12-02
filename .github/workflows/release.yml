@@ -153,9 +153,53 @@ jobs:
           "maac-studio-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz"
           "maac-studio-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz.sha256"
 
+  build-studio-linux:
+    name: Build MaaC Studio (x86_64-unknown-linux-gnu)
+    needs: draft
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux audio and display development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev
+
+      # rust-toolchain.toml names the version and its components.
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Build MaaC Studio release binary
+        run: cargo build --manifest-path studio/Cargo.toml --release --locked
+
+      - name: Package MaaC Studio Linux archive and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          bash studio/scripts/bundle_linux.sh "$version" x86_64-unknown-linux-gnu studio/target/release/maac-studio .
+
+      - name: Upload MaaC Studio Linux archive to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: >
+          gh release upload "$GITHUB_REF_NAME"
+          --repo "$GITHUB_REPOSITORY"
+          "maac-studio-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz"
+          "maac-studio-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz.sha256"
+
   publish:
     name: Publish release
-    needs: [build, build-studio-macos]
+    needs: [build, build-studio-macos, build-studio-linux]
     runs-on: ubuntu-latest
     steps:
       - name: Publish the draft

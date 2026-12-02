@@ -33,4 +33,12 @@ cargo build --manifest-path studio/Cargo.toml --release --locked
 bash studio/scripts/bundle_macos_app.sh 0.7.2 studio/target/release/maac-studio studio/target/bundle
 ```
 
+On Linux (Ubuntu/Debian), install the ALSA and display development headers before building or packaging:
+
+```sh
+sudo apt-get install -y pkg-config libasound2-dev libwayland-dev libxkbcommon-dev libx11-dev
+cargo build --manifest-path studio/Cargo.toml --release --locked
+bash studio/scripts/bundle_linux.sh 0.7.2 x86_64-unknown-linux-gnu studio/target/release/maac-studio studio/target/bundle
+```
+
 > On macOS with CLT 26.6 + leftover 27.0 SDK, export `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk` before running Cargo.

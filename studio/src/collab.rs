@@ -1021,7 +1021,8 @@ pub fn run_agent_turn(
     })
 }
 
-/// Copy text to the macOS clipboard via `pbcopy` (best-effort fallback on other OSes).
+/// Copy text to the system clipboard (`pbcopy` on macOS; `wl-copy`, `xclip`, or
+/// `xsel` on Linux).
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -1042,10 +1043,31 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let candidates: &[(&str, &[&str])] = &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+        for &(cmd, args) in candidates {
+            if let Ok(mut child) = Command::new(cmd).args(args).stdin(Stdio::piped()).spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    if stdin.write_all(text.as_bytes()).is_err() {
+                        continue;
+                    }
+                }
+                if child.wait().is_ok_and(|st| st.success()) {
+                    return Ok(());
+                }
+            }
+        }
+        Err("clipboard copy requires wl-copy, xclip, or xsel on Linux".into())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = text;
-        Err("clipboard copy helper is implemented for macOS".into())
+        Err("clipboard copy helper is implemented for macOS and Linux".into())
     }
 }
 
