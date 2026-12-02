@@ -5,6 +5,67 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.7.3] — 2026-12-02
+
+Feature release turning **MaaC Studio** into a complete from-scratch songwriting,
+arrangement, native mixing, and MIDI interchange workstation — now shipping
+prebuilt Studio archives for both **macOS Apple silicon** and **Linux x86_64**
+(core `maac` DSP and compiler output remain bit-identical and unchanged from
+`0.7.2`).
+
+### Added
+
+- **MaaC Studio (`studio/`) — Linux CI & Release Packaging:**
+  - Added `Studio Linux checks` (`ubuntu-22.04`) to `.github/workflows/ci.yml`,
+    `Build MaaC Studio (x86_64-unknown-linux-gnu)` to `.github/workflows/release.yml`,
+    `studio/scripts/bundle_linux.sh`, and Linux clipboard support (`wl-copy` /
+    `xclip` / `xsel`) in `studio/src/collab.rs`.
+- **MaaC Studio (`studio/`) — From-Scratch Songwriting Workflow:**
+  - **`+ Track` stdlib instrument picker:** 14 curated built-in presets across
+    `std/studio/1.2.0`, `std/orchestra/1.0.0`, and `std/acoustic/1.0.0` (including
+    `studio.drums`), atomically inserting `import`, `node`, `core.sum/1` mix-bus
+    `connect`, starter `pattern`, `track`, and `place` with instant audition.
+  - **Top-bar BPM editor:** `-5` / inline typed BPM (`✓`/`×`) / `+5` controls
+    updating `.maac` `tempo` points atomically (scaling multi-point tempo ramps
+    proportionally) with live playback and metronome sync.
+  - **Declared `REGIONS` authoring:** create regions directly from the active
+    loop (`+ From Loop`) or 4 bars (`+ 4 Bars`) with inline naming and per-region
+    `×` deletion.
+  - **1-bar metronome count-in (`1-Bar` / `No CI`):** bar-aware accented click
+    countdown (`COUNT X/Y` status badge) before seamless `Live ●` MIDI overdub
+    capture.
+- **MaaC Studio (`studio/`) — Standard MIDI File (`.mid`) Import & Export (`studio/src/midi_file.rs`):**
+  - Pure-Rust Format 0/1/2 SMF parser supporting both PPQ and SMPTE timing
+    divisions (including core `maac::interchange::export_midi1_smf` 1ms SMPTE
+    output), automatic GM Program Change → `std/studio` / `std/orchestra` /
+    `std/acoustic` mapping, Channel 10 GM drum kit conversion, and exact `1/48q`
+    rationals preserving 16th notes and triplets (`1/3q`).
+  - DAW-friendly Format 1 multi-track `.mid` export (480 TPQ, tempo map, time
+    signature, track names, GM Channel 10 drums) wired to top-bar `MIDI`,
+    Inspector `MIDI FILE`, welcome screen `Import MIDI (.mid)`, and `Open`.
+- **MaaC Studio (`studio/`) — Arrangement, Track Delete, & Native `+ MaaC FX` Mixing:**
+  - **`ARRANGEMENT` sidebar card:** per-track `place` editor for shifting `at`
+    (`-4`/`+4`), adjusting repeat `count`, duplicating sections (`+ Dup`),
+    deleting placements (`×`), and resizing `pattern.length` (`-4`/`+4`) with
+    automatic `project.score` extension.
+  - **Atomic track deletion (`Del Track` / `Del`):** removes a track's `node`,
+    `connect`, `modulate`, `automation`, `track`, `place`, and unreferenced
+    patterns in one Undo-able transaction (protecting the last remaining track).
+  - **Pure-MaaC `+ MaaC FX` chain insertion & removal (`studio/src/mixer.rs`):**
+    insert 100% bit-identical native `fx.eq/1` (HPF / Peak / High Shelf),
+    `fx.compressor/1`, `fx.reverb/1`, or `fx.limiter/1` serially after any track,
+    bus, or Master output (automatically adding `requires = ["maac.production/1"]`
+    when needed), and splice serial FX nodes back out cleanly with `Remove FX`.
+- **MaaC Studio (`studio/`) — Piano-Roll Authoring Ergonomics:**
+  - **Musical Typing (`Keys`):** zero-hardware QWERTY laptop keyboard piano
+    (`A–L/;` white, `W E T Y U O P` black, `Z`/`X` octave shift C1–C6, `Esc`
+    exit) wired into track audition, `Step ●`, and `Live ●` recording.
+  - **Note Copy & Paste (`Cmd+C` / `Cmd+V`)** at the playhead and **atomic
+    batch/single-note Quantize (`Q`)** to the active grid.
+  - **Scale/Key guide (`Scale`):** 12 roots × 5 modes (`Maj`, `Min`, `Pent`,
+    `MinP`, `Dor`) highlighting in-scale piano-roll rows and automatically
+    snapping double-click note entry to the active scale.
+
 ## [0.7.2] — 2026-12-01
 
 Patch release packaging the **MaaC Studio** performance, recording, and editing
