@@ -563,21 +563,24 @@ pub struct DetectedAgent {
     pub path: PathBuf,
 }
 
-/// Search `$PATH` plus standard macOS/Linux user bin directories (`~/.local/bin`,
-/// `/opt/homebrew/bin`, `/usr/local/bin`) for installed agent CLIs.
+/// Search `$PATH` plus standard macOS/Linux/Windows user bin directories for
+/// installed agent CLIs.
 pub fn detect_local_agents() -> Vec<DetectedAgent> {
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(path_env) = std::env::var("PATH") {
         search_dirs.extend(std::env::split_paths(&path_env));
     }
-    if let Ok(home) = std::env::var("HOME") {
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         let home_p = PathBuf::from(home);
-        search_dirs.push(home_p.join(".local/bin"));
-        search_dirs.push(home_p.join(".cargo/bin"));
+        search_dirs.push(home_p.join(".local").join("bin"));
+        search_dirs.push(home_p.join(".cargo").join("bin"));
         search_dirs.push(home_p.join("bin"));
     }
-    search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
-    search_dirs.push(PathBuf::from("/usr/local/bin"));
+    #[cfg(not(target_os = "windows"))]
+    {
+        search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        search_dirs.push(PathBuf::from("/usr/local/bin"));
+    }
 
     let mut found = Vec::new();
     for kind in [
@@ -587,11 +590,23 @@ pub fn detect_local_agents() -> Vec<DetectedAgent> {
         AgentKind::Gemini,
     ] {
         let bin = kind.binary_name();
-        for dir in &search_dirs {
-            let cand = dir.join(bin);
-            if cand.is_file() {
-                found.push(DetectedAgent { kind, path: cand });
-                break;
+        let names: Vec<String> = if cfg!(target_os = "windows") {
+            vec![
+                format!("{bin}.exe"),
+                format!("{bin}.cmd"),
+                format!("{bin}.bat"),
+                bin.to_owned(),
+            ]
+        } else {
+            vec![bin.to_owned()]
+        };
+        'search: for dir in &search_dirs {
+            for name in &names {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    found.push(DetectedAgent { kind, path: cand });
+                    break 'search;
+                }
             }
         }
     }
@@ -1064,10 +1079,50 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         }
         Err("clipboard copy requires wl-copy, xclip, or xsel on Linux".into())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        // Prefer PowerShell UTF-8 Set-Clipboard so non-ASCII text (e.g. Korean
+        // review pins) copies intact; fall back to `clip.exe`.
+        let ps_args = [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+        ];
+        if let Ok(mut child) = Command::new("powershell")
+            .args(ps_args)
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                if stdin.write_all(text.as_bytes()).is_ok()
+                    && child.wait().is_ok_and(|st| st.success())
+                {
+                    return Ok(());
+                }
+            }
+        }
+        let mut child = Command::new("clip")
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("clip.exe unavailable: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("clip.exe write failed: {e}"))?;
+        }
+        let st = child
+            .wait()
+            .map_err(|e| format!("clip.exe wait failed: {e}"))?;
+        if !st.success() {
+            return Err("clip.exe failed".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = text;
-        Err("clipboard copy helper is implemented for macOS and Linux".into())
+        Err("clipboard copy helper is implemented for macOS, Linux, and Windows".into())
     }
 }
 

@@ -44,6 +44,11 @@ pub struct RollNote {
     pub off_frame: u64,
     pub midi_pitch: f32,
     pub velocity: f32,
+    pub join_from: Option<String>,
+    pub join_slur: bool,
+    pub join_slide_s: Option<f32>,
+    pub has_pitch_expr: bool,
+    pub has_gain_expr: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -375,7 +380,11 @@ pub fn load_from_bundle_with_plan(
         };
         match ev.kind {
             EventKind::Note {
-                pitch_hz, velocity, ..
+                pitch_hz,
+                velocity,
+                pitch_expression,
+                gain_expression,
+                ..
             } => {
                 let midi = if pitch_hz > 0.0 {
                     (69.0 + 12.0 * (pitch_hz / 440.0).log2()) as f32
@@ -402,6 +411,11 @@ pub fn load_from_bundle_with_plan(
                     off_frame: off_frame.max(ev.on_frame + 1),
                     midi_pitch: midi,
                     velocity: vel,
+                    join_from: None,
+                    join_slur: false,
+                    join_slide_s: None,
+                    has_pitch_expr: pitch_expression.is_some(),
+                    has_gain_expr: gain_expression.is_some(),
                 });
             }
             EventKind::Hit { key, velocity } => {
@@ -459,6 +473,43 @@ pub fn load_from_bundle_with_plan(
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .map(Arc::new);
+
+    if let Some(ev_list) = plan_json
+        .as_deref()
+        .and_then(|j| j.get("events"))
+        .and_then(|v| v.as_array())
+    {
+        let mut joins: std::collections::HashMap<&str, (String, bool, Option<f32>)> =
+            std::collections::HashMap::new();
+        for ev in ev_list {
+            let Some(join) = ev.get("join").filter(|v| v.is_object()) else {
+                continue;
+            };
+            let Some(addr) = ev.get("address").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(from) = join.get("from").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let slur = join.get("slur").and_then(|v| v.as_bool()).unwrap_or(false);
+            let slide_s = join
+                .get("slide_seconds")
+                .and_then(|v| v.as_str())
+                .and_then(|s| parse_rational(s).ok())
+                .and_then(|r| r.to_f32())
+                .filter(|s| *s > 0.0);
+            joins.insert(addr, (from.to_owned(), slur, slide_s));
+        }
+        if !joins.is_empty() {
+            for note in &mut notes {
+                if let Some((from, slur, slide_s)) = joins.get(note.address.as_str()) {
+                    note.join_from = Some(from.clone());
+                    note.join_slur = *slur;
+                    note.join_slide_s = *slide_s;
+                }
+            }
+        }
+    }
 
     let (regions, bars, mixer_nodes, automations) = match plan_json.as_deref() {
         Some(json) => {

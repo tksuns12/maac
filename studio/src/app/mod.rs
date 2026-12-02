@@ -46,7 +46,8 @@ use crate::editor::{
     delete_track_from_project, duplicate_placement_after, edit_pattern_length_q,
     edit_placement_at_q, edit_placement_count, format_q, inspect_note_in_bundle,
     materialize_note_placement, midi_to_pitch_symbol, set_project_bpm, BatchInsertNote,
-    BatchNoteEdit, NoteEdit, NoteSourceInfo, StdlibInstrumentPreset, STDLIB_TRACK_PRESETS,
+    BatchNoteEdit, ExpressionPreset, NoteEdit, NoteSourceInfo, StdlibInstrumentPreset,
+    STDLIB_TRACK_PRESETS,
 };
 use crate::midi::{
     musical_typing_key_to_midi, LiveRecorder, MidiEvent, MidiInputManager, MidiRecordMode,

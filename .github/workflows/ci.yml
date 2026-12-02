@@ -202,3 +202,28 @@ jobs:
 
       - name: Run Studio unit tests
         run: cargo test --manifest-path studio/Cargo.toml --locked --offline
+
+  studio-windows:
+    name: Studio Windows checks
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml names the version and its components.
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Fetch locked Studio dependencies
+        run: cargo fetch --manifest-path studio/Cargo.toml --locked
+
+      - name: Check Studio formatting
+        run: cargo fmt --manifest-path studio/Cargo.toml --all -- --check
+
+      - name: Run Studio Clippy
+        run: cargo clippy --manifest-path studio/Cargo.toml --all-targets --locked --offline -- -D warnings
+
+      - name: Run Studio unit tests
+        run: cargo test --manifest-path studio/Cargo.toml --locked --offline

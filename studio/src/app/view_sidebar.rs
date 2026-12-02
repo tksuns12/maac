@@ -350,6 +350,172 @@ impl StudioApp {
                             .align_y(Alignment::Center),
                         );
                     }
+                } else if info.kind == "chord" && !info.chord_pitches_midi.is_empty() {
+                    let midis = info.chord_pitches_midi.clone();
+                    let mut voice_chips = Row::new().spacing(4).align_y(Alignment::Center);
+                    let can_remove = midis.len() > 1;
+                    for (idx, sym) in info.chord_pitches.iter().enumerate() {
+                        let mut without = midis.clone();
+                        without.remove(idx);
+                        let path = sp.clone();
+                        let chip_lbl = if can_remove {
+                            format!("{sym} ×")
+                        } else {
+                            sym.clone()
+                        };
+                        voice_chips = voice_chips.push(
+                            button(text(chip_lbl).size(10))
+                                .padding([2, 6])
+                                .style(studio_button_style)
+                                .on_press_maybe((!busy && can_remove).then_some(
+                                    Message::ApplyNoteEdit {
+                                        source_path: path,
+                                        edit: NoteEdit::SetChordPitches(without),
+                                    },
+                                )),
+                        );
+                    }
+                    card = card.push(
+                        row![
+                            text("Chord")
+                                .size(11)
+                                .width(Length::Fixed(34.0))
+                                .color(Color::from_rgb(0.62, 0.68, 0.78)),
+                            scrollable(voice_chips).direction(scrollable::Direction::Horizontal(
+                                scrollable::Scrollbar::new().width(3).scroller_width(3),
+                            )),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    );
+
+                    let trans_btn = |lbl: &'static str, delta: i32| {
+                        let path = sp.clone();
+                        let shifted: Vec<i32> =
+                            midis.iter().map(|m| (m + delta).clamp(12, 119)).collect();
+                        button(text(lbl).size(10))
+                            .padding([2, 5])
+                            .style(studio_button_style)
+                            .on_press_maybe((!busy).then_some(Message::ApplyNoteEdit {
+                                source_path: path,
+                                edit: NoteEdit::SetChordPitches(shifted),
+                            }))
+                    };
+                    let inv_up = {
+                        let mut v = midis.clone();
+                        v.sort_unstable();
+                        if let Some(first) = v.first_mut() {
+                            *first = (*first + 12).clamp(12, 119);
+                        }
+                        v.sort_unstable();
+                        v
+                    };
+                    let inv_dn = {
+                        let mut v = midis.clone();
+                        v.sort_unstable();
+                        if let Some(last) = v.last_mut() {
+                            *last = (*last - 12).clamp(12, 119);
+                        }
+                        v.sort_unstable();
+                        v
+                    };
+                    card = card.push(
+                        row![
+                            text("Move")
+                                .size(10.5)
+                                .width(Length::Fixed(34.0))
+                                .color(Color::from_rgb(0.62, 0.68, 0.78)),
+                            trans_btn("-12", -12),
+                            trans_btn("-1", -1),
+                            trans_btn("+1", 1),
+                            trans_btn("+12", 12),
+                            button(text("Inv↓").size(10))
+                                .padding([2, 5])
+                                .style(studio_button_style)
+                                .on_press_maybe((!busy && midis.len() > 1).then_some(
+                                    Message::ApplyNoteEdit {
+                                        source_path: sp.clone(),
+                                        edit: NoteEdit::SetChordPitches(inv_dn),
+                                    },
+                                )),
+                            button(text("Inv↑").size(10))
+                                .padding([2, 5])
+                                .style(studio_button_style)
+                                .on_press_maybe((!busy && midis.len() > 1).then_some(
+                                    Message::ApplyNoteEdit {
+                                        source_path: sp.clone(),
+                                        edit: NoteEdit::SetChordPitches(inv_up),
+                                    },
+                                )),
+                        ]
+                        .spacing(3)
+                        .align_y(Alignment::Center),
+                    );
+
+                    let root_midi = midis.iter().copied().min().unwrap_or(60);
+                    let add_int_btn = |lbl: &'static str, semis: i32| {
+                        let target = (root_midi + semis).clamp(12, 119);
+                        let exists = midis.contains(&target);
+                        let mut next = midis.clone();
+                        if !exists {
+                            next.push(target);
+                            next.sort_unstable();
+                        }
+                        button(text(lbl).size(10))
+                            .padding([2, 5])
+                            .style(studio_button_style)
+                            .on_press_maybe((!busy && !exists).then_some(Message::ApplyNoteEdit {
+                                source_path: sp.clone(),
+                                edit: NoteEdit::SetChordPitches(next),
+                            }))
+                    };
+                    card = card.push(
+                        row![
+                            text("Add")
+                                .size(10.5)
+                                .width(Length::Fixed(34.0))
+                                .color(Color::from_rgb(0.62, 0.68, 0.78)),
+                            add_int_btn("+m3", 3),
+                            add_int_btn("+M3", 4),
+                            add_int_btn("+5", 7),
+                            add_int_btn("+m7", 10),
+                            add_int_btn("+M7", 11),
+                            add_int_btn("+8", 12),
+                        ]
+                        .spacing(3)
+                        .align_y(Alignment::Center),
+                    );
+
+                    let cur_strum = info.strum_dir.as_deref();
+                    let strum_btn = |lbl: &'static str, val: Option<&'static str>| {
+                        let active = cur_strum == val;
+                        button(text(lbl).size(10))
+                            .padding([2, 6])
+                            .style(move |t, s| {
+                                if active {
+                                    accent_button_style(Color::from_rgb(0.24, 0.56, 0.72), t, s)
+                                } else {
+                                    studio_button_style(t, s)
+                                }
+                            })
+                            .on_press_maybe((!busy && !active).then_some(Message::ApplyNoteEdit {
+                                source_path: sp.clone(),
+                                edit: NoteEdit::SetChordStrum(val.map(str::to_owned)),
+                            }))
+                    };
+                    card = card.push(
+                        row![
+                            text("Strum")
+                                .size(10.5)
+                                .width(Length::Fixed(34.0))
+                                .color(Color::from_rgb(0.62, 0.68, 0.78)),
+                            strum_btn("Off", None),
+                            strum_btn("Down", Some("down")),
+                            strum_btn("Up", Some("up")),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    );
                 } else {
                     card = card.push(
                         text(format!(
@@ -438,6 +604,111 @@ impl StudioApp {
                     .spacing(6)
                     .align_y(Alignment::Center),
                 );
+
+                // Connected-note Join (`slur` / `slide`) controls
+                if info.kind == "note" || info.kind == "chord" {
+                    let slur_on = info.slur;
+                    let cur_slide = info.slide_ms;
+                    let slide_btn = |lbl: &'static str, ms: Option<i64>| {
+                        let active = cur_slide == ms;
+                        button(text(lbl).size(9.5))
+                            .padding([2, 5])
+                            .style(move |t, s| {
+                                if active {
+                                    accent_button_style(Color::from_rgb(0.18, 0.56, 0.68), t, s)
+                                } else {
+                                    studio_button_style(t, s)
+                                }
+                            })
+                            .on_press_maybe((!busy && !active).then_some(Message::ApplyNoteEdit {
+                                source_path: sp.clone(),
+                                edit: NoteEdit::SetSlideMs(ms),
+                            }))
+                    };
+                    card = card.push(
+                        row![
+                            text("Join")
+                                .size(10.5)
+                                .width(Length::Fixed(34.0))
+                                .color(Color::from_rgb(0.62, 0.68, 0.78)),
+                            button(text(if slur_on { "Slur ●" } else { "Slur" }).size(9.5))
+                                .padding([2, 6])
+                                .style(move |t, s| {
+                                    if slur_on {
+                                        accent_button_style(Color::from_rgb(0.76, 0.58, 0.16), t, s)
+                                    } else {
+                                        studio_button_style(t, s)
+                                    }
+                                })
+                                .on_press_maybe((!busy).then_some(Message::ApplyNoteEdit {
+                                    source_path: sp.clone(),
+                                    edit: NoteEdit::SetSlur(!slur_on),
+                                })),
+                            text("Slide")
+                                .size(9.5)
+                                .color(Color::from_rgb(0.56, 0.62, 0.72)),
+                            slide_btn("Off", None),
+                            slide_btn("60", Some(60)),
+                            slide_btn("140", Some(140)),
+                        ]
+                        .spacing(3)
+                        .align_y(Alignment::Center),
+                    );
+                }
+
+                // Per-note pure-MaaC Expression presets (`vibrato` / `curve`)
+                if info.kind == "note" {
+                    let expr_btn = |lbl: &'static str, preset: ExpressionPreset| {
+                        button(text(lbl).size(9.5))
+                            .padding([2, 5])
+                            .style(studio_button_style)
+                            .on_press_maybe((!busy).then_some(Message::ApplyNoteEdit {
+                                source_path: sp.clone(),
+                                edit: NoteEdit::ApplyExpressionPreset(preset),
+                            }))
+                    };
+                    let mut expr_row = row![
+                        text("Expr")
+                            .size(10.5)
+                            .width(Length::Fixed(34.0))
+                            .color(Color::from_rgb(0.62, 0.68, 0.78)),
+                        expr_btn("Vib", ExpressionPreset::Vibrato),
+                        expr_btn("Scoop", ExpressionPreset::PitchScoop),
+                        expr_btn("Fall", ExpressionPreset::PitchFall),
+                        expr_btn("Swell", ExpressionPreset::GainSwell),
+                    ]
+                    .spacing(3)
+                    .align_y(Alignment::Center);
+                    if !info.expressions.is_empty() {
+                        expr_row = expr_row.push(
+                            button(text("×").size(9.5))
+                                .padding([2, 5])
+                                .style(|t, s| {
+                                    accent_button_style(Color::from_rgb(0.58, 0.22, 0.24), t, s)
+                                })
+                                .on_press_maybe((!busy).then_some(Message::ApplyNoteEdit {
+                                    source_path: sp.clone(),
+                                    edit: NoteEdit::ApplyExpressionPreset(
+                                        ExpressionPreset::ClearAll,
+                                    ),
+                                })),
+                        );
+                    }
+                    card = card.push(expr_row);
+                    if !info.expressions.is_empty() {
+                        let summary = info
+                            .expressions
+                            .iter()
+                            .map(|(_, d)| d.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        card = card.push(
+                            text(summary)
+                                .size(9.5)
+                                .color(Color::from_rgb(0.70, 0.58, 0.96)),
+                        );
+                    }
+                }
 
                 let quant_btn = button(text("Quant (Q)").size(10.5))
                     .padding([3, 7])

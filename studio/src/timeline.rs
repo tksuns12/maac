@@ -1406,6 +1406,18 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                 Size::new(nw, note_h),
                 Color::from_rgba(base.r, base.g, base.b, alpha),
             );
+            if note.has_pitch_expr || note.has_gain_expr {
+                let expr_color = if note.has_pitch_expr {
+                    Color::from_rgba(0.68, 0.50, 1.0, 0.92)
+                } else {
+                    Color::from_rgba(0.98, 0.78, 0.28, 0.92)
+                };
+                frame.fill_rectangle(
+                    Point::new(x0, r.y),
+                    Size::new(nw, (note_h * 0.26).clamp(1.5, 2.5)),
+                    expr_color,
+                );
+            }
             let is_ai_changed = self
                 .ai_highlight
                 .is_some_and(|hl| hl.changed_note_addresses.contains(&note.address));
@@ -1434,6 +1446,79 @@ impl canvas::Program<TimelineAction> for TimelineView<'_> {
                         .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.45))
                         .with_width(1.0),
                 );
+            }
+        }
+
+        // 4a. Slur arcs and slide glide lines for MaaC connected (`join`) notes.
+        let any_join = self.project.notes.iter().any(|n| {
+            n.join_from.is_some()
+                && self
+                    .visible_tracks
+                    .get(n.track_idx)
+                    .copied()
+                    .unwrap_or(true)
+                && (n.off_frame as f64) >= v0
+                && (n.on_frame as f64) <= v1
+        });
+        if any_join {
+            let note_map: std::collections::HashMap<&str, &RollNote> = self
+                .project
+                .notes
+                .iter()
+                .map(|n| (n.address.as_str(), n))
+                .collect();
+            for note in &self.project.notes {
+                let Some(prev_addr) = note.join_from.as_deref() else {
+                    continue;
+                };
+                if !self
+                    .visible_tracks
+                    .get(note.track_idx)
+                    .copied()
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                if (note.off_frame as f64) < v0 || (note.on_frame as f64) > v1 {
+                    continue;
+                }
+                let Some(prev) = note_map.get(prev_addr) else {
+                    continue;
+                };
+                let r_prev = self.note_rect(prev, w, h);
+                let r_cur = self.note_rect(note, w, h);
+                let p0 = Point::new(
+                    (r_prev.x + r_prev.width * 0.7).clamp(0.0, w),
+                    r_prev.y + note_h * 0.5,
+                );
+                let p1 = Point::new(
+                    (r_cur.x + (r_cur.width * 0.25).min(12.0)).clamp(0.0, w),
+                    r_cur.y + note_h * 0.5,
+                );
+                if note.join_slide_s.is_some() {
+                    // Cyan portamento / slide glide connector
+                    frame.stroke(
+                        &Path::line(p0, p1),
+                        Stroke::default()
+                            .with_color(Color::from_rgba(0.28, 0.92, 0.98, 0.90))
+                            .with_width(1.8),
+                    );
+                    frame.fill(&Path::circle(p1, 2.4), Color::from_rgb(0.28, 0.92, 0.98));
+                } else if note.join_slur {
+                    // Warm gold curved slur arc arching above connected notes
+                    let mid_x = (p0.x + p1.x) * 0.5;
+                    let arch_y = (p0.y.min(p1.y) - (note_h + 7.0)).max(roll_top + 2.0);
+                    let arc = Path::new(|b| {
+                        b.move_to(Point::new(p0.x, r_prev.y));
+                        b.quadratic_curve_to(Point::new(mid_x, arch_y), Point::new(p1.x, r_cur.y));
+                    });
+                    frame.stroke(
+                        &arc,
+                        Stroke::default()
+                            .with_color(Color::from_rgba(0.98, 0.82, 0.34, 0.86))
+                            .with_width(1.4),
+                    );
+                }
             }
         }
 

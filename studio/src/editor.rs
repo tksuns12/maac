@@ -25,6 +25,12 @@ pub struct NoteSourceInfo {
     pub kind: String,
     pub pitch_symbol: Option<String>,
     pub pitch_midi: Option<i32>,
+    pub chord_pitches: Vec<String>,
+    pub chord_pitches_midi: Vec<i32>,
+    pub strum_dir: Option<String>,
+    pub slur: bool,
+    pub slide_ms: Option<i64>,
+    pub expressions: Vec<(String, String)>,
     pub hit_key: Option<String>,
     pub at_q: (i64, i64),
     pub dur_q: (i64, i64),
@@ -32,9 +38,24 @@ pub struct NoteSourceInfo {
     pub pattern_length_q: Option<(i64, i64)>,
 }
 
+/// Curated pure-MaaC per-note expression presets (`vibrato` / `curve` + child `expression`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExpressionPreset {
+    Vibrato,
+    PitchScoop,
+    PitchFall,
+    GainSwell,
+    ClearAll,
+}
+
 #[derive(Clone, Debug)]
 pub enum NoteEdit {
     SetPitchMidi(i32),
+    SetChordPitches(Vec<i32>),
+    SetChordStrum(Option<String>),
+    SetSlur(bool),
+    SetSlideMs(Option<i64>),
+    ApplyExpressionPreset(ExpressionPreset),
     SetHitKey(String),
     ShiftAtQuarter16ths(i64),
     ShiftDurQuarter16ths(i64),
@@ -128,6 +149,69 @@ pub fn inspect_note_in_bundle(
         .flatten()
         .map(str::to_owned);
     let pitch_midi = pitch_symbol.as_deref().and_then(pitch_symbol_to_midi);
+
+    let mut chord_pitches = Vec::new();
+    let mut chord_pitches_midi = Vec::new();
+    if let Some(items) = fields
+        .get("pitches")
+        .and_then(|v| (v.get("t")?.as_str()? == "list").then(|| v.get("items")?.as_array()))
+        .flatten()
+    {
+        for item in items {
+            if item.get("t").and_then(|v| v.as_str()) == Some("symbol") {
+                if let Some(sym) = item.get("v").and_then(|v| v.as_str()) {
+                    if let Some(m) = pitch_symbol_to_midi(sym) {
+                        chord_pitches.push(sym.to_owned());
+                        chord_pitches_midi.push(m);
+                    }
+                }
+            }
+        }
+    }
+    let strum_dir = fields
+        .get("strum")
+        .and_then(|v| (v.get("t")?.as_str()? == "symbol").then(|| v.get("v")?.as_str()))
+        .flatten()
+        .map(str::to_owned);
+    let slur = fields
+        .get("slur")
+        .and_then(|v| (v.get("t")?.as_str()? == "bool").then(|| v.get("v")?.as_bool()))
+        .flatten()
+        .unwrap_or(false);
+    let slide_ms = fields.get("slide").and_then(read_quantity_ms);
+
+    let mut expressions = Vec::new();
+    if let Some(children) = obj.get("children").and_then(|v| v.as_object()) {
+        for (cid, child) in children {
+            if child.get("kind").and_then(|v| v.as_str()) != Some("expression") {
+                continue;
+            }
+            let ekind = child
+                .pointer("/fields/kind/v")
+                .and_then(|v| v.as_str())
+                .unwrap_or("expr");
+            let mut tags = Vec::new();
+            if let Some(c) = child
+                .pointer("/fields/curve/path/0")
+                .and_then(|v| v.as_str())
+            {
+                tags.push(format!("curve &{c}"));
+            }
+            if let Some(v) = child
+                .pointer("/fields/vibrato/path/0")
+                .and_then(|v| v.as_str())
+            {
+                tags.push(format!("vib &{v}"));
+            }
+            let desc = if tags.is_empty() {
+                ekind.to_owned()
+            } else {
+                format!("{ekind}: {}", tags.join(" + "))
+            };
+            expressions.push((cid.clone(), desc));
+        }
+    }
+
     let hit_key = fields
         .get("key")
         .and_then(|v| (v.get("t")?.as_str()? == "string").then(|| v.get("v")?.as_str()))
@@ -148,6 +232,12 @@ pub fn inspect_note_in_bundle(
         kind,
         pitch_symbol,
         pitch_midi,
+        chord_pitches,
+        chord_pitches_midi,
+        strum_dir,
+        slur,
+        slide_ms,
+        expressions,
         hit_key,
         at_q,
         dur_q,
@@ -225,10 +315,18 @@ pub fn apply_batch_note_edit(
         };
         let single_edit = match &edit {
             BatchNoteEdit::ShiftPitchSemitones(delta) => {
-                let Some(midi) = info.pitch_midi else {
+                if let Some(midi) = info.pitch_midi {
+                    NoteEdit::SetPitchMidi(midi + *delta)
+                } else if !info.chord_pitches_midi.is_empty() {
+                    NoteEdit::SetChordPitches(
+                        info.chord_pitches_midi
+                            .iter()
+                            .map(|m| (m + *delta).clamp(12, 119))
+                            .collect(),
+                    )
+                } else {
                     continue;
-                };
-                NoteEdit::SetPitchMidi(midi + *delta)
+                }
             }
             BatchNoteEdit::ShiftAtQuarter16ths(d) => NoteEdit::ShiftAtQuarter16ths(*d),
             BatchNoteEdit::ShiftDurQuarter16ths(d) => NoteEdit::ShiftDurQuarter16ths(*d),
@@ -2589,6 +2687,350 @@ fn build_operations(
             };
             Ok((vec![op], format!("Pitch → {symbol}")))
         }
+        NoteEdit::SetChordPitches(midis) => {
+            if info.kind != "chord" {
+                return Err("chord pitches editing is supported for `chord` objects".into());
+            }
+            if midis.is_empty() {
+                return Err("a chord must have at least one pitch".into());
+            }
+            let syms: Vec<String> = midis.into_iter().map(midi_to_pitch_symbol).collect();
+            let items: Vec<Value> = syms
+                .iter()
+                .map(|s| json!({ "t": "symbol", "v": s }))
+                .collect();
+            let op = Operation::Set {
+                object: info.path.clone(),
+                field: vec!["pitches".into()],
+                value: json!({ "t": "list", "items": items }),
+                expect: None,
+                expect_absent: false,
+            };
+            Ok((vec![op], format!("Chord → [{}]", syms.join(", "))))
+        }
+        NoteEdit::SetChordStrum(dir) => {
+            if info.kind != "chord" {
+                return Err("strum is supported on `chord` objects".into());
+            }
+            match dir {
+                Some(d) => {
+                    let op = Operation::Set {
+                        object: info.path.clone(),
+                        field: vec!["strum".into()],
+                        value: json!({ "t": "symbol", "v": d }),
+                        expect: None,
+                        expect_absent: false,
+                    };
+                    Ok((vec![op], format!("Chord strum → {d}")))
+                }
+                None => {
+                    let op = Operation::Unset {
+                        object: info.path.clone(),
+                        field: vec!["strum".into()],
+                        expect: None,
+                    };
+                    Ok((vec![op], "Chord strum → Off".into()))
+                }
+            }
+        }
+        NoteEdit::SetSlur(enabled) => {
+            if info.kind != "note" && info.kind != "chord" {
+                return Err("slur is supported on `note` and `chord` objects".into());
+            }
+            if enabled {
+                let op = Operation::Set {
+                    object: info.path.clone(),
+                    field: vec!["slur".into()],
+                    value: json!({ "t": "bool", "v": true }),
+                    expect: None,
+                    expect_absent: false,
+                };
+                Ok((vec![op], "Slur → On".into()))
+            } else {
+                let op = Operation::Unset {
+                    object: info.path.clone(),
+                    field: vec!["slur".into()],
+                    expect: None,
+                };
+                Ok((vec![op], "Slur → Off".into()))
+            }
+        }
+        NoteEdit::SetSlideMs(ms_opt) => {
+            if info.kind != "note" && info.kind != "chord" {
+                return Err("slide is supported on `note` and `chord` objects".into());
+            }
+            match ms_opt {
+                Some(ms) => {
+                    let clamped = ms.clamp(1, 250);
+                    let op = Operation::Set {
+                        object: info.path.clone(),
+                        field: vec!["slide".into()],
+                        value: json!({ "t": "quantity", "n": clamped.to_string(), "d": "1", "u": "ms" }),
+                        expect: None,
+                        expect_absent: false,
+                    };
+                    Ok((vec![op], format!("Slide → {clamped}ms")))
+                }
+                None => {
+                    let op = Operation::Unset {
+                        object: info.path.clone(),
+                        field: vec!["slide".into()],
+                        expect: None,
+                    };
+                    Ok((vec![op], "Slide → Off".into()))
+                }
+            }
+        }
+        NoteEdit::ApplyExpressionPreset(preset) => {
+            if info.kind != "note" {
+                return Err("per-note expressions are supported on `note` objects".into());
+            }
+            let objects = tree
+                .get("objects")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| "missing objects map".to_string())?;
+            let note_obj = lookup_object(tree, &info.path)
+                .ok_or_else(|| "note object no longer exists".to_string())?;
+            let existing_exprs: Vec<(String, String)> = note_obj
+                .get("children")
+                .and_then(|v| v.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter(|(_, c)| {
+                            c.get("kind").and_then(|k| k.as_str()) == Some("expression")
+                        })
+                        .map(|(cid, c)| {
+                            let ek = c
+                                .pointer("/fields/kind/v")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_owned();
+                            (cid.clone(), ek)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut ops = Vec::new();
+            if preset == ExpressionPreset::ClearAll {
+                if existing_exprs.is_empty() {
+                    return Err("note has no authored expressions to clear".into());
+                }
+                for (cid, _) in existing_exprs {
+                    let mut p = info.path.clone();
+                    p.push(cid);
+                    ops.push(Operation::DeleteObject {
+                        object: p,
+                        expect_object: None,
+                    });
+                }
+                return Ok((ops, "Cleared note expressions".into()));
+            }
+
+            let target_kind = match preset {
+                ExpressionPreset::GainSwell => "gain",
+                _ => "pitch",
+            };
+            // Replace any existing expression of the same `kind` on this note.
+            for (cid, ek) in &existing_exprs {
+                if ek == target_kind {
+                    let mut p = info.path.clone();
+                    p.push(cid.clone());
+                    ops.push(Operation::DeleteObject {
+                        object: p,
+                        expect_object: None,
+                    });
+                }
+            }
+
+            let (top_id, top_obj, child_id, child_obj, label) = match preset {
+                ExpressionPreset::Vibrato => (
+                    "studio_vib",
+                    json!({
+                        "kind": "vibrato",
+                        "fields": {
+                            "rate": { "t": "quantity", "n": "11", "d": "2", "u": "Hz" },
+                            "depth": { "t": "quantity", "n": "22", "d": "1", "u": "ct" },
+                            "delay": { "t": "quantity", "n": "180", "d": "1", "u": "ms" },
+                            "rise": { "t": "quantity", "n": "200", "d": "1", "u": "ms" }
+                        },
+                        "children": {}
+                    }),
+                    "studio_vib_expr",
+                    json!({
+                        "kind": "expression",
+                        "fields": {
+                            "kind": { "t": "symbol", "v": "pitch" },
+                            "vibrato": { "t": "ref", "path": ["studio_vib"], "port": null }
+                        },
+                        "children": {}
+                    }),
+                    "Expression → Vibrato",
+                ),
+                ExpressionPreset::PitchScoop => (
+                    "studio_scoop",
+                    json!({
+                        "kind": "curve",
+                        "fields": {
+                            "clock": { "t": "symbol", "v": "normalized" },
+                            "points": {
+                                "t": "list",
+                                "items": [
+                                    {
+                                        "t": "tuple",
+                                        "items": [
+                                            { "t": "number", "n": "0", "d": "1" },
+                                            { "t": "quantity", "n": "-100", "d": "1", "u": "ct" },
+                                            { "t": "symbol", "v": "linear" }
+                                        ]
+                                    },
+                                    {
+                                        "t": "tuple",
+                                        "items": [
+                                            { "t": "number", "n": "1", "d": "4" },
+                                            { "t": "quantity", "n": "0", "d": "1", "u": "ct" },
+                                            { "t": "symbol", "v": "step" }
+                                        ]
+                                    },
+                                    {
+                                        "t": "tuple",
+                                        "items": [
+                                            { "t": "number", "n": "1", "d": "1" },
+                                            { "t": "quantity", "n": "0", "d": "1", "u": "ct" },
+                                            { "t": "symbol", "v": "step" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        },
+                        "children": {}
+                    }),
+                    "studio_pitch_expr",
+                    json!({
+                        "kind": "expression",
+                        "fields": {
+                            "kind": { "t": "symbol", "v": "pitch" },
+                            "curve": { "t": "ref", "path": ["studio_scoop"], "port": null }
+                        },
+                        "children": {}
+                    }),
+                    "Expression → Scoop ↑",
+                ),
+                ExpressionPreset::PitchFall => (
+                    "studio_fall",
+                    json!({
+                        "kind": "curve",
+                        "fields": {
+                            "clock": { "t": "symbol", "v": "normalized" },
+                            "points": {
+                                "t": "list",
+                                "items": [
+                                    {
+                                        "t": "tuple",
+                                        "items": [
+                                            { "t": "number", "n": "0", "d": "1" },
+                                            { "t": "quantity", "n": "0", "d": "1", "u": "ct" },
+                                            { "t": "symbol", "v": "step" }
+                                        ]
+                                    },
+                                    {
+                                        "t": "tuple",
+                                        "items": [
+                                            { "t": "number", "n": "3", "d": "5" },
+                                            { "t": "quantity", "n": "0", "d": "1", "u": "ct" },
+                                            { "t": "symbol", "v": "linear" }
+                                        ]
+                                    },
+                                    {
+                                        "t": "tuple",
+                                        "items": [
+                                            { "t": "number", "n": "1", "d": "1" },
+                                            { "t": "quantity", "n": "-300", "d": "1", "u": "ct" },
+                                            { "t": "symbol", "v": "step" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        },
+                        "children": {}
+                    }),
+                    "studio_pitch_expr",
+                    json!({
+                        "kind": "expression",
+                        "fields": {
+                            "kind": { "t": "symbol", "v": "pitch" },
+                            "curve": { "t": "ref", "path": ["studio_fall"], "port": null }
+                        },
+                        "children": {}
+                    }),
+                    "Expression → Fall ↓",
+                ),
+                ExpressionPreset::GainSwell => (
+                    "studio_swell",
+                    json!({
+                        "kind": "curve",
+                        "fields": {
+                            "clock": { "t": "symbol", "v": "normalized" },
+                            "points": {
+                                "t": "list",
+                                "items": [
+                                    {
+                                        "t": "tuple",
+                                        "items": [
+                                            { "t": "number", "n": "0", "d": "1" },
+                                            { "t": "number", "n": "1", "d": "3" },
+                                            { "t": "symbol", "v": "linear" }
+                                        ]
+                                    },
+                                    {
+                                        "t": "tuple",
+                                        "items": [
+                                            { "t": "number", "n": "3", "d": "5" },
+                                            { "t": "number", "n": "1", "d": "1" },
+                                            { "t": "symbol", "v": "linear" }
+                                        ]
+                                    },
+                                    {
+                                        "t": "tuple",
+                                        "items": [
+                                            { "t": "number", "n": "1", "d": "1" },
+                                            { "t": "number", "n": "1", "d": "2" },
+                                            { "t": "symbol", "v": "step" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        },
+                        "children": {}
+                    }),
+                    "studio_gain_expr",
+                    json!({
+                        "kind": "expression",
+                        "fields": {
+                            "kind": { "t": "symbol", "v": "gain" },
+                            "curve": { "t": "ref", "path": ["studio_swell"], "port": null }
+                        },
+                        "children": {}
+                    }),
+                    "Expression → Swell ↗",
+                ),
+                ExpressionPreset::ClearAll => unreachable!(),
+            };
+
+            if !objects.contains_key(top_id) {
+                ops.push(Operation::InsertObject {
+                    parent: Vec::new(),
+                    id: top_id.to_owned(),
+                    object_value: top_obj,
+                });
+            }
+            ops.push(Operation::InsertObject {
+                parent: info.path.clone(),
+                id: child_id.to_owned(),
+                object_value: child_obj,
+            });
+            Ok((ops, label.into()))
+        }
         NoteEdit::SetHitKey(key) => {
             if info.kind != "hit" {
                 return Err("kit piece key editing is supported for `hit` objects".into());
@@ -2743,6 +3185,23 @@ fn read_quantity_q(value: &Value) -> Option<(i64, i64)> {
     let n: i64 = value.get("n")?.as_str()?.parse().ok()?;
     let d: i64 = value.get("d")?.as_str()?.parse().ok()?;
     (d > 0).then(|| reduce_frac(n, d))
+}
+
+fn read_quantity_ms(value: &Value) -> Option<i64> {
+    if value.get("t")?.as_str()? != "quantity" {
+        return None;
+    }
+    let unit = value.get("u")?.as_str()?;
+    let n: f64 = value.get("n")?.as_str()?.parse().ok()?;
+    let d: f64 = value.get("d")?.as_str()?.parse().ok()?;
+    if d <= 0.0 {
+        return None;
+    }
+    match unit {
+        "ms" => Some((n / d).round() as i64),
+        "s" => Some(((n / d) * 1000.0).round() as i64),
+        _ => None,
+    }
 }
 
 fn read_number_f32(value: &Value) -> Option<f32> {
@@ -3281,6 +3740,139 @@ mod tests {
         assert_eq!(
             inspect_note_in_bundle(&b_q.bundle, &n1_path).unwrap().at_q,
             (0, 1)
+        );
+    }
+
+    #[test]
+    fn edits_chord_pitches_strum_and_note_expressions_and_slur_slide() {
+        // 1. Edit `chord c` in `examples/hello.maac` (add 7th B4, invert, toggle strum down/up/off)
+        let hello_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/hello.maac");
+        let hello = load_and_compile(&hello_path).expect("compile hello");
+        let chord_path = vec!["chords".to_owned(), "c".to_owned()];
+        let info = inspect_note_in_bundle(&hello.bundle, &chord_path).expect("inspect chord");
+        assert_eq!(info.kind, "chord");
+        assert_eq!(info.chord_pitches, vec!["C3", "E4", "G4"]);
+
+        let mut extended = info.chord_pitches_midi.clone();
+        extended.push(71); // B4 (Cmaj7)
+        let (b_ch, _) = apply_note_edit(
+            &hello.bundle,
+            &chord_path,
+            NoteEdit::SetChordPitches(extended),
+            &hello.limits,
+            Some(&hello.plan),
+        )
+        .expect("set chord pitches");
+        let info2 = inspect_note_in_bundle(&b_ch.bundle, &chord_path).unwrap();
+        assert_eq!(info2.chord_pitches, vec!["C3", "E4", "G4", "B4"]);
+
+        let (b_strum, _) = apply_note_edit(
+            &b_ch.bundle,
+            &chord_path,
+            NoteEdit::SetChordStrum(Some("down".into())),
+            &hello.limits,
+            b_ch.compiled_plan.as_ref(),
+        )
+        .expect("set chord strum down");
+        assert_eq!(
+            inspect_note_in_bundle(&b_strum.bundle, &chord_path)
+                .unwrap()
+                .strum_dir
+                .as_deref(),
+            Some("down")
+        );
+        let (b_unstrum, _) = apply_note_edit(
+            &b_strum.bundle,
+            &chord_path,
+            NoteEdit::SetChordStrum(None),
+            &hello.limits,
+            b_strum.compiled_plan.as_ref(),
+        )
+        .expect("clear chord strum");
+        assert_eq!(
+            inspect_note_in_bundle(&b_unstrum.bundle, &chord_path)
+                .unwrap()
+                .strum_dir,
+            None
+        );
+
+        // 2. Apply Vibrato, PitchScoop, PitchFall, GainSwell, and ClearAll on `examples/pitch-expression.maac`
+        let expr_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/pitch-expression.maac");
+        let expr_proj = load_and_compile(&expr_path).expect("compile pitch-expression");
+        let note_path = vec!["duet".to_owned(), "rising".to_owned()];
+        let mut cur_bundle = expr_proj.bundle.clone();
+        let mut cur_plan = Some(expr_proj.plan.clone());
+        for preset in [
+            ExpressionPreset::Vibrato,
+            ExpressionPreset::PitchScoop,
+            ExpressionPreset::PitchFall,
+            ExpressionPreset::GainSwell,
+        ] {
+            let (edited, _) = apply_note_edit(
+                &cur_bundle,
+                &note_path,
+                NoteEdit::ApplyExpressionPreset(preset),
+                &expr_proj.limits,
+                cur_plan.as_ref(),
+            )
+            .unwrap_or_else(|e| panic!("preset {preset:?} failed: {e}"));
+            cur_bundle = edited.bundle;
+            cur_plan = edited.compiled_plan;
+        }
+        let after_expr = inspect_note_in_bundle(&cur_bundle, &note_path).unwrap();
+        assert!(
+            after_expr.expressions.len() >= 2,
+            "expected pitch + gain expressions, got {:?}",
+            after_expr.expressions
+        );
+        let (b_cleared, _) = apply_note_edit(
+            &cur_bundle,
+            &note_path,
+            NoteEdit::ApplyExpressionPreset(ExpressionPreset::ClearAll),
+            &expr_proj.limits,
+            cur_plan.as_ref(),
+        )
+        .expect("clear note expressions");
+        assert!(inspect_note_in_bundle(&b_cleared.bundle, &note_path)
+            .unwrap()
+            .expressions
+            .is_empty());
+
+        // 3. Toggle slur & slide on a connected instrument (`examples/rain/rain.maac` tenor sax)
+        let rain_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/rain/rain.maac");
+        let rain = load_and_compile(&rain_path).expect("compile rain");
+        let slurred_note = rain
+            .notes
+            .iter()
+            .find(|n| n.join_slur && inspect_note_in_bundle(&rain.bundle, &n.source_path).is_some())
+            .expect("find slurred sax note in rain");
+        let (b_slide, _) = apply_note_edit(
+            &rain.bundle,
+            &slurred_note.source_path,
+            NoteEdit::SetSlideMs(Some(60)),
+            &rain.limits,
+            Some(&rain.plan),
+        )
+        .expect("set 60ms slide on rain sax note");
+        assert_eq!(
+            inspect_note_in_bundle(&b_slide.bundle, &slurred_note.source_path)
+                .unwrap()
+                .slide_ms,
+            Some(60)
+        );
+        let (b_unslur, _) = apply_note_edit(
+            &b_slide.bundle,
+            &slurred_note.source_path,
+            NoteEdit::SetSlur(false),
+            &rain.limits,
+            b_slide.compiled_plan.as_ref(),
+        )
+        .expect("clear slur on rain sax note");
+        assert!(
+            !inspect_note_in_bundle(&b_unslur.bundle, &slurred_note.source_path)
+                .unwrap()
+                .slur
         );
     }
 }
