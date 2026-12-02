@@ -991,6 +991,27 @@ impl StudioApp {
             }
         }
 
+        // Standard MIDI File (.mid) Import / Export quick actions
+        col = col.push(Space::new().height(4));
+        col = col.push(
+            row![
+                text("MIDI FILE")
+                    .size(11)
+                    .color(Color::from_rgb(0.58, 0.66, 0.78)),
+                space::horizontal(),
+                button(text("Import .mid").size(10.5))
+                    .padding([2, 7])
+                    .style(studio_button_style)
+                    .on_press_maybe((!self.compiling).then_some(Message::ImportMidiDialog)),
+                button(text("Export .mid").size(10.5))
+                    .padding([2, 7])
+                    .style(studio_button_style)
+                    .on_press_maybe((!self.exporting).then_some(Message::ExportMidi)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        );
+
         // Analysis section
         col = col.push(Space::new().height(6));
         col = col.push(

@@ -49,6 +49,7 @@ use crate::editor::{
 use crate::midi::{
     LiveRecorder, MidiEvent, MidiInputManager, MidiRecordMode, QuantizeGrid, RecordedNote,
 };
+use crate::midi_file::{export_project_to_midi, midi_bytes_to_maac_source};
 use crate::mixer::{
     apply_node_param_edit, apply_node_param_reset, format_param_value, MixerNodeInfo, NodeCategory,
     NodeParamInfo,
@@ -302,6 +303,10 @@ pub enum Message {
         loop_only: bool,
         path: Option<PathBuf>,
     },
+    ExportMidi,
+    ExportMidiPathPicked(Option<PathBuf>),
+    ImportMidiDialog,
+    ImportMidiPicked(Option<PathBuf>),
     ExportFinished(Result<String, String>),
     RunAnalysis,
     AnalysisFinished(Result<AnalysisSummary, String>),

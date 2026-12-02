@@ -6,6 +6,7 @@ mod code_view;
 mod collab;
 mod editor;
 mod midi;
+mod midi_file;
 mod mixer;
 mod plugins;
 mod preview;

@@ -8,17 +8,42 @@ impl StudioApp {
             Message::OpenDialog => Task::perform(
                 async {
                     rfd::FileDialog::new()
+                        .add_filter("MaaC Score / MIDI", &["maac", "mid", "midi"])
                         .add_filter("MaaC Score", &["maac"])
+                        .add_filter("Standard MIDI File", &["mid", "midi"])
                         .pick_file()
                 },
                 Message::FilePicked,
             ),
             Message::FilePicked(Some(path)) => {
+                let is_midi = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("mid") || e.eq_ignore_ascii_case("midi")
+                });
+                if is_midi {
+                    return self.import_midi_file(path);
+                }
                 self.compiling = true;
                 self.compile_error = None;
                 spawn_compile(path, false)
             }
             Message::FilePicked(None) => Task::none(),
+
+            Message::ImportMidiDialog => {
+                let dir = self.project.as_ref().map(|p| p.project_root.clone());
+                Task::perform(
+                    async move {
+                        let mut dlg = rfd::FileDialog::new()
+                            .add_filter("Standard MIDI File", &["mid", "midi"]);
+                        if let Some(d) = dir {
+                            dlg = dlg.set_directory(d);
+                        }
+                        dlg.pick_file()
+                    },
+                    Message::ImportMidiPicked,
+                )
+            }
+            Message::ImportMidiPicked(Some(path)) => self.import_midi_file(path),
+            Message::ImportMidiPicked(None) => Task::none(),
 
             Message::NewProjectDialog => Task::perform(
                 async {
@@ -421,6 +446,72 @@ impl StudioApp {
                 )
             }
             Message::ExportPathPicked { path: None, .. } => Task::none(),
+
+            Message::ExportMidi => {
+                if self.exporting {
+                    return Task::none();
+                }
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                let stem = proj
+                    .entry_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "export".into());
+                let default_name = format!("{stem}.mid");
+                let dir = proj.project_root.clone();
+                Task::perform(
+                    async move {
+                        rfd::FileDialog::new()
+                            .set_directory(dir)
+                            .set_file_name(default_name)
+                            .add_filter("Standard MIDI File", &["mid"])
+                            .save_file()
+                    },
+                    Message::ExportMidiPathPicked,
+                )
+            }
+            Message::ExportMidiPathPicked(Some(path)) => {
+                let Some(proj) = self.project.clone() else {
+                    return Task::none();
+                };
+                self.exporting = true;
+                let display_name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.last_reload_note = Some(format!("Exporting {display_name}..."));
+                Task::perform(
+                    async move {
+                        let handle = std::thread::spawn(move || {
+                            let summary = export_project_to_midi(&proj)?;
+                            std::fs::write(&path, &summary.bytes)
+                                .map_err(|e| format!("MIDI write failed: {e}"))?;
+                            let name = path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            let mut parts = vec![format!("{} trk", summary.track_count)];
+                            if summary.note_count > 0 {
+                                parts.push(format!("{} notes", summary.note_count));
+                            }
+                            if summary.hit_count > 0 {
+                                parts.push(format!("{} hits", summary.hit_count));
+                            }
+                            if summary.interchange_losses > 0 {
+                                parts.push(format!("{} §25 notices", summary.interchange_losses));
+                            }
+                            Ok(format!("Exported {name} ({})", parts.join(", ")))
+                        });
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("MIDI export worker panicked".into()))
+                    },
+                    Message::ExportFinished,
+                )
+            }
+            Message::ExportMidiPathPicked(None) => Task::none(),
 
             Message::ExportFinished(res) => {
                 self.exporting = false;
@@ -948,5 +1039,64 @@ impl StudioApp {
             }
             _ => unreachable!("handled by domain update dispatcher"),
         }
+    }
+
+    fn import_midi_file(&mut self, midi_path: PathBuf) -> Task<Message> {
+        let bytes = match std::fs::read(&midi_path) {
+            Ok(b) => b,
+            Err(err) => {
+                self.compile_error = Some(format!("Failed to read {}: {err}", midi_path.display()));
+                return Task::none();
+            }
+        };
+        let stem = midi_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "midi_import".into());
+        let imported = match midi_bytes_to_maac_source(&bytes, &stem) {
+            Ok(r) => r,
+            Err(err) => {
+                self.compile_error = Some(format!("MIDI import failed: {err}"));
+                return Task::none();
+            }
+        };
+        let parent = midi_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut out_path = parent.join(format!("{stem}.maac"));
+        if out_path.exists() {
+            let mut suffix = 1usize;
+            loop {
+                let candidate = if suffix == 1 {
+                    parent.join(format!("{stem}-imported.maac"))
+                } else {
+                    parent.join(format!("{stem}-imported-{suffix}.maac"))
+                };
+                if !candidate.exists() {
+                    out_path = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        if let Err(err) = std::fs::write(&out_path, &imported.source) {
+            self.compile_error = Some(format!("Failed to write {}: {err}", out_path.display()));
+            return Task::none();
+        }
+        let out_name = out_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| out_path.display().to_string());
+        self.compiling = true;
+        self.compile_error = None;
+        self.last_reload_note = Some(format!(
+            "Imported MIDI → {out_name} ({} trk, {} notes, {:.0} BPM, {}/{})",
+            imported.track_count,
+            imported.note_count,
+            imported.bpm,
+            imported.meter.0,
+            imported.meter.1
+        ));
+        spawn_compile(out_path, false)
     }
 }

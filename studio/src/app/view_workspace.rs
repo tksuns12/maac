@@ -233,16 +233,23 @@ impl StudioApp {
             text(if self.exporting {
                 "Exporting..."
             } else {
-                "Export"
+                "WAV"
             })
             .size(12),
         )
-        .padding([5, 8])
+        .padding([5, 7])
         .style(studio_button_style)
         .on_press_maybe(
             (self.project.is_some() && !self.exporting)
                 .then_some(Message::ExportWav { loop_only: false }),
         );
+
+        let export_midi_btn = button(text("MIDI").size(12))
+            .padding([5, 7])
+            .style(studio_button_style)
+            .on_press_maybe(
+                (self.project.is_some() && !self.exporting).then_some(Message::ExportMidi),
+            );
 
         let jit_tag = if cfg!(feature = "jit") { "JIT" } else { "INT" };
         let show_sidebar = self.show_sidebar;
@@ -280,6 +287,7 @@ impl StudioApp {
             vol_slider,
             watch_toggle,
             export_btn,
+            export_midi_btn,
             text(jit_tag)
                 .size(11)
                 .color(Color::from_rgb(0.56, 0.66, 0.82)),
@@ -325,6 +333,10 @@ impl StudioApp {
                         .padding([8, 16])
                         .style(studio_button_style)
                         .on_press(Message::NewProjectDialog),
+                    button(text("Import MIDI (.mid)").size(15))
+                        .padding([8, 16])
+                        .style(studio_button_style)
+                        .on_press(Message::ImportMidiDialog),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
