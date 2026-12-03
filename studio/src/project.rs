@@ -22,8 +22,10 @@ use num_traits::ToPrimitive;
 use crate::audio_clips::{extract_audio_clips, AudioClipVisual};
 use crate::automation::{extract_automations, AutomationLane};
 use crate::editor::{extract_placements_by_node, PlacementInfo};
+use crate::harmony::{extract_harmony_summary, HarmonySummary};
 use crate::mixer::{extract_mixer_nodes, MixerNodeInfo};
 use crate::routing::{extract_routing_summary, RoutingSummary};
+use crate::takes::{extract_takes_summary, TakesSummary};
 
 #[derive(Clone, Debug)]
 pub struct RegionSpan {
@@ -101,6 +103,8 @@ pub struct ProjectData {
     pub automations: Vec<AutomationLane>,
     pub audio_clips: Vec<AudioClipVisual>,
     pub routing: RoutingSummary,
+    pub takes: TakesSummary,
+    pub harmony: HarmonySummary,
     pub min_pitch: f32,
     pub max_pitch: f32,
     pub compile_ms: u64,
@@ -574,6 +578,9 @@ pub fn load_from_bundle_with_plan(
     let audio_clips =
         extract_audio_clips(&bundle, plan_json.as_deref(), sample_rate_hz, total_frames);
     let routing = extract_routing_summary(&bundle);
+    let takes = extract_takes_summary(&bundle);
+    let harmony =
+        extract_harmony_summary(&bundle, plan_json.as_deref(), sample_rate_hz, total_frames);
 
     Ok(ProjectData {
         entry_path: canonical_entry,
@@ -599,6 +606,8 @@ pub fn load_from_bundle_with_plan(
         automations,
         audio_clips,
         routing,
+        takes,
+        harmony,
         min_pitch: (min_pitch - 2.0).max(0.0),
         max_pitch: (max_pitch + 2.0).min(127.0),
         compile_ms: started.elapsed().as_millis() as u64,

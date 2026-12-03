@@ -37,6 +37,8 @@ pub struct AudioClipVisual {
     pub gain: f32,
     pub reverse: bool,
     pub speed: f32,
+    pub fade_in_ms: f32,
+    pub fade_out_ms: f32,
     /// Normalized peak envelope (`0.0..=1.0`) across the active clip interval.
     pub peaks: Vec<f32>,
 }
@@ -45,11 +47,21 @@ pub struct AudioClipVisual {
 #[derive(Clone, Debug)]
 pub enum AudioClipEdit {
     ShiftAtSeconds(f64),
+    SetAtSeconds(f64),
     SetGain(f32),
     ToggleReverse,
     SetSpeed(i64, i64),
     TrimStartByFrames(i64),
     TrimEndByFrames(i64),
+    TrimLeftTo {
+        new_at_seconds: f64,
+        new_source_start: u64,
+    },
+    TrimRightTo {
+        new_source_end: u64,
+    },
+    SetFadeInMs(u32),
+    SetFadeOutMs(u32),
     ResetTrim,
     Delete,
 }
@@ -198,6 +210,8 @@ pub fn extract_audio_clips(
             .pointer("/fields/reverse/v")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let fade_in_ms = read_duration_ms(obj.pointer("/fields/fade_in")).unwrap_or(0.0);
+        let fade_out_ms = read_duration_ms(obj.pointer("/fields/fade_out")).unwrap_or(0.0);
 
         let (start_frame, end_frame) = plan_bounds.get(obj_id).copied().unwrap_or_else(|| {
             let dur_s = (source_end_frame - source_start_frame) as f64
@@ -233,6 +247,8 @@ pub fn extract_audio_clips(
             gain,
             reverse,
             speed,
+            fade_in_ms,
+            fade_out_ms,
             peaks,
         });
     }
@@ -478,18 +494,15 @@ pub fn apply_audio_clip_edit(
         AudioClipEdit::ShiftAtSeconds(delta_s) => {
             let cur_s = read_at_seconds(clip_obj).unwrap_or(0.0);
             let next_ms = ((cur_s + delta_s).max(0.0) * 1000.0).round() as i64;
-            let op = Operation::Set {
-                object: vec![clip_id.to_owned()],
-                field: vec!["at".into()],
-                value: json!({
-                    "t": "quantity",
-                    "n": next_ms.to_string(),
-                    "d": "1000",
-                    "u": "s"
-                }),
-                expect: None,
-                expect_absent: false,
-            };
+            let op = set_at_ms_op(clip_id, next_ms);
+            (
+                vec![op],
+                format!("Moved `{clip_id}` → {:.2}s", next_ms as f64 / 1000.0),
+            )
+        }
+        AudioClipEdit::SetAtSeconds(at_s) => {
+            let next_ms = (at_s.max(0.0) * 1000.0).round() as i64;
+            let op = set_at_ms_op(clip_id, next_ms);
             (
                 vec![op],
                 format!("Moved `{clip_id}` → {:.2}s", next_ms as f64 / 1000.0),
@@ -559,6 +572,43 @@ pub fn apply_audio_clip_edit(
             let op = set_source_frames_op(clip_id, s, next_e);
             (vec![op], format!("Trimmed `{clip_id}` end → {next_e}f"))
         }
+        AudioClipEdit::TrimLeftTo {
+            new_at_seconds,
+            new_source_start,
+        } => {
+            let (_s, e) = read_source_frames(clip_obj, asset_frames);
+            let clamped_s = new_source_start.min(e.saturating_sub(1));
+            let next_ms = (new_at_seconds.max(0.0) * 1000.0).round() as i64;
+            (
+                vec![
+                    set_at_ms_op(clip_id, next_ms),
+                    set_source_frames_op(clip_id, clamped_s, e),
+                ],
+                format!(
+                    "Trimmed `{clip_id}` left → {:.2}s ({clamped_s}f)",
+                    next_ms as f64 / 1000.0
+                ),
+            )
+        }
+        AudioClipEdit::TrimRightTo { new_source_end } => {
+            let (s, _e) = read_source_frames(clip_obj, asset_frames);
+            let clamped_e = new_source_end.clamp(s + 1, asset_frames);
+            let op = set_source_frames_op(clip_id, s, clamped_e);
+            (
+                vec![op],
+                format!("Trimmed `{clip_id}` right → {clamped_e}f"),
+            )
+        }
+        AudioClipEdit::SetFadeInMs(ms) => {
+            let has_field = clip_obj.pointer("/fields/fade_in").is_some();
+            let op = set_or_clear_fade_op(clip_id, "fade_in", ms, has_field);
+            (vec![op], format!("`{clip_id}` fade-in → {ms}ms"))
+        }
+        AudioClipEdit::SetFadeOutMs(ms) => {
+            let has_field = clip_obj.pointer("/fields/fade_out").is_some();
+            let op = set_or_clear_fade_op(clip_id, "fade_out", ms, has_field);
+            (vec![op], format!("`{clip_id}` fade-out → {ms}ms"))
+        }
         AudioClipEdit::ResetTrim => {
             let op = set_source_frames_op(clip_id, 0, asset_frames);
             (vec![op], format!("Reset `{clip_id}` trim to full asset"))
@@ -608,6 +658,55 @@ fn read_rat_f64(v: &Value) -> Option<f64> {
     let n: f64 = v.get("n")?.as_str()?.parse().ok()?;
     let d: f64 = v.get("d")?.as_str()?.parse().ok()?;
     (d > 0.0).then_some(n / d)
+}
+
+fn read_duration_ms(v: Option<&Value>) -> Option<f32> {
+    let obj = v?;
+    let unit = obj.get("u")?.as_str()?;
+    let val = read_rat_f64(obj)?;
+    match unit {
+        "ms" => Some(val.max(0.0) as f32),
+        "s" => Some((val * 1000.0).max(0.0) as f32),
+        _ => None,
+    }
+}
+
+fn set_at_ms_op(clip_id: &str, ms: i64) -> Operation {
+    Operation::Set {
+        object: vec![clip_id.to_owned()],
+        field: vec!["at".into()],
+        value: json!({
+            "t": "quantity",
+            "n": ms.max(0).to_string(),
+            "d": "1000",
+            "u": "s"
+        }),
+        expect: None,
+        expect_absent: false,
+    }
+}
+
+fn set_or_clear_fade_op(clip_id: &str, field_name: &str, ms: u32, has_field: bool) -> Operation {
+    if ms == 0 && has_field {
+        Operation::Unset {
+            object: vec![clip_id.to_owned()],
+            field: vec![field_name.to_owned()],
+            expect: None,
+        }
+    } else {
+        Operation::Set {
+            object: vec![clip_id.to_owned()],
+            field: vec![field_name.to_owned()],
+            value: json!({
+                "t": "quantity",
+                "n": ms.to_string(),
+                "d": "1",
+                "u": "ms"
+            }),
+            expect: None,
+            expect_absent: false,
+        }
+    }
 }
 
 fn read_at_seconds(clip_obj: &Value) -> Option<f64> {
@@ -921,7 +1020,7 @@ mod tests {
         assert_eq!(clips[0].id, clip_id);
         assert!(clips[0].start_frame >= 23_900 && clips[0].start_frame <= 24_100);
 
-        // Toggle reverse + set gain + shift position + delete
+        // Toggle reverse + set gain + direct move + left/right trim + fades + delete
         let (e2, _) = apply_audio_clip_edit(
             &reloaded.bundle,
             &clip_id,
@@ -938,12 +1037,72 @@ mod tests {
             e2.compiled_plan.as_ref(),
         )
         .expect("set gain");
-        let (e4, _) = apply_audio_clip_edit(
+        let (e3b, _) = apply_audio_clip_edit(
             &e3.bundle,
+            &clip_id,
+            AudioClipEdit::SetAtSeconds(0.75),
+            &proj.limits,
+            e3.compiled_plan.as_ref(),
+        )
+        .expect("set absolute at");
+        let (e3c, _) = apply_audio_clip_edit(
+            &e3b.bundle,
+            &clip_id,
+            AudioClipEdit::TrimLeftTo {
+                new_at_seconds: 0.80,
+                new_source_start: 2_400,
+            },
+            &proj.limits,
+            e3b.compiled_plan.as_ref(),
+        )
+        .expect("trim left");
+        let (e3d, _) = apply_audio_clip_edit(
+            &e3c.bundle,
+            &clip_id,
+            AudioClipEdit::TrimRightTo {
+                new_source_end: 9_600,
+            },
+            &proj.limits,
+            e3c.compiled_plan.as_ref(),
+        )
+        .expect("trim right");
+        let (e3e, _) = apply_audio_clip_edit(
+            &e3d.bundle,
+            &clip_id,
+            AudioClipEdit::SetFadeInMs(25),
+            &proj.limits,
+            e3d.compiled_plan.as_ref(),
+        )
+        .expect("set fade in");
+        let (e3f, _) = apply_audio_clip_edit(
+            &e3e.bundle,
+            &clip_id,
+            AudioClipEdit::SetFadeOutMs(40),
+            &proj.limits,
+            e3e.compiled_plan.as_ref(),
+        )
+        .expect("set fade out");
+        let mid_clips = extract_audio_clips(&e3f.bundle, None, 48_000, proj.total_frames);
+        assert_eq!(mid_clips.len(), 1);
+        assert_eq!(mid_clips[0].source_start_frame, 2_400);
+        assert_eq!(mid_clips[0].source_end_frame, 9_600);
+        assert!((mid_clips[0].fade_in_ms - 25.0).abs() < 1e-3);
+        assert!((mid_clips[0].fade_out_ms - 40.0).abs() < 1e-3);
+
+        let (e3g, _) = apply_audio_clip_edit(
+            &e3f.bundle,
+            &clip_id,
+            AudioClipEdit::SetFadeInMs(0),
+            &proj.limits,
+            e3f.compiled_plan.as_ref(),
+        )
+        .expect("clear fade in");
+        let (e4, _) = apply_audio_clip_edit(
+            &e3g.bundle,
             &clip_id,
             AudioClipEdit::Delete,
             &proj.limits,
-            e3.compiled_plan.as_ref(),
+            e3g.compiled_plan.as_ref(),
         )
         .expect("delete clip");
         let final_clips = extract_audio_clips(&e4.bundle, None, 48_000, proj.total_frames);

@@ -6,6 +6,7 @@ mod automation;
 mod code_view;
 mod collab;
 mod editor;
+mod harmony;
 mod midi;
 mod midi_file;
 mod mixer;
@@ -15,6 +16,7 @@ mod project;
 mod recent;
 mod routing;
 mod sampler_import;
+mod takes;
 mod timeline;
 mod watcher;
 

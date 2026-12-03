@@ -216,6 +216,10 @@ impl StudioApp {
             );
         }
 
+        if let Some(harm_card) = self.view_harmony_card(proj) {
+            col = col.push(harm_card);
+        }
+
         if let Some(arr_card) = self.view_arrangement_card(proj) {
             col = col.push(arr_card);
         }
@@ -297,6 +301,12 @@ impl StudioApp {
         // Native MaaC Audio Clips (WAV import, Mic recording, & selected clip editor)
         col = col.push(Space::new().height(4));
         col = col.push(self.view_audio_clips_card(proj));
+
+        // Native MaaC Takes & Comping (`maac.takes/1`)
+        if let Some(takes_card) = self.view_takes_comping_card(proj) {
+            col = col.push(Space::new().height(4));
+            col = col.push(takes_card);
+        }
 
         // Advanced MaaC Timing & Graph Routing (Meter, Tempo Ramps, Send Buses, Sidechain, LFO)
         col = col.push(Space::new().height(4));

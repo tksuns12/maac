@@ -10,7 +10,8 @@ use crate::mixer::format_param_value;
 use crate::project::{format_time, RollNote};
 
 use super::{
-    track_color, InteractionState, NoteDragMode, TimelineView, CHECKPOINT_BAR_HEIGHT, RULER_HEIGHT,
+    track_color, AudioClipDragMode, InteractionState, NoteDragMode, TimelineView,
+    CHECKPOINT_BAR_HEIGHT, RULER_HEIGHT,
 };
 
 impl TimelineView<'_> {
@@ -240,6 +241,82 @@ impl TimelineView<'_> {
                         Size::new((ax1 - ax0).max(4.0), 4.0),
                         Color::from_rgba(0.26, 0.92, 0.98, 0.92),
                     );
+                }
+            }
+        }
+
+        // 3c. Top HARMONY chord track strip (drawn directly below the bar ruler).
+        if let Some((ch_top, ch_bot)) = self.chord_track_bounds() {
+            let ch_h = ch_bot - ch_top;
+            frame.fill_rectangle(
+                Point::new(0.0, ch_top),
+                Size::new(w, ch_h),
+                Color::from_rgb(0.095, 0.094, 0.132),
+            );
+            frame.stroke(
+                &Path::line(Point::new(0.0, ch_bot), Point::new(w, ch_bot)),
+                Stroke::default()
+                    .with_color(Color::from_rgba(0.72, 0.56, 0.98, 0.30))
+                    .with_width(1.0),
+            );
+            for (idx, span) in self.project.harmony.spans.iter().enumerate() {
+                if (span.end_frame as f64) < v0 || (span.start_frame as f64) > v1 {
+                    continue;
+                }
+                let x0 = self.frame_to_x(span.start_frame, w).max(0.0);
+                let x1 = self.frame_to_x(span.end_frame, w).min(w);
+                let cw = (x1 - x0 - 1.5).max(4.0);
+                if cw < 4.0 {
+                    continue;
+                }
+                let is_sel = self.selected_harmony_slot
+                    == Some((span.harmony_id.as_str(), span.entry_index));
+                let base_col = if span.transpose_semitones != 0 {
+                    Color::from_rgb(0.78, 0.48, 0.96)
+                } else if idx % 2 == 0 {
+                    Color::from_rgb(0.46, 0.44, 0.84)
+                } else {
+                    Color::from_rgb(0.36, 0.48, 0.82)
+                };
+                frame.fill_rectangle(
+                    Point::new(x0 + 0.5, ch_top + 2.0),
+                    Size::new(cw, ch_h - 4.0),
+                    Color::from_rgba(
+                        base_col.r,
+                        base_col.g,
+                        base_col.b,
+                        if is_sel { 0.58 } else { 0.28 },
+                    ),
+                );
+                frame.stroke(
+                    &Path::rectangle(
+                        Point::new(x0 + 0.5, ch_top + 2.0),
+                        Size::new(cw, ch_h - 4.0),
+                    ),
+                    Stroke::default()
+                        .with_color(if is_sel {
+                            Color::WHITE
+                        } else {
+                            Color::from_rgba(base_col.r, base_col.g, base_col.b, 0.65)
+                        })
+                        .with_width(if is_sel { 1.4 } else { 0.8 }),
+                );
+                if cw >= 11.0 {
+                    let label = if span.transpose_semitones != 0 && cw >= 28.0 {
+                        format!("{}{:+}", span.chord_name, span.transpose_semitones)
+                    } else {
+                        span.chord_name.clone()
+                    };
+                    let max_chars = ((cw - 3.0) / 5.2).floor().max(1.0) as usize;
+                    let text_out: String = label.chars().take(max_chars).collect();
+                    let font_px = if cw >= 24.0 { 10.0 } else { 8.5 };
+                    frame.fill_text(Text {
+                        content: text_out,
+                        position: Point::new(x0 + if cw >= 24.0 { 4.0 } else { 2.0 }, ch_top + 5.0),
+                        color: Color::from_rgba(0.96, 0.96, 1.0, 0.95),
+                        size: iced::Pixels(font_px),
+                        ..Text::default()
+                    });
                 }
             }
         }
@@ -775,7 +852,7 @@ impl TimelineView<'_> {
             );
             frame.fill_text(Text {
                 content: format!(
-                    "AUDIO CLIPS ({}) · click clip to inspect / edit",
+                    "AUDIO CLIPS ({}) · drag clip to move / edges to trim",
                     self.project.audio_clips.len()
                 ),
                 position: Point::new(6.0, aud_top + 2.5),
@@ -829,6 +906,50 @@ impl TimelineView<'_> {
                     }
                 }
 
+                // Draw fade-in / fade-out envelope ramps directly on the clip.
+                let clip_ms = ((clip.end_frame.saturating_sub(clip.start_frame)) as f64
+                    / f64::from(self.project.sample_rate_hz.max(1))
+                    * 1000.0)
+                    .max(1.0) as f32;
+                if clip.fade_in_ms > 0.0 && cw >= 12.0 {
+                    let fw = ((clip.fade_in_ms / clip_ms).clamp(0.0, 0.48) * cw).max(4.0);
+                    let tri = Path::new(|b| {
+                        b.move_to(Point::new(x0, wave_top));
+                        b.line_to(Point::new(x0 + fw, wave_top));
+                        b.line_to(Point::new(x0, wave_top + wave_h));
+                        b.close();
+                    });
+                    frame.fill(&tri, Color::from_rgba(0.04, 0.06, 0.09, 0.42));
+                    frame.stroke(
+                        &Path::line(
+                            Point::new(x0, wave_top + wave_h),
+                            Point::new(x0 + fw, wave_top),
+                        ),
+                        Stroke::default()
+                            .with_color(Color::from_rgba(0.98, 0.90, 0.52, 0.85))
+                            .with_width(1.2),
+                    );
+                }
+                if clip.fade_out_ms > 0.0 && cw >= 12.0 {
+                    let fw = ((clip.fade_out_ms / clip_ms).clamp(0.0, 0.48) * cw).max(4.0);
+                    let tri = Path::new(|b| {
+                        b.move_to(Point::new(x1, wave_top));
+                        b.line_to(Point::new(x1 - fw, wave_top));
+                        b.line_to(Point::new(x1, wave_top + wave_h));
+                        b.close();
+                    });
+                    frame.fill(&tri, Color::from_rgba(0.04, 0.06, 0.09, 0.42));
+                    frame.stroke(
+                        &Path::line(
+                            Point::new(x1 - fw, wave_top),
+                            Point::new(x1, wave_top + wave_h),
+                        ),
+                        Stroke::default()
+                            .with_color(Color::from_rgba(0.98, 0.90, 0.52, 0.85))
+                            .with_width(1.2),
+                    );
+                }
+
                 frame.stroke(
                     &Path::rectangle(Point::new(x0, wave_top), Size::new(cw, wave_h)),
                     Stroke::default()
@@ -839,15 +960,75 @@ impl TimelineView<'_> {
                         })
                         .with_width(if is_sel { 1.8 } else { 1.0 }),
                 );
-                if cw >= 36.0 {
+                if is_sel && cw >= 18.0 {
+                    // Edge trim grab handles on selected audio clip.
+                    let handle_col = Color::from_rgba(1.0, 1.0, 1.0, 0.80);
+                    frame.fill_rectangle(
+                        Point::new(x0 + 1.0, wave_top + 4.0),
+                        Size::new(2.5, (wave_h - 8.0).max(4.0)),
+                        handle_col,
+                    );
+                    frame.fill_rectangle(
+                        Point::new(x1 - 3.5, wave_top + 4.0),
+                        Size::new(2.5, (wave_h - 8.0).max(4.0)),
+                        handle_col,
+                    );
+                }
+                if cw >= 28.0 {
                     let rev = if clip.reverse { " ◀" } else { "" };
+                    let raw_label = if cw >= 86.0 {
+                        let take_badge = self
+                            .project
+                            .takes
+                            .clip_badge(&clip.id)
+                            .map(|(_, tk)| format!(" [{tk}]"))
+                            .unwrap_or_default();
+                        format!("{}{take_badge}{rev}", clip.id)
+                    } else {
+                        format!("{}{rev}", clip.id)
+                    };
+                    let max_chars = ((cw - 8.0) / 5.6).floor().max(2.0) as usize;
+                    let clipped: String = raw_label.chars().take(max_chars).collect();
                     frame.fill_text(Text {
-                        content: format!("{}{rev}", clip.id),
-                        position: Point::new(x0 + 4.0, wave_top + 2.0),
+                        content: clipped,
+                        position: Point::new(x0 + 5.0, wave_top + 2.0),
                         color: Color::from_rgba(0.96, 0.98, 1.0, 0.92),
                         size: iced::Pixels(9.5),
                         ..Text::default()
                     });
+                }
+            }
+
+            // Live drag / edge-trim ghost preview for audio clips.
+            if let Some(drag) = &state.audio_drag {
+                if drag.moved {
+                    let orig_x0 = self.frame_to_x(drag.orig_start_frame, w);
+                    let orig_x1 = self.frame_to_x(drag.orig_end_frame, w).max(orig_x0 + 6.0);
+                    let dx = drag.current_x - drag.start_x;
+                    let (gx0, gx1) = match drag.mode {
+                        AudioClipDragMode::Move => {
+                            let gx0 = (orig_x0 + dx).max(0.0);
+                            (gx0, (gx0 + (orig_x1 - orig_x0)).min(w))
+                        }
+                        AudioClipDragMode::TrimLeft => {
+                            ((orig_x0 + dx).clamp(0.0, orig_x1 - 6.0), orig_x1)
+                        }
+                        AudioClipDragMode::TrimRight => {
+                            (orig_x0, (orig_x1 + dx).clamp(orig_x0 + 6.0, w))
+                        }
+                    };
+                    let gw = (gx1 - gx0).max(6.0);
+                    frame.fill_rectangle(
+                        Point::new(gx0, wave_top),
+                        Size::new(gw, wave_h),
+                        Color::from_rgba(0.98, 0.86, 0.34, 0.24),
+                    );
+                    frame.stroke(
+                        &Path::rectangle(Point::new(gx0, wave_top), Size::new(gw, wave_h)),
+                        Stroke::default()
+                            .with_color(Color::from_rgb(0.98, 0.86, 0.34))
+                            .with_width(1.8),
+                    );
                 }
             }
         }

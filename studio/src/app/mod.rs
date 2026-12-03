@@ -1,5 +1,10 @@
 //! Main Elm-architecture `iced` application for MaaC Studio.
 
+mod message;
+mod styles;
+mod subscription;
+#[cfg(test)]
+mod tests;
 mod update;
 mod view_code;
 mod view_collab;
@@ -39,8 +44,8 @@ use crate::code_view::{
 use crate::collab::{
     build_agent_prompt, copy_to_clipboard, detect_local_agents, diff_projects_for_highlight,
     load_collab_file, measure_region_audio, run_agent_turn, save_collab_file, AbComparison, AbSide,
-    AgentKind, AgentTurnOutcome, AudioRegionSnapshot, ChatMessage, ChatRole, CollabFile,
-    DetectedAgent, PinAuthor, ReviewPin, SharedFocusContext,
+    AgentKind, AudioRegionSnapshot, ChatMessage, ChatRole, CollabFile, DetectedAgent, PinAuthor,
+    ReviewPin, SharedFocusContext,
 };
 use crate::editor::{
     add_hit_at_score_pos, add_note_at_score_pos, add_notes_batch_at_score_pos,
@@ -52,6 +57,9 @@ use crate::editor::{
     BatchNoteEdit, ExpressionPreset, NoteEdit, NoteSourceInfo, StdlibInstrumentPreset,
     STDLIB_TRACK_PRESETS,
 };
+use crate::harmony::{
+    create_starter_harmony, delete_harmony_chord, set_harmony_chord_name, split_harmony_chord_slot,
+};
 use crate::midi::{
     musical_typing_key_to_midi, LiveRecorder, MidiEvent, MidiInputManager, MidiRecordMode,
     QuantizeGrid, RecordedNote,
@@ -59,10 +67,9 @@ use crate::midi::{
 use crate::midi_file::{export_project_to_midi, midi_bytes_to_maac_source};
 use crate::mixer::{
     apply_node_param_edit, apply_node_param_reset, format_param_value, insert_native_fx_after_node,
-    remove_native_fx_node, MixerNodeInfo, NativeFxPreset, NodeCategory, NodeParamInfo,
-    NATIVE_FX_PRESETS,
+    remove_native_fx_node, MixerNodeInfo, NodeCategory, NodeParamInfo, NATIVE_FX_PRESETS,
 };
-use crate::plugins::freeze::{freeze_target_to_maac, FreezeOutcome};
+use crate::plugins::freeze::freeze_target_to_maac;
 use crate::plugins::rack_file::{load_rack_file, save_rack_file};
 use crate::plugins::{
     scan_installed_plugins, HostRack, PluginDescriptor, PluginKind, PluginSlotSummary, SlotTarget,
@@ -86,6 +93,9 @@ use crate::routing::{
 use crate::sampler_import::emit_maac::{emit_maac_library, wire_imported_library_into_bundle};
 use crate::sampler_import::sf2::{list_sf2_presets, parse_sf2_preset, Sf2PresetInfo};
 use crate::sampler_import::sfz::parse_sfz;
+use crate::takes::{
+    add_pcm_take_to_group, promote_clip_to_take_group, select_take_for_region, split_comp_region,
+};
 use crate::timeline::{track_color, ScaleGuide, TimelineAction, TimelineView};
 use crate::watcher::ProjectWatcher;
 
@@ -96,391 +106,9 @@ const PLAYBACK_CHUNK_FRAMES: u64 = 512; // ~10.7 ms @ 48 kHz
 const SELF_SAVE_SUPPRESS: Duration = Duration::from_millis(700);
 const CHECKPOINT_SECONDS: u64 = 4;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CodeTab {
-    LiveCode,
-    UnsavedDiff,
-    ExternalDiff,
-}
-
-#[derive(Clone, Debug)]
-struct ExternalChange {
-    prev_source: String,
-    diff: DiffSummary,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct CountInState {
-    beats_total: u32,
-    beats_fired: u32,
-    beat_duration: Duration,
-    next_beat_at: Instant,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct CopiedNote {
-    offset_q: f64,
-    dur_q: f64,
-    midi: i32,
-    velocity: f32,
-}
-
-#[derive(Debug, Clone)]
-pub enum Message {
-    OpenDialog,
-    FilePicked(Option<PathBuf>),
-    ToggleRecentPicker,
-    OpenRecentProject(PathBuf),
-    RemoveRecentProject(PathBuf),
-    ClearRecentProjects,
-    FileDragHovered(PathBuf),
-    FileDragLeft,
-    FileDropped(PathBuf),
-    NewProjectDialog,
-    NewProjectPathPicked(Option<PathBuf>),
-    ProjectCompiled {
-        path: PathBuf,
-        is_reload: bool,
-        result: Result<Box<ProjectData>, String>,
-    },
-    TogglePlay,
-    StopToStart,
-    Seek(u64),
-    SetLoop(Option<RenderSpan>),
-    LoopRegion(RenderSpan),
-    ToggleLoop,
-    ToggleSnap,
-    ToggleFollow,
-    ToggleWatch(bool),
-    ToggleTrackVisible(usize),
-    ToggleTrackMute(usize),
-    ToggleTrackSolo(usize),
-    ClearSoloMute,
-    SelectNote(Option<String>),
-    ToggleSelectNote(String),
-    SelectNotesBox(Vec<String>),
-    ClearSelection,
-    ApplyNoteEdit {
-        source_path: Vec<String>,
-        edit: NoteEdit,
-    },
-    ApplyBatchNoteEdit(BatchNoteEdit),
-    MaterializeSelectedNote,
-    MaterializedApplied {
-        prev_source: String,
-        remapped_addr: Option<String>,
-        summary: String,
-        result: Result<Box<ProjectData>, String>,
-    },
-    AddNoteAt {
-        frame: u64,
-        midi_pitch: i32,
-    },
-    NoteAdded {
-        prev_source: String,
-        new_source_path: Vec<String>,
-        summary: String,
-        result: Result<Box<ProjectData>, String>,
-    },
-    SelectHit(Option<String>),
-    AddHitAt {
-        frame: u64,
-        velocity: f32,
-    },
-    HitAdded {
-        prev_source: String,
-        new_source_path: Vec<String>,
-        summary: String,
-        result: Result<Box<ProjectData>, String>,
-    },
-    ToggleAutomation,
-    SelectAutoLane(usize),
-    SelectAutoPoint {
-        lane_idx: usize,
-        point_idx: usize,
-    },
-    AutoValueSliderChanged(f32),
-    CommitAutoPointValue,
-    ApplyAutoPointEdit {
-        lane_idx: usize,
-        point_idx: usize,
-        value: Option<f32>,
-        shape: Option<String>,
-    },
-    AddAutoPoint {
-        lane_idx: usize,
-        frame: u64,
-        value: f32,
-    },
-    DeleteAutoPoint {
-        lane_idx: usize,
-        point_idx: usize,
-    },
-    VelocitySliderChanged(f32),
-    CommitVelocity,
-    NoteEditApplied {
-        prev_source: String,
-        summary: String,
-        result: Result<Box<ProjectData>, String>,
-    },
-    Undo,
-    Redo,
-    HistoryRestored {
-        is_undo: bool,
-        prev_source: String,
-        result: Result<Box<ProjectData>, String>,
-    },
-    SaveToDisk,
-    KeyboardNoteNudge {
-        pitch_semis: i32,
-        at_q16: i64,
-    },
-    KeyboardDeleteNote,
-    KeyboardDuplicateNote,
-    CopySelectedNotes,
-    PasteNotesAtPlayhead,
-    QuantizeSelectedNotes,
-    ToggleMusicalTyping,
-    MusicalKeyDown(char),
-    MusicalKeyUp(char),
-    ShiftTypingOctave(i32),
-    CycleScaleKind,
-    CycleScaleRoot,
-    ToggleMixer,
-    SelectMixerNode(Option<String>),
-    NodeParamDraft {
-        node_id: String,
-        param_name: String,
-        value: f32,
-    },
-    CommitNodeParam {
-        node_id: String,
-        param_name: String,
-    },
-    ResetNodeParam {
-        node_id: String,
-        param_name: String,
-    },
-    PluginScanReady(Vec<PluginDescriptor>),
-    OpenPluginPicker {
-        target: SlotTarget,
-        kind: PluginKind,
-    },
-    ClosePluginPicker,
-    PluginSearchChanged(String),
-    AddPluginSlot {
-        target: SlotTarget,
-        descriptor: PluginDescriptor,
-    },
-    SelectPluginSlot(Option<u64>),
-    TogglePluginNativeUi(u64),
-    TogglePluginBypass(u64),
-    RemovePluginSlot(u64),
-    PluginParamChanged {
-        slot_id: u64,
-        param_id: u32,
-        value: f32,
-    },
-    FreezePluginTarget(SlotTarget),
-    FreezeFinished {
-        prev_source: String,
-        target: SlotTarget,
-        result: Result<Box<FreezeOutcome>, String>,
-    },
-    OpenSamplerImportDialog,
-    SamplerFilePicked(Option<PathBuf>),
-    SelectSf2TargetTrack(Option<String>),
-    ImportSf2Preset {
-        bank: u16,
-        program: u16,
-    },
-    CloseSf2Picker,
-    SamplerImported {
-        prev_source: String,
-        summary: String,
-        result: Result<Box<ProjectData>, String>,
-    },
-    ToggleCodePanel,
-    SelectCodeTab(CodeTab),
-    ToggleCodeFocused,
-    DiscardUnsavedEdits,
-    RevertExternalEdit,
-    DismissExternalChange,
-    // AI + Human Live Collaboration
-    ToggleCollabPanel,
-    SetSidebarCollab(bool),
-    SelectAgentBackend(AgentKind),
-    ToggleAutoLoopAiEdit,
-    CollabPinDraftChanged(String),
-    AddReviewPin,
-    TogglePinResolved(u64),
-    DeleteReviewPin(u64),
-    JumpToReviewPin(u64),
-    RefreshAudioSnapshot,
-    AudioSnapshotReady(Result<AudioRegionSnapshot, String>),
-    CopyCollabContext,
-    CollabPromptChanged(String),
-    SendCollabPrompt(Option<String>),
-    AgentTurnFinished {
-        before_source: String,
-        before_project: Box<ProjectData>,
-        prompt_label: String,
-        result: Result<Box<AgentTurnOutcome>, String>,
-    },
-    SwitchAbSide(AbSide),
-    JumpAndLoopAiEdit,
-    AcceptAiEdit,
-    RejectAiEdit,
-    GainChanged(f32),
-    ZoomDelta {
-        delta: f32,
-        anchor: f32,
-    },
-    ZoomFit,
-    PanDelta(f32),
-    ScrollChanged(f32),
-    RecompileNow,
-    ExportWav {
-        loop_only: bool,
-    },
-    ExportPathPicked {
-        loop_only: bool,
-        path: Option<PathBuf>,
-    },
-    ExportStems {
-        loop_only: bool,
-    },
-    ExportStemsDirPicked {
-        loop_only: bool,
-        dir: Option<PathBuf>,
-    },
-    ToggleAudioDevicePanel,
-    RefreshAudioDevices,
-    SelectOutputDevice(Option<String>),
-    SelectInputDevice(Option<String>),
-    SelectAudioClip(Option<String>),
-    ImportWavDialog,
-    ImportWavPicked(Option<PathBuf>),
-    ToggleMicRecord,
-    AudioClipImported {
-        prev_source: String,
-        clip_id: String,
-        summary: String,
-        result: Result<Box<ProjectData>, String>,
-    },
-    EditAudioClip {
-        clip_id: String,
-        edit: AudioClipEdit,
-    },
-    AudioClipEdited {
-        prev_source: String,
-        clear_selection: bool,
-        summary: String,
-        result: Result<Box<ProjectData>, String>,
-    },
-    SetMeterAt {
-        at_playhead: bool,
-        num: u32,
-        den: u32,
-    },
-    DeleteMeterPoint(usize),
-    AddTempoPointAtPlayhead(f32),
-    ToggleTempoShape(usize),
-    DeleteTempoPoint(usize),
-    CreateSendBus(SendBusKind),
-    ToggleTrackSend {
-        source_node: String,
-        send_bus: String,
-    },
-    CreateSidechain {
-        key_node: String,
-        target_node: String,
-    },
-    AddLfoModulation {
-        target_node: String,
-        target_param: String,
-        amount_num: i64,
-        amount_den: i64,
-        amount_unit: Option<String>,
-        period_q: (i64, i64),
-        wave: LfoWave,
-    },
-    DeleteModulation(String),
-    CycleLfoWave,
-    RoutingEditApplied {
-        prev_source: String,
-        summary: String,
-        result: Result<Box<ProjectData>, String>,
-    },
-    ExportMidi,
-    ExportMidiPathPicked(Option<PathBuf>),
-    ImportMidiDialog,
-    ImportMidiPicked(Option<PathBuf>),
-    ExportFinished(Result<String, String>),
-    RunAnalysis,
-    AnalysisFinished(Result<AnalysisSummary, String>),
-    ToggleSidebar,
-    ToggleMetronome,
-    ToggleCountIn,
-    ToggleVelocityLane,
-    StepBpm(f32),
-    OpenBpmEditor,
-    BpmInputChanged(String),
-    CommitBpmInput,
-    CancelBpmEditor,
-    RegionNameDraftChanged(String),
-    AddRegionFromLoop,
-    DeleteRegion(String),
-    ToggleTrackPicker,
-    AddStdlibTrack(StdlibInstrumentPreset),
-    TrackAdded {
-        prev_source: String,
-        node_id: String,
-        preset: StdlibInstrumentPreset,
-        summary: String,
-        result: Result<Box<ProjectData>, String>,
-    },
-    EditPlacementAt {
-        place_id: String,
-        delta_q: (i64, i64),
-    },
-    EditPlacementCount {
-        place_id: String,
-        delta: i32,
-    },
-    DuplicatePlacement(String),
-    DeletePlacement(String),
-    EditPatternLength {
-        pattern_id: String,
-        delta_q: (i64, i64),
-    },
-    DeleteTrack(String),
-    OpenNativeFxPicker(Option<String>),
-    CloseNativeFxPicker,
-    InsertNativeFx {
-        after_node_id: Option<String>,
-        preset: NativeFxPreset,
-    },
-    NativeFxInserted {
-        prev_source: String,
-        fx_id: String,
-        summary: String,
-        result: Result<Box<ProjectData>, String>,
-    },
-    RemoveNativeFx(String),
-    CycleAuditionMode,
-    CycleMidiPort,
-    CycleMidiRecordMode,
-    CycleQuantizeGrid,
-    CommitRecordedMidiNotes,
-    RecordedMidiNotesApplied {
-        prev_source: String,
-        summary: String,
-        result: Result<Box<ProjectData>, String>,
-    },
-    Tick,
-    Timeline(TimelineAction),
-}
+pub use message::{CodeTab, Message};
+use message::{CopiedNote, CountInState, ExternalChange};
+use styles::{accent_button_style, studio_button_style, track_chip_style};
 
 pub struct StudioApp {
     audio: AudioEngine,
@@ -618,6 +246,8 @@ pub struct StudioApp {
     selected_audio_clip_id: Option<String>,
     mic_recorder: Option<AudioInputRecorder>,
     mic_rec_start_frame: u64,
+    mic_target_take_group: Option<String>,
+    selected_harmony_slot: Option<(String, usize)>,
     lfo_wave: LfoWave,
 }
 
@@ -748,6 +378,8 @@ impl StudioApp {
             selected_audio_clip_id: None,
             mic_recorder: None,
             mic_rec_start_frame: 0,
+            mic_target_take_group: None,
+            selected_harmony_slot: None,
             lfo_wave: LfoWave::Sine,
         };
 
@@ -793,225 +425,6 @@ impl StudioApp {
 
     pub fn theme(&self) -> Theme {
         Theme::Dark
-    }
-
-    pub fn subscription(&self) -> Subscription<Message> {
-        let tick = iced::time::every(Duration::from_millis(16)).map(|_| Message::Tick);
-        let text_input_open =
-            self.show_collab || self.plugin_picker.is_some() || self.bpm_edit_draft.is_some();
-        let keys = if text_input_open {
-            iced::event::listen_with(|event, status, _id| {
-                if status == iced::event::Status::Captured {
-                    return None;
-                }
-                let iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) =
-                    event
-                else {
-                    return None;
-                };
-                if modifiers.command() || modifiers.control() {
-                    return match key {
-                        Key::Character(ref c) if c.eq_ignore_ascii_case("z") => {
-                            if modifiers.shift() {
-                                Some(Message::Redo)
-                            } else {
-                                Some(Message::Undo)
-                            }
-                        }
-                        Key::Character(ref c) if c.eq_ignore_ascii_case("y") => Some(Message::Redo),
-                        Key::Character(ref c) if c.eq_ignore_ascii_case("s") => {
-                            Some(Message::SaveToDisk)
-                        }
-                        Key::Character(ref c) if c.eq_ignore_ascii_case("g") => {
-                            Some(Message::ToggleCollabPanel)
-                        }
-                        _ => None,
-                    };
-                }
-                match key {
-                    Key::Named(Named::Escape) => Some(Message::ClearSelection),
-                    _ => None,
-                }
-            })
-        } else if self.musical_typing {
-            iced::event::listen_with(|event, status, _id| {
-                if status == iced::event::Status::Captured {
-                    return None;
-                }
-                match event {
-                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                        key, modifiers, ..
-                    }) => {
-                        if modifiers.alt() {
-                            return None;
-                        }
-                        if modifiers.command() || modifiers.control() {
-                            return match key {
-                                Key::Character(ref c) if c.eq_ignore_ascii_case("z") => {
-                                    if modifiers.shift() {
-                                        Some(Message::Redo)
-                                    } else {
-                                        Some(Message::Undo)
-                                    }
-                                }
-                                Key::Character(ref c) if c.eq_ignore_ascii_case("y") => {
-                                    Some(Message::Redo)
-                                }
-                                Key::Character(ref c) if c.eq_ignore_ascii_case("s") => {
-                                    Some(Message::SaveToDisk)
-                                }
-                                Key::Character(ref c) if c.eq_ignore_ascii_case("c") => {
-                                    Some(Message::CopySelectedNotes)
-                                }
-                                Key::Character(ref c) if c.eq_ignore_ascii_case("v") => {
-                                    Some(Message::PasteNotesAtPlayhead)
-                                }
-                                Key::Character(ref c) if c.eq_ignore_ascii_case("g") => {
-                                    Some(Message::ToggleCollabPanel)
-                                }
-                                _ => None,
-                            };
-                        }
-                        match key {
-                            Key::Named(Named::Space) => Some(Message::TogglePlay),
-                            Key::Named(Named::Home) => Some(Message::StopToStart),
-                            Key::Named(Named::Escape) => Some(Message::ToggleMusicalTyping),
-                            Key::Character(ref c) => {
-                                let ch = c.chars().next()?;
-                                match ch.to_ascii_lowercase() {
-                                    'z' => Some(Message::ShiftTypingOctave(-1)),
-                                    'x' => Some(Message::ShiftTypingOctave(1)),
-                                    other if musical_typing_key_to_midi(other, 4).is_some() => {
-                                        Some(Message::MusicalKeyDown(other))
-                                    }
-                                    _ => None,
-                                }
-                            }
-                            _ => None,
-                        }
-                    }
-                    iced::Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => {
-                        let Key::Character(ref c) = key else {
-                            return None;
-                        };
-                        let ch = c.chars().next()?.to_ascii_lowercase();
-                        musical_typing_key_to_midi(ch, 4).map(|_| Message::MusicalKeyUp(ch))
-                    }
-                    _ => None,
-                }
-            })
-        } else {
-            iced::event::listen_with(|event, status, _id| {
-                if status == iced::event::Status::Captured {
-                    return None;
-                }
-                let iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) =
-                    event
-                else {
-                    return None;
-                };
-                if modifiers.alt() {
-                    return None;
-                }
-                if modifiers.command() || modifiers.control() {
-                    return match key {
-                        Key::Character(ref c) if c.eq_ignore_ascii_case("z") => {
-                            if modifiers.shift() {
-                                Some(Message::Redo)
-                            } else {
-                                Some(Message::Undo)
-                            }
-                        }
-                        Key::Character(ref c) if c.eq_ignore_ascii_case("y") => Some(Message::Redo),
-                        Key::Character(ref c) if c.eq_ignore_ascii_case("s") => {
-                            Some(Message::SaveToDisk)
-                        }
-                        Key::Character(ref c) if c.eq_ignore_ascii_case("c") => {
-                            Some(Message::CopySelectedNotes)
-                        }
-                        Key::Character(ref c) if c.eq_ignore_ascii_case("v") => {
-                            Some(Message::PasteNotesAtPlayhead)
-                        }
-                        Key::Character(ref c) if c.eq_ignore_ascii_case("d") => {
-                            Some(Message::KeyboardDuplicateNote)
-                        }
-                        Key::Character(ref c) if c.eq_ignore_ascii_case("g") => {
-                            Some(Message::ToggleCollabPanel)
-                        }
-                        _ => None,
-                    };
-                }
-                match key {
-                    Key::Named(Named::Space) => Some(Message::TogglePlay),
-                    Key::Named(Named::Home) => Some(Message::StopToStart),
-                    Key::Named(Named::Escape) => Some(Message::ClearSelection),
-                    Key::Named(Named::Delete | Named::Backspace) => {
-                        Some(Message::KeyboardDeleteNote)
-                    }
-                    Key::Named(Named::ArrowUp) => Some(Message::KeyboardNoteNudge {
-                        pitch_semis: if modifiers.shift() { 12 } else { 1 },
-                        at_q16: 0,
-                    }),
-                    Key::Named(Named::ArrowDown) => Some(Message::KeyboardNoteNudge {
-                        pitch_semis: if modifiers.shift() { -12 } else { -1 },
-                        at_q16: 0,
-                    }),
-                    Key::Named(Named::ArrowRight) => Some(Message::KeyboardNoteNudge {
-                        pitch_semis: 0,
-                        at_q16: if modifiers.shift() { 4 } else { 1 },
-                    }),
-                    Key::Named(Named::ArrowLeft) => Some(Message::KeyboardNoteNudge {
-                        pitch_semis: 0,
-                        at_q16: if modifiers.shift() { -4 } else { -1 },
-                    }),
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("q") => {
-                        Some(Message::QuantizeSelectedNotes)
-                    }
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("l") => {
-                        Some(Message::ToggleLoop)
-                    }
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("m") => {
-                        Some(Message::ToggleMixer)
-                    }
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("c") => {
-                        Some(Message::ToggleCodePanel)
-                    }
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("g") => {
-                        Some(Message::ToggleCollabPanel)
-                    }
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("s") => {
-                        Some(Message::ToggleSnap)
-                    }
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("f") => {
-                        Some(Message::ToggleFollow)
-                    }
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("r") => {
-                        Some(Message::RecompileNow)
-                    }
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("a") => {
-                        Some(Message::RunAnalysis)
-                    }
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("k") => {
-                        Some(Message::ToggleMetronome)
-                    }
-                    Key::Character(ref c) if c.eq_ignore_ascii_case("v") => {
-                        Some(Message::ToggleVelocityLane)
-                    }
-                    _ => None,
-                }
-            })
-        };
-        let file_drop = iced::event::listen_with(|event, _status, _id| match event {
-            iced::Event::Window(window::Event::FileHovered(path)) => {
-                Some(Message::FileDragHovered(path))
-            }
-            iced::Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FileDragLeft),
-            iced::Event::Window(window::Event::FileDropped(path)) => {
-                Some(Message::FileDropped(path))
-            }
-            _ => None,
-        });
-        Subscription::batch([tick, keys, file_drop])
     }
 
     fn refresh_selected_note_info(&mut self) {
@@ -1666,149 +1079,4 @@ fn spawn_compile(path: PathBuf, is_reload: bool) -> Task<Message> {
             result,
         },
     )
-}
-
-fn studio_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let (bg, border, text_color) = match status {
-        button::Status::Active => (
-            Color::from_rgb(0.145, 0.165, 0.210),
-            Color::from_rgb(0.235, 0.270, 0.340),
-            Color::from_rgb(0.86, 0.90, 0.95),
-        ),
-        button::Status::Hovered => (
-            Color::from_rgb(0.200, 0.228, 0.290),
-            Color::from_rgb(0.340, 0.390, 0.490),
-            Color::WHITE,
-        ),
-        button::Status::Pressed => (
-            Color::from_rgb(0.120, 0.138, 0.178),
-            Color::from_rgb(0.280, 0.320, 0.400),
-            Color::from_rgb(0.82, 0.86, 0.92),
-        ),
-        button::Status::Disabled => (
-            Color::from_rgb(0.105, 0.118, 0.148),
-            Color::from_rgb(0.165, 0.185, 0.230),
-            Color::from_rgb(0.45, 0.49, 0.56),
-        ),
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color,
-        border: Border {
-            color: border,
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-fn accent_button_style(base: Color, _theme: &Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Active => base,
-        button::Status::Hovered => Color::from_rgb(
-            (base.r + 0.08).min(1.0),
-            (base.g + 0.08).min(1.0),
-            (base.b + 0.08).min(1.0),
-        ),
-        button::Status::Pressed => Color::from_rgb(
-            (base.r * 0.85).max(0.0),
-            (base.g * 0.85).max(0.0),
-            (base.b * 0.85).max(0.0),
-        ),
-        button::Status::Disabled => Color::from_rgb(0.15, 0.17, 0.21),
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: Color::WHITE,
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-fn track_chip_style(
-    color: Color,
-    visible: bool,
-    _theme: &Theme,
-    status: button::Status,
-) -> button::Style {
-    let hovered = matches!(status, button::Status::Hovered);
-    let bg = if visible {
-        Color::from_rgba(color.r, color.g, color.b, if hovered { 0.22 } else { 0.13 })
-    } else if hovered {
-        Color::from_rgb(0.15, 0.17, 0.21)
-    } else {
-        Color::from_rgb(0.10, 0.115, 0.145)
-    };
-    let border = if visible {
-        Color::from_rgba(color.r, color.g, color.b, 0.65)
-    } else {
-        Color::from_rgb(0.22, 0.25, 0.30)
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: if visible {
-            color
-        } else {
-            Color::from_rgb(0.45, 0.49, 0.56)
-        },
-        border: Border {
-            color: border,
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn studio_app_mute_solo_precedence_and_dirty_title() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/hello.maac");
-        let proj = load_and_compile(&path).expect("compile hello");
-        assert!(
-            proj.tracks.len() >= 2,
-            "expected at least 2 tracks in hello"
-        );
-        let first = proj.tracks[0].name.clone();
-        let second = proj.tracks[1].name.clone();
-
-        let (mut app, _) = StudioApp::new(None);
-        app.saved_source = proj.bundle.sources.get(&proj.bundle.entry).cloned();
-        let proj_title = proj.title.clone();
-        app.project = Some(proj);
-
-        assert!(!app.is_dirty());
-        assert_eq!(app.title(), format!("MaaC Studio — {proj_title}"));
-
-        // Changing saved baseline marks the document dirty in both flag and window title.
-        app.saved_source = Some("// older\n".into());
-        assert!(app.is_dirty());
-        assert_eq!(app.title(), format!("MaaC Studio — {proj_title} *"));
-
-        let proj_ref = app.project.as_ref().unwrap();
-        // Muting track 0 silences only track 0.
-        app.muted_tracks.insert(first.clone());
-        assert_eq!(
-            app.effective_muted_nodes(proj_ref),
-            HashSet::from([first.clone()])
-        );
-        assert!(!app.audible_track_flags(proj_ref)[0]);
-        assert!(app.audible_track_flags(proj_ref)[1]);
-
-        // Soloing track 0 overrides mute and mutes track 1 instead.
-        app.solo_tracks.insert(first.clone());
-        let muted_under_solo = app.effective_muted_nodes(proj_ref);
-        assert!(!muted_under_solo.contains(&first));
-        assert!(muted_under_solo.contains(&second));
-        assert!(app.audible_track_flags(proj_ref)[0]);
-        assert!(!app.audible_track_flags(proj_ref)[1]);
-    }
 }

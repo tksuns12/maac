@@ -1129,6 +1129,10 @@ impl StudioApp {
                     selected_source_path,
                     selected_hit_address: self.selected_hit_address.as_deref(),
                     selected_audio_clip_id: self.selected_audio_clip_id.as_deref(),
+                    selected_harmony_slot: self
+                        .selected_harmony_slot
+                        .as_ref()
+                        .map(|(h, i)| (h.as_str(), *i)),
                     show_velocity: self.show_velocity,
                     show_automation: self.show_automation,
                     active_auto_lane: self.active_auto_lane,

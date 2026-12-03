@@ -135,6 +135,7 @@ impl StudioApp {
                 .spacing(3)
                 .align_y(Alignment::Center);
 
+                let is_managed_take = proj.takes.clip_badge(&clip.id).is_some();
                 let row_trim = row![
                     text("Trim")
                         .size(10)
@@ -144,6 +145,26 @@ impl StudioApp {
                     mk_btn("Out-", AudioClipEdit::TrimEndByFrames(-trim_step)),
                     mk_btn("Reset", AudioClipEdit::ResetTrim),
                     space::horizontal(),
+                    button(
+                        text(if is_managed_take {
+                            "In Takes"
+                        } else {
+                            "→ Takes"
+                        })
+                        .size(9.5)
+                    )
+                    .padding([2, 5])
+                    .style(move |t, s| {
+                        if is_managed_take {
+                            accent_button_style(Color::from_rgb(0.28, 0.44, 0.64), t, s)
+                        } else {
+                            studio_button_style(t, s)
+                        }
+                    })
+                    .on_press_maybe(
+                        (!busy && !is_managed_take)
+                            .then_some(Message::PromoteClipToTakeGroup(cid.clone())),
+                    ),
                     button(text("Del").size(10))
                         .padding([2, 6])
                         .style(|t, s| {
@@ -157,11 +178,56 @@ impl StudioApp {
                 .spacing(3)
                 .align_y(Alignment::Center);
 
+                let fade_in_cur = clip.fade_in_ms.round() as u32;
+                let fade_out_cur = clip.fade_out_ms.round() as u32;
+                let mk_fade_btn = |lbl: &'static str, ms: u32, is_in: bool, active: bool| {
+                    let c = cid.clone();
+                    let edit = if is_in {
+                        AudioClipEdit::SetFadeInMs(ms)
+                    } else {
+                        AudioClipEdit::SetFadeOutMs(ms)
+                    };
+                    button(text(lbl).size(9.5))
+                        .padding([2, 4])
+                        .style(move |t, s| {
+                            if active {
+                                accent_button_style(Color::from_rgb(0.66, 0.54, 0.18), t, s)
+                            } else {
+                                studio_button_style(t, s)
+                            }
+                        })
+                        .on_press_maybe(
+                            (!busy).then_some(Message::EditAudioClip { clip_id: c, edit }),
+                        )
+                };
+                let row_fade = row![
+                    text("Fade")
+                        .size(10)
+                        .width(Length::Fixed(30.0))
+                        .color(Color::from_rgb(0.58, 0.66, 0.78)),
+                    text("In")
+                        .size(9.5)
+                        .color(Color::from_rgb(0.68, 0.74, 0.84)),
+                    mk_fade_btn("0", 0, true, fade_in_cur == 0),
+                    mk_fade_btn("10", 10, true, fade_in_cur == 10),
+                    mk_fade_btn("50", 50, true, fade_in_cur == 50),
+                    Space::new().width(4),
+                    text("Out")
+                        .size(9.5)
+                        .color(Color::from_rgb(0.68, 0.74, 0.84)),
+                    mk_fade_btn("0", 0, false, fade_out_cur == 0),
+                    mk_fade_btn("10", 10, false, fade_out_cur == 10),
+                    mk_fade_btn("50", 50, false, fade_out_cur == 50),
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center);
+
                 card = card
                     .push(info_line)
                     .push(row_pos)
                     .push(row_mode)
-                    .push(row_trim);
+                    .push(row_trim)
+                    .push(row_fade);
             }
         }
 
@@ -180,6 +246,353 @@ impl StudioApp {
             .into()
     }
 
+    pub(super) fn view_takes_comping_card<'a>(
+        &'a self,
+        proj: &'a ProjectData,
+    ) -> Option<Element<'a, Message>> {
+        if proj.takes.groups.is_empty() {
+            return None;
+        }
+        let busy = self.editing;
+        let mic_active = self.mic_recorder.is_some();
+
+        let header = row![
+            text(format!("TAKES & COMPING ({})", proj.takes.groups.len()))
+                .size(10.5)
+                .color(Color::from_rgb(0.96, 0.76, 0.40)),
+            space::horizontal(),
+            text("maac.takes/1")
+                .size(9.5)
+                .color(Color::from_rgb(0.56, 0.64, 0.74)),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut card = Column::new().spacing(6).push(header);
+
+        for group in &proj.takes.groups {
+            let gname = group.name.clone();
+            let rec_this =
+                mic_active && self.mic_target_take_group.as_deref() == Some(group.name.as_str());
+            let g_head = row![
+                text(format!(
+                    "{} · {}t · {}Hz",
+                    group.name,
+                    group.takes.len(),
+                    group.sample_rate
+                ))
+                .size(10.5)
+                .color(Color::from_rgb(0.92, 0.94, 0.98)),
+                space::horizontal(),
+                button(text("+ WAV").size(9.5))
+                    .padding([2, 5])
+                    .style(studio_button_style)
+                    .on_press_maybe(
+                        (!busy).then_some(Message::ImportWavTakeDialog(gname.clone())),
+                    ),
+                button(text(if rec_this { "Stop ●" } else { "+ Mic" }).size(9.5))
+                    .padding([2, 5])
+                    .style(move |t, s| {
+                        if rec_this {
+                            accent_button_style(Color::from_rgb(0.84, 0.20, 0.26), t, s)
+                        } else {
+                            studio_button_style(t, s)
+                        }
+                    })
+                    .on_press_maybe(
+                        (!busy).then_some(Message::RecordMicTakeForGroup(gname.clone())),
+                    ),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center);
+
+            let mut g_col = Column::new().spacing(4).push(g_head);
+
+            for reg in &group.regions {
+                let mut reg_row = Row::new().spacing(3).align_y(Alignment::Center);
+                let clip_sel = self.selected_audio_clip_id.as_deref() == Some(reg.clip_id.as_str());
+                let cid = reg.clip_id.clone();
+                reg_row = reg_row.push(
+                    button(text(&reg.name).size(9.5))
+                        .padding([2, 5])
+                        .style(move |t, s| {
+                            if clip_sel {
+                                accent_button_style(Color::from_rgb(0.24, 0.56, 0.70), t, s)
+                            } else {
+                                studio_button_style(t, s)
+                            }
+                        })
+                        .on_press(Message::SelectAudioClip(Some(cid))),
+                );
+
+                for tk in &group.takes {
+                    let is_active = reg.active_take == tk.name;
+                    let fits = tk.source_origin.saturating_add(reg.range_end) <= tk.asset_frames;
+                    let g = group.name.clone();
+                    let r = reg.name.clone();
+                    let t_name = tk.name.clone();
+                    reg_row = reg_row.push(
+                        button(text(&tk.name).size(9.5))
+                            .padding([2, 5])
+                            .style(move |t, s| {
+                                if is_active {
+                                    button::Style {
+                                        background: Some(Background::Color(Color::from_rgb(
+                                            0.76, 0.50, 0.16,
+                                        ))),
+                                        text_color: Color::WHITE,
+                                        border: Border {
+                                            color: Color::from_rgba(1.0, 0.92, 0.72, 0.55),
+                                            width: 1.0,
+                                            radius: 4.0.into(),
+                                        },
+                                        ..Default::default()
+                                    }
+                                } else {
+                                    studio_button_style(t, s)
+                                }
+                            })
+                            .on_press_maybe((!busy && !is_active && fits).then_some(
+                                Message::SelectTakeRegion {
+                                    group: g,
+                                    region: r,
+                                    take: t_name,
+                                },
+                            )),
+                    );
+                }
+
+                reg_row = reg_row.push(space::horizontal());
+                if reg.range_end > reg.range_start + 2 {
+                    reg_row = reg_row.push(
+                        button(text("Split").size(9.5))
+                            .padding([2, 5])
+                            .style(studio_button_style)
+                            .on_press_maybe((!busy).then_some(Message::SplitCompRegion {
+                                group: group.name.clone(),
+                                region: reg.name.clone(),
+                            })),
+                    );
+                }
+                g_col = g_col.push(reg_row);
+            }
+
+            card = card.push(container(g_col).padding(6).width(Length::Fill).style(|_| {
+                container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.082, 0.092, 0.114))),
+                    border: Border {
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
+                        width: 1.0,
+                        radius: 4.0.into(),
+                    },
+                    ..Default::default()
+                }
+            }));
+        }
+
+        Some(
+            container(card)
+                .padding(8)
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.106, 0.102, 0.120))),
+                    border: Border {
+                        color: Color::from_rgba(0.96, 0.74, 0.34, 0.30),
+                        width: 1.0,
+                        radius: 5.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .into(),
+        )
+    }
+
+    pub(super) fn view_harmony_card<'a>(
+        &'a self,
+        proj: &'a ProjectData,
+    ) -> Option<Element<'a, Message>> {
+        if proj.harmony.harmonies.is_empty() {
+            return None;
+        }
+        let busy = self.editing;
+        let active_harm = self
+            .selected_harmony_slot
+            .as_ref()
+            .and_then(|(hid, _)| proj.harmony.harmonies.iter().find(|h| h.id == *hid))
+            .or_else(|| proj.harmony.harmonies.first())?;
+        let active_idx = self
+            .selected_harmony_slot
+            .as_ref()
+            .filter(|(hid, _)| *hid == active_harm.id)
+            .map(|(_, i)| (*i).min(active_harm.chords.len().saturating_sub(1)))
+            .unwrap_or(0);
+
+        let header = row![
+            text(format!(
+                "HARMONY · CHORD TRACK ({})",
+                proj.harmony.harmonies.len()
+            ))
+            .size(10.5)
+            .color(Color::from_rgb(0.76, 0.68, 0.98)),
+            space::horizontal(),
+            text(format!(
+                "L:{}",
+                format_q_short((active_harm.length_num, active_harm.length_den))
+            ))
+            .size(9.5)
+            .color(Color::from_rgb(0.58, 0.64, 0.76)),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut card = Column::new().spacing(5).push(header);
+
+        // Harmony declaration tabs (`verse_chords`, `chorus_chords`, ...)
+        if proj.harmony.harmonies.len() > 1 {
+            let mut h_row = Row::new().spacing(3).align_y(Alignment::Center);
+            for h in &proj.harmony.harmonies {
+                let is_sel = h.id == active_harm.id;
+                let hid = h.id.clone();
+                h_row = h_row.push(
+                    button(text(&h.id).size(9.5))
+                        .padding([2, 5])
+                        .style(move |t, s| {
+                            if is_sel {
+                                accent_button_style(Color::from_rgb(0.42, 0.34, 0.76), t, s)
+                            } else {
+                                studio_button_style(t, s)
+                            }
+                        })
+                        .on_press(Message::SelectHarmonyChord {
+                            harmony_id: hid,
+                            entry_index: 0,
+                        }),
+                );
+            }
+            card = card.push(
+                scrollable(h_row).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(3).scroller_width(3),
+                )),
+            );
+        }
+
+        // Ordered chord progression slots (`0q: D`, `4q: A`, `8q: Bm`, ...)
+        let mut slot_row = Row::new().spacing(3).align_y(Alignment::Center);
+        for (ei, entry) in active_harm.chords.iter().enumerate() {
+            let is_sel = ei == active_idx;
+            let hid = active_harm.id.clone();
+            let lbl = format!(
+                "{}: {}",
+                format_q_short((entry.at_num, entry.at_den)),
+                entry.name
+            );
+            slot_row = slot_row.push(
+                button(text(lbl).size(9.5))
+                    .padding([2, 5])
+                    .style(move |t, s| {
+                        if is_sel {
+                            accent_button_style(Color::from_rgb(0.54, 0.40, 0.88), t, s)
+                        } else {
+                            studio_button_style(t, s)
+                        }
+                    })
+                    .on_press(Message::SelectHarmonyChord {
+                        harmony_id: hid,
+                        entry_index: ei,
+                    }),
+            );
+        }
+        card = card.push(
+            scrollable(slot_row).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(3).scroller_width(3),
+            )),
+        );
+
+        // One-click chord switcher (guaranteed valid across all paired `voicings`) + Split / Delete
+        if let Some(sel_entry) = active_harm.chords.get(active_idx) {
+            let mut swap_row = Row::new().spacing(3).align_y(Alignment::Center);
+            for cand in &active_harm.valid_chords {
+                let is_cur = *cand == sel_entry.name;
+                let hid = active_harm.id.clone();
+                let cname = cand.clone();
+                swap_row = swap_row.push(
+                    button(text(cand).size(9.5))
+                        .padding([2, 5])
+                        .style(move |t, s| {
+                            if is_cur {
+                                button::Style {
+                                    background: Some(Background::Color(Color::from_rgb(
+                                        0.32, 0.56, 0.84,
+                                    ))),
+                                    text_color: Color::WHITE,
+                                    border: Border {
+                                        color: Color::from_rgba(0.80, 0.92, 1.0, 0.55),
+                                        width: 1.0,
+                                        radius: 4.0.into(),
+                                    },
+                                    ..Default::default()
+                                }
+                            } else {
+                                studio_button_style(t, s)
+                            }
+                        })
+                        .on_press_maybe((!busy && !is_cur).then_some(Message::SetHarmonyChord {
+                            harmony_id: hid,
+                            entry_index: active_idx,
+                            chord_name: cname,
+                        })),
+                );
+            }
+            swap_row = swap_row.push(space::horizontal());
+            let split_chord = active_harm
+                .valid_chords
+                .iter()
+                .find(|c| *c != &sel_entry.name)
+                .cloned()
+                .unwrap_or_else(|| sel_entry.name.clone());
+            swap_row = swap_row.push(
+                button(text("+ Split").size(9.5))
+                    .padding([2, 5])
+                    .style(studio_button_style)
+                    .on_press_maybe((!busy).then_some(Message::SplitHarmonyChord {
+                        harmony_id: active_harm.id.clone(),
+                        entry_index: active_idx,
+                        chord_name: split_chord,
+                    })),
+            );
+            if active_idx > 0 {
+                swap_row = swap_row.push(
+                    button(text("×").size(9.5))
+                        .padding([2, 5])
+                        .style(|t, s| accent_button_style(Color::from_rgb(0.68, 0.22, 0.26), t, s))
+                        .on_press_maybe((!busy).then_some(Message::DeleteHarmonyChord {
+                            harmony_id: active_harm.id.clone(),
+                            entry_index: active_idx,
+                        })),
+                );
+            }
+            card = card.push(
+                scrollable(swap_row).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(3).scroller_width(3),
+                )),
+            );
+        }
+
+        Some(
+            container(card)
+                .padding(8)
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.104, 0.098, 0.142))),
+                    border: Border {
+                        color: Color::from_rgba(0.72, 0.58, 0.98, 0.34),
+                        width: 1.0,
+                        radius: 5.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .into(),
+        )
+    }
+
     pub(super) fn view_timing_routing_card<'a>(
         &'a self,
         proj: &'a ProjectData,
@@ -187,15 +600,22 @@ impl StudioApp {
         let busy = self.editing;
         let rs = &proj.routing;
 
-        let mut card = Column::new().spacing(6).push(
-            row![
-                text("METER · TEMPO RAMPS · ROUTING")
-                    .size(10.5)
-                    .color(Color::from_rgb(0.84, 0.72, 0.98)),
-                space::horizontal(),
-            ]
-            .align_y(Alignment::Center),
-        );
+        let mut head_row = row![
+            text("METER · TEMPO RAMPS · ROUTING")
+                .size(10.5)
+                .color(Color::from_rgb(0.84, 0.72, 0.98)),
+            space::horizontal(),
+        ]
+        .align_y(Alignment::Center);
+        if proj.harmony.harmonies.is_empty() {
+            head_row = head_row.push(
+                button(text("+ Harmony").size(9.5))
+                    .padding([1, 5])
+                    .style(studio_button_style)
+                    .on_press_maybe((!busy).then_some(Message::CreateStarterHarmony)),
+            );
+        }
+        let mut card = Column::new().spacing(6).push(head_row);
 
         // 1. Meter time signature row
         let cur_meter = rs

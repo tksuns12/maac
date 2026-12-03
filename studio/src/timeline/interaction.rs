@@ -8,8 +8,8 @@ use iced::Rectangle;
 use maac::dsp::RenderSpan;
 
 use super::{
-    AutoPointDrag, HitDrag, InteractionState, NoteDrag, NoteDragMode, TimelineAction, TimelineView,
-    VelDrag, RULER_HEIGHT,
+    AudioClipDrag, AudioClipDragMode, AutoPointDrag, HitDrag, InteractionState, NoteDrag,
+    NoteDragMode, TimelineAction, TimelineView, VelDrag, RULER_HEIGHT,
 };
 
 impl TimelineView<'_> {
@@ -90,6 +90,29 @@ impl TimelineView<'_> {
                         state.dragging_loop = Some((frame, frame));
                         state.drag_moved = false;
                         return (true, None);
+                    }
+
+                    // 0b. Hit-test top HARMONY chord track strip.
+                    if let Some((ch_top, ch_bot)) = self.chord_track_bounds() {
+                        if pos.y >= ch_top && pos.y <= ch_bot {
+                            for span in &self.project.harmony.spans {
+                                let x0 = self.frame_to_x(span.start_frame, bounds.width);
+                                let x1 =
+                                    self.frame_to_x(span.end_frame, bounds.width).max(x0 + 10.0);
+                                if pos.x >= x0 && pos.x <= x1 {
+                                    state.last_empty_click = None;
+                                    return (
+                                        true,
+                                        Some(TimelineAction::SelectHarmonyChord {
+                                            harmony_id: span.harmony_id.clone(),
+                                            entry_index: span.entry_index,
+                                        }),
+                                    );
+                                }
+                            }
+                            let frame = self.snap_if_enabled(raw_frame, state.alt_held);
+                            return (true, Some(TimelineAction::Seek(frame)));
+                        }
                     }
 
                     // Hit-test piano roll notes for direct selection & drag-editing.
@@ -224,22 +247,31 @@ impl TimelineView<'_> {
                         }
                     }
 
-                    // 1c. Hit-test AUDIO waveform clip lane for click selection.
+                    // 1c. Hit-test AUDIO waveform clip lane for click selection + direct move/trim drag.
                     if let Some((aud_top, aud_bot)) = self.audio_clip_bounds(bounds.height) {
                         if pos.y >= aud_top && pos.y <= aud_bot {
-                            for clip in &self.project.audio_clips {
-                                let x0 = self.frame_to_x(clip.start_frame, bounds.width);
-                                let x1 =
-                                    self.frame_to_x(clip.end_frame, bounds.width).max(x0 + 8.0);
-                                if pos.x >= x0 && pos.x <= x1 {
-                                    state.last_empty_click = None;
-                                    return (
-                                        true,
-                                        Some(TimelineAction::SelectAudioClip(Some(
-                                            clip.id.clone(),
-                                        ))),
-                                    );
-                                }
+                            if let Some((clip, mode)) =
+                                self.hit_test_audio_clip(pos, bounds.width, bounds.height)
+                            {
+                                state.last_empty_click = None;
+                                state.audio_drag = Some(AudioClipDrag {
+                                    clip_id: clip.id.clone(),
+                                    mode,
+                                    start_x: pos.x,
+                                    current_x: pos.x,
+                                    orig_start_frame: clip.start_frame,
+                                    orig_end_frame: clip.end_frame,
+                                    orig_source_start: clip.source_start_frame,
+                                    orig_source_end: clip.source_end_frame,
+                                    asset_frames: clip.asset_frames,
+                                    asset_rate: clip.asset_rate,
+                                    speed: clip.speed,
+                                    moved: false,
+                                });
+                                return (
+                                    true,
+                                    Some(TimelineAction::SelectAudioClip(Some(clip.id.clone()))),
+                                );
                             }
                             let frame = self.snap_if_enabled(raw_frame, state.alt_held);
                             return (true, Some(TimelineAction::Seek(frame)));
@@ -318,6 +350,15 @@ impl TimelineView<'_> {
                 }
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                if let Some(drag) = state.audio_drag.as_mut() {
+                    if let Some(pos) = cursor.position_in(bounds) {
+                        if (pos.x - drag.start_x).abs() > 3.0 {
+                            drag.moved = true;
+                        }
+                        drag.current_x = pos.x;
+                        return (true, None);
+                    }
+                }
                 if let Some(drag) = state.vel_drag.as_mut() {
                     if let (Some(pos), Some((vel_top, vel_bot))) =
                         (cursor.position_in(bounds), self.vel_bounds(bounds.height))
@@ -400,6 +441,66 @@ impl TimelineView<'_> {
                 }
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if let Some(drag) = state.audio_drag.take() {
+                    if drag.moved {
+                        let (v0, v1) = self.view_window();
+                        let dx = drag.current_x - drag.start_x;
+                        let df = (dx as f64 / bounds.width.max(1.0) as f64) * (v1 - v0);
+                        let sr = f64::from(self.project.sample_rate_hz.max(1));
+                        let asset_sr = f64::from(drag.asset_rate.max(1));
+                        let speed = f64::from(drag.speed.max(0.01));
+                        match drag.mode {
+                            AudioClipDragMode::Move => {
+                                let raw_frame =
+                                    (drag.orig_start_frame as f64 + df).max(0.0).round() as u64;
+                                let snapped = self.snap_if_enabled(raw_frame, state.alt_held);
+                                return (
+                                    true,
+                                    Some(TimelineAction::MoveAudioClip {
+                                        clip_id: drag.clip_id,
+                                        new_at_seconds: snapped as f64 / sr,
+                                    }),
+                                );
+                            }
+                            AudioClipDragMode::TrimLeft => {
+                                let delta_s = df / sr;
+                                let delta_src = (delta_s * asset_sr * speed).round() as i64;
+                                let new_src = (drag.orig_source_start as i64 + delta_src)
+                                    .clamp(0, (drag.orig_source_end as i64 - 1).max(0))
+                                    as u64;
+                                let actual_delta_s =
+                                    (new_src as i64 - drag.orig_source_start as i64) as f64
+                                        / (asset_sr * speed);
+                                let new_at =
+                                    (drag.orig_start_frame as f64 / sr + actual_delta_s).max(0.0);
+                                return (
+                                    true,
+                                    Some(TimelineAction::TrimAudioClipLeft {
+                                        clip_id: drag.clip_id,
+                                        new_at_seconds: new_at,
+                                        new_source_start: new_src,
+                                    }),
+                                );
+                            }
+                            AudioClipDragMode::TrimRight => {
+                                let delta_s = df / sr;
+                                let delta_src = (delta_s * asset_sr * speed).round() as i64;
+                                let new_end = (drag.orig_source_end as i64 + delta_src).clamp(
+                                    drag.orig_source_start as i64 + 1,
+                                    drag.asset_frames as i64,
+                                ) as u64;
+                                return (
+                                    true,
+                                    Some(TimelineAction::TrimAudioClipRight {
+                                        clip_id: drag.clip_id,
+                                        new_source_end: new_end,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    return (true, None);
+                }
                 if let Some(drag) = state.vel_drag.take() {
                     if drag.moved {
                         return (
@@ -558,6 +659,14 @@ impl TimelineView<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
+        if let Some(drag) = &state.audio_drag {
+            return match drag.mode {
+                AudioClipDragMode::Move => mouse::Interaction::Grabbing,
+                AudioClipDragMode::TrimLeft | AudioClipDragMode::TrimRight => {
+                    mouse::Interaction::ResizingHorizontally
+                }
+            };
+        }
         if let Some(drag) = &state.note_drag {
             return match drag.mode {
                 NoteDragMode::ResizeRight => mouse::Interaction::ResizingHorizontally,
@@ -570,6 +679,14 @@ impl TimelineView<'_> {
         if let Some(pos) = cursor.position_in(bounds) {
             if pos.y <= RULER_HEIGHT || state.shift_held {
                 return mouse::Interaction::Crosshair;
+            }
+            if let Some((_, mode)) = self.hit_test_audio_clip(pos, bounds.width, bounds.height) {
+                return match mode {
+                    AudioClipDragMode::Move => mouse::Interaction::Grab,
+                    AudioClipDragMode::TrimLeft | AudioClipDragMode::TrimRight => {
+                        mouse::Interaction::ResizingHorizontally
+                    }
+                };
             }
             if let Some((_, mode)) = self.hit_test_note(pos, bounds.width, bounds.height) {
                 return match mode {

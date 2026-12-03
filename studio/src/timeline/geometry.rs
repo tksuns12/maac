@@ -2,11 +2,13 @@
 
 use iced::{Point, Rectangle};
 
+use crate::audio_clips::AudioClipVisual;
 use crate::project::{RollHit, RollNote};
 
 use super::{
-    NoteDragMode, TimelineView, AUDIO_LANE_HEIGHT, AUTO_LANE_HEIGHT, CHECKPOINT_BAR_HEIGHT,
-    DRUM_STRIP_HEIGHT, RULER_HEIGHT, VELOCITY_LANE_HEIGHT,
+    AudioClipDragMode, NoteDragMode, TimelineView, AUDIO_LANE_HEIGHT, AUTO_LANE_HEIGHT,
+    CHECKPOINT_BAR_HEIGHT, CHORD_TRACK_HEIGHT, DRUM_STRIP_HEIGHT, RULER_HEIGHT,
+    VELOCITY_LANE_HEIGHT,
 };
 
 impl<'a> TimelineView<'a> {
@@ -40,6 +42,17 @@ impl<'a> TimelineView<'a> {
         }
     }
 
+    pub(super) fn has_chord_lane(&self) -> bool {
+        !self.project.harmony.spans.is_empty()
+    }
+
+    pub(super) fn chord_track_bounds(&self) -> Option<(f32, f32)> {
+        if !self.has_chord_lane() {
+            return None;
+        }
+        Some((RULER_HEIGHT, RULER_HEIGHT + CHORD_TRACK_HEIGHT))
+    }
+
     pub(super) fn has_vel_lane(&self) -> bool {
         self.show_velocity && !self.project.notes.is_empty()
     }
@@ -70,7 +83,12 @@ impl<'a> TimelineView<'a> {
         } else {
             0.0
         };
-        let roll_top = RULER_HEIGHT;
+        let roll_top = RULER_HEIGHT
+            + if self.has_chord_lane() {
+                CHORD_TRACK_HEIGHT
+            } else {
+                0.0
+            };
         let roll_bottom =
             (h - vel_h - auto_h - audio_h - drum_h - CHECKPOINT_BAR_HEIGHT).max(roll_top + 20.0);
         let roll_h = roll_bottom - roll_top;
@@ -110,6 +128,34 @@ impl<'a> TimelineView<'a> {
             },
         };
         Some((top, top + AUDIO_LANE_HEIGHT))
+    }
+
+    pub(super) fn hit_test_audio_clip(
+        &self,
+        pos: Point,
+        w: f32,
+        h: f32,
+    ) -> Option<(&AudioClipVisual, AudioClipDragMode)> {
+        let (aud_top, aud_bot) = self.audio_clip_bounds(h)?;
+        if pos.y < aud_top + 12.0 || pos.y > aud_bot {
+            return None;
+        }
+        for clip in self.project.audio_clips.iter().rev() {
+            let x0 = self.frame_to_x(clip.start_frame, w);
+            let x1 = self.frame_to_x(clip.end_frame, w).max(x0 + 8.0);
+            if pos.x >= x0 - 3.0 && pos.x <= x1 + 3.0 {
+                let edge_zone = ((x1 - x0) * 0.22).clamp(5.0, 9.0);
+                let mode = if x1 - x0 >= 18.0 && pos.x <= x0 + edge_zone {
+                    AudioClipDragMode::TrimLeft
+                } else if x1 - x0 >= 18.0 && pos.x >= x1 - edge_zone {
+                    AudioClipDragMode::TrimRight
+                } else {
+                    AudioClipDragMode::Move
+                };
+                return Some((clip, mode));
+            }
+        }
+        None
     }
 
     pub(super) fn drum_bounds(&self, h: f32) -> Option<(f32, f32)> {

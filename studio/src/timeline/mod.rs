@@ -20,6 +20,7 @@ use crate::midi::RecordedNote;
 use crate::project::ProjectData;
 
 pub const RULER_HEIGHT: f32 = 38.0;
+const CHORD_TRACK_HEIGHT: f32 = 22.0;
 const VELOCITY_LANE_HEIGHT: f32 = 54.0;
 const AUTO_LANE_HEIGHT: f32 = 64.0;
 const AUDIO_LANE_HEIGHT: f32 = 56.0;
@@ -152,7 +153,24 @@ pub enum TimelineAction {
         midi_pitch: i32,
     },
     SelectHit(String),
+    SelectHarmonyChord {
+        harmony_id: String,
+        entry_index: usize,
+    },
     SelectAudioClip(Option<String>),
+    MoveAudioClip {
+        clip_id: String,
+        new_at_seconds: f64,
+    },
+    TrimAudioClipLeft {
+        clip_id: String,
+        new_at_seconds: f64,
+        new_source_start: u64,
+    },
+    TrimAudioClipRight {
+        clip_id: String,
+        new_source_end: u64,
+    },
     DragHitVelocity {
         source_path: Vec<String>,
         velocity: f32,
@@ -256,6 +274,29 @@ struct AutoPointDrag {
     moved: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AudioClipDragMode {
+    Move,
+    TrimLeft,
+    TrimRight,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct AudioClipDrag {
+    pub clip_id: String,
+    pub mode: AudioClipDragMode,
+    pub start_x: f32,
+    pub current_x: f32,
+    pub orig_start_frame: u64,
+    pub orig_end_frame: u64,
+    pub orig_source_start: u64,
+    pub orig_source_end: u64,
+    pub asset_frames: u64,
+    pub asset_rate: u32,
+    pub speed: f32,
+    pub moved: bool,
+}
+
 #[derive(Default)]
 pub struct InteractionState {
     dragging_loop: Option<(u64, u64)>,
@@ -265,6 +306,7 @@ pub struct InteractionState {
     vel_drag: Option<VelDrag>,
     hit_drag: Option<HitDrag>,
     auto_drag: Option<AutoPointDrag>,
+    audio_drag: Option<AudioClipDrag>,
     shift_held: bool,
     alt_held: bool,
     cmd_held: bool,
@@ -280,6 +322,7 @@ pub struct TimelineView<'a> {
     pub selected_source_path: Option<&'a [String]>,
     pub selected_hit_address: Option<&'a str>,
     pub selected_audio_clip_id: Option<&'a str>,
+    pub selected_harmony_slot: Option<(&'a str, usize)>,
     pub show_velocity: bool,
     pub show_automation: bool,
     pub active_auto_lane: usize,
