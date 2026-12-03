@@ -11,6 +11,7 @@ mod mixer;
 mod plugins;
 mod preview;
 mod project;
+mod recent;
 mod sampler_import;
 mod timeline;
 mod watcher;
@@ -21,10 +22,13 @@ use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
 use iced::Font;
-use iced::Size;
+use iced::{window, Size};
+
+const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
 fn main() -> iced::Result {
     let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
+    let icon = window::icon::from_rgba(APP_ICON_RGBA.to_vec(), 64, 64).ok();
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut app = iced::application(
         move || app::StudioApp::new(initial_path.clone()),
@@ -34,7 +38,11 @@ fn main() -> iced::Result {
     .title(app::StudioApp::title)
     .subscription(app::StudioApp::subscription)
     .theme(app::StudioApp::theme)
-    .window_size(Size::new(1360.0, 840.0));
+    .window(window::Settings {
+        size: Size::new(1360.0, 840.0),
+        icon,
+        ..window::Settings::default()
+    });
 
     // Register macOS's built-in Korean/CJK sans-serif font so Hangul review pins,
     // AI chat prompts, and replies render crisply alongside Latin UI text.

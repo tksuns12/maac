@@ -12,9 +12,49 @@ impl StudioApp {
             None => self.view_empty_state(),
         };
 
-        let root = column![top_bar, body]
+        let mut root = Column::new()
             .width(Length::Fill)
-            .height(Length::Fill);
+            .height(Length::Fill)
+            .push(top_bar);
+
+        if let Some(hovered) = &self.drag_hover_path {
+            let supported = classify_dropped_file(hovered) != DroppedFileKind::Unsupported;
+            let bg = if supported {
+                Color::from_rgb(0.11, 0.24, 0.34)
+            } else {
+                Color::from_rgb(0.32, 0.16, 0.16)
+            };
+            let border_c = if supported {
+                Color::from_rgb(0.36, 0.78, 0.96)
+            } else {
+                Color::from_rgb(0.92, 0.44, 0.44)
+            };
+            root = root.push(
+                container(
+                    row![text(drop_action_label(hovered))
+                        .size(12.5)
+                        .color(Color::from_rgb(0.94, 0.98, 1.0)),]
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([6, 12])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(bg)),
+                    border: Border {
+                        color: border_c,
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+
+        if self.show_recent_picker && self.project.is_some() && !self.recent_projects.is_empty() {
+            root = root.push(self.view_recent_strip());
+        }
+
+        root = root.push(body);
 
         container(root)
             .width(Length::Fill)
@@ -26,11 +66,89 @@ impl StudioApp {
             .into()
     }
 
+    fn view_recent_strip(&self) -> Element<'_, Message> {
+        let current_path = self.project.as_ref().map(|p| p.entry_path.as_path());
+        let mut strip = Row::new().spacing(6).align_y(Alignment::Center).push(
+            text("RECENT")
+                .size(10.5)
+                .color(Color::from_rgb(0.62, 0.72, 0.86)),
+        );
+        for entry in self.recent_projects.iter().take(6) {
+            let is_current = current_path == Some(entry.path.as_path());
+            let label = if entry.path.is_file() {
+                entry.title.clone()
+            } else {
+                format!("{} (missing)", entry.title)
+            };
+            let btn = button(text(label).size(11.5))
+                .padding([3, 8])
+                .style(move |t, s| {
+                    if is_current {
+                        accent_button_style(Color::from_rgb(0.22, 0.44, 0.72), t, s)
+                    } else {
+                        studio_button_style(t, s)
+                    }
+                })
+                .on_press(Message::OpenRecentProject(entry.path.clone()));
+            strip = strip.push(btn);
+        }
+        strip = strip
+            .push(space::horizontal())
+            .push(
+                button(text("Clear").size(10.5))
+                    .padding([3, 7])
+                    .style(studio_button_style)
+                    .on_press(Message::ClearRecentProjects),
+            )
+            .push(
+                button(text("×").size(11.5))
+                    .padding([2, 7])
+                    .style(studio_button_style)
+                    .on_press(Message::ToggleRecentPicker),
+            );
+
+        container(strip)
+            .width(Length::Fill)
+            .padding([5, 10])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.092, 0.106, 0.138))),
+                border: Border {
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
     fn view_transport_bar(&self) -> Element<'_, Message> {
         let open_btn = button(text("Open").size(12.5))
             .padding([5, 9])
             .style(studio_button_style)
             .on_press(Message::OpenDialog);
+        let recent_open = self.show_recent_picker;
+        let open_control: Element<'_, Message> =
+            if self.project.is_some() && !self.recent_projects.is_empty() {
+                row![
+                    open_btn,
+                    button(text("▾").size(11.5))
+                        .padding([5, 5])
+                        .style(move |t, s| {
+                            if recent_open {
+                                accent_button_style(Color::from_rgb(0.24, 0.44, 0.72), t, s)
+                            } else {
+                                studio_button_style(t, s)
+                            }
+                        })
+                        .on_press(Message::ToggleRecentPicker),
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                open_btn.into()
+            };
         let new_btn = button(text("New").size(12.5))
             .padding([5, 8])
             .style(studio_button_style)
@@ -265,7 +383,7 @@ impl StudioApp {
             .on_press(Message::ToggleSidebar);
 
         let bar = row![
-            open_btn,
+            open_control,
             new_btn,
             play_btn,
             stop_btn,
@@ -345,7 +463,82 @@ impl StudioApp {
                 text(self.audio.device_summary())
                     .size(12)
                     .color(Color::from_rgb(0.54, 0.60, 0.70)),
+            )
+            .push(
+                text("Tip: drag & drop .maac, .mid, .sf2, or .sfz files anywhere onto this window.")
+                    .size(11.5)
+                    .color(Color::from_rgb(0.50, 0.58, 0.70)),
             );
+
+        if !self.recent_projects.is_empty() {
+            let mut recent_col = Column::new().spacing(6).push(
+                row![
+                    text("RECENT PROJECTS")
+                        .size(11)
+                        .color(Color::from_rgb(0.62, 0.72, 0.86)),
+                    space::horizontal(),
+                    button(text("Clear").size(10.5))
+                        .padding([2, 7])
+                        .style(studio_button_style)
+                        .on_press(Message::ClearRecentProjects),
+                ]
+                .align_y(Alignment::Center),
+            );
+            for entry in self.recent_projects.iter().take(8) {
+                let exists = entry.path.is_file();
+                let parent_str = display_short_parent(&entry.path);
+                let title = if exists {
+                    entry.title.clone()
+                } else {
+                    format!("{} (missing)", entry.title)
+                };
+                let title_color = if exists {
+                    Color::from_rgb(0.90, 0.94, 0.99)
+                } else {
+                    Color::from_rgb(0.60, 0.54, 0.54)
+                };
+                recent_col = recent_col.push(
+                    row![
+                        button(
+                            row![
+                                text(title).size(12.5).color(title_color),
+                                space::horizontal(),
+                                text(parent_str)
+                                    .size(11)
+                                    .color(Color::from_rgb(0.54, 0.60, 0.70)),
+                            ]
+                            .spacing(12)
+                            .align_y(Alignment::Center)
+                            .width(Length::Fill),
+                        )
+                        .width(Length::Fill)
+                        .padding([6, 10])
+                        .style(studio_button_style)
+                        .on_press(Message::OpenRecentProject(entry.path.clone())),
+                        button(text("×").size(11.5))
+                            .padding([6, 8])
+                            .style(studio_button_style)
+                            .on_press(Message::RemoveRecentProject(entry.path.clone())),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                );
+            }
+            col = col.push(
+                container(recent_col)
+                    .padding(12)
+                    .width(Length::Fixed(560.0))
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgb(0.095, 0.106, 0.135))),
+                        border: Border {
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                            width: 1.0,
+                            radius: 6.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+            );
+        }
 
         if let Some(err) = &self.compile_error {
             col = col.push(

@@ -18,7 +18,7 @@ use iced::widget::{
     Row, Space,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Font, Length, Subscription, Task, Theme,
+    window, Alignment, Background, Border, Color, Element, Font, Length, Subscription, Task, Theme,
 };
 use maac::dsp::{BackgroundSession, Playback, PlaybackConfig, RenderSpan, SessionPolicy};
 use maac::export::{
@@ -68,6 +68,11 @@ use crate::preview::{AuditionMode, TrackPreviewService};
 use crate::project::{
     format_time, load_and_compile, load_from_bundle, load_from_edited, ProjectData,
 };
+use crate::recent::{
+    classify_dropped_file, clear_recent_projects, display_short_parent, drop_action_label,
+    load_recent_projects, record_recent_project, remove_recent_project, DroppedFileKind,
+    RecentProject,
+};
 use crate::sampler_import::emit_maac::{emit_maac_library, wire_imported_library_into_bundle};
 use crate::sampler_import::sf2::{list_sf2_presets, parse_sf2_preset, Sf2PresetInfo};
 use crate::sampler_import::sfz::parse_sfz;
@@ -114,6 +119,13 @@ struct CopiedNote {
 pub enum Message {
     OpenDialog,
     FilePicked(Option<PathBuf>),
+    ToggleRecentPicker,
+    OpenRecentProject(PathBuf),
+    RemoveRecentProject(PathBuf),
+    ClearRecentProjects,
+    FileDragHovered(PathBuf),
+    FileDragLeft,
+    FileDropped(PathBuf),
     NewProjectDialog,
     NewProjectPathPicked(Option<PathBuf>),
     ProjectCompiled {
@@ -515,11 +527,14 @@ pub struct StudioApp {
     typing_held_keys: HashMap<char, u8>,
     scale_guide: ScaleGuide,
 
-    // Analysis sidebar
+    // Analysis sidebar & desktop UX
     show_sidebar: bool,
     analyzing: bool,
     analysis: Option<AnalysisSummary>,
     analysis_error: Option<String>,
+    recent_projects: Vec<RecentProject>,
+    show_recent_picker: bool,
+    drag_hover_path: Option<PathBuf>,
 }
 
 impl StudioApp {
@@ -638,6 +653,9 @@ impl StudioApp {
             analyzing: false,
             analysis: None,
             analysis_error: None,
+            recent_projects: load_recent_projects(),
+            show_recent_picker: false,
+            drag_hover_path: None,
         };
 
         let scan_task = Task::perform(
@@ -648,7 +666,12 @@ impl StudioApp {
             Message::PluginScanReady,
         );
         let task = match initial_path {
-            Some(path) => Task::batch([scan_task, spawn_compile(path, false)]),
+            Some(path) => match classify_dropped_file(&path) {
+                DroppedFileKind::MidiFile => {
+                    Task::batch([scan_task, Task::done(Message::FileDropped(path))])
+                }
+                _ => Task::batch([scan_task, spawn_compile(path, false)]),
+            },
             None => scan_task,
         };
         (app, task)
@@ -885,7 +908,17 @@ impl StudioApp {
                 }
             })
         };
-        Subscription::batch([tick, keys])
+        let file_drop = iced::event::listen_with(|event, _status, _id| match event {
+            iced::Event::Window(window::Event::FileHovered(path)) => {
+                Some(Message::FileDragHovered(path))
+            }
+            iced::Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FileDragLeft),
+            iced::Event::Window(window::Event::FileDropped(path)) => {
+                Some(Message::FileDropped(path))
+            }
+            _ => None,
+        });
+        Subscription::batch([tick, keys, file_drop])
     }
 
     fn refresh_selected_note_info(&mut self) {
@@ -1259,6 +1292,10 @@ impl StudioApp {
     }
 
     fn apply_compiled_project(&mut self, data: ProjectData, is_reload: bool) -> Task<Message> {
+        if !is_reload {
+            record_recent_project(&mut self.recent_projects, data.entry_path.clone());
+            self.show_recent_picker = false;
+        }
         let same_format = self.project.as_ref().is_some_and(|prev| {
             prev.sample_rate_hz == data.sample_rate_hz && prev.channels == data.channels
         });

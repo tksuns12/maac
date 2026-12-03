@@ -25,6 +25,7 @@ mkdir -p "$stage_dir"
 
 cp "$bin_path" "${stage_dir}/maac-studio"
 chmod +x "${stage_dir}/maac-studio"
+cp "${repo_root}/studio/assets/maac-studio.png" "${stage_dir}/maac-studio.png"
 
 cat > "${stage_dir}/maac-studio.desktop" <<EOF
 [Desktop Entry]
@@ -32,6 +33,7 @@ Type=Application
 Name=MaaC Studio
 Comment=Companion native Rust studio GUI for MaaC (Music as a Code)
 Exec=maac-studio %f
+Icon=maac-studio
 Terminal=false
 Categories=AudioVideo;Audio;Music;
 MimeType=text/plain;

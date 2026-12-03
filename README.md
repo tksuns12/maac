@@ -100,6 +100,12 @@ And its piano roll, one color per part:
 
 ![Piano roll of "Morning Ferry": melody, chords, bass and drum hits by part](docs/assets/ferry-piano-roll.png)
 
+And the companion native desktop GUI, [**MaaC Studio**](studio/README.md),
+editing "Morning Ferry" live with piano roll, automation lane, drum hits,
+arrangement controls, and real-time in-process playback:
+
+![MaaC Studio editing "Morning Ferry" with piano roll, automation curve, drum hits, and arrangement inspector](docs/assets/maac-studio.png)
+
 ## What a score looks like
 
 [`examples/hello.maac`](examples/hello.maac), a piano and a drum kit:

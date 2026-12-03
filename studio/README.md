@@ -2,9 +2,12 @@
 
 A native Rust companion studio GUI for [MaaC (Music as a Code)](../README.md), built with `iced`, `cpal`, and `maac` linked in-process inside this monorepo.
 
+![MaaC Studio editing "Morning Ferry" with piano roll, automation curve, drum hits, and arrangement inspector](../docs/assets/maac-studio.png)
+
 ## Features
 
-- **In-process live playback:** opens `.maac` projects with `BackgroundSession` + `Playback` + `cpal` CoreAudio/ALSA output (allocation-free audio callback with 5 ms de-click play/pause fades).
+- **Desktop workflow & packaging:** native app icons across macOS (`.icns`), Windows (`.ico`), and Linux (`.png` + `.desktop`), persistent **Recent Projects** (on the welcome screen and top-bar `Open ▾` quick strip), and **drag-and-drop** onto the window to open `.maac` scores, import `.mid`/`.midi` files, or import `.sf2`/`.sfz` sampler banks.
+- **In-process live playback:** opens `.maac` projects with `BackgroundSession` + `Playback` + `cpal` CoreAudio/ALSA/WASAPI output (allocation-free audio callback with 5 ms de-click play/pause fades).
 - **Bar grid, snapping, & seamless looping:** `MeterMap`/`TempoMap`-driven bar ruler (`Bar X.Y` readout), bar-snapped click-to-seek (`Alt` for free seek), drag on the ruler (or `Shift`+drag on the piano roll) to set a bar-snapped seamless bit-exact loop, double-click a region to loop it, right-click to clear loop, and `Auto-Follow` viewport scrolling (`L` loop, `S` snap, `F` follow).
 - **Drum Hit & Automation Curve Editing:** click or drag drum bars in the bottom `HITS` strip (vertical = velocity, horizontal = timing, double-click = add hit, sidebar = switch kit piece `key` / duplicate / delete / Make Unique), and visualize/edit `automation` curves directly on the timeline automation lane (drag control points vertically, double-click to add points, switch `step`/`linear`/`exponential` shapes, or delete points in the inspector).
 - **Live `.maac` Code & Diff Collaboration Panel (`C`):** collapsible bottom split panel showing live `.maac` source code with instant line highlighting for the selected note or mixer/FX node (`Focused` / `Full` modes), a live `Unsaved Diff` tab showing exact minimal `.maac` changes produced by GUI edits (with `Save*` / `Discard`), and an `AI / External Diff` tab that automatically captures external file-watcher edits from AI agents or editors with one-click `Revert AI Edit`.

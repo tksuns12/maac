@@ -23,6 +23,7 @@ try {
     New-Item -ItemType Directory -Force -Path $BundleDir | Out-Null
 
     Copy-Item -Path $BinaryPath -Destination (Join-Path $BundleDir "maac-studio.exe")
+    Copy-Item -Path (Join-Path $RepoRoot "studio\assets\maac-studio.ico") -Destination (Join-Path $BundleDir "maac-studio.ico")
     Copy-Item -Path (Join-Path $RepoRoot "README.md") -Destination $BundleDir
     Copy-Item -Path (Join-Path $RepoRoot "studio\README.md") -Destination (Join-Path $BundleDir "STUDIO_README.md")
     Copy-Item -Path (Join-Path $RepoRoot "LICENSE") -Destination $BundleDir

@@ -28,6 +28,84 @@ impl StudioApp {
             }
             Message::FilePicked(None) => Task::none(),
 
+            Message::ToggleRecentPicker => {
+                self.show_recent_picker =
+                    !self.show_recent_picker && !self.recent_projects.is_empty();
+                Task::none()
+            }
+            Message::OpenRecentProject(path) => {
+                if !path.is_file() {
+                    remove_recent_project(&mut self.recent_projects, &path);
+                    if self.recent_projects.is_empty() {
+                        self.show_recent_picker = false;
+                    }
+                    let msg = format!("Recent file not found (removed): {}", path.display());
+                    self.last_reload_note = Some(msg.clone());
+                    if self.project.is_none() {
+                        self.compile_error = Some(msg);
+                    }
+                    return Task::none();
+                }
+                self.show_recent_picker = false;
+                self.compiling = true;
+                self.compile_error = None;
+                spawn_compile(path, false)
+            }
+            Message::RemoveRecentProject(path) => {
+                remove_recent_project(&mut self.recent_projects, &path);
+                if self.recent_projects.is_empty() {
+                    self.show_recent_picker = false;
+                }
+                Task::none()
+            }
+            Message::ClearRecentProjects => {
+                clear_recent_projects(&mut self.recent_projects);
+                self.show_recent_picker = false;
+                Task::none()
+            }
+            Message::FileDragHovered(path) => {
+                self.drag_hover_path = Some(path);
+                Task::none()
+            }
+            Message::FileDragLeft => {
+                self.drag_hover_path = None;
+                Task::none()
+            }
+            Message::FileDropped(path) => {
+                self.drag_hover_path = None;
+                match classify_dropped_file(&path) {
+                    DroppedFileKind::MaacScore => {
+                        self.show_recent_picker = false;
+                        self.compiling = true;
+                        self.compile_error = None;
+                        spawn_compile(path, false)
+                    }
+                    DroppedFileKind::MidiFile => {
+                        self.show_recent_picker = false;
+                        self.import_midi_file(path)
+                    }
+                    DroppedFileKind::SamplerBank => {
+                        if self.project.is_some() {
+                            self.show_mixer = true;
+                            self.update(Message::SamplerFilePicked(Some(path)))
+                        } else {
+                            let msg = "Open or create a .maac project first, then drop a .sf2 or .sfz file to import it.".to_string();
+                            self.compile_error = Some(msg.clone());
+                            self.last_reload_note = Some(msg);
+                            Task::none()
+                        }
+                    }
+                    DroppedFileKind::Unsupported => {
+                        let msg = drop_action_label(&path);
+                        self.last_reload_note = Some(msg.clone());
+                        if self.project.is_none() {
+                            self.compile_error = Some(msg);
+                        }
+                        Task::none()
+                    }
+                }
+            }
+
             Message::ImportMidiDialog => {
                 let dir = self.project.as_ref().map(|p| p.project_root.clone());
                 Task::perform(

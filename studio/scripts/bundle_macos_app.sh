@@ -25,6 +25,7 @@ mkdir -p "${app_dir}/Contents/MacOS" "${app_dir}/Contents/Resources"
 
 cp "$bin_path" "${app_dir}/Contents/MacOS/maac-studio"
 chmod +x "${app_dir}/Contents/MacOS/maac-studio"
+cp "${repo_root}/studio/assets/maac-studio.icns" "${app_dir}/Contents/Resources/maac-studio.icns"
 
 cat > "${app_dir}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -36,6 +37,8 @@ cat > "${app_dir}/Contents/Info.plist" <<EOF
   <key>CFBundleDisplayName</key>
   <string>MaaC Studio</string>
   <key>CFBundleExecutable</key>
+  <string>maac-studio</string>
+  <key>CFBundleIconFile</key>
   <string>maac-studio</string>
   <key>CFBundleIdentifier</key>
   <string>io.github.tksuns12.maac-studio</string>
