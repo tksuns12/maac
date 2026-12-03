@@ -1,0 +1,2 @@
+# Preserve LF line endings on SHA-256-pinned text schemas across Windows checkouts.
+schemas/*.json text eol=lf

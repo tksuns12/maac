@@ -1051,12 +1051,30 @@ fn reserve_unique_id(reserved: &mut BTreeSet<String>, base: &str) -> String {
 mod tests {
     use super::*;
     use crate::audio_clips::import_pcm_as_audio_clip;
-    use crate::project::{load_and_compile, load_from_edited};
+    use crate::project::{load_and_compile, load_from_bundle, load_from_edited};
 
     #[test]
     fn switches_and_splits_comp_regions_on_take_comp_example() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/take-comp.maac");
-        let proj = load_and_compile(&path).expect("compile take-comp.maac");
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let path = repo_root.join("examples/take-comp.maac");
+        let entry_src = std::fs::read_to_string(&path).expect("read take-comp.maac");
+        let mut bundle = SourceBundle::new("examples/take-comp.maac", entry_src);
+        // Use exact LF `SCHEMA_BYTES` so the test is immune to Windows `core.autocrlf=true`.
+        bundle.assets.insert(
+            "schemas/takes.schema.json".into(),
+            maac::takes::SCHEMA_BYTES.to_vec(),
+        );
+        bundle.assets.insert(
+            "examples/sounds/core-kit/kick.pcm".into(),
+            std::fs::read(repo_root.join("examples/sounds/core-kit/kick.pcm"))
+                .expect("read kick.pcm"),
+        );
+        bundle.assets.insert(
+            "examples/sounds/core-kit/snare.pcm".into(),
+            std::fs::read(repo_root.join("examples/sounds/core-kit/snare.pcm"))
+                .expect("read snare.pcm"),
+        );
+        let proj = load_from_bundle(path, repo_root, bundle).expect("compile take-comp.maac");
         let summary = extract_takes_summary(&proj.bundle);
         assert_eq!(summary.groups.len(), 1);
         let group = &summary.groups[0];
