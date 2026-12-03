@@ -11,7 +11,7 @@ pub mod au;
 pub mod clap;
 pub mod clap_abi;
 pub mod freeze;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod native_window;
 pub mod rack_file;
 pub mod vst3;

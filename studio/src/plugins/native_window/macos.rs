@@ -9,8 +9,6 @@
 //! Every constructor, method, and `Drop` of `NativePluginWindow` MUST execute
 //! on the macOS AppKit main thread (`iced`'s `update()` / `Tick` thread).
 
-#![cfg(target_os = "macos")]
-
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::mem::size_of;
 use std::ptr;
@@ -312,6 +310,9 @@ impl NativePluginWindow {
         }
         unsafe { msg0_bool(self.window, sel(c"isVisible")) }
     }
+
+    /// AppKit pumps the main event loop on macOS, so per-tick polling is a no-op.
+    pub fn pump_events(&mut self) {}
 
     pub fn close(&mut self) {
         if !self.window.is_null() {

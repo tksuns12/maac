@@ -3,7 +3,7 @@
 //! COM bindings).
 //!
 //! All `vst3_host` types stay encapsulated inside this module behind MaaC
-//! Studio's format-agnostic [`PluginInstance`] trait and existing macOS
+//! Studio's format-agnostic [`PluginInstance`] trait and cross-platform
 //! [`NativePluginWindow`].
 
 use std::collections::BTreeSet;
@@ -14,11 +14,11 @@ use vst3_host::audio::AudioBuffers;
 use vst3_host::discovery;
 use vst3_host::host::Vst3Host;
 use vst3_host::midi::{MidiChannel, MidiEvent};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use vst3_host::plugin::WindowHandle;
 use vst3_host::plugin::{Plugin, TransportPosition};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use super::native_window::NativePluginWindow;
 use super::{PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamDescriptor};
 
@@ -188,7 +188,7 @@ pub struct Vst3Instance {
     sample_rate: f64,
     max_block_frames: usize,
     active: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     native_window: Option<NativePluginWindow>,
 }
 
@@ -232,7 +232,7 @@ impl Vst3Instance {
             sample_rate,
             max_block_frames,
             active: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             native_window: None,
         })
     }
@@ -470,37 +470,37 @@ impl PluginInstance for Vst3Instance {
     }
 
     fn has_native_ui(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             self.plugin.has_editor()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             false
         }
     }
 
     fn is_native_ui_open(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             self.native_window
                 .as_ref()
                 .is_some_and(NativePluginWindow::is_visible)
                 && self.plugin.is_editor_open()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             false
         }
     }
 
     fn open_native_ui(&mut self, title: &str) -> Result<(), String> {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             let _ = title;
-            Err("VST3 native UI is currently implemented for macOS Cocoa".into())
+            Err("VST3 native UI is supported on macOS, Windows, and Linux X11".into())
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             if let Some(win) = &self.native_window {
                 if win.is_visible() && self.plugin.is_editor_open() {
@@ -527,9 +527,14 @@ impl PluginInstance for Vst3Instance {
             let view_ptr = win.content_view();
             if view_ptr.is_null() {
                 win.close();
-                return Err("macOS NSWindow has no contentView".into());
+                return Err("native host window returned null content view".into());
             }
+            #[cfg(target_os = "macos")]
             let handle = unsafe { WindowHandle::from_nsview(view_ptr) };
+            #[cfg(target_os = "windows")]
+            let handle = unsafe { WindowHandle::from_hwnd(view_ptr) };
+            #[cfg(target_os = "linux")]
+            let handle = WindowHandle::from_x11(win.x11_window_id());
             if let Err(err) = self.plugin.open_editor(handle) {
                 win.close();
                 return Err(format!(
@@ -549,9 +554,9 @@ impl PluginInstance for Vst3Instance {
     }
 
     fn close_native_ui(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
-            // Detach the plugin's IPlugView BEFORE releasing the host NSWindow/NSView.
+            // Detach the plugin's IPlugView BEFORE releasing the host window.
             if self.plugin.is_editor_open() {
                 let _ = self.plugin.close_editor();
             }
@@ -567,8 +572,11 @@ impl PluginInstance for Vst3Instance {
         if !self.plugin.take_parameter_edits().is_empty() {
             changed = true;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
+            if let Some(win) = &mut self.native_window {
+                win.pump_events();
+            }
             if let Some(win) = &self.native_window {
                 if !win.is_visible() || !self.plugin.is_editor_open() {
                     self.close_native_ui();

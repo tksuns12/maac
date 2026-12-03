@@ -54,6 +54,10 @@ impl StudioApp {
             root = root.push(self.view_recent_strip());
         }
 
+        if self.show_audio_devices {
+            root = root.push(self.view_audio_device_strip());
+        }
+
         root = root.push(body);
 
         container(root)
@@ -114,6 +118,110 @@ impl StudioApp {
                 background: Some(Background::Color(Color::from_rgb(0.092, 0.106, 0.138))),
                 border: Border {
                     color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_audio_device_strip(&self) -> Element<'_, Message> {
+        let mut out_row = Row::new().spacing(5).align_y(Alignment::Center).push(
+            text("OUTPUT")
+                .size(10)
+                .width(Length::Fixed(48.0))
+                .color(Color::from_rgb(0.56, 0.76, 0.94)),
+        );
+        let default_out_active = self.selected_output_device.is_none();
+        out_row = out_row.push(
+            button(text("Default").size(11))
+                .padding([2, 7])
+                .style(move |t, s| {
+                    if default_out_active {
+                        accent_button_style(Color::from_rgb(0.20, 0.52, 0.76), t, s)
+                    } else {
+                        studio_button_style(t, s)
+                    }
+                })
+                .on_press(Message::SelectOutputDevice(None)),
+        );
+        for dev in self.output_devices.iter().take(6) {
+            let active = self.selected_output_device.as_deref() == Some(dev.as_str())
+                || (self.selected_output_device.is_none()
+                    && self.audio.current_device_name() == dev.as_str());
+            let name = dev.clone();
+            out_row = out_row.push(
+                button(text(dev.as_str()).size(11))
+                    .padding([2, 7])
+                    .style(move |t, s| {
+                        if active {
+                            accent_button_style(Color::from_rgb(0.18, 0.56, 0.44), t, s)
+                        } else {
+                            studio_button_style(t, s)
+                        }
+                    })
+                    .on_press(Message::SelectOutputDevice(Some(name))),
+            );
+        }
+        out_row = out_row
+            .push(space::horizontal())
+            .push(
+                button(text("Refresh").size(10.5))
+                    .padding([2, 7])
+                    .style(studio_button_style)
+                    .on_press(Message::RefreshAudioDevices),
+            )
+            .push(
+                button(text("×").size(11.5))
+                    .padding([2, 7])
+                    .style(studio_button_style)
+                    .on_press(Message::ToggleAudioDevicePanel),
+            );
+
+        let mut in_row = Row::new().spacing(5).align_y(Alignment::Center).push(
+            text("INPUT")
+                .size(10)
+                .width(Length::Fixed(48.0))
+                .color(Color::from_rgb(0.92, 0.62, 0.46)),
+        );
+        let default_in_active = self.selected_input_device.is_none();
+        in_row = in_row.push(
+            button(text("Default").size(11))
+                .padding([2, 7])
+                .style(move |t, s| {
+                    if default_in_active {
+                        accent_button_style(Color::from_rgb(0.58, 0.34, 0.24), t, s)
+                    } else {
+                        studio_button_style(t, s)
+                    }
+                })
+                .on_press(Message::SelectInputDevice(None)),
+        );
+        for dev in self.input_devices.iter().take(6) {
+            let active = self.selected_input_device.as_deref() == Some(dev.as_str());
+            let name = dev.clone();
+            in_row = in_row.push(
+                button(text(dev.as_str()).size(11))
+                    .padding([2, 7])
+                    .style(move |t, s| {
+                        if active {
+                            accent_button_style(Color::from_rgb(0.74, 0.30, 0.26), t, s)
+                        } else {
+                            studio_button_style(t, s)
+                        }
+                    })
+                    .on_press(Message::SelectInputDevice(Some(name))),
+            );
+        }
+
+        container(column![out_row, in_row].spacing(4))
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.086, 0.102, 0.132))),
+                border: Border {
+                    color: Color::from_rgba(0.40, 0.72, 0.96, 0.24),
                     width: 1.0,
                     radius: 0.0.into(),
                 },
@@ -460,9 +568,14 @@ impl StudioApp {
                 .align_y(Alignment::Center),
             )
             .push(
-                text(self.audio.device_summary())
-                    .size(12)
-                    .color(Color::from_rgb(0.54, 0.60, 0.70)),
+                button(
+                    text(format!("{} ▾", self.audio.device_summary()))
+                        .size(12)
+                        .color(Color::from_rgb(0.64, 0.72, 0.84)),
+                )
+                .padding([3, 10])
+                .style(studio_button_style)
+                .on_press(Message::ToggleAudioDevicePanel),
             )
             .push(
                 text("Tip: drag & drop .maac, .mid, .sf2, or .sfz files anywhere onto this window.")
@@ -842,7 +955,27 @@ impl StudioApp {
                         MidiRecordMode::Off => studio_button_style(theme, status),
                     })
                     .on_press(Message::CycleMidiRecordMode),
-            );
+            )
+            .push({
+                let mic_active = self.mic_recorder.is_some();
+                let mic_lbl = if let Some(rec) = &self.mic_recorder {
+                    let secs = rec.recorded_frames() as f64 / f64::from(rec.sample_rate().max(1));
+                    let pk = (rec.input_peak() * 100.0).min(100.0);
+                    format!("Mic ■ {secs:.1}s ({pk:.0}%)")
+                } else {
+                    "Mic".to_owned()
+                };
+                button(text(mic_lbl).size(11))
+                    .padding([3, 6])
+                    .style(move |theme, status| {
+                        if mic_active {
+                            accent_button_style(Color::from_rgb(0.86, 0.18, 0.26), theme, status)
+                        } else {
+                            studio_button_style(theme, status)
+                        }
+                    })
+                    .on_press_maybe((!self.editing).then_some(Message::ToggleMicRecord))
+            });
 
         if rec_mode == MidiRecordMode::Live {
             let q_label = self.quantize_grid.label();
@@ -995,6 +1128,7 @@ impl StudioApp {
                     selected_notes: &self.selected_notes,
                     selected_source_path,
                     selected_hit_address: self.selected_hit_address.as_deref(),
+                    selected_audio_clip_id: self.selected_audio_clip_id.as_deref(),
                     show_velocity: self.show_velocity,
                     show_automation: self.show_automation,
                     active_auto_lane: self.active_auto_lane,
@@ -1091,9 +1225,14 @@ impl StudioApp {
                     .size(11)
                     .color(Color::from_rgb(0.48, 0.80, 0.68)),
                 Space::new().width(12),
-                text(self.audio.device_summary())
-                    .size(11)
-                    .color(Color::from_rgb(0.55, 0.60, 0.70)),
+                button(
+                    text(format!("{} ▾", self.audio.device_summary()))
+                        .size(11)
+                        .color(Color::from_rgb(0.66, 0.76, 0.88)),
+                )
+                .padding([1, 6])
+                .style(studio_button_style)
+                .on_press(Message::ToggleAudioDevicePanel),
             ]
             .align_y(Alignment::Center)
             .padding([5, 12]),

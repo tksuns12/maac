@@ -43,6 +43,24 @@ pub const CLAP_EXT_AUDIO_PORTS: &std::ffi::CStr = c"clap.audio-ports";
 pub const CLAP_EXT_GUI: &std::ffi::CStr = c"clap.gui";
 
 pub const CLAP_WINDOW_API_COCOA: &std::ffi::CStr = c"cocoa";
+pub const CLAP_WINDOW_API_WIN32: &std::ffi::CStr = c"win32";
+pub const CLAP_WINDOW_API_X11: &std::ffi::CStr = c"x11";
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub fn platform_clap_window_api() -> &'static std::ffi::CStr {
+    #[cfg(target_os = "macos")]
+    {
+        CLAP_WINDOW_API_COCOA
+    }
+    #[cfg(target_os = "windows")]
+    {
+        CLAP_WINDOW_API_WIN32
+    }
+    #[cfg(target_os = "linux")]
+    {
+        CLAP_WINDOW_API_X11
+    }
+}
 
 pub type clap_id = u32;
 

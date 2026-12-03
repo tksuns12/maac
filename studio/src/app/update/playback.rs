@@ -3,6 +3,56 @@
 use super::super::*;
 
 impl StudioApp {
+    fn spawn_routing_edit<F>(&mut self, op: F) -> Task<Message>
+    where
+        F: FnOnce(&ProjectData) -> Result<(crate::project::EditedBundle, String), String>
+            + Send
+            + 'static,
+    {
+        if self.editing {
+            return Task::none();
+        }
+        let Some(proj) = self.project.clone() else {
+            return Task::none();
+        };
+        let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
+            return Task::none();
+        };
+        self.editing = true;
+        self.edit_error = None;
+        Task::perform(
+            async move {
+                let handle = std::thread::spawn(move || {
+                    let (edited, summary) = op(&proj)?;
+                    let recompiled = load_from_edited(
+                        proj.entry_path.clone(),
+                        proj.project_root.clone(),
+                        edited,
+                    )?;
+                    Ok((Box::new(recompiled), summary))
+                });
+                match handle.join() {
+                    Ok(Ok((data, summary))) => Message::RoutingEditApplied {
+                        prev_source,
+                        summary,
+                        result: Ok(data),
+                    },
+                    Ok(Err(err)) => Message::RoutingEditApplied {
+                        prev_source,
+                        summary: String::new(),
+                        result: Err(err),
+                    },
+                    Err(_) => Message::RoutingEditApplied {
+                        prev_source,
+                        summary: String::new(),
+                        result: Err("Routing edit worker panicked".into()),
+                    },
+                }
+            },
+            |m| m,
+        )
+    }
+
     pub(super) fn update_playback(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::OpenDialog => Task::perform(
@@ -83,6 +133,16 @@ impl StudioApp {
                     DroppedFileKind::MidiFile => {
                         self.show_recent_picker = false;
                         self.import_midi_file(path)
+                    }
+                    DroppedFileKind::WavAudio => {
+                        if self.project.is_some() {
+                            self.update(Message::ImportWavPicked(Some(path)))
+                        } else {
+                            let msg = "Open or create a .maac project first, then drop a .wav file to add it as an audio clip.".to_string();
+                            self.compile_error = Some(msg.clone());
+                            self.last_reload_note = Some(msg);
+                            Task::none()
+                        }
                     }
                     DroppedFileKind::SamplerBank => {
                         if self.project.is_some() {
@@ -525,6 +585,529 @@ impl StudioApp {
             }
             Message::ExportPathPicked { path: None, .. } => Task::none(),
 
+            Message::ExportStems { loop_only } => {
+                if self.exporting {
+                    return Task::none();
+                }
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                let dir = proj.project_root.clone();
+                Task::perform(
+                    async move {
+                        rfd::FileDialog::new()
+                            .set_directory(dir)
+                            .set_title("Choose folder for multi-track WAV stems")
+                            .pick_folder()
+                    },
+                    move |dir| Message::ExportStemsDirPicked { loop_only, dir },
+                )
+            }
+            Message::ExportStemsDirPicked {
+                loop_only,
+                dir: Some(dir),
+            } => {
+                let Some(proj) = self.project.clone() else {
+                    return Task::none();
+                };
+                let loop_span = if loop_only { self.loop_range } else { None };
+                self.exporting = true;
+                self.last_reload_note = Some(format!(
+                    "Exporting {} stem(s) + master to {}...",
+                    proj.tracks.len(),
+                    dir.display()
+                ));
+                Task::perform(
+                    async move {
+                        let handle = std::thread::spawn(move || {
+                            let started = Instant::now();
+                            let files = export_stems_to_dir(&proj, &dir, loop_span)?;
+                            let secs = started.elapsed().as_secs_f64();
+                            Ok(format!(
+                                "Exported {} WAV stem(s) into {} in {secs:.1}s",
+                                files.len(),
+                                dir.file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| dir.display().to_string())
+                            ))
+                        });
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("Stem export worker panicked".into()))
+                    },
+                    Message::ExportFinished,
+                )
+            }
+            Message::ExportStemsDirPicked { dir: None, .. } => Task::none(),
+
+            Message::ToggleAudioDevicePanel => {
+                self.show_audio_devices = !self.show_audio_devices;
+                if self.show_audio_devices {
+                    self.output_devices = AudioEngine::list_output_devices();
+                    self.input_devices = AudioEngine::list_input_devices();
+                }
+                Task::none()
+            }
+            Message::RefreshAudioDevices => {
+                self.output_devices = AudioEngine::list_output_devices();
+                self.input_devices = AudioEngine::list_input_devices();
+                self.last_reload_note = Some(format!(
+                    "Found {} output, {} input audio device(s)",
+                    self.output_devices.len(),
+                    self.input_devices.len()
+                ));
+                Task::none()
+            }
+            Message::SelectOutputDevice(choice) => {
+                match self.audio.select_output_device(choice.as_deref()) {
+                    Ok(summary) => {
+                        self.selected_output_device = choice;
+                        self.playback_error = None;
+                        self.last_reload_note = Some(format!("Audio output → {summary}"));
+                    }
+                    Err(err) => {
+                        self.playback_error = Some(format!("Audio switch failed: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::SelectInputDevice(choice) => {
+                let label = choice.as_deref().unwrap_or("System Default").to_string();
+                self.selected_input_device = choice;
+                self.last_reload_note = Some(format!("Audio input → {label}"));
+                Task::none()
+            }
+
+            Message::SelectAudioClip(clip_id) => {
+                self.selected_audio_clip_id = clip_id;
+                if self.selected_audio_clip_id.is_some() {
+                    self.selected_note_address = None;
+                    self.selected_notes.clear();
+                    self.selected_hit_address = None;
+                }
+                Task::none()
+            }
+
+            Message::ImportWavDialog => {
+                let dir = self.project.as_ref().map(|p| p.project_root.clone());
+                Task::perform(
+                    async move {
+                        let mut dlg =
+                            rfd::FileDialog::new().add_filter("WAV Audio", &["wav", "WAV"]);
+                        if let Some(d) = dir {
+                            dlg = dlg.set_directory(d);
+                        }
+                        dlg.pick_file()
+                    },
+                    Message::ImportWavPicked,
+                )
+            }
+
+            Message::ImportWavPicked(Some(wav_path)) => {
+                if self.editing {
+                    return Task::none();
+                }
+                let Some(proj) = self.project.clone() else {
+                    return Task::none();
+                };
+                let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
+                    return Task::none();
+                };
+                let at_frame = self.playhead_frame;
+                let label = wav_path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "wav_clip".into());
+                self.editing = true;
+                self.edit_error = None;
+                self.last_reload_note = Some(format!("Importing WAV {label}..."));
+                Task::perform(
+                    async move {
+                        let handle = std::thread::spawn(move || {
+                            let (rate, ch, samples) = read_wav_to_pcm_f32(&wav_path)?;
+                            let (edited, _pcm_path, clip_id, summary) = import_pcm_as_audio_clip(
+                                &proj.bundle,
+                                &proj.project_root,
+                                &label,
+                                rate,
+                                ch,
+                                &samples,
+                                at_frame,
+                                proj.sample_rate_hz,
+                                &proj.limits,
+                                Some(&proj.plan),
+                            )?;
+                            let recompiled = load_from_edited(
+                                proj.entry_path.clone(),
+                                proj.project_root.clone(),
+                                edited,
+                            )?;
+                            Ok((Box::new(recompiled), clip_id, summary))
+                        });
+                        match handle.join() {
+                            Ok(Ok((recompiled, clip_id, summary))) => Message::AudioClipImported {
+                                prev_source,
+                                clip_id,
+                                summary,
+                                result: Ok(recompiled),
+                            },
+                            Ok(Err(err)) => Message::AudioClipImported {
+                                prev_source,
+                                clip_id: String::new(),
+                                summary: String::new(),
+                                result: Err(err),
+                            },
+                            Err(_) => Message::AudioClipImported {
+                                prev_source,
+                                clip_id: String::new(),
+                                summary: String::new(),
+                                result: Err("WAV import worker panicked".into()),
+                            },
+                        }
+                    },
+                    |m| m,
+                )
+            }
+            Message::ImportWavPicked(None) => Task::none(),
+
+            Message::ToggleMicRecord => {
+                if let Some(recorder) = self.mic_recorder.take() {
+                    self.audio.set_playing(false);
+                    let recorded = recorder.stop();
+                    if recorded.frame_count() == 0 {
+                        self.last_reload_note = Some("Mic recording empty — discarded".into());
+                        return Task::none();
+                    }
+                    let Some(proj) = self.project.clone() else {
+                        return Task::none();
+                    };
+                    let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned()
+                    else {
+                        return Task::none();
+                    };
+                    let at_frame = self.mic_rec_start_frame;
+                    self.editing = true;
+                    self.edit_error = None;
+                    self.last_reload_note = Some(format!(
+                        "Encoding mic take ({:.1}s from {})...",
+                        recorded.frame_count() as f64 / f64::from(recorded.sample_rate.max(1)),
+                        recorded.device_name
+                    ));
+                    return Task::perform(
+                        async move {
+                            let handle = std::thread::spawn(move || {
+                                let (edited, _pcm_path, clip_id, summary) =
+                                    import_pcm_as_audio_clip(
+                                        &proj.bundle,
+                                        &proj.project_root,
+                                        "mic_take",
+                                        recorded.sample_rate,
+                                        recorded.channels,
+                                        &recorded.samples,
+                                        at_frame,
+                                        proj.sample_rate_hz,
+                                        &proj.limits,
+                                        Some(&proj.plan),
+                                    )?;
+                                let recompiled = load_from_edited(
+                                    proj.entry_path.clone(),
+                                    proj.project_root.clone(),
+                                    edited,
+                                )?;
+                                Ok((Box::new(recompiled), clip_id, summary))
+                            });
+                            match handle.join() {
+                                Ok(Ok((recompiled, clip_id, summary))) => {
+                                    Message::AudioClipImported {
+                                        prev_source,
+                                        clip_id,
+                                        summary,
+                                        result: Ok(recompiled),
+                                    }
+                                }
+                                Ok(Err(err)) => Message::AudioClipImported {
+                                    prev_source,
+                                    clip_id: String::new(),
+                                    summary: String::new(),
+                                    result: Err(err),
+                                },
+                                Err(_) => Message::AudioClipImported {
+                                    prev_source,
+                                    clip_id: String::new(),
+                                    summary: String::new(),
+                                    result: Err("Mic recording worker panicked".into()),
+                                },
+                            }
+                        },
+                        |m| m,
+                    );
+                }
+
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                match AudioInputRecorder::start(
+                    self.selected_input_device.as_deref(),
+                    proj.sample_rate_hz,
+                ) {
+                    Ok(rec) => {
+                        let dev = rec.device_name().to_owned();
+                        self.mic_rec_start_frame = self.playhead_frame;
+                        self.mic_recorder = Some(rec);
+                        self.ensure_playback_started();
+                        self.audio.sync_transport(
+                            self.playhead_frame,
+                            self.loop_range.map(|r| (r.start, r.end)),
+                        );
+                        self.audio.set_playing(true);
+                        self.last_reload_note =
+                            Some(format!("Recording mic ({dev})... click Mic ■ to finish"));
+                    }
+                    Err(err) => {
+                        self.playback_error = Some(format!("Mic input unavailable: {err}"));
+                    }
+                }
+                Task::none()
+            }
+
+            Message::AudioClipImported {
+                prev_source,
+                clip_id,
+                summary,
+                result,
+            } => {
+                self.editing = false;
+                match result {
+                    Ok(data) => {
+                        self.undo_stack.push(prev_source);
+                        if self.undo_stack.len() > 100 {
+                            self.undo_stack.remove(0);
+                        }
+                        self.redo_stack.clear();
+                        self.edit_error = None;
+                        self.selected_audio_clip_id = Some(clip_id);
+                        let ms = data.compile_ms;
+                        return self.apply_in_memory_project(*data, format!("{summary} ({ms} ms)"));
+                    }
+                    Err(err) => {
+                        self.edit_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+
+            Message::EditAudioClip { clip_id, edit } => {
+                if self.editing {
+                    return Task::none();
+                }
+                let Some(proj) = self.project.clone() else {
+                    return Task::none();
+                };
+                let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
+                    return Task::none();
+                };
+                let clear_selection = matches!(edit, AudioClipEdit::Delete);
+                self.editing = true;
+                self.edit_error = None;
+                Task::perform(
+                    async move {
+                        let handle = std::thread::spawn(move || {
+                            let (edited, summary) = apply_audio_clip_edit(
+                                &proj.bundle,
+                                &clip_id,
+                                edit,
+                                &proj.limits,
+                                Some(&proj.plan),
+                            )?;
+                            let recompiled = load_from_edited(
+                                proj.entry_path.clone(),
+                                proj.project_root.clone(),
+                                edited,
+                            )?;
+                            Ok((Box::new(recompiled), summary))
+                        });
+                        match handle.join() {
+                            Ok(Ok((recompiled, summary))) => Message::AudioClipEdited {
+                                prev_source,
+                                clear_selection,
+                                summary,
+                                result: Ok(recompiled),
+                            },
+                            Ok(Err(err)) => Message::AudioClipEdited {
+                                prev_source,
+                                clear_selection,
+                                summary: String::new(),
+                                result: Err(err),
+                            },
+                            Err(_) => Message::AudioClipEdited {
+                                prev_source,
+                                clear_selection,
+                                summary: String::new(),
+                                result: Err("Audio clip edit worker panicked".into()),
+                            },
+                        }
+                    },
+                    |m| m,
+                )
+            }
+
+            Message::AudioClipEdited {
+                prev_source,
+                clear_selection,
+                summary,
+                result,
+            } => {
+                self.editing = false;
+                match result {
+                    Ok(data) => {
+                        self.undo_stack.push(prev_source);
+                        if self.undo_stack.len() > 100 {
+                            self.undo_stack.remove(0);
+                        }
+                        self.redo_stack.clear();
+                        self.edit_error = None;
+                        if clear_selection {
+                            self.selected_audio_clip_id = None;
+                        }
+                        let ms = data.compile_ms;
+                        return self.apply_in_memory_project(*data, format!("{summary} ({ms} ms)"));
+                    }
+                    Err(err) => {
+                        self.edit_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+
+            Message::SetMeterAt {
+                at_playhead,
+                num,
+                den,
+            } => {
+                let at_q = if at_playhead {
+                    self.project
+                        .as_ref()
+                        .map(|p| {
+                            let q = p.frame_to_score_q(self.playhead_frame).round().max(0.0) as i64;
+                            (q, 1)
+                        })
+                        .unwrap_or((0, 1))
+                } else {
+                    (0, 1)
+                };
+                self.spawn_routing_edit(move |proj| {
+                    set_project_meter(&proj.bundle, at_q, num, den, &proj.limits, Some(&proj.plan))
+                })
+            }
+            Message::DeleteMeterPoint(idx) => self.spawn_routing_edit(move |proj| {
+                delete_meter_point(&proj.bundle, idx, &proj.limits, Some(&proj.plan))
+            }),
+            Message::AddTempoPointAtPlayhead(delta_bpm) => {
+                let Some(proj) = &self.project else {
+                    return Task::none();
+                };
+                let q = proj.frame_to_score_q(self.playhead_frame).round().max(4.0) as i64;
+                let target_bpm = (proj.tempo_bpm + delta_bpm).clamp(30.0, 280.0);
+                self.spawn_routing_edit(move |p| {
+                    upsert_tempo_point(
+                        &p.bundle,
+                        (q, 1),
+                        target_bpm,
+                        "step",
+                        &p.limits,
+                        Some(&p.plan),
+                    )
+                })
+            }
+            Message::ToggleTempoShape(idx) => self.spawn_routing_edit(move |proj| {
+                toggle_tempo_point_shape(&proj.bundle, idx, &proj.limits, Some(&proj.plan))
+            }),
+            Message::DeleteTempoPoint(idx) => self.spawn_routing_edit(move |proj| {
+                delete_tempo_point(&proj.bundle, idx, &proj.limits, Some(&proj.plan))
+            }),
+            Message::CreateSendBus(kind) => self.spawn_routing_edit(move |proj| {
+                create_send_fx_bus(&proj.bundle, kind, &proj.limits, Some(&proj.plan))
+                    .map(|(ed, _, summary)| (ed, summary))
+            }),
+            Message::ToggleTrackSend {
+                source_node,
+                send_bus,
+            } => self.spawn_routing_edit(move |proj| {
+                toggle_track_send_connection(
+                    &proj.bundle,
+                    &source_node,
+                    &send_bus,
+                    &proj.limits,
+                    Some(&proj.plan),
+                )
+            }),
+            Message::CreateSidechain {
+                key_node,
+                target_node,
+            } => self.spawn_routing_edit(move |proj| {
+                create_sidechain_duck(
+                    &proj.bundle,
+                    &key_node,
+                    &target_node,
+                    &proj.limits,
+                    Some(&proj.plan),
+                )
+                .map(|(ed, _, summary)| (ed, summary))
+            }),
+            Message::AddLfoModulation {
+                target_node,
+                target_param,
+                amount_num,
+                amount_den,
+                amount_unit,
+                period_q,
+                wave,
+            } => self.spawn_routing_edit(move |proj| {
+                add_lfo_modulation(
+                    &proj.bundle,
+                    &target_node,
+                    &target_param,
+                    amount_num,
+                    amount_den,
+                    amount_unit.as_deref(),
+                    period_q,
+                    wave,
+                    &proj.limits,
+                    Some(&proj.plan),
+                )
+                .map(|(ed, _, summary)| (ed, summary))
+            }),
+            Message::DeleteModulation(mod_id) => self.spawn_routing_edit(move |proj| {
+                delete_modulation(&proj.bundle, &mod_id, &proj.limits, Some(&proj.plan))
+            }),
+            Message::CycleLfoWave => {
+                self.lfo_wave = self.lfo_wave.next();
+                Task::none()
+            }
+            Message::RoutingEditApplied {
+                prev_source,
+                summary,
+                result,
+            } => {
+                self.editing = false;
+                match result {
+                    Ok(data) => {
+                        self.undo_stack.push(prev_source);
+                        if self.undo_stack.len() > 100 {
+                            self.undo_stack.remove(0);
+                        }
+                        self.redo_stack.clear();
+                        self.edit_error = None;
+                        let ms = data.compile_ms;
+                        return self.apply_in_memory_project(*data, format!("{summary} ({ms} ms)"));
+                    }
+                    Err(err) => {
+                        self.edit_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+
             Message::ExportMidi => {
                 if self.exporting {
                     return Task::none();
@@ -935,6 +1518,9 @@ impl StudioApp {
                     self.update(Message::AddNoteAt { frame, midi_pitch })
                 }
                 TimelineAction::SelectHit(addr) => self.update(Message::SelectHit(Some(addr))),
+                TimelineAction::SelectAudioClip(clip_id) => {
+                    self.update(Message::SelectAudioClip(clip_id))
+                }
                 TimelineAction::DragHitVelocity {
                     source_path,
                     velocity,

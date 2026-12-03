@@ -1,0 +1,339 @@
+//! Interactive iced Canvas for the bar/region ruler, editable piano roll,
+//! drum strip, checkpoint frontier, playhead, and draggable bar-snapped loop.
+
+mod draw;
+mod geometry;
+mod interaction;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+use std::time::Instant;
+
+use iced::mouse;
+use iced::widget::canvas::{self, Geometry};
+use iced::{Color, Point, Rectangle, Renderer, Theme};
+use maac::dsp::RenderSpan;
+
+use crate::collab::{AiEditHighlight, ReviewPin};
+use crate::midi::RecordedNote;
+use crate::project::ProjectData;
+
+pub const RULER_HEIGHT: f32 = 38.0;
+const VELOCITY_LANE_HEIGHT: f32 = 54.0;
+const AUTO_LANE_HEIGHT: f32 = 64.0;
+const AUDIO_LANE_HEIGHT: f32 = 56.0;
+const DRUM_STRIP_HEIGHT: f32 = 56.0;
+const CHECKPOINT_BAR_HEIGHT: f32 = 5.0;
+
+pub const TRACK_PALETTE: [Color; 10] = [
+    Color::from_rgb(0.35, 0.72, 0.98), // sky
+    Color::from_rgb(0.98, 0.56, 0.34), // coral
+    Color::from_rgb(0.45, 0.86, 0.62), // mint
+    Color::from_rgb(0.84, 0.54, 0.98), // violet
+    Color::from_rgb(0.98, 0.80, 0.30), // amber
+    Color::from_rgb(0.96, 0.44, 0.64), // rose
+    Color::from_rgb(0.32, 0.84, 0.84), // teal
+    Color::from_rgb(0.72, 0.88, 0.36), // lime
+    Color::from_rgb(0.56, 0.64, 0.98), // indigo
+    Color::from_rgb(0.96, 0.68, 0.50), // peach
+];
+
+pub fn track_color(index: usize) -> Color {
+    TRACK_PALETTE[index % TRACK_PALETTE.len()]
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScaleKind {
+    #[default]
+    Off,
+    Major,
+    Minor,
+    PentatonicMajor,
+    PentatonicMinor,
+    Dorian,
+}
+
+impl ScaleKind {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Major,
+            Self::Major => Self::Minor,
+            Self::Minor => Self::PentatonicMajor,
+            Self::PentatonicMajor => Self::PentatonicMinor,
+            Self::PentatonicMinor => Self::Dorian,
+            Self::Dorian => Self::Off,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "Scale",
+            Self::Major => "Maj",
+            Self::Minor => "Min",
+            Self::PentatonicMajor => "Pent",
+            Self::PentatonicMinor => "MinP",
+            Self::Dorian => "Dor",
+        }
+    }
+
+    pub fn intervals(self) -> &'static [u8] {
+        match self {
+            Self::Off => &[],
+            Self::Major => &[0, 2, 4, 5, 7, 9, 11],
+            Self::Minor => &[0, 2, 3, 5, 7, 8, 10],
+            Self::PentatonicMajor => &[0, 2, 4, 7, 9],
+            Self::PentatonicMinor => &[0, 3, 5, 7, 10],
+            Self::Dorian => &[0, 2, 3, 5, 7, 9, 10],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScaleGuide {
+    /// Pitch class root `0..=11` (`0 = C`, `9 = A`, etc.)
+    pub root: u8,
+    pub kind: ScaleKind,
+}
+
+impl ScaleGuide {
+    pub const ROOT_NAMES: [&'static str; 12] = [
+        "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B",
+    ];
+
+    pub fn is_active(self) -> bool {
+        self.kind != ScaleKind::Off
+    }
+
+    pub fn root_name(self) -> &'static str {
+        Self::ROOT_NAMES[(self.root % 12) as usize]
+    }
+
+    pub fn contains_midi(self, midi: i32) -> bool {
+        if !self.is_active() {
+            return true;
+        }
+        let pc = ((midi - i32::from(self.root)).rem_euclid(12)) as u8;
+        self.kind.intervals().contains(&pc)
+    }
+
+    pub fn is_tonic(self, midi: i32) -> bool {
+        self.is_active() && (midi.rem_euclid(12) as u8) == (self.root % 12)
+    }
+
+    /// Snap a MIDI pitch to the nearest in-scale note when the guide is active.
+    pub fn snap_midi(self, midi: i32) -> i32 {
+        let clamped = midi.clamp(12, 119);
+        if !self.is_active() || self.contains_midi(clamped) {
+            return clamped;
+        }
+        for delta in 1..=6 {
+            if clamped + delta <= 119 && self.contains_midi(clamped + delta) {
+                return clamped + delta;
+            }
+            if clamped - delta >= 12 && self.contains_midi(clamped - delta) {
+                return clamped - delta;
+            }
+        }
+        clamped
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum TimelineAction {
+    Seek(u64),
+    SetLoop(Option<RenderSpan>),
+    LoopRegion(RenderSpan),
+    SelectNote(Option<String>),
+    ToggleSelectNote(String),
+    SelectNotesBox(Vec<String>),
+    AddNoteAt {
+        frame: u64,
+        midi_pitch: i32,
+    },
+    SelectHit(String),
+    SelectAudioClip(Option<String>),
+    DragHitVelocity {
+        source_path: Vec<String>,
+        velocity: f32,
+    },
+    AddHitAt {
+        frame: u64,
+        velocity: f32,
+    },
+    SelectAutoPoint {
+        lane_idx: usize,
+        point_idx: usize,
+    },
+    DragAutoPointValue {
+        lane_idx: usize,
+        point_idx: usize,
+        value: f32,
+    },
+    AddAutoPoint {
+        lane_idx: usize,
+        frame: u64,
+        value: f32,
+    },
+    DragNotePitch {
+        source_path: Vec<String>,
+        delta_semitones: i32,
+    },
+    DragNoteTiming {
+        source_path: Vec<String>,
+        delta_quarter_16ths: i64,
+    },
+    DragNoteDuration {
+        source_path: Vec<String>,
+        delta_quarter_16ths: i64,
+    },
+    DragNoteVelocity {
+        source_path: Vec<String>,
+        velocity: f32,
+        track_idx: usize,
+        midi: u8,
+    },
+    Zoom {
+        delta: f32,
+        anchor: f32,
+    },
+    Pan(f32),
+    JumpToPin(u64),
+    AuditionPitch {
+        track_idx: Option<usize>,
+        midi: u8,
+        velocity: f32,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum NoteDragMode {
+    Move,
+    ResizeRight,
+}
+
+#[derive(Clone, Debug)]
+struct NoteDrag {
+    source_path: Vec<String>,
+    track_idx: usize,
+    mode: NoteDragMode,
+    start_pos: Point,
+    current_pos: Point,
+    orig_midi: f32,
+    orig_velocity: f32,
+    last_audition_midi: u8,
+    orig_on: u64,
+    orig_off: u64,
+    moved: bool,
+}
+
+#[derive(Clone, Debug)]
+struct VelDrag {
+    source_path: Vec<String>,
+    track_idx: usize,
+    midi: u8,
+    on_frame: u64,
+    current_vel: f32,
+    moved: bool,
+}
+
+#[derive(Clone, Debug)]
+struct HitDrag {
+    source_path: Vec<String>,
+    start_pos: Point,
+    current_pos: Point,
+    orig_on: u64,
+    orig_velocity: f32,
+    moved: bool,
+}
+
+#[derive(Clone, Debug)]
+struct AutoPointDrag {
+    lane_idx: usize,
+    point_idx: usize,
+    start_pos: Point,
+    current_pos: Point,
+    moved: bool,
+}
+
+#[derive(Default)]
+pub struct InteractionState {
+    dragging_loop: Option<(u64, u64)>,
+    drag_moved: bool,
+    marquee: Option<(Point, Point)>,
+    note_drag: Option<NoteDrag>,
+    vel_drag: Option<VelDrag>,
+    hit_drag: Option<HitDrag>,
+    auto_drag: Option<AutoPointDrag>,
+    shift_held: bool,
+    alt_held: bool,
+    cmd_held: bool,
+    last_ruler_click: Option<(Instant, f32)>,
+    last_empty_click: Option<(Instant, Point)>,
+}
+
+pub struct TimelineView<'a> {
+    pub project: &'a ProjectData,
+    pub visible_tracks: &'a [bool],
+    pub audible_tracks: Vec<bool>,
+    pub selected_notes: &'a HashSet<String>,
+    pub selected_source_path: Option<&'a [String]>,
+    pub selected_hit_address: Option<&'a str>,
+    pub selected_audio_clip_id: Option<&'a str>,
+    pub show_velocity: bool,
+    pub show_automation: bool,
+    pub active_auto_lane: usize,
+    pub selected_auto_point: Option<(usize, usize)>,
+    pub playhead_frame: u64,
+    pub checkpoint_frame: u64,
+    pub loop_range: Option<RenderSpan>,
+    pub snap_to_bar: bool,
+    pub approximate: bool,
+    pub stale: bool,
+    pub zoom: f32,
+    pub scroll: f32,
+    pub review_pins: &'a [ReviewPin],
+    pub ai_highlight: Option<&'a AiEditHighlight>,
+    pub live_recorded_notes: &'a [RecordedNote],
+    pub scale_guide: ScaleGuide,
+}
+
+impl canvas::Program<TimelineAction> for TimelineView<'_> {
+    type State = InteractionState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<TimelineAction>> {
+        let (captured, action) = self.handle_event(state, event, bounds, cursor);
+        match (captured, action) {
+            (true, Some(msg)) => Some(canvas::Action::publish(msg).and_capture()),
+            (false, Some(msg)) => Some(canvas::Action::publish(msg)),
+            (true, None) => Some(canvas::Action::capture()),
+            (false, None) => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        self.draw_canvas(state, renderer, bounds)
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        self.mouse_interaction_cursor(state, bounds, cursor)
+    }
+}

@@ -560,6 +560,7 @@ impl PreviewHandle {
 pub struct AudioEngine {
     _stream: Option<Stream>,
     state: Arc<AudioState>,
+    preferred_rate: u32,
     device_label: String,
     device_rate: u32,
     device_channels: usize,
@@ -567,6 +568,38 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
+    /// Enumerate available OS output audio device names.
+    pub fn list_output_devices() -> Vec<String> {
+        let host = cpal::default_host();
+        let mut names = Vec::new();
+        if let Ok(devices) = host.output_devices() {
+            for dev in devices {
+                if let Ok(name) = dev.name() {
+                    if !name.trim().is_empty() && !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    /// Enumerate available OS input audio device names (microphones / interfaces).
+    pub fn list_input_devices() -> Vec<String> {
+        let host = cpal::default_host();
+        let mut names = Vec::new();
+        if let Ok(devices) = host.input_devices() {
+            for dev in devices {
+                if let Ok(name) = dev.name() {
+                    if !name.trim().is_empty() && !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        names
+    }
+
     pub fn new(preferred_rate: u32) -> Self {
         let state = Arc::new(AudioState {
             playback: Mutex::new(None),
@@ -589,10 +622,11 @@ impl AudioEngine {
             loop_end: AtomicU64::new(0),
         });
 
-        match open_stream(Arc::clone(&state), preferred_rate) {
+        match open_stream_on(Arc::clone(&state), preferred_rate, None) {
             Ok((stream, label, rate, channels)) => Self {
                 _stream: Some(stream),
                 state,
+                preferred_rate,
                 device_label: label,
                 device_rate: rate,
                 device_channels: channels,
@@ -601,12 +635,38 @@ impl AudioEngine {
             Err(err) => Self {
                 _stream: None,
                 state,
+                preferred_rate,
                 device_label: "No audio output".into(),
                 device_rate: preferred_rate,
                 device_channels: 2,
                 init_error: Some(err),
             },
         }
+    }
+
+    /// Switch the live output stream to the named device (or OS default when `None`),
+    /// preserving the active `Playback`, transport clock, gain, and metronome state.
+    pub fn select_output_device(&mut self, device_name: Option<&str>) -> Result<String, String> {
+        // Release the existing output stream first so exclusive audio hosts re-open cleanly.
+        self._stream = None;
+        match open_stream_on(Arc::clone(&self.state), self.preferred_rate, device_name) {
+            Ok((stream, label, rate, channels)) => {
+                self._stream = Some(stream);
+                self.device_label = label;
+                self.device_rate = rate;
+                self.device_channels = channels;
+                self.init_error = None;
+                Ok(self.device_summary())
+            }
+            Err(err) => {
+                self.init_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    pub fn current_device_name(&self) -> &str {
+        &self.device_label
     }
 
     /// Return a lightweight `Send + Sync` handle for triggering preview notes
@@ -728,14 +788,21 @@ impl AudioEngine {
     }
 }
 
-fn open_stream(
+fn open_stream_on(
     state: Arc<AudioState>,
     preferred_rate: u32,
+    device_name: Option<&str>,
 ) -> Result<(Stream, String, u32, usize), String> {
     let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| "no default output audio device found".to_string())?;
+    let device = if let Some(wanted) = device_name {
+        host.output_devices()
+            .map_err(|e| format!("failed to enumerate output devices: {e}"))?
+            .find(|d| d.name().ok().as_deref() == Some(wanted))
+            .ok_or_else(|| format!("output audio device not found: {wanted}"))?
+    } else {
+        host.default_output_device()
+            .ok_or_else(|| "no default output audio device found".to_string())?
+    };
     let name = device
         .name()
         .unwrap_or_else(|_| "Default Output".to_string());
@@ -809,6 +876,256 @@ fn open_stream(
         .play()
         .map_err(|e| format!("failed to start audio stream: {e}"))?;
     Ok((stream, name, dev_rate, dev_channels))
+}
+
+/// Captured PCM audio returned when [`AudioInputRecorder::stop`] completes.
+#[derive(Clone, Debug)]
+pub struct RecordedAudio {
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: Vec<f32>,
+}
+
+impl RecordedAudio {
+    pub fn frame_count(&self) -> usize {
+        let ch = usize::from(self.channels.max(1));
+        self.samples.len() / ch
+    }
+
+    /// Convert captured audio into `target_channels` (1 or 2) interleaved `f32` PCM.
+    pub fn to_interleaved_f32_channels(&self, target_channels: u16) -> Vec<f32> {
+        let src_ch = usize::from(self.channels.max(1));
+        let dst_ch = usize::from(target_channels.clamp(1, 2));
+        let frames = self.frame_count();
+        if src_ch == dst_ch {
+            return self.samples[..frames * src_ch].to_vec();
+        }
+        let mut out = Vec::with_capacity(frames * dst_ch);
+        for f in 0..frames {
+            let base = f * src_ch;
+            match (src_ch, dst_ch) {
+                (1, 2) => {
+                    let s = self.samples[base];
+                    out.push(s);
+                    out.push(s);
+                }
+                (_, 1) => {
+                    let sum: f32 = self.samples[base..base + src_ch].iter().copied().sum();
+                    out.push(sum / src_ch as f32);
+                }
+                (_, 2) => {
+                    out.push(self.samples[base]);
+                    out.push(self.samples[base + 1]);
+                }
+                _ => out.push(self.samples[base]),
+            }
+        }
+        out
+    }
+}
+
+/// Live microphone / line-in audio recorder backed by `cpal` input streams.
+pub struct AudioInputRecorder {
+    _stream: Stream,
+    device_name: String,
+    sample_rate: u32,
+    channels: u16,
+    samples: Arc<Mutex<Vec<f32>>>,
+    peak_bits: Arc<AtomicU32>,
+    frames: Arc<AtomicU64>,
+}
+
+impl AudioInputRecorder {
+    pub fn start(device_name: Option<&str>, preferred_rate: u32) -> Result<Self, String> {
+        let host = cpal::default_host();
+        let device = if let Some(wanted) = device_name {
+            host.input_devices()
+                .map_err(|e| format!("failed to enumerate input devices: {e}"))?
+                .find(|d| d.name().ok().as_deref() == Some(wanted))
+                .ok_or_else(|| format!("input audio device not found: {wanted}"))?
+        } else {
+            host.default_input_device()
+                .ok_or_else(|| "no default input audio device found".to_string())?
+        };
+        let label = device
+            .name()
+            .unwrap_or_else(|_| "Default Input".to_string());
+
+        let chosen = device
+            .supported_input_configs()
+            .ok()
+            .and_then(|mut iter| {
+                iter.find_map(|range| {
+                    let rate = SampleRate(preferred_rate);
+                    if range.sample_format() == SampleFormat::F32
+                        && range.min_sample_rate() <= rate
+                        && rate <= range.max_sample_rate()
+                    {
+                        Some(range.with_sample_rate(rate))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .or_else(|| device.default_input_config().ok())
+            .ok_or_else(|| "no usable input audio stream config".to_string())?;
+
+        let fmt = chosen.sample_format();
+        let config: StreamConfig = chosen.into();
+        let sample_rate = config.sample_rate.0.max(1);
+        let channels = config.channels.max(1);
+
+        // Pre-allocate ~30s of capture buffer to avoid reallocations while recording.
+        let samples = Arc::new(Mutex::new(Vec::<f32>::with_capacity(
+            sample_rate as usize * usize::from(channels) * 30,
+        )));
+        let peak_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let frames = Arc::new(AtomicU64::new(0));
+
+        let err_fn = |err| {
+            eprintln!("[maac-studio] audio input stream error: {err}");
+        };
+
+        let ch_usize = usize::from(channels);
+        let stream = match fmt {
+            SampleFormat::F32 => {
+                let buf = Arc::clone(&samples);
+                let pk = Arc::clone(&peak_bits);
+                let fr = Arc::clone(&frames);
+                device
+                    .build_input_stream(
+                        &config,
+                        move |data: &[f32], _| {
+                            let mut peak = 0.0_f32;
+                            for &s in data {
+                                let a = s.abs();
+                                if a.is_finite() && a > peak {
+                                    peak = a;
+                                }
+                            }
+                            pk.store(peak.min(1.0).to_bits(), Ordering::Relaxed);
+                            if let Ok(mut guard) = buf.lock() {
+                                guard.extend_from_slice(data);
+                            }
+                            fr.fetch_add((data.len() / ch_usize) as u64, Ordering::Relaxed);
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| format!("failed to build f32 input stream: {e}"))?
+            }
+            SampleFormat::I16 => {
+                let buf = Arc::clone(&samples);
+                let pk = Arc::clone(&peak_bits);
+                let fr = Arc::clone(&frames);
+                device
+                    .build_input_stream(
+                        &config,
+                        move |data: &[i16], _| {
+                            let mut peak = 0.0_f32;
+                            let converted: Vec<f32> = data
+                                .iter()
+                                .map(|&s| {
+                                    let v = s as f32 / i16::MAX as f32;
+                                    peak = peak.max(v.abs());
+                                    v
+                                })
+                                .collect();
+                            pk.store(peak.min(1.0).to_bits(), Ordering::Relaxed);
+                            if let Ok(mut guard) = buf.lock() {
+                                guard.extend_from_slice(&converted);
+                            }
+                            fr.fetch_add((data.len() / ch_usize) as u64, Ordering::Relaxed);
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| format!("failed to build i16 input stream: {e}"))?
+            }
+            SampleFormat::U16 => {
+                let buf = Arc::clone(&samples);
+                let pk = Arc::clone(&peak_bits);
+                let fr = Arc::clone(&frames);
+                device
+                    .build_input_stream(
+                        &config,
+                        move |data: &[u16], _| {
+                            let mut peak = 0.0_f32;
+                            let converted: Vec<f32> = data
+                                .iter()
+                                .map(|&s| {
+                                    let v = (s as f32 / u16::MAX as f32) * 2.0 - 1.0;
+                                    peak = peak.max(v.abs());
+                                    v
+                                })
+                                .collect();
+                            pk.store(peak.min(1.0).to_bits(), Ordering::Relaxed);
+                            if let Ok(mut guard) = buf.lock() {
+                                guard.extend_from_slice(&converted);
+                            }
+                            fr.fetch_add((data.len() / ch_usize) as u64, Ordering::Relaxed);
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| format!("failed to build u16 input stream: {e}"))?
+            }
+            other => return Err(format!("unsupported audio input format: {other:?}")),
+        };
+
+        stream
+            .play()
+            .map_err(|e| format!("failed to start audio input stream: {e}"))?;
+
+        Ok(Self {
+            _stream: stream,
+            device_name: label,
+            sample_rate,
+            channels,
+            samples,
+            peak_bits,
+            frames,
+        })
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn input_peak(&self) -> f32 {
+        f32::from_bits(self.peak_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn recorded_frames(&self) -> u64 {
+        self.frames.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(self) -> RecordedAudio {
+        let Self {
+            _stream,
+            device_name,
+            sample_rate,
+            channels,
+            samples,
+            ..
+        } = self;
+        drop(_stream);
+        let captured = samples
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        RecordedAudio {
+            device_name,
+            sample_rate,
+            channels,
+            samples: captured,
+        }
+    }
 }
 
 struct CallbackRunner {
@@ -1288,5 +1605,30 @@ mod tests {
             peak_beat = peak_beat.max(metro.next_sample().abs());
         }
         assert!(peak_beat > 0.08 && peak_beat < peak_accent);
+    }
+
+    #[test]
+    fn recorded_audio_converts_mono_and_stereo_channels() {
+        let mono = RecordedAudio {
+            device_name: "Test Mic".into(),
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.25, -0.5, 0.75],
+        };
+        assert_eq!(mono.frame_count(), 3);
+        assert_eq!(
+            mono.to_interleaved_f32_channels(2),
+            vec![0.25, 0.25, -0.5, -0.5, 0.75, 0.75]
+        );
+        let stereo = RecordedAudio {
+            device_name: "Test Stereo".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![0.2, 0.6, -0.4, 0.4],
+        };
+        let down = stereo.to_interleaved_f32_channels(1);
+        assert_eq!(down.len(), 2);
+        assert!((down[0] - 0.4).abs() < 1e-6);
+        assert!(down[1].abs() < 1e-6);
     }
 }

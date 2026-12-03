@@ -9,14 +9,21 @@ use maac::analyze::meter_of;
 use maac::bundle::SourceBundle;
 use maac::bundle_fs::load_bundle;
 use maac::compiler::compile_bundle_artifact_with_limits;
+use maac::dsp::RenderSpan;
+use maac::export::{
+    render_wav_to_path_artifact_range_with_limits, render_wav_to_path_artifact_with_limits,
+    FrameRange, WavFormat,
+};
 use maac::music::MeterMap;
 use maac::plan::{EventKind, PlanLimits, Region, TempoMap};
 use maac::{parse_rational, PlanArtifact};
 use num_traits::ToPrimitive;
 
+use crate::audio_clips::{extract_audio_clips, AudioClipVisual};
 use crate::automation::{extract_automations, AutomationLane};
 use crate::editor::{extract_placements_by_node, PlacementInfo};
 use crate::mixer::{extract_mixer_nodes, MixerNodeInfo};
+use crate::routing::{extract_routing_summary, RoutingSummary};
 
 #[derive(Clone, Debug)]
 pub struct RegionSpan {
@@ -92,6 +99,8 @@ pub struct ProjectData {
     pub track_placements: BTreeMap<String, Vec<PlacementInfo>>,
     pub mixer_nodes: Vec<MixerNodeInfo>,
     pub automations: Vec<AutomationLane>,
+    pub audio_clips: Vec<AudioClipVisual>,
+    pub routing: RoutingSummary,
     pub min_pitch: f32,
     pub max_pitch: f32,
     pub compile_ms: u64,
@@ -283,18 +292,36 @@ pub fn build_edit_context(
 pub fn load_and_compile(entry_path: &Path) -> Result<ProjectData, String> {
     let canonical_entry = std::fs::canonicalize(entry_path)
         .map_err(|err| format!("cannot open {}: {err}", entry_path.display()))?;
-    let project_root = canonical_entry
+    let mut project_root = canonical_entry
         .parent()
         .ok_or_else(|| format!("no parent directory for {}", canonical_entry.display()))?
         .to_path_buf();
 
-    let bundle = load_bundle(&canonical_entry, &project_root).map_err(|diags| {
-        diags
-            .iter()
-            .map(|d| d.to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
+    let bundle = match load_bundle(&canonical_entry, &project_root) {
+        Ok(b) => b,
+        Err(first_diags) => {
+            // Examples like `examples/audio-clips.maac` reference repo-root-relative
+            // paths (`examples/sounds/...`); retry once with the parent directory.
+            if let Some(parent_root) = project_root.parent().map(Path::to_path_buf) {
+                if let Ok(b) = load_bundle(&canonical_entry, &parent_root) {
+                    project_root = parent_root;
+                    b
+                } else {
+                    return Err(first_diags
+                        .iter()
+                        .map(|d| d.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n"));
+                }
+            } else {
+                return Err(first_diags
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"));
+            }
+        }
+    };
 
     load_from_bundle(canonical_entry, project_root, bundle)
 }
@@ -544,6 +571,9 @@ pub fn load_from_bundle_with_plan(
         .unwrap_or_else(|| "Untitled".into());
 
     let track_placements = extract_placements_by_node(&bundle);
+    let audio_clips =
+        extract_audio_clips(&bundle, plan_json.as_deref(), sample_rate_hz, total_frames);
+    let routing = extract_routing_summary(&bundle);
 
     Ok(ProjectData {
         entry_path: canonical_entry,
@@ -567,6 +597,8 @@ pub fn load_from_bundle_with_plan(
         track_placements,
         mixer_nodes,
         automations,
+        audio_clips,
+        routing,
         min_pitch: (min_pitch - 2.0).max(0.0),
         max_pitch: (max_pitch + 2.0).min(127.0),
         compile_ms: started.elapsed().as_millis() as u64,
@@ -690,6 +722,79 @@ pub fn format_time(frames: u64, sample_rate_hz: u32) -> String {
     let mins = (total_secs / 60.0).floor() as u64;
     let secs = total_secs - (mins as f64) * 60.0;
     format!("{mins:02}:{secs:04.1}")
+}
+
+/// Export the full master WAV (`00_master.wav`) plus one isolated stem WAV per
+/// track (`01_<track>.wav`, `02_<track>.wav`, ...) into `out_dir`, preserving
+/// each track's full synth, FX, and master chain via `plan_with_muted`.
+pub fn export_stems_to_dir(
+    proj: &ProjectData,
+    out_dir: &Path,
+    loop_span: Option<RenderSpan>,
+) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+
+    let render_one = |plan: &PlanArtifact, path: &Path| -> Result<(), String> {
+        match loop_span {
+            Some(span) => {
+                let end = span.end.min(plan.output().total_frames);
+                let range = FrameRange::new(span.start, end);
+                render_wav_to_path_artifact_range_with_limits(
+                    plan,
+                    path,
+                    WavFormat::Float32,
+                    true,
+                    range,
+                    &proj.limits,
+                )
+            }
+            None => render_wav_to_path_artifact_with_limits(
+                plan,
+                path,
+                WavFormat::Float32,
+                true,
+                &proj.limits,
+            ),
+        }
+        .map(|_| ())
+        .map_err(|e| format!("failed to render {}: {e}", path.display()))
+    };
+
+    let mut written = Vec::with_capacity(proj.tracks.len() + 1);
+    let master_path = out_dir.join("00_master.wav");
+    render_one(&proj.plan, &master_path)?;
+    written.push(master_path);
+
+    let all_names: Vec<String> = proj.tracks.iter().map(|t| t.name.clone()).collect();
+    for (idx, track) in proj.tracks.iter().enumerate() {
+        let muted: HashSet<String> = all_names
+            .iter()
+            .filter(|name| name.as_str() != track.name.as_str())
+            .cloned()
+            .collect();
+        let stem_plan = if muted.is_empty() {
+            proj.plan.clone()
+        } else {
+            proj.plan_with_muted(&muted)?
+        };
+        let safe_name: String = track
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stem_path = out_dir.join(format!("{:02}_{safe_name}.wav", idx + 1));
+        render_one(&stem_plan, &stem_path)?;
+        written.push(stem_path);
+    }
+
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -1003,5 +1108,40 @@ mod tests {
         assert!(!beats[1].accent, "beat 2 must not be accented");
         assert!(beats[4].accent, "bar 2 beat 1 must be accented");
         assert!(beats.windows(2).all(|w| w[0].frame < w[1].frame));
+    }
+
+    #[test]
+    fn exports_master_and_track_stems_for_hello() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/hello.maac");
+        let data = load_and_compile(&path).expect("compile hello");
+        let out_dir =
+            std::env::temp_dir().join(format!("maac-studio-stems-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        // Render first 2 seconds for fast deterministic stem verification.
+        let span = Some(RenderSpan {
+            start: 0,
+            end: (data.sample_rate_hz as u64 * 2).min(data.total_frames),
+        });
+        let files = export_stems_to_dir(&data, &out_dir, span).expect("export stems");
+        assert_eq!(files.len(), data.tracks.len() + 1);
+        assert!(out_dir.join("00_master.wav").is_file());
+
+        for file in &files {
+            let mut reader = hound::WavReader::open(file).expect("open stem wav");
+            assert_eq!(reader.spec().sample_rate, data.sample_rate_hz);
+            let peak = reader
+                .samples::<f32>()
+                .filter_map(Result::ok)
+                .map(f32::abs)
+                .fold(0.0_f32, f32::max);
+            assert!(
+                peak > 1e-4,
+                "expected audible audio in {}, got peak {peak}",
+                file.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 }

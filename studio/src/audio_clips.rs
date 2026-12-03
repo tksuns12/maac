@@ -1,0 +1,954 @@
+//! Native MaaC `audio` clip extraction (with PCM waveform envelopes), WAV
+//! import, microphone recording import, and atomic Protocol-2 clip editing.
+//!
+//! Every imported or recorded clip writes a pinned `pcm_f32le_interleaved/1`
+//! asset under `audio/` and wires `asset`, `audio`, and `connect` into the
+//! entry `.maac` document via `maac::editing` so pure MaaC CLI/CI renders
+//! bit-identically.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use maac::bundle::{sha256_digest, SourceBundle};
+use maac::editing::{Operation, SourceDocument, Transaction};
+use maac::plan::PlanLimits;
+use maac::PlanArtifact;
+use serde_json::{json, Value};
+
+use crate::project::{build_edit_context, EditedBundle};
+
+/// Safe raw-PCM ceiling so JSON-serialized `audio_assets[].bytes` stays well
+/// within MaaC's 4 MiB `PlanLimits::MAX_JSON_BYTES` inline budget.
+const MAX_INLINE_PCM_BYTES: usize = 900_000;
+const WAVEFORM_BINS: usize = 96;
+
+/// Visual + authored summary of one `audio` clip for the Studio timeline lane
+/// and sidebar inspector.
+#[derive(Clone, Debug)]
+pub struct AudioClipVisual {
+    pub id: String,
+    pub asset_id: String,
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub source_start_frame: u64,
+    pub source_end_frame: u64,
+    pub asset_frames: u64,
+    pub asset_rate: u32,
+    pub gain: f32,
+    pub reverse: bool,
+    pub speed: f32,
+    /// Normalized peak envelope (`0.0..=1.0`) across the active clip interval.
+    pub peaks: Vec<f32>,
+}
+
+/// Atomic edits supported on a top-level `audio` clip in the entry `.maac` document.
+#[derive(Clone, Debug)]
+pub enum AudioClipEdit {
+    ShiftAtSeconds(f64),
+    SetGain(f32),
+    ToggleReverse,
+    SetSpeed(i64, i64),
+    TrimStartByFrames(i64),
+    TrimEndByFrames(i64),
+    ResetTrim,
+    Delete,
+}
+
+/// Decode any PCM/IEEE-float `.wav` file into `(sample_rate_hz, channels, interleaved_f32)`.
+pub fn read_wav_to_pcm_f32(path: &Path) -> Result<(u32, u16, Vec<f32>), String> {
+    let mut reader = hound::WavReader::open(path)
+        .map_err(|e| format!("failed to open WAV {}: {e}", path.display()))?;
+    let spec = reader.spec();
+    let channels = spec.channels.max(1);
+    let rate = spec.sample_rate.max(1);
+
+    let samples: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader
+            .samples::<f32>()
+            .map(|r| {
+                r.map(|v| if v.is_finite() { v } else { 0.0 })
+                    .map_err(|e| format!("WAV float decode error: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        hound::SampleFormat::Int => {
+            let bits = spec.bits_per_sample.clamp(1, 32);
+            let denom = ((1_i64 << (bits - 1)) - 1).max(1) as f32;
+            reader
+                .samples::<i32>()
+                .map(|r| {
+                    r.map(|v| (v as f32 / denom).clamp(-1.0, 1.0))
+                        .map_err(|e| format!("WAV int decode error: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+    };
+    if samples.len() < usize::from(channels) {
+        return Err("WAV file contains no audio frames".into());
+    }
+    Ok((rate, channels, samples))
+}
+
+/// Extract all top-level `audio` clips from `bundle` + compiled `plan_json`,
+/// computing normalized waveform peak envelopes directly from the PCM assets.
+pub fn extract_audio_clips(
+    bundle: &SourceBundle,
+    plan_json: Option<&Value>,
+    sample_rate_hz: u32,
+    total_frames: u64,
+) -> Vec<AudioClipVisual> {
+    let mut out = Vec::new();
+    let Some(entry_src) = bundle.sources.get(&bundle.entry) else {
+        return out;
+    };
+    let Ok(doc) = SourceDocument::parse(entry_src) else {
+        return out;
+    };
+    let Some(objects) = doc
+        .authored()
+        .tree()
+        .get("objects")
+        .and_then(|v| v.as_object())
+    else {
+        return out;
+    };
+
+    // Index certified `(start_frame, end_frame)` by clip object ID from compiled plan JSON.
+    let mut plan_bounds: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    if let Some(nodes) = plan_json
+        .and_then(|j| j.get("nodes"))
+        .and_then(|v| v.as_array())
+    {
+        for node in nodes {
+            let Some(clip) = node.pointer("/processor/clip") else {
+                continue;
+            };
+            let id = clip
+                .pointer("/source/object")
+                .and_then(|v| v.as_str())
+                .or_else(|| node.get("id").and_then(|v| v.as_str()));
+            if let (Some(id), Some(sf), Some(ef)) = (
+                id,
+                clip.get("start_frame").and_then(|v| v.as_u64()),
+                clip.get("end_frame").and_then(|v| v.as_u64()),
+            ) {
+                plan_bounds.insert(id.to_owned(), (sf, ef));
+            }
+        }
+    }
+
+    for (obj_id, obj) in objects {
+        if obj.get("kind").and_then(|k| k.as_str()) != Some("audio") {
+            continue;
+        }
+        let Some(asset_id) = obj.pointer("/fields/asset/path/0").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(asset_obj) = objects.get(asset_id) else {
+            continue;
+        };
+        let asset_path = asset_obj
+            .pointer("/fields/path/v")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let asset_rate = asset_obj
+            .pointer("/fields/rate")
+            .and_then(read_rat_f64)
+            .map(|r| r.round().max(1.0) as u32)
+            .unwrap_or(sample_rate_hz);
+        let asset_channels = asset_obj
+            .pointer("/fields/channels")
+            .and_then(read_rat_f64)
+            .map(|c| c.round().clamp(1.0, 8.0) as usize)
+            .unwrap_or(2);
+        let asset_frames = asset_obj
+            .pointer("/fields/frames")
+            .and_then(read_rat_f64)
+            .map(|f| f.round().max(1.0) as u64)
+            .unwrap_or(1);
+
+        let src_items = obj
+            .pointer("/fields/source/items")
+            .and_then(|v| v.as_array());
+        let source_start_frame = src_items
+            .and_then(|arr| arr.first())
+            .and_then(read_rat_f64)
+            .map(|v| v.round().max(0.0) as u64)
+            .unwrap_or(0)
+            .min(asset_frames.saturating_sub(1));
+        let source_end_frame = src_items
+            .and_then(|arr| arr.get(1))
+            .and_then(read_rat_f64)
+            .map(|v| v.round().max(1.0) as u64)
+            .unwrap_or(asset_frames)
+            .clamp(source_start_frame + 1, asset_frames);
+
+        let speed = obj
+            .pointer("/fields/speed")
+            .and_then(read_rat_f64)
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
+        let gain = obj
+            .pointer("/fields/gain")
+            .and_then(read_rat_f64)
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(1.0);
+        let reverse = obj
+            .pointer("/fields/reverse/v")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let (start_frame, end_frame) = plan_bounds.get(obj_id).copied().unwrap_or_else(|| {
+            let dur_s = (source_end_frame - source_start_frame) as f64
+                / (f64::from(asset_rate) * f64::from(speed));
+            let dur_frames = (dur_s * f64::from(sample_rate_hz)).round().max(1.0) as u64;
+            (0, dur_frames.min(total_frames.max(1)))
+        });
+
+        let peaks = bundle
+            .assets
+            .get(asset_path)
+            .map(|bytes| {
+                compute_pcm_f32le_peaks(
+                    bytes,
+                    asset_channels,
+                    source_start_frame as usize,
+                    source_end_frame as usize,
+                    reverse,
+                    WAVEFORM_BINS,
+                )
+            })
+            .unwrap_or_else(|| vec![0.3; 16]);
+
+        out.push(AudioClipVisual {
+            id: obj_id.clone(),
+            asset_id: asset_id.to_owned(),
+            start_frame,
+            end_frame: end_frame.max(start_frame + 1),
+            source_start_frame,
+            source_end_frame,
+            asset_frames,
+            asset_rate,
+            gain,
+            reverse,
+            speed,
+            peaks,
+        });
+    }
+
+    out.sort_by_key(|c| (c.start_frame, c.id.clone()));
+    out
+}
+
+/// Write raw interleaved `f32` PCM (from an imported `.wav` or live microphone
+/// recording) to `audio/<slug>_<hash>.pcm` under `project_root` and atomically
+/// wire `asset` + `audio` + `connect` into `bundle`'s entry `.maac` document.
+#[allow(clippy::too_many_arguments)]
+pub fn import_pcm_as_audio_clip(
+    bundle: &SourceBundle,
+    project_root: &Path,
+    label: &str,
+    sample_rate: u32,
+    src_channels: u16,
+    samples_f32: &[f32],
+    at_frame: u64,
+    project_rate_hz: u32,
+    limits: &PlanLimits,
+    base_plan: Option<&PlanArtifact>,
+) -> Result<(EditedBundle, PathBuf, String, String), String> {
+    let entry_src = bundle
+        .sources
+        .get(&bundle.entry)
+        .ok_or_else(|| "missing entry source in bundle".to_string())?;
+    let mut doc =
+        SourceDocument::parse(entry_src).map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let objects = doc
+        .authored()
+        .tree()
+        .get("objects")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "entry document has no objects".to_string())?
+        .clone();
+
+    let (sum_bus_id, bus_channels) = find_sum_bus_and_channels(&objects).ok_or_else(|| {
+        "project has no `core.sum/1` mix bus to connect audio clip into".to_string()
+    })?;
+
+    // Match the destination mix bus channel count (1 or 2).
+    let mut pcm = crate::audio::RecordedAudio {
+        device_name: String::new(),
+        sample_rate,
+        channels: src_channels.max(1),
+        samples: samples_f32.to_vec(),
+    }
+    .to_interleaved_f32_channels(bus_channels);
+    let mut rate = sample_rate.max(8_000);
+    let mut note_suffix = String::new();
+
+    // Fit cleanly inside MaaC's inline PlanArtifact JSON budget (~900 KiB raw PCM).
+    let max_samples = MAX_INLINE_PCM_BYTES / 4;
+    if pcm.len() > max_samples {
+        // First downsample toward 16 kHz to preserve full clip duration when possible.
+        let ch = usize::from(bus_channels);
+        let src_frames = pcm.len() / ch;
+        let max_frames = max_samples / ch;
+        let desired_rate = ((f64::from(rate) * (max_frames as f64 / src_frames as f64)).floor()
+            as u32)
+            .clamp(16_000, rate);
+        if desired_rate < rate {
+            pcm = resample_interleaved_linear(&pcm, ch, rate, desired_rate);
+            rate = desired_rate;
+            note_suffix.push_str(&format!(" (resampled to {rate} Hz)"));
+        }
+        if pcm.len() > max_samples {
+            let trimmed_frames = max_samples / ch;
+            pcm.truncate(trimmed_frames * ch);
+            let secs = trimmed_frames as f64 / f64::from(rate);
+            note_suffix.push_str(&format!(" (trimmed to {secs:.1}s inline budget)"));
+        }
+    }
+
+    let frames = pcm.len() / usize::from(bus_channels);
+    if frames == 0 {
+        return Err("audio clip is empty after conversion".into());
+    }
+
+    let mut pcm_bytes = Vec::with_capacity(pcm.len() * 4);
+    for s in &pcm {
+        let v = if s.is_finite() { *s } else { 0.0 };
+        pcm_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
+    let digest = sha256_digest(&pcm_bytes);
+    let short_hash: String = digest
+        .strip_prefix("sha256:")
+        .unwrap_or(&digest)
+        .chars()
+        .take(8)
+        .collect();
+    let slug = slugify_clip_ident(label, "clip");
+    let rel_path = format!("audio/{slug}_{short_hash}.pcm");
+    let full_path = project_root.join(&rel_path);
+    if let Some(parent) = full_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&full_path, &pcm_bytes)
+        .map_err(|e| format!("failed to write {}: {e}", full_path.display()))?;
+
+    let mut staged = bundle.clone();
+    staged.assets.insert(rel_path.clone(), pcm_bytes);
+
+    let mut reserved: BTreeSet<String> = objects.keys().cloned().collect();
+    let asset_id = reserve_id(&mut reserved, &format!("{slug}_pcm"));
+    let clip_id = reserve_id(&mut reserved, &slug);
+    let conn_id = reserve_id(&mut reserved, &format!("{clip_id}_{sum_bus_id}"));
+
+    let asset_obj = json!({
+        "kind": "asset",
+        "fields": {
+            "kind": { "t": "symbol", "v": "audio" },
+            "path": { "t": "string", "v": rel_path },
+            "hash": { "t": "string", "v": digest },
+            "format": { "t": "string", "v": "pcm_f32le_interleaved/1" },
+            "rate": { "t": "quantity", "n": rate.to_string(), "d": "1", "u": "Hz" },
+            "channels": { "t": "number", "n": bus_channels.to_string(), "d": "1" },
+            "frames": { "t": "number", "n": frames.to_string(), "d": "1" }
+        },
+        "children": {}
+    });
+
+    let at_ms = ((at_frame as f64 / f64::from(project_rate_hz.max(1))) * 1000.0).round() as u64;
+    let at_val = if at_ms == 0 {
+        json!({ "t": "quantity", "n": "0", "d": "1", "u": "s" })
+    } else {
+        json!({ "t": "quantity", "n": at_ms.to_string(), "d": "1000", "u": "s" })
+    };
+
+    let audio_obj = json!({
+        "kind": "audio",
+        "fields": {
+            "asset": { "t": "ref", "path": [asset_id], "port": null },
+            "at": at_val,
+            "source": {
+                "t": "list",
+                "items": [
+                    { "t": "quantity", "n": "0", "d": "1", "u": "frame" },
+                    { "t": "quantity", "n": frames.to_string(), "d": "1", "u": "frame" }
+                ]
+            },
+            "mode": { "t": "symbol", "v": "rate" },
+            "gain": { "t": "number", "n": "1", "d": "1" },
+            "fade_in": { "t": "quantity", "n": "5", "d": "1", "u": "ms" },
+            "fade_out": { "t": "quantity", "n": "10", "d": "1", "u": "ms" }
+        },
+        "children": {}
+    });
+
+    let conn_obj = json!({
+        "kind": "connect",
+        "fields": {
+            "from": { "t": "ref", "path": [clip_id], "port": "out" },
+            "to": { "t": "ref", "path": [sum_bus_id], "port": "in" }
+        },
+        "children": {}
+    });
+
+    let ops = vec![
+        Operation::InsertObject {
+            parent: Vec::new(),
+            id: asset_id,
+            object_value: asset_obj,
+        },
+        Operation::InsertObject {
+            parent: Vec::new(),
+            id: clip_id.clone(),
+            object_value: audio_obj,
+        },
+        Operation::InsertObject {
+            parent: Vec::new(),
+            id: conn_id,
+            object_value: conn_obj,
+        },
+    ];
+    let tx = Transaction::new(doc.revision().to_owned(), ops)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let ctx = build_edit_context(&staged, &doc, limits, base_plan)?;
+    doc.apply(&tx, &ctx)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let compiled_plan = ctx.take_compiled_artifact(doc.authored());
+
+    staged
+        .sources
+        .insert(staged.entry.clone(), doc.source().to_owned());
+    let dur_s = frames as f64 / f64::from(rate);
+    let summary = format!(
+        "Added audio clip `{clip_id}` ({dur_s:.2}s, {bus_channels}ch @ {rate} Hz){note_suffix}"
+    );
+    Ok((
+        EditedBundle {
+            bundle: staged,
+            compiled_plan,
+        },
+        full_path,
+        clip_id,
+        summary,
+    ))
+}
+
+/// Apply an atomic Protocol-2 edit to an existing top-level `audio` clip.
+pub fn apply_audio_clip_edit(
+    bundle: &SourceBundle,
+    clip_id: &str,
+    edit: AudioClipEdit,
+    limits: &PlanLimits,
+    base_plan: Option<&PlanArtifact>,
+) -> Result<(EditedBundle, String), String> {
+    let entry_src = bundle
+        .sources
+        .get(&bundle.entry)
+        .ok_or_else(|| "missing entry source in bundle".to_string())?;
+    let mut doc =
+        SourceDocument::parse(entry_src).map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let objects = doc
+        .authored()
+        .tree()
+        .get("objects")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "entry document has no objects".to_string())?
+        .clone();
+    let clip_obj = objects
+        .get(clip_id)
+        .filter(|o| o.get("kind").and_then(|k| k.as_str()) == Some("audio"))
+        .ok_or_else(|| format!("audio clip `{clip_id}` not found in entry document"))?;
+
+    let asset_id = clip_obj
+        .pointer("/fields/asset/path/0")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("audio clip `{clip_id}` missing asset reference"))?;
+    let asset_frames = objects
+        .get(asset_id)
+        .and_then(|a| a.pointer("/fields/frames"))
+        .and_then(read_rat_f64)
+        .map(|f| f.round().max(1.0) as u64)
+        .unwrap_or(1);
+
+    let (ops, summary) = match edit {
+        AudioClipEdit::ShiftAtSeconds(delta_s) => {
+            let cur_s = read_at_seconds(clip_obj).unwrap_or(0.0);
+            let next_ms = ((cur_s + delta_s).max(0.0) * 1000.0).round() as i64;
+            let op = Operation::Set {
+                object: vec![clip_id.to_owned()],
+                field: vec!["at".into()],
+                value: json!({
+                    "t": "quantity",
+                    "n": next_ms.to_string(),
+                    "d": "1000",
+                    "u": "s"
+                }),
+                expect: None,
+                expect_absent: false,
+            };
+            (
+                vec![op],
+                format!("Moved `{clip_id}` → {:.2}s", next_ms as f64 / 1000.0),
+            )
+        }
+        AudioClipEdit::SetGain(gain) => {
+            let clamped = (gain.clamp(0.0, 2.0) * 100.0).round() as i64;
+            let op = Operation::Set {
+                object: vec![clip_id.to_owned()],
+                field: vec!["gain".into()],
+                value: json!({
+                    "t": "number",
+                    "n": clamped.to_string(),
+                    "d": "100"
+                }),
+                expect: None,
+                expect_absent: false,
+            };
+            (
+                vec![op],
+                format!("`{clip_id}` gain → {:.2}", clamped as f64 / 100.0),
+            )
+        }
+        AudioClipEdit::ToggleReverse => {
+            let cur = clip_obj
+                .pointer("/fields/reverse/v")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let next = !cur;
+            let op = Operation::Set {
+                object: vec![clip_id.to_owned()],
+                field: vec!["reverse".into()],
+                value: json!({ "t": "boolean", "v": next }),
+                expect: None,
+                expect_absent: false,
+            };
+            (
+                vec![op],
+                format!("`{clip_id}` reverse → {}", if next { "ON" } else { "OFF" }),
+            )
+        }
+        AudioClipEdit::SetSpeed(n, d) => {
+            let num = n.max(1);
+            let den = d.max(1);
+            let op = Operation::Set {
+                object: vec![clip_id.to_owned()],
+                field: vec!["speed".into()],
+                value: json!({
+                    "t": "number",
+                    "n": num.to_string(),
+                    "d": den.to_string()
+                }),
+                expect: None,
+                expect_absent: false,
+            };
+            (vec![op], format!("`{clip_id}` speed → {num}/{den}×"))
+        }
+        AudioClipEdit::TrimStartByFrames(delta) => {
+            let (s, e) = read_source_frames(clip_obj, asset_frames);
+            let next_s = (s as i64 + delta).clamp(0, (e as i64 - 1).max(0)) as u64;
+            let op = set_source_frames_op(clip_id, next_s, e);
+            (vec![op], format!("Trimmed `{clip_id}` start → {next_s}f"))
+        }
+        AudioClipEdit::TrimEndByFrames(delta) => {
+            let (s, e) = read_source_frames(clip_obj, asset_frames);
+            let next_e = (e as i64 + delta).clamp(s as i64 + 1, asset_frames as i64) as u64;
+            let op = set_source_frames_op(clip_id, s, next_e);
+            (vec![op], format!("Trimmed `{clip_id}` end → {next_e}f"))
+        }
+        AudioClipEdit::ResetTrim => {
+            let op = set_source_frames_op(clip_id, 0, asset_frames);
+            (vec![op], format!("Reset `{clip_id}` trim to full asset"))
+        }
+        AudioClipEdit::Delete => {
+            let mut ops = Vec::new();
+            for (oid, oval) in &objects {
+                if oval.get("kind").and_then(|k| k.as_str()) == Some("connect") {
+                    let from_id = oval.pointer("/fields/from/path/0").and_then(|v| v.as_str());
+                    if from_id == Some(clip_id) {
+                        ops.push(Operation::DeleteObject {
+                            object: vec![oid.clone()],
+                            expect_object: None,
+                        });
+                    }
+                }
+            }
+            ops.push(Operation::DeleteObject {
+                object: vec![clip_id.to_owned()],
+                expect_object: None,
+            });
+            (ops, format!("Deleted audio clip `{clip_id}`"))
+        }
+    };
+
+    let tx = Transaction::new(doc.revision().to_owned(), ops)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let ctx = build_edit_context(bundle, &doc, limits, base_plan)?;
+    doc.apply(&tx, &ctx)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let compiled_plan = ctx.take_compiled_artifact(doc.authored());
+
+    let mut updated = bundle.clone();
+    updated
+        .sources
+        .insert(updated.entry.clone(), doc.source().to_owned());
+    Ok((
+        EditedBundle {
+            bundle: updated,
+            compiled_plan,
+        },
+        summary,
+    ))
+}
+
+fn read_rat_f64(v: &Value) -> Option<f64> {
+    let n: f64 = v.get("n")?.as_str()?.parse().ok()?;
+    let d: f64 = v.get("d")?.as_str()?.parse().ok()?;
+    (d > 0.0).then_some(n / d)
+}
+
+fn read_at_seconds(clip_obj: &Value) -> Option<f64> {
+    let at = clip_obj.pointer("/fields/at")?;
+    let unit = at.get("u")?.as_str()?;
+    let val = read_rat_f64(at)?;
+    match unit {
+        "s" => Some(val),
+        "ms" => Some(val / 1000.0),
+        "q" => Some(val * 0.5),
+        _ => None,
+    }
+}
+
+fn read_source_frames(clip_obj: &Value, asset_frames: u64) -> (u64, u64) {
+    let items = clip_obj
+        .pointer("/fields/source/items")
+        .and_then(|v| v.as_array());
+    let s = items
+        .and_then(|a| a.first())
+        .and_then(read_rat_f64)
+        .map(|v| v.round().max(0.0) as u64)
+        .unwrap_or(0)
+        .min(asset_frames.saturating_sub(1));
+    let e = items
+        .and_then(|a| a.get(1))
+        .and_then(read_rat_f64)
+        .map(|v| v.round().max(1.0) as u64)
+        .unwrap_or(asset_frames)
+        .clamp(s + 1, asset_frames);
+    (s, e)
+}
+
+fn set_source_frames_op(clip_id: &str, start: u64, end: u64) -> Operation {
+    Operation::Set {
+        object: vec![clip_id.to_owned()],
+        field: vec!["source".into()],
+        value: json!({
+            "t": "list",
+            "items": [
+                { "t": "quantity", "n": start.to_string(), "d": "1", "u": "frame" },
+                { "t": "quantity", "n": end.to_string(), "d": "1", "u": "frame" }
+            ]
+        }),
+        expect: None,
+        expect_absent: false,
+    }
+}
+
+fn compute_pcm_f32le_peaks(
+    bytes: &[u8],
+    channels: usize,
+    start_frame: usize,
+    end_frame: usize,
+    reverse: bool,
+    bins: usize,
+) -> Vec<f32> {
+    let ch = channels.max(1);
+    let total_frames = bytes.len() / (4 * ch);
+    if total_frames == 0 || bins == 0 {
+        return vec![0.0; bins.max(1)];
+    }
+    let s = start_frame.min(total_frames.saturating_sub(1));
+    let e = end_frame.clamp(s + 1, total_frames);
+    let span = e - s;
+    let bin_count = bins.min(span).max(1);
+    let mut peaks = Vec::with_capacity(bin_count);
+
+    for b in 0..bin_count {
+        let f0 = s + (b * span) / bin_count;
+        let f1 = (s + ((b + 1) * span) / bin_count).max(f0 + 1).min(e);
+        // Stride inside very dense bins to stay instant on large files.
+        let step = ((f1 - f0) / 64).max(1);
+        let mut peak = 0.0_f32;
+        let mut f = f0;
+        while f < f1 {
+            for c in 0..ch {
+                let off = (f * ch + c) * 4;
+                if off + 4 <= bytes.len() {
+                    let v = f32::from_le_bytes([
+                        bytes[off],
+                        bytes[off + 1],
+                        bytes[off + 2],
+                        bytes[off + 3],
+                    ]);
+                    if v.is_finite() {
+                        peak = peak.max(v.abs());
+                    }
+                }
+            }
+            f += step;
+        }
+        peaks.push(peak.min(1.0));
+    }
+    if reverse {
+        peaks.reverse();
+    }
+    peaks
+}
+
+fn resample_interleaved_linear(
+    samples: &[f32],
+    channels: usize,
+    from_rate: u32,
+    to_rate: u32,
+) -> Vec<f32> {
+    let ch = channels.max(1);
+    let src_frames = samples.len() / ch;
+    if src_frames < 2 || from_rate == to_rate {
+        return samples.to_vec();
+    }
+    let ratio = f64::from(from_rate) / f64::from(to_rate.max(1));
+    let dst_frames = ((src_frames as f64) / ratio).floor().max(1.0) as usize;
+    let mut out = Vec::with_capacity(dst_frames * ch);
+    for df in 0..dst_frames {
+        let pos = df as f64 * ratio;
+        let i0 = (pos.floor() as usize).min(src_frames - 1);
+        let i1 = (i0 + 1).min(src_frames - 1);
+        let frac = (pos - i0 as f64) as f32;
+        for c in 0..ch {
+            let a = samples[i0 * ch + c];
+            let b = samples[i1 * ch + c];
+            out.push(a + (b - a) * frac);
+        }
+    }
+    out
+}
+
+fn find_sum_bus_and_channels(objects: &serde_json::Map<String, Value>) -> Option<(String, u16)> {
+    let is_sum = |id: &str| {
+        objects.get(id).is_some_and(|o| {
+            o.get("kind").and_then(|k| k.as_str()) == Some("node")
+                && o.pointer("/fields/type/v").and_then(|v| v.as_str()) == Some("core.sum/1")
+        })
+    };
+    let bus_channels = |id: &str| -> u16 {
+        objects
+            .get(id)
+            .and_then(|o| o.pointer("/fields/config/fields/channels"))
+            .and_then(read_rat_f64)
+            .map(|c| c.round().clamp(1.0, 2.0) as u16)
+            .unwrap_or(2)
+    };
+
+    if let Some(out_node) = objects
+        .values()
+        .find(|o| o.get("kind").and_then(|k| k.as_str()) == Some("project"))
+        .and_then(|p| p.pointer("/fields/output/path/0"))
+        .and_then(|v| v.as_str())
+    {
+        let mut queue = VecDeque::from([out_node.to_owned()]);
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = queue.pop_front() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if is_sum(&cur) {
+                return Some((cur.clone(), bus_channels(&cur)));
+            }
+            for obj in objects.values() {
+                if obj.get("kind").and_then(|k| k.as_str()) != Some("connect") {
+                    continue;
+                }
+                if obj.pointer("/fields/to/path/0").and_then(|v| v.as_str()) == Some(cur.as_str()) {
+                    if let Some(from_id) =
+                        obj.pointer("/fields/from/path/0").and_then(|v| v.as_str())
+                    {
+                        queue.push_back(from_id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    objects
+        .keys()
+        .find(|id| is_sum(id))
+        .map(|id| (id.clone(), bus_channels(id)))
+}
+
+fn slugify_clip_ident(label: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut prev_us = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else if trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        trimmed.to_owned()
+    } else {
+        format!("{fallback}_{trimmed}")
+    }
+}
+
+fn reserve_id(reserved: &mut BTreeSet<String>, base: &str) -> String {
+    if reserved.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    for n in 2..1000 {
+        let cand = format!("{base}_{n}");
+        if reserved.insert(cand.clone()) {
+            return cand;
+        }
+    }
+    let cand = format!("{base}_clip");
+    reserved.insert(cand.clone());
+    cand
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{load_and_compile, load_from_edited};
+
+    #[test]
+    fn extracts_waveform_clips_from_audio_clips_example() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/audio-clips.maac");
+        let data = load_and_compile(&path).expect("compile audio-clips.maac");
+        let clips = extract_audio_clips(
+            &data.bundle,
+            data.plan_json.as_deref(),
+            data.sample_rate_hz,
+            data.total_frames,
+        );
+        assert_eq!(clips.len(), 3, "expected 3 clips in audio-clips.maac");
+        assert!(clips.iter().any(|c| c.id == "forward" && !c.reverse));
+        assert!(clips.iter().any(|c| c.id == "backward" && c.reverse));
+        assert!(clips
+            .iter()
+            .any(|c| c.id == "slow_slice" && (c.speed - 0.5).abs() < 1e-4));
+        for c in &clips {
+            assert!(c.end_frame > c.start_frame);
+            assert!(
+                c.peaks.iter().copied().fold(0.0_f32, f32::max) > 0.05,
+                "expected non-zero waveform peaks for {}",
+                c.id
+            );
+        }
+    }
+
+    #[test]
+    fn imports_wav_and_edits_and_deletes_audio_clip_on_hello() {
+        let dir = std::env::temp_dir().join(format!(
+            "maac-studio-audio-clip-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Write a synthetic 0.25s 440 Hz sine WAV via hound.
+        let wav_path = dir.join("vocal_take.wav");
+        {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&wav_path, spec).expect("create wav");
+            for i in 0..12_000 {
+                let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.6;
+                writer.write_sample((s * i16::MAX as f32) as i16).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+
+        let (rate, ch, samples) = read_wav_to_pcm_f32(&wav_path).expect("decode wav");
+        assert_eq!(rate, 48_000);
+        assert_eq!(ch, 1);
+        assert_eq!(samples.len(), 12_000);
+
+        let hello_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/hello.maac");
+        let proj = load_and_compile(&hello_path).expect("compile hello");
+
+        let (edited, pcm_path, clip_id, _) = import_pcm_as_audio_clip(
+            &proj.bundle,
+            &dir,
+            "vocal_take",
+            rate,
+            ch,
+            &samples,
+            24_000,
+            proj.sample_rate_hz,
+            &proj.limits,
+            Some(&proj.plan),
+        )
+        .expect("import wav clip into hello");
+        assert!(pcm_path.is_file());
+
+        let reloaded = load_from_edited(proj.entry_path.clone(), dir.clone(), edited)
+            .expect("reload with audio clip");
+        let clips = extract_audio_clips(
+            &reloaded.bundle,
+            reloaded.plan_json.as_deref(),
+            reloaded.sample_rate_hz,
+            reloaded.total_frames,
+        );
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].id, clip_id);
+        assert!(clips[0].start_frame >= 23_900 && clips[0].start_frame <= 24_100);
+
+        // Toggle reverse + set gain + shift position + delete
+        let (e2, _) = apply_audio_clip_edit(
+            &reloaded.bundle,
+            &clip_id,
+            AudioClipEdit::ToggleReverse,
+            &proj.limits,
+            Some(&reloaded.plan),
+        )
+        .expect("reverse clip");
+        let (e3, _) = apply_audio_clip_edit(
+            &e2.bundle,
+            &clip_id,
+            AudioClipEdit::SetGain(0.5),
+            &proj.limits,
+            e2.compiled_plan.as_ref(),
+        )
+        .expect("set gain");
+        let (e4, _) = apply_audio_clip_edit(
+            &e3.bundle,
+            &clip_id,
+            AudioClipEdit::Delete,
+            &proj.limits,
+            e3.compiled_plan.as_ref(),
+        )
+        .expect("delete clip");
+        let final_clips = extract_audio_clips(&e4.bundle, None, 48_000, proj.total_frames);
+        assert!(final_clips.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

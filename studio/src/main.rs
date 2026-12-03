@@ -1,6 +1,7 @@
 mod analysis;
 mod app;
 mod audio;
+mod audio_clips;
 mod automation;
 mod code_view;
 mod collab;
@@ -12,6 +13,7 @@ mod plugins;
 mod preview;
 mod project;
 mod recent;
+mod routing;
 mod sampler_import;
 mod timeline;
 mod watcher;

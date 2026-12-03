@@ -27,7 +27,10 @@ use maac::export::{
 };
 
 use crate::analysis::{run_analysis, AnalysisSummary};
-use crate::audio::AudioEngine;
+use crate::audio::{AudioEngine, AudioInputRecorder};
+use crate::audio_clips::{
+    apply_audio_clip_edit, import_pcm_as_audio_clip, read_wav_to_pcm_f32, AudioClipEdit,
+};
 use crate::automation::{apply_curve_point_add, apply_curve_point_delete, apply_curve_point_edit};
 use crate::code_view::{
     changed_new_lines, compute_line_diff, locate_object_lines, DiffLineKind, DiffSummary,
@@ -66,12 +69,19 @@ use crate::plugins::{
 };
 use crate::preview::{AuditionMode, TrackPreviewService};
 use crate::project::{
-    format_time, load_and_compile, load_from_bundle, load_from_edited, ProjectData,
+    export_stems_to_dir, format_time, load_and_compile, load_from_bundle, load_from_edited,
+    ProjectData,
 };
 use crate::recent::{
     classify_dropped_file, clear_recent_projects, display_short_parent, drop_action_label,
     load_recent_projects, record_recent_project, remove_recent_project, DroppedFileKind,
     RecentProject,
+};
+use crate::routing::{
+    add_lfo_modulation, create_send_fx_bus, create_sidechain_duck, delete_meter_point,
+    delete_modulation, delete_tempo_point, format_q_short, set_project_meter,
+    toggle_tempo_point_shape, toggle_track_send_connection, upsert_tempo_point, LfoWave,
+    SendBusKind,
 };
 use crate::sampler_import::emit_maac::{emit_maac_library, wire_imported_library_into_bundle};
 use crate::sampler_import::sf2::{list_sf2_presets, parse_sf2_preset, Sf2PresetInfo};
@@ -337,6 +347,71 @@ pub enum Message {
         loop_only: bool,
         path: Option<PathBuf>,
     },
+    ExportStems {
+        loop_only: bool,
+    },
+    ExportStemsDirPicked {
+        loop_only: bool,
+        dir: Option<PathBuf>,
+    },
+    ToggleAudioDevicePanel,
+    RefreshAudioDevices,
+    SelectOutputDevice(Option<String>),
+    SelectInputDevice(Option<String>),
+    SelectAudioClip(Option<String>),
+    ImportWavDialog,
+    ImportWavPicked(Option<PathBuf>),
+    ToggleMicRecord,
+    AudioClipImported {
+        prev_source: String,
+        clip_id: String,
+        summary: String,
+        result: Result<Box<ProjectData>, String>,
+    },
+    EditAudioClip {
+        clip_id: String,
+        edit: AudioClipEdit,
+    },
+    AudioClipEdited {
+        prev_source: String,
+        clear_selection: bool,
+        summary: String,
+        result: Result<Box<ProjectData>, String>,
+    },
+    SetMeterAt {
+        at_playhead: bool,
+        num: u32,
+        den: u32,
+    },
+    DeleteMeterPoint(usize),
+    AddTempoPointAtPlayhead(f32),
+    ToggleTempoShape(usize),
+    DeleteTempoPoint(usize),
+    CreateSendBus(SendBusKind),
+    ToggleTrackSend {
+        source_node: String,
+        send_bus: String,
+    },
+    CreateSidechain {
+        key_node: String,
+        target_node: String,
+    },
+    AddLfoModulation {
+        target_node: String,
+        target_param: String,
+        amount_num: i64,
+        amount_den: i64,
+        amount_unit: Option<String>,
+        period_q: (i64, i64),
+        wave: LfoWave,
+    },
+    DeleteModulation(String),
+    CycleLfoWave,
+    RoutingEditApplied {
+        prev_source: String,
+        summary: String,
+        result: Result<Box<ProjectData>, String>,
+    },
     ExportMidi,
     ExportMidiPathPicked(Option<PathBuf>),
     ImportMidiDialog,
@@ -535,6 +610,15 @@ pub struct StudioApp {
     recent_projects: Vec<RecentProject>,
     show_recent_picker: bool,
     drag_hover_path: Option<PathBuf>,
+    show_audio_devices: bool,
+    output_devices: Vec<String>,
+    selected_output_device: Option<String>,
+    input_devices: Vec<String>,
+    selected_input_device: Option<String>,
+    selected_audio_clip_id: Option<String>,
+    mic_recorder: Option<AudioInputRecorder>,
+    mic_rec_start_frame: u64,
+    lfo_wave: LfoWave,
 }
 
 impl StudioApp {
@@ -656,6 +740,15 @@ impl StudioApp {
             recent_projects: load_recent_projects(),
             show_recent_picker: false,
             drag_hover_path: None,
+            show_audio_devices: false,
+            output_devices: AudioEngine::list_output_devices(),
+            selected_output_device: None,
+            input_devices: AudioEngine::list_input_devices(),
+            selected_input_device: None,
+            selected_audio_clip_id: None,
+            mic_recorder: None,
+            mic_rec_start_frame: 0,
+            lfo_wave: LfoWave::Sine,
         };
 
         let scan_task = Task::perform(

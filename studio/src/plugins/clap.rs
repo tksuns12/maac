@@ -12,7 +12,7 @@ use libloading::Library;
 use maac::dsp::{HostBlockContext, HostNoteEvent};
 
 use super::clap_abi::*;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use super::native_window::NativePluginWindow;
 use super::{PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamDescriptor};
 
@@ -405,7 +405,7 @@ pub struct ClapInstance {
     state_ext: *const clap_plugin_state_t,
     gui_ext: *const clap_plugin_gui_t,
     gui_created: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     native_ui: Option<NativePluginWindow>,
     activated: bool,
     processing: bool,
@@ -526,7 +526,7 @@ impl ClapInstance {
             state_ext,
             gui_ext,
             gui_created: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             native_ui: None,
             activated: false,
             processing: false,
@@ -927,25 +927,24 @@ impl PluginInstance for ClapInstance {
     }
 
     fn has_native_ui(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             if self.gui_ext.is_null() {
                 return false;
             }
+            let api = platform_clap_window_api().as_ptr();
             let gui = unsafe { &*self.gui_ext };
-            gui.is_api_supported.is_some_and(|f| unsafe {
-                f(self.plugin, CLAP_WINDOW_API_COCOA.as_ptr(), false)
-                    || f(self.plugin, CLAP_WINDOW_API_COCOA.as_ptr(), true)
-            })
+            gui.is_api_supported
+                .is_some_and(|f| unsafe { f(self.plugin, api, false) || f(self.plugin, api, true) })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             false
         }
     }
 
     fn is_native_ui_open(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             self.gui_created
                 && self
@@ -953,19 +952,19 @@ impl PluginInstance for ClapInstance {
                     .as_ref()
                     .is_none_or(NativePluginWindow::is_visible)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             false
         }
     }
 
     fn open_native_ui(&mut self, title: &str) -> Result<(), String> {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             let _ = title;
-            Err("CLAP native UI is currently implemented for macOS Cocoa".into())
+            Err("CLAP native UI is supported on macOS, Windows, and Linux X11".into())
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             if self.gui_ext.is_null() {
                 return Err(format!(
@@ -983,17 +982,18 @@ impl PluginInstance for ClapInstance {
                 self.close_native_ui();
             }
 
+            let api = platform_clap_window_api().as_ptr();
             let gui = unsafe { &*self.gui_ext };
             let supports_embedded = gui
                 .is_api_supported
-                .is_some_and(|f| unsafe { f(self.plugin, CLAP_WINDOW_API_COCOA.as_ptr(), false) });
+                .is_some_and(|f| unsafe { f(self.plugin, api, false) });
             let supports_floating = !supports_embedded
-                && gui.is_api_supported.is_some_and(|f| unsafe {
-                    f(self.plugin, CLAP_WINDOW_API_COCOA.as_ptr(), true)
-                });
+                && gui
+                    .is_api_supported
+                    .is_some_and(|f| unsafe { f(self.plugin, api, true) });
             if !supports_embedded && !supports_floating {
                 return Err(format!(
-                    "{} does not support macOS Cocoa CLAP GUI",
+                    "{} does not support native CLAP GUI on this platform",
                     self.descriptor.name
                 ));
             }
@@ -1001,13 +1001,7 @@ impl PluginInstance for ClapInstance {
             let Some(create_fn) = gui.create else {
                 return Err("CLAP GUI missing create()".into());
             };
-            if !unsafe {
-                create_fn(
-                    self.plugin,
-                    CLAP_WINDOW_API_COCOA.as_ptr(),
-                    supports_floating,
-                )
-            } {
+            if !unsafe { create_fn(self.plugin, api, supports_floating) } {
                 return Err(format!(
                     "CLAP gui.create failed for {}",
                     self.descriptor.name
@@ -1037,7 +1031,7 @@ impl PluginInstance for ClapInstance {
                         }
                     };
                 let clap_win = clap_window_t {
-                    api: CLAP_WINDOW_API_COCOA.as_ptr(),
+                    api,
                     ptr: win.content_view(),
                 };
                 let attached = gui
@@ -1080,7 +1074,7 @@ impl PluginInstance for ClapInstance {
             }
             self.gui_created = false;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(mut win) = self.native_ui.take() {
             win.close();
         }
@@ -1122,8 +1116,11 @@ impl PluginInstance for ClapInstance {
             }
             changed = true;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
+            if let Some(win) = &mut self.native_ui {
+                win.pump_events();
+            }
             if let Ok(mut guard) = self.host_state.pending_resize.lock() {
                 if let Some((w, h)) = guard.take() {
                     if let Some(win) = &self.native_ui {

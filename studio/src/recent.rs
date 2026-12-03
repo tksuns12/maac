@@ -20,6 +20,7 @@ pub struct RecentProject {
 pub enum DroppedFileKind {
     MaacScore,
     MidiFile,
+    WavAudio,
     SamplerBank,
     Unsupported,
 }
@@ -33,6 +34,8 @@ pub fn classify_dropped_file(path: &Path) -> DroppedFileKind {
         DroppedFileKind::MaacScore
     } else if ext.eq_ignore_ascii_case("mid") || ext.eq_ignore_ascii_case("midi") {
         DroppedFileKind::MidiFile
+    } else if ext.eq_ignore_ascii_case("wav") {
+        DroppedFileKind::WavAudio
     } else if ext.eq_ignore_ascii_case("sf2") || ext.eq_ignore_ascii_case("sfz") {
         DroppedFileKind::SamplerBank
     } else {
@@ -49,9 +52,10 @@ pub fn drop_action_label(path: &Path) -> String {
     match classify_dropped_file(path) {
         DroppedFileKind::MaacScore => format!("Drop to open MaaC score: {name}"),
         DroppedFileKind::MidiFile => format!("Drop to import MIDI file: {name}"),
+        DroppedFileKind::WavAudio => format!("Drop to import WAV audio clip at playhead: {name}"),
         DroppedFileKind::SamplerBank => format!("Drop to import SF2/SFZ sampler: {name}"),
         DroppedFileKind::Unsupported => {
-            format!("Unsupported file: {name} (drop .maac, .mid, .sf2, or .sfz)")
+            format!("Unsupported file: {name} (drop .maac, .mid, .wav, .sf2, or .sfz)")
         }
     }
 }
@@ -231,6 +235,10 @@ mod tests {
         assert_eq!(
             classify_dropped_file(Path::new("sketch.MIDI")),
             DroppedFileKind::MidiFile
+        );
+        assert_eq!(
+            classify_dropped_file(Path::new("vocal.wav")),
+            DroppedFileKind::WavAudio
         );
         assert_eq!(
             classify_dropped_file(Path::new("piano.sf2")),
