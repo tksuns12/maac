@@ -225,10 +225,9 @@ impl NativePluginWindow {
             unsafe {
                 (self.fns.next_event)(self.display, &mut ev);
                 let kind = ev.event_type;
-                if kind == DESTROY_NOTIFY {
-                    self.visible = false;
-                } else if kind == CLIENT_MESSAGE
-                    && (ev.xclient.data[0] as Atom) == self.wm_delete_window
+                if kind == DESTROY_NOTIFY
+                    || (kind == CLIENT_MESSAGE
+                        && (ev.xclient.data[0] as Atom) == self.wm_delete_window)
                 {
                     self.visible = false;
                 }
