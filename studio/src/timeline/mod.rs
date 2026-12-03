@@ -20,24 +20,25 @@ use crate::midi::RecordedNote;
 use crate::project::ProjectData;
 
 pub const RULER_HEIGHT: f32 = 38.0;
-const CHORD_TRACK_HEIGHT: f32 = 22.0;
+pub const PIANO_GUTTER_WIDTH: f32 = 44.0;
+const CHORD_TRACK_HEIGHT: f32 = 24.0;
 const VELOCITY_LANE_HEIGHT: f32 = 54.0;
 const AUTO_LANE_HEIGHT: f32 = 64.0;
-const AUDIO_LANE_HEIGHT: f32 = 56.0;
+const AUDIO_LANE_HEIGHT: f32 = 58.0;
 const DRUM_STRIP_HEIGHT: f32 = 56.0;
 const CHECKPOINT_BAR_HEIGHT: f32 = 5.0;
 
 pub const TRACK_PALETTE: [Color; 10] = [
-    Color::from_rgb(0.35, 0.72, 0.98), // sky
-    Color::from_rgb(0.98, 0.56, 0.34), // coral
-    Color::from_rgb(0.45, 0.86, 0.62), // mint
-    Color::from_rgb(0.84, 0.54, 0.98), // violet
-    Color::from_rgb(0.98, 0.80, 0.30), // amber
-    Color::from_rgb(0.96, 0.44, 0.64), // rose
-    Color::from_rgb(0.32, 0.84, 0.84), // teal
-    Color::from_rgb(0.72, 0.88, 0.36), // lime
-    Color::from_rgb(0.56, 0.64, 0.98), // indigo
-    Color::from_rgb(0.96, 0.68, 0.50), // peach
+    Color::from_rgb(0.29, 0.66, 0.97), // sky blue
+    Color::from_rgb(0.94, 0.49, 0.29), // warm coral
+    Color::from_rgb(0.22, 0.79, 0.51), // emerald
+    Color::from_rgb(0.66, 0.45, 0.96), // violet
+    Color::from_rgb(0.92, 0.70, 0.22), // amber
+    Color::from_rgb(0.92, 0.37, 0.53), // rose
+    Color::from_rgb(0.17, 0.77, 0.80), // cyan
+    Color::from_rgb(0.53, 0.80, 0.24), // lime
+    Color::from_rgb(0.43, 0.51, 0.96), // indigo
+    Color::from_rgb(0.94, 0.60, 0.43), // peach
 ];
 
 pub fn track_color(index: usize) -> Color {

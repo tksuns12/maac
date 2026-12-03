@@ -1,10 +1,17 @@
 # MaaC Studio
 
-A native Rust companion studio GUI for [MaaC (Music as a Code)](../README.md), built with `iced`, `cpal`, and `maac` linked in-process inside this monorepo.
+An AI-native desktop workstation for [MaaC (Music as a Code)](../README.md), built in Rust with `iced`, `cpal`, and `maac` linked in-process inside this monorepo.
 
-![MaaC Studio editing "Lantern Street" with Harmony Chord Track, piano roll, automation curve, drum hits, and arrangement inspector](../docs/assets/maac-studio.png)
+![MaaC Studio AI-native DAW co-producing "Lantern Street" with AI Co-Producer panel, live 3-band spectral telemetry, Harmony Chord Track, piano keyboard roll, automation curve, and drum hits](../docs/assets/maac-studio.png)
+
+Launch with no file to start a new track from a prompt with your local CLI agent (`claude`, `codex`, `gemini`, or `agy`):
+
+![MaaC Studio 0-to-1 AI Compose from Prompt welcome launcher](../docs/assets/maac-studio-welcome.png)
 
 ## Features
+
+- **AI-First Co-Producer Workspace (Cursor/Zed for Music):** opens directly onto the **`✦ AI` Co-Producer** main panel alongside the piano roll, with automatic focused audio telemetry (**RMS / Peak / Stereo Width + 3-band Low/Mid/High spectral balance bar**), collapsible bar-anchored **Review Pins**, one-click musical co-production cards (`Arrange`, `Harmony`, `Groove`, `Mix`), docked prompt composer, streamlined sub-bar (`Code` / `+ Pin` / `Mixer` / collapsible `Tools ▾` DAW drawer), and a **0-to-1 AI Compose from Prompt** welcome launcher. Secondary tabs (`Inspect`, `Arrange`, `Audio`) keep every precision DAW tool one click away.
+- **Obsidian Studio UI & Piano Keyboard Roll:** matte-black DAW transport LCD (`BPM`, bar/clock, exact/sync status), 12-segment stereo LED peak meter, 44 px clickable piano keyboard gutter with octave labels and black-key row shading, rounded tactile notes, and tabbed inspector cards.
 
 - **Desktop workflow & packaging:** native app icons across macOS (`.icns`), Windows (`.ico`), and Linux (`.png` + `.desktop`), persistent **Recent Projects** (on the welcome screen and top-bar `Open ▾` quick strip), and **drag-and-drop** onto the window to open `.maac` scores, import `.wav` audio clips at the playhead, import `.mid`/`.midi` files, or import `.sf2`/`.sfz` sampler banks.
 - **In-process live playback & Audio I/O selector:** opens `.maac` projects with `BackgroundSession` + `Playback` + `cpal` CoreAudio/ALSA/WASAPI output (allocation-free audio callback with 5 ms de-click play/pause fades) and an interactive footer `Audio ▾` device selector to switch output/input audio devices live without restarting.

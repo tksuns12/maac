@@ -12,7 +12,7 @@ On the same machine and build, the same source renders to the same bytes, offlin
 [![Latest release](https://img.shields.io/github/v/release/tksuns12/maac?label=release&color=orange)](https://github.com/tksuns12/maac/releases/latest)
 [![Status: experimental](https://img.shields.io/badge/status-experimental-orange.svg)](CHANGELOG.md)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platforms: macOS and Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)](#install)
+[![Platforms: macOS, Linux and Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#install)
 [![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e.svg?logo=rust&logoColor=white)](https://www.rust-lang.org)
 
 [![Commits per month](https://img.shields.io/github/commit-activity/m/tksuns12/maac?label=commits)](https://github.com/tksuns12/maac/commits/main)
@@ -100,11 +100,13 @@ And its piano roll, one color per part:
 
 ![Piano roll of "Morning Ferry": melody, chords, bass and drum hits by part](docs/assets/ferry-piano-roll.png)
 
-And the companion native desktop GUI, [**MaaC Studio**](studio/README.md),
-editing "Morning Ferry" live with piano roll, automation lane, drum hits,
-arrangement controls, and real-time in-process playback:
+And the companion AI-native desktop workstation, [**MaaC Studio**](studio/README.md),
+co-producing "Lantern Street" live with the **AI Co-Producer** panel (Claude /
+Codex / Gemini / AGY CLI integration, live 3-band spectral telemetry, bar
+Review Pins, and instant A/B auditioning), Harmony Chord Track, piano keyboard
+roll, automation curve, and drum hits:
 
-![MaaC Studio editing "Lantern Street" with Harmony Chord Track, piano roll, automation curve, drum hits, and arrangement inspector](docs/assets/maac-studio.png)
+![MaaC Studio AI-native DAW co-producing "Lantern Street" with AI Co-Producer panel, live 3-band spectral telemetry, Harmony Chord Track, piano keyboard roll, automation curve, and drum hits](docs/assets/maac-studio.png)
 
 ## What a score looks like
 

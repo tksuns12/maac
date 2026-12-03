@@ -164,7 +164,10 @@ impl StudioApp {
                     }
                 }
             }
-            Message::NewProjectPathPicked(None) => Task::none(),
+            Message::NewProjectPathPicked(None) => {
+                self.pending_ai_prompt = None;
+                Task::none()
+            }
 
             Message::RecompileNow => {
                 if let Some(proj) = &self.project {

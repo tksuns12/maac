@@ -182,6 +182,10 @@ impl StudioApp {
             }
 
             Message::SelectMixerNode(id) => {
+                if id.is_some() && (self.show_mixer || self.sidebar_tab != SidebarTab::Arrange) {
+                    self.sidebar_tab = SidebarTab::Inspect;
+                    self.show_collab = false;
+                }
                 self.selected_node_id = id;
                 self.edit_error = None;
                 self.refresh_code_cache();
@@ -256,6 +260,9 @@ impl StudioApp {
                 };
                 self.analyzing = true;
                 self.analysis_error = None;
+                self.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Audio;
+                self.show_collab = false;
                 let muted = self.effective_muted_nodes(&proj);
                 let meter = proj.meter.clone();
                 let limits = proj.limits;

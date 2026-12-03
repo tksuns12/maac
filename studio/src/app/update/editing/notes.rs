@@ -12,6 +12,8 @@ impl StudioApp {
                 self.auto_value_draft = None;
                 if let Some(a) = &addr {
                     self.selected_notes.insert(a.clone());
+                    self.sidebar_tab = SidebarTab::Inspect;
+                    self.show_collab = false;
                 }
                 self.selected_note_address = addr;
                 self.edit_error = None;
@@ -32,6 +34,10 @@ impl StudioApp {
                 self.selected_auto_point = None;
                 self.auto_value_draft = None;
                 self.selected_hit_address = addr;
+                if self.selected_hit_address.is_some() {
+                    self.sidebar_tab = SidebarTab::Inspect;
+                    self.show_collab = false;
+                }
                 self.edit_error = None;
                 self.refresh_selected_note_info();
                 if let (Some(proj), Some(a)) = (&self.project, &self.selected_hit_address) {

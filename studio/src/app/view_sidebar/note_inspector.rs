@@ -142,17 +142,9 @@ impl StudioApp {
         .spacing(6);
 
         container(batch_card)
-            .padding(9)
+            .padding(10)
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.115, 0.132, 0.170))),
-                border: Border {
-                    color: Color::from_rgba(0.40, 0.84, 0.98, 0.45),
-                    width: 1.2,
-                    radius: 5.0.into(),
-                },
-                ..Default::default()
-            })
+            .style(|t| card_style(Some(ACCENT_CYAN), t))
             .into()
     }
 
@@ -678,17 +670,9 @@ impl StudioApp {
         }
 
         container(card)
-            .padding(9)
+            .padding(10)
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.115, 0.132, 0.170))),
-                border: Border {
-                    color: Color::from_rgba(0.45, 0.72, 0.98, 0.35),
-                    width: 1.0,
-                    radius: 5.0.into(),
-                },
-                ..Default::default()
-            })
+            .style(|t| card_style(Some(ACCENT_BLUE), t))
             .into()
     }
 }

@@ -42,3 +42,29 @@ fn studio_app_mute_solo_precedence_and_dirty_title() {
     assert!(app.audible_track_flags(proj_ref)[0]);
     assert!(!app.audible_track_flags(proj_ref)[1]);
 }
+
+#[test]
+fn ai_first_workspace_defaults_and_drawers() {
+    let (mut app, _) = StudioApp::new(None);
+    assert_eq!(app.sidebar_tab, SidebarTab::Ai);
+    assert!(app.show_collab);
+    assert!(!app.show_daw_tools);
+    assert!(!app.show_pins_drawer);
+
+    let _ = app.update(Message::ToggleDawTools);
+    assert!(app.show_daw_tools);
+    let _ = app.update(Message::ToggleDawTools);
+    assert!(!app.show_daw_tools);
+
+    let _ = app.update(Message::SelectSidebarTab(SidebarTab::Arrange));
+    assert_eq!(app.sidebar_tab, SidebarTab::Arrange);
+    assert!(!app.show_collab);
+
+    let _ = app.update(Message::OpenQuickPin);
+    assert_eq!(app.sidebar_tab, SidebarTab::Ai);
+    assert!(app.show_collab);
+    assert!(app.show_pins_drawer);
+
+    let _ = app.update(Message::PickWelcomeStarter("Warm lo-fi groove".into()));
+    assert_eq!(app.welcome_prompt, "Warm lo-fi groove");
+}

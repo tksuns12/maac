@@ -62,17 +62,9 @@ impl StudioApp {
         }
 
         container(body)
-            .padding(9)
+            .padding(10)
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.105, 0.132, 0.145))),
-                border: Border {
-                    color: Color::from_rgba(0.32, 0.76, 0.62, 0.48),
-                    width: 1.0,
-                    radius: 5.0.into(),
-                },
-                ..Default::default()
-            })
+            .style(|t| card_style(Some(ACCENT_GREEN), t))
             .into()
     }
 
@@ -264,33 +256,17 @@ impl StudioApp {
 
             card = card.push(
                 container(column![top, controls].spacing(4))
-                    .padding([5, 7])
+                    .padding([6, 8])
                     .width(Length::Fill)
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgb(0.112, 0.124, 0.154))),
-                        border: Border {
-                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-                            width: 1.0,
-                            radius: 4.0.into(),
-                        },
-                        ..Default::default()
-                    }),
+                    .style(segment_tray_style),
             );
         }
 
         Some(
             container(card)
-                .padding(8)
+                .padding(10)
                 .width(Length::Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.098, 0.108, 0.136))),
-                    border: Border {
-                        color: Color::from_rgba(0.45, 0.72, 0.96, 0.28),
-                        width: 1.0,
-                        radius: 5.0.into(),
-                    },
-                    ..Default::default()
-                })
+                .style(|t| card_style(None, t))
                 .into(),
         )
     }

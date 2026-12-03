@@ -6,10 +6,12 @@ impl StudioApp {
     pub(super) fn update_collab(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ToggleCollabPanel => {
-                if self.show_sidebar && self.show_collab {
+                if self.show_sidebar && self.sidebar_tab == SidebarTab::Ai {
+                    self.sidebar_tab = SidebarTab::Inspect;
                     self.show_collab = false;
                 } else {
                     self.show_sidebar = true;
+                    self.sidebar_tab = SidebarTab::Ai;
                     self.show_collab = true;
                     if self.audio_snapshot.is_none() && !self.audio_snapshot_busy {
                         return self.update(Message::RefreshAudioSnapshot);
@@ -18,13 +20,68 @@ impl StudioApp {
                 Task::none()
             }
 
-            Message::SetSidebarCollab(enable) => {
+            Message::SelectSidebarTab(tab) => {
                 self.show_sidebar = true;
-                self.show_collab = enable;
-                if enable && self.audio_snapshot.is_none() && !self.audio_snapshot_busy {
+                self.sidebar_tab = tab;
+                self.show_collab = tab == SidebarTab::Ai;
+                if tab == SidebarTab::Ai
+                    && self.audio_snapshot.is_none()
+                    && !self.audio_snapshot_busy
+                {
                     return self.update(Message::RefreshAudioSnapshot);
                 }
                 Task::none()
+            }
+
+            Message::ToggleDawTools => {
+                self.show_daw_tools = !self.show_daw_tools;
+                Task::none()
+            }
+
+            Message::TogglePinsDrawer => {
+                self.show_pins_drawer = !self.show_pins_drawer;
+                Task::none()
+            }
+
+            Message::OpenQuickPin => {
+                self.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Ai;
+                self.show_collab = true;
+                self.show_pins_drawer = true;
+                Task::none()
+            }
+
+            Message::OpenAiDiff => {
+                self.show_code = true;
+                self.code_tab = if self.external_change.is_some() {
+                    CodeTab::ExternalDiff
+                } else {
+                    CodeTab::LiveCode
+                };
+                self.refresh_code_cache();
+                Task::none()
+            }
+
+            Message::WelcomePromptChanged(val) => {
+                self.welcome_prompt = val;
+                Task::none()
+            }
+
+            Message::PickWelcomeStarter(prompt) => {
+                self.welcome_prompt = prompt;
+                Task::none()
+            }
+
+            Message::StartAiComposeFromWelcome => {
+                let prompt = self.welcome_prompt.trim().to_owned();
+                let effective = if prompt.is_empty() {
+                    "Compose a warm, expressive 16-bar lo-fi Rhodes and acoustic drum groove at 92 BPM with clear chord changes and balanced mix.".to_owned()
+                } else {
+                    prompt
+                };
+                self.pending_ai_prompt = Some(effective);
+                self.welcome_prompt.clear();
+                self.update(Message::NewProjectDialog)
             }
 
             Message::SelectAgentBackend(kind) => {
@@ -98,7 +155,9 @@ impl StudioApp {
                     return Task::none();
                 };
                 self.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Ai;
                 self.show_collab = true;
+                self.show_pins_drawer = true;
                 self.playhead_frame = pin.frame;
                 if let Some(pb) = &self.playback {
                     pb.seek(pin.frame);

@@ -34,6 +34,8 @@ impl StudioApp {
                 self.plugin_picker = Some((target, kind));
                 self.plugin_search.clear();
                 self.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Inspect;
+                self.show_collab = false;
                 Task::none()
             }
 
@@ -82,6 +84,8 @@ impl StudioApp {
                 self.selected_plugin_slot = slot_id;
                 if slot_id.is_some() {
                     self.show_sidebar = true;
+                    self.sidebar_tab = SidebarTab::Inspect;
+                    self.show_collab = false;
                 }
                 Task::none()
             }
@@ -312,6 +316,8 @@ impl StudioApp {
                         Ok(presets) if presets.len() > 1 => {
                             self.sf2_picker = Some((path, presets, default_track));
                             self.show_sidebar = true;
+                            self.sidebar_tab = SidebarTab::Inspect;
+                            self.show_collab = false;
                             Task::none()
                         }
                         Ok(presets) if presets.len() == 1 => {

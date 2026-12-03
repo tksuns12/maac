@@ -140,17 +140,9 @@ impl StudioApp {
                         scrollable::Scrollbar::new().width(4).scroller_width(4),
                     ),
                 ))
-                .padding([5, 10])
+                .padding([6, 10])
                 .width(Length::Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.112, 0.108, 0.160))),
-                    border: Border {
-                        color: Color::from_rgba(0.68, 0.52, 0.96, 0.38),
-                        width: 1.0,
-                        radius: 5.0.into(),
-                    },
-                    ..Default::default()
-                }),
+                .style(|t| card_style(Some(ACCENT_VIOLET), t)),
             );
         }
 
@@ -202,7 +194,7 @@ impl StudioApp {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.075, 0.084, 0.105))),
+                background: Some(Background::Color(BG_CANVAS)),
                 ..Default::default()
             })
             .into()
@@ -461,22 +453,22 @@ impl StudioApp {
         }
 
         let border_color = if is_selected {
-            Color::from_rgb(0.45, 0.74, 0.98)
+            ACCENT_BLUE
         } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.09)
+            BORDER_HAIRLINE
         };
-        let border_w = if is_selected { 1.6 } else { 1.0 };
+        let border_w = if is_selected { 1.5 } else { 1.0 };
 
         container(strip)
-            .width(Length::Fixed(186.0))
+            .width(Length::Fixed(188.0))
             .height(Length::Shrink)
-            .padding(9)
+            .padding(10)
             .style(move |_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.105, 0.118, 0.150))),
+                background: Some(Background::Color(BG_CARD)),
                 border: Border {
                     color: border_color,
                     width: border_w,
-                    radius: 6.0.into(),
+                    radius: 7.0.into(),
                 },
                 ..Default::default()
             })
@@ -592,17 +584,9 @@ impl StudioApp {
         }
 
         container(card)
-            .padding(9)
+            .padding(10)
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.112, 0.128, 0.164))),
-                border: Border {
-                    color: Color::from_rgba(0.92, 0.68, 0.26, 0.38),
-                    width: 1.0,
-                    radius: 5.0.into(),
-                },
-                ..Default::default()
-            })
+            .style(|t| card_style(Some(ACCENT_AMBER), t))
             .into()
     }
 
@@ -655,17 +639,9 @@ impl StudioApp {
         }
 
         container(body)
-            .padding(9)
+            .padding(10)
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.140, 0.120, 0.095))),
-                border: Border {
-                    color: Color::from_rgba(0.94, 0.66, 0.24, 0.52),
-                    width: 1.0,
-                    radius: 5.0.into(),
-                },
-                ..Default::default()
-            })
+            .style(|t| card_style(Some(ACCENT_AMBER), t))
             .into()
     }
 
@@ -755,17 +731,9 @@ impl StudioApp {
         .spacing(6);
 
         container(card)
-            .padding(9)
+            .padding(10)
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.118, 0.112, 0.168))),
-                border: Border {
-                    color: Color::from_rgba(0.70, 0.52, 0.98, 0.45),
-                    width: 1.2,
-                    radius: 5.0.into(),
-                },
-                ..Default::default()
-            })
+            .style(|t| card_style(Some(ACCENT_VIOLET), t))
             .into()
     }
 
@@ -916,17 +884,9 @@ impl StudioApp {
         .spacing(6);
 
         container(card)
-            .padding(9)
+            .padding(10)
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.115, 0.112, 0.165))),
-                border: Border {
-                    color: Color::from_rgba(0.66, 0.48, 0.96, 0.45),
-                    width: 1.2,
-                    radius: 5.0.into(),
-                },
-                ..Default::default()
-            })
+            .style(|t| card_style(Some(ACCENT_VIOLET), t))
             .into()
     }
 
@@ -1013,17 +973,9 @@ impl StudioApp {
         .spacing(6);
 
         container(card)
-            .padding(9)
+            .padding(10)
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.105, 0.145, 0.148))),
-                border: Border {
-                    color: Color::from_rgba(0.32, 0.84, 0.74, 0.45),
-                    width: 1.2,
-                    radius: 5.0.into(),
-                },
-                ..Default::default()
-            })
+            .style(|t| card_style(Some(ACCENT_CYAN), t))
             .into()
     }
 

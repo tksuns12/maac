@@ -444,6 +444,7 @@ impl StudioApp {
                 self.show_track_picker = !self.show_track_picker;
                 if self.show_track_picker {
                     self.show_sidebar = true;
+                    self.sidebar_tab = SidebarTab::Inspect;
                     self.show_collab = false;
                 }
                 Task::none()
@@ -606,6 +607,7 @@ impl StudioApp {
                 self.show_track_picker = false;
                 self.plugin_picker = None;
                 self.show_sidebar = true;
+                self.sidebar_tab = SidebarTab::Inspect;
                 self.show_collab = false;
                 Task::none()
             }

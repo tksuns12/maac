@@ -22,46 +22,34 @@ impl StudioApp {
         };
         let has_ext = self.external_change.is_some();
 
-        let tab_code = button(text("Live Code").size(11.5))
+        let tab_code = button(text("Live Code").size(11))
             .padding([3, 9])
-            .style(move |t, s| {
-                if tab == CodeTab::LiveCode {
-                    accent_button_style(Color::from_rgb(0.24, 0.44, 0.74), t, s)
-                } else {
-                    studio_button_style(t, s)
-                }
-            })
+            .style(move |t, s| tab_button_style(tab == CodeTab::LiveCode, ACCENT_BLUE, t, s))
             .on_press(Message::SelectCodeTab(CodeTab::LiveCode));
 
-        let tab_diff = button(text(diff_badge).size(11.5))
+        let tab_diff = button(text(diff_badge).size(11))
             .padding([3, 9])
             .style(move |t, s| {
-                if tab == CodeTab::UnsavedDiff {
-                    accent_button_style(Color::from_rgb(0.76, 0.50, 0.14), t, s)
-                } else if dirty {
-                    accent_button_style(Color::from_rgb(0.45, 0.34, 0.14), t, s)
-                } else {
-                    studio_button_style(t, s)
-                }
+                tab_button_style(tab == CodeTab::UnsavedDiff || dirty, ACCENT_AMBER, t, s)
             })
             .on_press(Message::SelectCodeTab(CodeTab::UnsavedDiff));
 
-        let tab_ext = button(text(ext_badge).size(11.5))
+        let tab_ext = button(text(ext_badge).size(11))
             .padding([3, 9])
             .style(move |t, s| {
-                if tab == CodeTab::ExternalDiff {
-                    accent_button_style(Color::from_rgb(0.14, 0.56, 0.58), t, s)
-                } else if has_ext {
-                    accent_button_style(Color::from_rgb(0.14, 0.38, 0.42), t, s)
-                } else {
-                    studio_button_style(t, s)
-                }
+                tab_button_style(tab == CodeTab::ExternalDiff || has_ext, ACCENT_CYAN, t, s)
             })
             .on_press(Message::SelectCodeTab(CodeTab::ExternalDiff));
 
-        let mut header = row![tab_code, tab_diff, tab_ext]
-            .spacing(6)
-            .align_y(Alignment::Center);
+        let tabs_tray = container(
+            row![tab_code, tab_diff, tab_ext]
+                .spacing(2)
+                .align_y(Alignment::Center),
+        )
+        .padding([2, 3])
+        .style(segment_tray_style);
+
+        let mut header = row![tabs_tray].spacing(6).align_y(Alignment::Center);
 
         if tab == CodeTab::LiveCode {
             if let Some(hl) = &self.cached_highlight {
@@ -128,15 +116,7 @@ impl StudioApp {
 
         let header_bar = container(header.padding([5, 10]))
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.105, 0.118, 0.150))),
-                border: Border {
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-                    width: 1.0,
-                    radius: 0.0.into(),
-                },
-                ..Default::default()
-            });
+            .style(chrome_bar_style);
 
         let body: Element<'a, Message> = match tab {
             CodeTab::LiveCode => {
@@ -277,9 +257,9 @@ impl StudioApp {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.068, 0.076, 0.095))),
+                background: Some(Background::Color(BG_DEEP)),
                 border: Border {
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+                    color: BORDER_HAIRLINE,
                     width: 1.0,
                     radius: 0.0.into(),
                 },

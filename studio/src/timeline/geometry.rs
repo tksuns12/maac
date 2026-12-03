@@ -7,11 +7,15 @@ use crate::project::{RollHit, RollNote};
 
 use super::{
     AudioClipDragMode, NoteDragMode, TimelineView, AUDIO_LANE_HEIGHT, AUTO_LANE_HEIGHT,
-    CHECKPOINT_BAR_HEIGHT, CHORD_TRACK_HEIGHT, DRUM_STRIP_HEIGHT, RULER_HEIGHT,
+    CHECKPOINT_BAR_HEIGHT, CHORD_TRACK_HEIGHT, DRUM_STRIP_HEIGHT, PIANO_GUTTER_WIDTH, RULER_HEIGHT,
     VELOCITY_LANE_HEIGHT,
 };
 
 impl<'a> TimelineView<'a> {
+    pub(super) fn timeline_width(&self, width: f32) -> f32 {
+        (width - PIANO_GUTTER_WIDTH).max(1.0)
+    }
+
     pub(super) fn view_window(&self) -> (f64, f64) {
         let total = self.project.total_frames.max(1) as f64;
         let visible_frac = (1.0 / self.zoom.max(1.0)) as f64;
@@ -24,14 +28,16 @@ impl<'a> TimelineView<'a> {
 
     pub(super) fn x_to_frame(&self, x: f32, width: f32) -> u64 {
         let (v0, v1) = self.view_window();
-        let frac = (x / width.max(1.0)).clamp(0.0, 1.0) as f64;
+        let tw = self.timeline_width(width);
+        let frac = ((x - PIANO_GUTTER_WIDTH) / tw).clamp(0.0, 1.0) as f64;
         let frame = v0 + frac * (v1 - v0);
         (frame.round() as u64).min(self.project.total_frames.saturating_sub(1))
     }
 
     pub(super) fn frame_to_x(&self, frame: u64, width: f32) -> f32 {
         let (v0, v1) = self.view_window();
-        (((frame as f64 - v0) / (v1 - v0)) as f32) * width
+        let tw = self.timeline_width(width);
+        PIANO_GUTTER_WIDTH + (((frame as f64 - v0) / (v1 - v0)) as f32) * tw
     }
 
     pub(super) fn snap_if_enabled(&self, frame: u64, alt_held: bool) -> u64 {
@@ -136,6 +142,9 @@ impl<'a> TimelineView<'a> {
         w: f32,
         h: f32,
     ) -> Option<(&AudioClipVisual, AudioClipDragMode)> {
+        if pos.x < PIANO_GUTTER_WIDTH {
+            return None;
+        }
         let (aud_top, aud_bot) = self.audio_clip_bounds(h)?;
         if pos.y < aud_top + 12.0 || pos.y > aud_bot {
             return None;
@@ -182,6 +191,9 @@ impl<'a> TimelineView<'a> {
     }
 
     pub(super) fn hit_test_vel_note(&self, pos: Point, w: f32, h: f32) -> Option<&RollNote> {
+        if pos.x < PIANO_GUTTER_WIDTH {
+            return None;
+        }
         let (top, bottom) = self.vel_bounds(h)?;
         if pos.y < top || pos.y > bottom {
             return None;
@@ -246,6 +258,9 @@ impl<'a> TimelineView<'a> {
     }
 
     pub(super) fn hit_test_auto_point(&self, pos: Point, w: f32, h: f32) -> Option<(usize, usize)> {
+        if pos.x < PIANO_GUTTER_WIDTH {
+            return None;
+        }
         let (top, bottom) = self.auto_bounds(h)?;
         if pos.y < top || pos.y > bottom {
             return None;
@@ -267,6 +282,9 @@ impl<'a> TimelineView<'a> {
     }
 
     pub(super) fn hit_test_hit(&self, pos: Point, w: f32, h: f32) -> Option<&RollHit> {
+        if pos.x < PIANO_GUTTER_WIDTH {
+            return None;
+        }
         let (strip_top, strip_bottom) = self.drum_bounds(h)?;
         if pos.y < strip_top || pos.y > strip_bottom {
             return None;
@@ -316,6 +334,9 @@ impl<'a> TimelineView<'a> {
         w: f32,
         h: f32,
     ) -> Option<(&RollNote, NoteDragMode)> {
+        if pos.x < PIANO_GUTTER_WIDTH {
+            return None;
+        }
         let (roll_top, roll_bottom, _, _) = self.roll_bounds(h);
         if pos.y < roll_top || pos.y > roll_bottom {
             return None;

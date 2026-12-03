@@ -359,15 +359,6 @@ pub struct AudioRegionSnapshot {
     pub elapsed_ms: u64,
 }
 
-impl AudioRegionSnapshot {
-    pub fn compact_label(&self) -> String {
-        format!(
-            "RMS {:.1} dBFS · Peak {:.1} dB · L{:.0}/M{:.0}/H{:.0}%",
-            self.rms_dbfs, self.peak_dbfs, self.low_pct, self.mid_pct, self.high_pct
-        )
-    }
-}
-
 /// Render up to 10 seconds of the focused span (`loop_range` or 4 bars around
 /// `playhead_frame`) using pure `DspEngine` and compute objective level, stereo,
 /// and 3-band spectral telemetry so the AI agent can "hear" the section numerically.

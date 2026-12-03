@@ -19,8 +19,7 @@ use std::time::{Duration, Instant};
 
 use iced::keyboard::{self, key::Named, Key};
 use iced::widget::{
-    button, canvas, container, row, scrollable, slider, space, text, text_input, toggler, Column,
-    Row, Space,
+    button, canvas, container, row, scrollable, slider, space, text, text_input, Column, Row, Space,
 };
 use iced::{
     window, Alignment, Background, Border, Color, Element, Font, Length, Subscription, Task, Theme,
@@ -106,9 +105,15 @@ const PLAYBACK_CHUNK_FRAMES: u64 = 512; // ~10.7 ms @ 48 kHz
 const SELF_SAVE_SUPPRESS: Duration = Duration::from_millis(700);
 const CHECKPOINT_SECONDS: u64 = 4;
 
-pub use message::{CodeTab, Message};
+pub use message::{CodeTab, Message, SidebarTab};
 use message::{CopiedNote, CountInState, ExternalChange};
-use styles::{accent_button_style, studio_button_style, track_chip_style};
+use styles::{
+    accent_button_style, card_style, chrome_bar_style, ghost_button_style, lcd_display_style,
+    segment_tray_style, spectral_balance_view, stereo_meter_view, studio_button_style,
+    sub_bar_style, tab_button_style, track_chip_style, ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN,
+    ACCENT_GREEN, ACCENT_RED, ACCENT_VIOLET, BG_CANVAS, BG_CARD, BG_DEEP, BG_PANEL,
+    BORDER_HAIRLINE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 
 pub struct StudioApp {
     audio: AudioEngine,
@@ -169,6 +174,11 @@ pub struct StudioApp {
 
     // AI + Human Live Collaboration (Chat, Review Pins, Shared Focus, Audio Telemetry, A/B)
     show_collab: bool,
+    sidebar_tab: SidebarTab,
+    show_daw_tools: bool,
+    show_pins_drawer: bool,
+    welcome_prompt: String,
+    pending_ai_prompt: Option<String>,
     detected_agents: Vec<DetectedAgent>,
     selected_agent: Option<AgentKind>,
     auto_loop_ai_edit: bool,
@@ -308,7 +318,12 @@ impl StudioApp {
             cached_unsaved_diff: DiffSummary::default(),
             cached_changed_lines: HashSet::new(),
             external_change: None,
-            show_collab: false,
+            show_collab: true,
+            sidebar_tab: SidebarTab::Ai,
+            show_daw_tools: false,
+            show_pins_drawer: false,
+            welcome_prompt: String::new(),
+            pending_ai_prompt: None,
             detected_agents,
             selected_agent,
             auto_loop_ai_edit: true,
@@ -859,6 +874,9 @@ impl StudioApp {
             self.sync_preview_project();
             self.apply_live_mutes();
             self.refresh_selected_note_info();
+            if source_changed {
+                return self.update(Message::RefreshAudioSnapshot);
+            }
             return Task::none();
         }
 
@@ -888,6 +906,8 @@ impl StudioApp {
         self.plugin_picker = None;
         self.sf2_picker = None;
         self.edit_error = None;
+        self.sidebar_tab = SidebarTab::Ai;
+        self.show_collab = true;
         self.ab_comparison = None;
         self.audio_snapshot = None;
         self.audio_snapshot_busy = false;
@@ -902,6 +922,7 @@ impl StudioApp {
             self.next_pin_id = 1;
             self.collab_chat.clear();
         }
+        self.show_pins_drawer = !self.collab_pins.is_empty();
         {
             let mut rack = self
                 .host_rack
@@ -965,7 +986,22 @@ impl StudioApp {
         if was_playing {
             self.audio.set_playing(true);
         }
-        Task::none()
+        let measure_task = self.update(Message::RefreshAudioSnapshot);
+        if let Some(prompt) = self.pending_ai_prompt.take() {
+            if !self.detected_agents.is_empty() {
+                let ai_task = self.update(Message::SendCollabPrompt(Some(prompt)));
+                return Task::batch([measure_task, ai_task]);
+            } else {
+                self.collab_prompt_input = prompt;
+                let copy_task = self.update(Message::CopyCollabContext);
+                self.last_reload_note = Some(
+                    "Created project & copied AI prompt context (no local CLI agent detected)"
+                        .into(),
+                );
+                return Task::batch([measure_task, copy_task]);
+            }
+        }
+        measure_task
     }
 
     fn persist_collab_file(&self) {

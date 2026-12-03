@@ -93,7 +93,14 @@ impl StudioApp {
             | Message::CloseSf2Picker
             | Message::SamplerImported { .. } => self.update_plugins(message),
             Message::ToggleCollabPanel
-            | Message::SetSidebarCollab(..)
+            | Message::SelectSidebarTab(..)
+            | Message::ToggleDawTools
+            | Message::TogglePinsDrawer
+            | Message::OpenQuickPin
+            | Message::OpenAiDiff
+            | Message::WelcomePromptChanged(..)
+            | Message::PickWelcomeStarter(..)
+            | Message::StartAiComposeFromWelcome
             | Message::SelectAgentBackend(..)
             | Message::ToggleAutoLoopAiEdit
             | Message::CollabPinDraftChanged(..)

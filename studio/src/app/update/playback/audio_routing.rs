@@ -11,6 +11,8 @@ impl StudioApp {
                     self.selected_note_address = None;
                     self.selected_notes.clear();
                     self.selected_hit_address = None;
+                    self.sidebar_tab = SidebarTab::Audio;
+                    self.show_collab = false;
                 }
                 Task::none()
             }
@@ -515,6 +517,8 @@ impl StudioApp {
                 entry_index,
             } => {
                 self.selected_harmony_slot = Some((harmony_id, entry_index));
+                self.sidebar_tab = SidebarTab::Arrange;
+                self.show_collab = false;
                 Task::none()
             }
             Message::SetHarmonyChord {

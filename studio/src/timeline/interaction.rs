@@ -9,7 +9,7 @@ use maac::dsp::RenderSpan;
 
 use super::{
     AudioClipDrag, AudioClipDragMode, AutoPointDrag, HitDrag, InteractionState, NoteDrag,
-    NoteDragMode, TimelineAction, TimelineView, VelDrag, RULER_HEIGHT,
+    NoteDragMode, TimelineAction, TimelineView, VelDrag, PIANO_GUTTER_WIDTH, RULER_HEIGHT,
 };
 
 impl TimelineView<'_> {
@@ -37,7 +37,9 @@ impl TimelineView<'_> {
                         let pan = if dx.abs() > 0.01 { -dx } else { -dy };
                         return (true, Some(TimelineAction::Pan(pan * 0.06)));
                     } else if dy.abs() > 0.01 {
-                        let anchor = (pos.x / bounds.width.max(1.0)).clamp(0.0, 1.0);
+                        let anchor = ((pos.x - PIANO_GUTTER_WIDTH)
+                            / self.timeline_width(bounds.width))
+                        .clamp(0.0, 1.0);
                         return (true, Some(TimelineAction::Zoom { delta: dy, anchor }));
                     }
                 }
@@ -54,6 +56,22 @@ impl TimelineView<'_> {
             }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(pos) = cursor.position_in(bounds) {
+                    // Clicking inside the left piano keyboard gutter auditions that MIDI pitch.
+                    if pos.x < PIANO_GUTTER_WIDTH {
+                        let (roll_top, roll_bottom, _, _) = self.roll_bounds(bounds.height);
+                        if pos.y >= roll_top && pos.y <= roll_bottom {
+                            let midi = self.y_to_midi(pos.y, bounds.height).clamp(0, 127) as u8;
+                            return (
+                                true,
+                                Some(TimelineAction::AuditionPitch {
+                                    track_idx: None,
+                                    midi,
+                                    velocity: 0.85,
+                                }),
+                            );
+                        }
+                        return (true, None);
+                    }
                     let raw_frame = self.x_to_frame(pos.x, bounds.width);
                     let in_ruler = pos.y <= RULER_HEIGHT;
                     if in_ruler {
@@ -445,7 +463,7 @@ impl TimelineView<'_> {
                     if drag.moved {
                         let (v0, v1) = self.view_window();
                         let dx = drag.current_x - drag.start_x;
-                        let df = (dx as f64 / bounds.width.max(1.0) as f64) * (v1 - v0);
+                        let df = (dx as f64 / self.timeline_width(bounds.width) as f64) * (v1 - v0);
                         let sr = f64::from(self.project.sample_rate_hz.max(1));
                         let asset_sr = f64::from(drag.asset_rate.max(1));
                         let speed = f64::from(drag.speed.max(0.01));
@@ -559,7 +577,8 @@ impl TimelineView<'_> {
                             }
                         } else {
                             let (v0, v1) = self.view_window();
-                            let df = (dx as f64 / bounds.width.max(1.0) as f64) * (v1 - v0);
+                            let df =
+                                (dx as f64 / self.timeline_width(bounds.width) as f64) * (v1 - v0);
                             let delta_q16 = (df / (self.quarter_frames() / 4.0)).round() as i64;
                             if delta_q16 != 0 {
                                 return (
@@ -590,7 +609,7 @@ impl TimelineView<'_> {
                     let dx = drag.current_pos.x - drag.start_pos.x;
                     let dy = drag.start_pos.y - drag.current_pos.y; // up = positive semitones
                     let (v0, v1) = self.view_window();
-                    let df = (dx as f64 / bounds.width.max(1.0) as f64) * (v1 - v0);
+                    let df = (dx as f64 / self.timeline_width(bounds.width) as f64) * (v1 - v0);
                     let delta_q16 = (df / (self.quarter_frames() / 4.0)).round() as i64;
 
                     match drag.mode {
@@ -677,6 +696,14 @@ impl TimelineView<'_> {
             return mouse::Interaction::ResizingHorizontally;
         }
         if let Some(pos) = cursor.position_in(bounds) {
+            if pos.x < PIANO_GUTTER_WIDTH {
+                let (roll_top, roll_bottom, _, _) = self.roll_bounds(bounds.height);
+                return if pos.y >= roll_top && pos.y <= roll_bottom {
+                    mouse::Interaction::Pointer
+                } else {
+                    mouse::Interaction::default()
+                };
+            }
             if pos.y <= RULER_HEIGHT || state.shift_held {
                 return mouse::Interaction::Crosshair;
             }

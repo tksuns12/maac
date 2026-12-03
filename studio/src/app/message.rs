@@ -24,6 +24,14 @@ pub enum CodeTab {
     ExternalDiff,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SidebarTab {
+    Inspect,
+    Arrange,
+    Audio,
+    Ai,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ExternalChange {
     pub(super) prev_source: String,
@@ -229,7 +237,7 @@ pub enum Message {
     DismissExternalChange,
     // AI + Human Live Collaboration
     ToggleCollabPanel,
-    SetSidebarCollab(bool),
+    SelectSidebarTab(SidebarTab),
     SelectAgentBackend(AgentKind),
     ToggleAutoLoopAiEdit,
     CollabPinDraftChanged(String),
@@ -376,6 +384,13 @@ pub enum Message {
     RunAnalysis,
     AnalysisFinished(Result<AnalysisSummary, String>),
     ToggleSidebar,
+    ToggleDawTools,
+    TogglePinsDrawer,
+    OpenQuickPin,
+    OpenAiDiff,
+    WelcomePromptChanged(String),
+    PickWelcomeStarter(String),
+    StartAiComposeFromWelcome,
     ToggleMetronome,
     ToggleCountIn,
     ToggleVelocityLane,
