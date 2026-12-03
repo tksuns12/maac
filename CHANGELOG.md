@@ -5,6 +5,73 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.7.5] — 2026-12-03
+
+Feature release expanding **MaaC Studio** into a complete cross-platform native
+MaaC DAW with audio I/O selection, multi-track WAV stems export, native `audio`
+clips (waveform lane, direct timeline drag/trim/fades, WAV import/drop, and live
+`cpal` mic recording), `maac.takes/1` takes & comping, `harmony`/`voicings`
+chord track editing, advanced timing & graph routing (`meter`, `tempo` ramps,
+parallel send FX buses, external `fx.compressor/1` sidechain ducking, and
+`core.lfo/1` modulation), cross-platform Windows Win32 and Linux X11 native
+plugin UI windows, and desktop polish (app icons, Recent Projects, and window
+drag-and-drop). Core `maac` DSP and compiler output remain bit-identical and
+unchanged from `0.7.4`.
+
+### Added
+
+- **Desktop Polish & Workflow (`studio/`):**
+  - Generated native app icons for macOS (`.icns`), Windows (`.ico`), Linux
+    (`.png` + `.desktop`), and runtime window icons (`64x64` RGBA).
+  - Added persistent **Recent Projects** (welcome screen + top-bar `Open ▾`
+    strip) and **window drag-and-drop** for `.maac`, `.wav`, `.mid`/`.midi`,
+    and `.sf2`/`.sfz` files.
+- **Audio I/O Device Selector & Multi-Track WAV Stems Export:**
+  - Interactive footer `Audio ▾` strip to switch output and input audio devices
+    live without restarting.
+  - One-click **Multi-Track `Stems`** export writing `00_master.wav` plus one
+    isolated `01_<track>.wav` per instrument/kit track through the exact mix
+    graph.
+- **Native MaaC `audio` Clips, Direct Timeline Editing, & Live Mic Recording:**
+  - Dedicated `AUDIO CLIPS` timeline waveform lane with stereo/mono peak
+    envelopes, fade-in/fade-out ramp overlays, and **direct mouse drag-to-move
+    and left/right edge-trimming**.
+  - `.wav` dialog & drag-and-drop import plus live `cpal` microphone/line
+    recording (`Mic ●`) writing SHA-256 pinned `pcm_f32le_interleaved/1` assets
+    (`audio/*.pcm`) and transactional `at`/`gain`/`speed`/`reverse`/`fade_in`/
+    `fade_out`/`trim`/delete editing.
+- **Native MaaC Takes & Comping (`maac.takes/1`):**
+  - Sidebar `TAKES & COMPING` card to promote any audio clip into a take group
+    (`→ Takes`), record live `Mic` takes or import alternate `.wav` takes
+    matched to the group's format, switch active takes per comp region
+    atomically, and `Split` comp regions into adjacent phrase slices.
+- **Native MaaC `harmony` / `voicings` Chord Track:**
+  - Top **Chord Track** timeline strip below the bar ruler showing every
+    `harmony` progression and transposed modulation (`+2` etc.), paired with a
+    sidebar `HARMONY · CHORD TRACK` card to swap chord symbols across all linked
+    parts simultaneously, split/delete chord slots, or scaffold a starter
+    progression (`+ Harmony`).
+- **Advanced Timing & Graph Routing UI (`METER · TEMPO RAMPS · ROUTING`):**
+  - Transactional editing for `meter` time signatures (`4/4`, `3/4`, `6/8`,
+    `5/4`, `7/8`), multi-point `tempo` ramps (`+ Accel` / `+ Rit` with
+    `linear`/`step` shape toggles), parallel Reverb/Delay `send` FX buses with
+    per-track send toggles, external `fx.compressor/1` sidechain ducking, and
+    `core.lfo/1` + `modulate` LFO modulation (`Sin`/`Tri`/`Saw`/`Sq`).
+- **Cross-Platform Native Plugin UI Windows:**
+  - Extended VST3 (`IPlugView`) and CLAP (`clap.gui`) floating native plugin UI
+    hosting beyond macOS Cocoa to **Windows Win32 (`HWND`)** (`user32`/`kernel32`
+    FFI) and **Linux X11** (dynamically loaded `libX11.so.6` via `libloading`)
+    with zero new crate dependencies.
+
+### Changed
+
+- **MaaC Studio Modularization:** split large monolithic Studio modules
+  (`editor.rs`, `mixer.rs`, `timeline.rs`, `view_sidebar.rs`, `app/mod.rs`,
+  `update/editing.rs`, `update/playback.rs`) into focused domain submodules.
+- Refreshed `docs/assets/maac-studio.png` showcasing the Chord Track, piano
+  roll, automation curve, drum strip, and arrangement inspector on "Lantern
+  Street".
+
 ## [0.7.4] — 2026-12-03
 
 Feature release adding first-class **Windows x86_64** CI and prebuilt release

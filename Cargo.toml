@@ -1,6 +1,6 @@
 [package]
 name = "maac"
-version = "0.7.4"
+version = "0.7.5"
 edition = "2021"
 description = "MaaC (Music as a Code) parser, compiler, and renderer"
 license = "Apache-2.0"

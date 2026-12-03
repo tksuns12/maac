@@ -2,13 +2,15 @@
 
 A native Rust companion studio GUI for [MaaC (Music as a Code)](../README.md), built with `iced`, `cpal`, and `maac` linked in-process inside this monorepo.
 
-![MaaC Studio editing "Morning Ferry" with piano roll, automation curve, drum hits, and arrangement inspector](../docs/assets/maac-studio.png)
+![MaaC Studio editing "Lantern Street" with Harmony Chord Track, piano roll, automation curve, drum hits, and arrangement inspector](../docs/assets/maac-studio.png)
 
 ## Features
 
 - **Desktop workflow & packaging:** native app icons across macOS (`.icns`), Windows (`.ico`), and Linux (`.png` + `.desktop`), persistent **Recent Projects** (on the welcome screen and top-bar `Open ▾` quick strip), and **drag-and-drop** onto the window to open `.maac` scores, import `.wav` audio clips at the playhead, import `.mid`/`.midi` files, or import `.sf2`/`.sfz` sampler banks.
 - **In-process live playback & Audio I/O selector:** opens `.maac` projects with `BackgroundSession` + `Playback` + `cpal` CoreAudio/ALSA/WASAPI output (allocation-free audio callback with 5 ms de-click play/pause fades) and an interactive footer `Audio ▾` device selector to switch output/input audio devices live without restarting.
-- **Native MaaC `audio` Clips, WAV Import, & Live Mic Recording:** renders `audio` clips with stereo/mono waveform envelopes in a dedicated `AUDIO CLIPS` timeline lane, imports `.wav` files via dialog or drag-and-drop, captures live microphone/line audio via `cpal` (`Mic` button in the sub-bar with live peak meter & duration), writes deterministic SHA-256 pinned `pcm_f32le_interleaved/1` assets (`audio/*.pcm`), and edits clip `at`, `gain`, `speed`, `reverse`, `trim_in`/`trim_out`, or deletion transactionally in `.maac`.
+- **Native MaaC `audio` Clips, Direct Timeline Drag/Trim/Fades, WAV Import, & Live Mic Recording:** renders `audio` clips with stereo/mono waveform envelopes and fade-in/fade-out ramps in a dedicated `AUDIO CLIPS` timeline lane, supports **direct timeline drag-to-move and left/right edge-trimming**, imports `.wav` files via dialog or drag-and-drop, captures live microphone/line audio via `cpal` (`Mic` button in the sub-bar with live peak meter & duration), writes deterministic SHA-256 pinned `pcm_f32le_interleaved/1` assets (`audio/*.pcm`), and edits clip `at`, `gain`, `speed`, `reverse`, `fade_in`/`fade_out`, `trim_in`/`trim_out`, or deletion transactionally in `.maac`.
+- **Native MaaC Takes & Comping (`maac.takes/1`):** promote any audio clip into a `maac.takes/1` take group (`→ Takes`), record additional live `Mic` takes or import alternate `.wav` takes matching the group's format, switch active takes per comp region in a single atomic transaction, and `Split` comp regions cleanly into adjacent phrase slices with live `[take]` badges on the waveform lane.
+- **Native MaaC `harmony` / `voicings` Chord Track:** renders a dedicated top **Chord Track** strip below the bar ruler showing every `harmony` progression and transposed modulation (`+2` etc.), plus a sidebar `HARMONY · CHORD TRACK` card to swap chord symbols across all linked parts (`piano`, `guitar`, `bass`, `pad`) simultaneously, split/delete chord slots, or scaffold a starter progression (`+ Harmony`).
 - **Advanced MaaC Timing & Graph Routing (`METER · TEMPO RAMPS · ROUTING`):** edit project `meter` time signatures (`4/4`, `3/4`, `6/8`, `5/4`, `7/8`) and multi-point `tempo` ramps (`+ Accel` / `+ Rit` with `linear`/`step` shape toggles), create parallel **Reverb/Delay `send` FX buses** with per-track send routing toggles, wire external **`fx.compressor/1` sidechain ducking** (`detector = external`), and attach **`core.lfo/1` + `modulate`** LFO modulation (`Sin`/`Tri`/`Saw`/`Sq`) atomically into `.maac`.
 - **Bar grid, snapping, & seamless looping:** `MeterMap`/`TempoMap`-driven bar ruler (`Bar X.Y` readout), bar-snapped click-to-seek (`Alt` for free seek), drag on the ruler (or `Shift`+drag on the piano roll) to set a bar-snapped seamless bit-exact loop, double-click a region to loop it, right-click to clear loop, and `Auto-Follow` viewport scrolling (`L` loop, `S` snap, `F` follow).
 - **Drum Hit & Automation Curve Editing:** click or drag drum bars in the bottom `HITS` strip (vertical = velocity, horizontal = timing, double-click = add hit, sidebar = switch kit piece `key` / duplicate / delete / Make Unique), and visualize/edit `automation` curves directly on the timeline automation lane (drag control points vertically, double-click to add points, switch `step`/`linear`/`exponential` shapes, or delete points in the inspector).
@@ -35,7 +37,7 @@ To build a standalone macOS `MaaC Studio.app` release archive locally:
 
 ```sh
 cargo build --manifest-path studio/Cargo.toml --release --locked
-bash studio/scripts/bundle_macos_app.sh 0.7.4 studio/target/release/maac-studio studio/target/bundle
+bash studio/scripts/bundle_macos_app.sh 0.7.5 studio/target/release/maac-studio studio/target/bundle
 ```
 
 On Linux (Ubuntu/Debian), install the ALSA and display development headers before building or packaging:
@@ -43,14 +45,14 @@ On Linux (Ubuntu/Debian), install the ALSA and display development headers befor
 ```sh
 sudo apt-get install -y pkg-config libasound2-dev libwayland-dev libxkbcommon-dev libx11-dev
 cargo build --manifest-path studio/Cargo.toml --release --locked
-bash studio/scripts/bundle_linux.sh 0.7.4 x86_64-unknown-linux-gnu studio/target/release/maac-studio studio/target/bundle
+bash studio/scripts/bundle_linux.sh 0.7.5 x86_64-unknown-linux-gnu studio/target/release/maac-studio studio/target/bundle
 ```
 
 On Windows (PowerShell):
 
 ```powershell
 cargo build --manifest-path studio/Cargo.toml --release --locked
-.\studio\scripts\bundle_windows.ps1 -Version 0.7.4 -Target x86_64-pc-windows-msvc -BinaryPath studio\target\release\maac-studio.exe -OutDir studio\target\bundle
+.\studio\scripts\bundle_windows.ps1 -Version 0.7.5 -Target x86_64-pc-windows-msvc -BinaryPath studio\target\release\maac-studio.exe -OutDir studio\target\bundle
 ```
 
 > On macOS with CLT 26.6 + leftover 27.0 SDK, export `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk` before running Cargo.
