@@ -42,9 +42,9 @@ reports what a render sounds like in numbers: loudness per section, peaks,
 octave bands, buried or mistuned notes. A producer who cannot listen can
 still check a mix.
 
-**Status:** experimental, version 0.7.3. Tested on macOS and Linux, with
-prebuilt binaries for both. The [changelog](CHANGELOG.md) records what has
-changed.
+**Status:** experimental, version 0.7.4. Tested on macOS, Linux, and Windows,
+with prebuilt binaries for all three. The [changelog](CHANGELOG.md) records what
+has changed.
 
 ## Listen
 
@@ -145,22 +145,24 @@ and nodes connect into a mix.
 
 **Prebuilt binary.** Download the archive for your platform from the
 [latest release](https://github.com/tksuns12/maac/releases/latest): macOS on
-Apple silicon (`aarch64-apple-darwin`) or Linux on x86_64 or arm64
-(`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`). The Linux binaries
-need glibc 2.35 or newer (Ubuntu 22.04, Debian 12). Each archive holds
-`maac` and the examples, and has a `.sha256` checksum beside it. On a Mac:
+Apple silicon (`aarch64-apple-darwin`), Linux on x86_64 or arm64
+(`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), or Windows on x86_64
+(`x86_64-pc-windows-msvc`, `.zip`). The Linux binaries need glibc 2.35 or newer
+(Ubuntu 22.04, Debian 12). Each archive holds `maac` and the examples, and has a
+`.sha256` checksum beside it. On a Mac:
 
 ```sh
-curl -LO https://github.com/tksuns12/maac/releases/download/v0.7.3/maac-v0.7.3-aarch64-apple-darwin.tar.gz
-tar -xzf maac-v0.7.3-aarch64-apple-darwin.tar.gz
-cd maac-v0.7.3-aarch64-apple-darwin
+curl -LO https://github.com/tksuns12/maac/releases/download/v0.7.4/maac-v0.7.4-aarch64-apple-darwin.tar.gz
+tar -xzf maac-v0.7.4-aarch64-apple-darwin.tar.gz
+cd maac-v0.7.4-aarch64-apple-darwin
 ./maac --version
 ```
 
 Prebuilt companion GUI archives for macOS Apple silicon
-(`maac-studio-v0.7.3-aarch64-apple-darwin.tar.gz`, containing `MaaC Studio.app`)
-and Linux x86_64 (`maac-studio-v0.7.3-x86_64-unknown-linux-gnu.tar.gz`)
-are also attached to each GitHub release.
+(`maac-studio-v0.7.4-aarch64-apple-darwin.tar.gz`, containing `MaaC Studio.app`),
+Linux x86_64 (`maac-studio-v0.7.4-x86_64-unknown-linux-gnu.tar.gz`), and
+Windows x86_64 (`maac-studio-v0.7.4-x86_64-pc-windows-msvc.zip`) are also
+attached to each GitHub release.
 
 Move `maac` to a directory on your `PATH` to run it from anywhere. macOS
 quarantines a binary downloaded with a web browser; run
@@ -177,7 +179,7 @@ folder, which is in the repository and in each release archive.
 
 **From source,** on any platform with a current stable
 [Rust toolchain](https://rustup.rs); with rustup, the build uses the version in
-`rust-toolchain.toml`. Windows and Intel Macs are untested.
+`rust-toolchain.toml`. Intel Macs are untested.
 
 ```sh
 git clone https://github.com/tksuns12/maac.git

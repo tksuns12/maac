@@ -5,6 +5,44 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.7.4] — 2026-12-03
+
+Feature release adding first-class **Windows x86_64** CI and prebuilt release
+archives for both the `maac` CLI and **MaaC Studio**, alongside first-class
+`chord` voicing/strum editing and MaaC connected-note `slur` / `slide` /
+expression authoring in Studio (core `maac` DSP and compiler output remain
+bit-identical and unchanged from `0.7.3`).
+
+### Added
+
+- **Windows x86_64 CI & Release Packaging:**
+  - Added `Studio Windows checks` (`windows-latest`) to `.github/workflows/ci.yml`,
+    `Build x86_64-pc-windows-msvc` (CLI `.zip` + `.sha256`) and
+    `Build MaaC Studio (x86_64-pc-windows-msvc)` (Studio `.zip` + `.sha256`) to
+    `.github/workflows/release.yml`, and `studio/scripts/bundle_windows.ps1`.
+  - Added Windows UTF-8 clipboard support (PowerShell `Set-Clipboard` with
+    `clip.exe` fallback) and Windows agent CLI detection (`USERPROFILE` and
+    `.exe`/`.cmd`/`.bat` suffixes) in `studio/src/collab.rs`.
+- **MaaC Studio (`studio/`) — Chord Editor & Expressive Articulation UI:**
+  - **First-class `chord` Inspector:** edit `chord` `pitches` directly in the
+    sidebar (remove individual voices, transpose `-1`/`+1` or `-12`/`+12`, invert
+    up/down, add interval voices `+m3`/`+M3`/`+P5`/`+m7`/`+M7`/`+8va`) and adjust
+    `strum` timing/direction (`Off`, `15ms`, `30ms`, `60ms`, `↓`/`↑`), preserving
+    `.maac` formatting and Undo/Redo atomicity.
+  - **Connected-note `slur` / `slide` & per-note expression authoring:** toggle
+    MaaC `join` (`Off`, `Slur`, `Slide 60ms`, `Slide 140ms`) against the previous
+    note in the same pattern, and apply or clear per-note `expressions` curves
+    (`Vibrato`, `Pitch Scoop`, `Pitch Fall`, `Gain Swell`, `Clear`).
+  - **Timeline expression visualization:** extracts `join` and `expressions`
+    from compiled plan events and renders gold slur arcs, cyan slide connector
+    lines, and violet expression accent bars directly on the piano roll.
+
+### Fixed
+
+- **MaaC Studio (`studio/Cargo.lock`):** aligned `gpu-allocator 0.27.0` on
+  `windows 0.58.0` to match `wgpu-hal 27.0.4`'s DX12 backend, fixing Windows
+  MSVC compilation.
+
 ## [0.7.3] — 2026-12-02
 
 Feature release turning **MaaC Studio** into a complete from-scratch songwriting,
