@@ -5,6 +5,29 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.7.7] — 2026-12-04
+
+Feature release adding a **cross-platform built-in self-updater** to
+**MaaC Studio** (GitHub Releases background check, cryptographic SHA-256
+verification, atomic swap with backup/rollback across macOS `.app`, Linux, and
+Windows, unsaved-changes guard, and automatic relaunch back into the open
+`.maac` project) with zero new crate dependencies. Core `maac` remains strictly
+offline and bit-identical to `0.7.6`.
+
+### Added
+
+- **Built-In Self-Updater (`studio/`):**
+  - Silent background check against GitHub Releases on startup (offline-safe;
+    disable with `MAAC_STUDIO_NO_UPDATE_CHECK=1`) plus clickable `vX.Y.Z`
+    manual check chip on the welcome screen and status bar.
+  - Strict download host validation (`github.com/tksuns12/maac/releases`) and
+    pure-Rust **SHA-256** verification against each release's `.sha256` file
+    before extracting.
+  - Atomic swap with backup/rollback across **macOS** (`MaaC Studio.app` with
+    automatic `com.apple.quarantine` removal), **Linux** (`maac-studio`), and
+    **Windows** (`maac-studio.exe`), guarded against unsaved `.maac` edits and
+    relaunching directly back into the active project.
+
 ## [0.7.6] — 2026-12-04
 
 Feature release redesigning **MaaC Studio** around an **AI-first Obsidian Studio**
