@@ -5,6 +5,53 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.7.6] — 2026-12-04
+
+Feature release redesigning **MaaC Studio** around an **AI-first Obsidian Studio**
+workspace (Cursor/Zed-style AI Co-Producer main panel, 0-to-1 Compose from
+Prompt launcher, automatic 3-band spectral telemetry, piano keyboard roll,
+matte-black transport LCD, and stereo LED peak metering) alongside refreshed
+README showcases highlighting existing DAW compatibility (VST3/CLAP/AUv2
+plugins with Freeze → `.maac`, `.mid` MIDI round-trip, `.sf2`/`.sfz` SoundFont
+import, and `.wav` clips & takes). Core `maac` DSP and compiler output remain
+bit-identical and unchanged from `0.7.5`.
+
+### Added
+
+- **AI-First Co-Producer Workspace (`studio/`):**
+  - Promoted **`✦ AI` Co-Producer** to the primary right panel (~31% width,
+    default first tab) with auto-measured focused audio telemetry (**RMS, Peak,
+    Stereo Width**, plus a visual **3-band Low / Mid / High spectral balance
+    bar**), collapsible bar-anchored **Review Pins**, full-height conversation /
+    4 clickable musical starter cards (`Arrange`, `Harmony`, `Groove`, `Mix`),
+    docked prompt composer, and a `Diff (+N/-M)` button on the zero-stop A/B
+    review banner.
+  - Added a **0-to-1 `✦ COMPOSE FROM PROMPT`** hero welcome launcher with
+    one-click genre chips (`Lo-fi Chill`, `Synthwave Drive`, `Piano Ballad`,
+    `Jazz Trio`) and local CLI agent selector (`claude`, `codex`, `gemini`,
+    `agy`).
+- **Obsidian Studio UI & Tactile Piano Roll (`studio/`):**
+  - Unified Obsidian Studio design tokens, matte-black DAW transport LCD (`BPM`,
+    bar/clock, exact/sync status), 12-segment stereo LED peak meter, streamlined
+    sub-bar (`Code` / `+ Pin` / `Mixer` / collapsible `Tools ▾` drawer), and
+    tabbed secondary drawers (`Inspect`, `Arrange`, `Audio`).
+  - Added a **44 px clickable piano keyboard gutter** with octave `C` labels,
+    black-key row shading, rounded tactile notes, rounded chord pills, and
+    gutter rails (`BARS`, `CHORD`, `VEL`, `AUTO`, `AUDIO`, `HITS`).
+- **Documentation & Showcase Media:**
+  - Upgraded GitHub README hero tour (70s), 5 live MaaC Studio song demos, and
+    a new **Bring your own plugins, MIDI & SoundFonts** section with a 28s
+    loudness-matched A/B/C comparison (`Built-in Synth` → `Salamander Yamaha C5`
+    `.sfz` Grand Piano → CLAP `Dexed` + `Dragonfly Hall Reverb`) and live mixer
+    screenshots (`docs/assets/maac-studio-welcome.png`,
+    `docs/assets/maac-studio-plugins.png`).
+
+### Fixed
+
+- **Windows CI CRLF Stability:** enforced LF line endings for pinned schema
+  JSON fixtures in `.gitattributes` and normalized line endings in `studio`
+  takes round-trip tests under Windows `core.autocrlf=true`.
+
 ## [0.7.5] — 2026-12-03
 
 Feature release expanding **MaaC Studio** into a complete cross-platform native

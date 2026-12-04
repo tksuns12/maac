@@ -2,7 +2,7 @@
 
 [package]
 name = "maac-studio"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 description = "Companion native Rust studio GUI for MaaC (Music as a Code)"
 license = "Apache-2.0"

@@ -49,7 +49,7 @@ reports what a render sounds like in numbers: loudness per section, peaks,
 octave bands, buried or mistuned notes. A producer who cannot listen can
 still check a mix.
 
-**Status:** experimental, version 0.7.5. Tested on macOS, Linux, and Windows,
+**Status:** experimental, version 0.7.6. Tested on macOS, Linux, and Windows,
 with prebuilt binaries for all three. The [changelog](CHANGELOG.md) records what
 has changed.
 
@@ -202,16 +202,16 @@ Apple silicon (`aarch64-apple-darwin`), Linux on x86_64 or arm64
 `.sha256` checksum beside it. On a Mac:
 
 ```sh
-curl -LO https://github.com/tksuns12/maac/releases/download/v0.7.5/maac-v0.7.5-aarch64-apple-darwin.tar.gz
-tar -xzf maac-v0.7.5-aarch64-apple-darwin.tar.gz
-cd maac-v0.7.5-aarch64-apple-darwin
+curl -LO https://github.com/tksuns12/maac/releases/download/v0.7.6/maac-v0.7.6-aarch64-apple-darwin.tar.gz
+tar -xzf maac-v0.7.6-aarch64-apple-darwin.tar.gz
+cd maac-v0.7.6-aarch64-apple-darwin
 ./maac --version
 ```
 
 Prebuilt companion GUI archives for macOS Apple silicon
-(`maac-studio-v0.7.5-aarch64-apple-darwin.tar.gz`, containing `MaaC Studio.app`),
-Linux x86_64 (`maac-studio-v0.7.5-x86_64-unknown-linux-gnu.tar.gz`), and
-Windows x86_64 (`maac-studio-v0.7.5-x86_64-pc-windows-msvc.zip`) are also
+(`maac-studio-v0.7.6-aarch64-apple-darwin.tar.gz`, containing `MaaC Studio.app`),
+Linux x86_64 (`maac-studio-v0.7.6-x86_64-unknown-linux-gnu.tar.gz`), and
+Windows x86_64 (`maac-studio-v0.7.6-x86_64-pc-windows-msvc.zip`) are also
 attached to each GitHub release.
 
 Move `maac` to a directory on your `PATH` to run it from anywhere. macOS
