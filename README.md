@@ -4,9 +4,9 @@
 
 # MaaC (Music as a Code)
 
-**Write music as text. Render it to audio.**<br>
-Every sound is synthesized from code, with no recordings or sound libraries to download.<br>
-On the same machine and build, the same source renders to the same bytes, offline.
+**Write music as text. Co-produce with AI agents. Render with built-in synths — or your own plugins.**<br>
+Start offline with zero downloads, or bring your existing **VST3 / CLAP / AUv2** plugins, **`.mid` MIDI**, **`.sf2`/`.sfz` SoundFonts**, and **`.wav`** clips into MaaC Studio.<br>
+Freeze any plugin track back into `.maac` for deterministic, versionable, byte-identical offline renders.
 
 [![CI](https://github.com/tksuns12/maac/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tksuns12/maac/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/tksuns12/maac?label=release&color=orange)](https://github.com/tksuns12/maac/releases/latest)
@@ -20,22 +20,29 @@ On the same machine and build, the same source renders to the same bytes, offlin
 [![For people and AI models](https://img.shields.io/badge/for-people%20and%20AI%20models-8250df.svg)](docs/ai-producer-guide.md)
 [![Discussions](https://img.shields.io/badge/discussions-ask%20or%20share-2ea44f.svg?logo=github)](https://github.com/tksuns12/maac/discussions)
 
-[Listen](#listen) · [What a score looks like](#what-a-score-looks-like) · [Install](#install) · [Quick start](#quick-start) · [Documentation](#documentation)
+[Listen](#listen) · [Bring your own plugins & MIDI](#bring-your-own-plugins-midi--soundfonts) · [What a score looks like](#what-a-score-looks-like) · [Install](#install) · [Quick start](#quick-start) · [Documentation](#documentation)
 
 </div>
 
-https://github.com/user-attachments/assets/5267df8e-7702-46f0-a5bd-edf78ea8b474
+https://github.com/user-attachments/assets/6ce8c42c-963c-4cb7-853a-da84c40e0bf9
 
-A 50-second tour: a song written as text, rendered, edited and measured. The
-terminal output is redrawn from real `maac` 0.6.1 runs.
+A 70-second tour: a song written as plain text, co-produced live in MaaC Studio
+with an AI agent, edited with instant A/B review, imported from `.mid` MIDI,
+upgraded live from built-in synth → Salamander Yamaha C5 `.sfz` Grand Piano →
+CLAP `Dexed` + `Dragonfly Hall Reverb`, and measured objectively with
+`maac analyze`.
 
-MaaC is a text language for music, and a Rust command-line tool that turns it
-into audio. You write a score, its instruments and its mix as plain `.maac`
-source. `maac` checks it, compiles it to an inspectable performance plan and
-renders a WAV file. Every sound is synthesized from code, with no recordings or
-sound libraries to download. On the same machine and build, the same source
-always renders to the same bytes, offline. Across platforms the audio matches to
-within floating-point rounding, not bit for bit.
+MaaC is a text language for music, a Rust command-line engine, and an AI-native
+desktop workstation ([**MaaC Studio**](studio/README.md)). You write a score,
+its instruments and its mix as plain `.maac` source; `maac` checks it, compiles
+it to an inspectable performance plan and renders a WAV file. Its built-in
+instruments synthesize everything from code with zero sample downloads so you
+can start immediately offline — and whenever you want your studio sound library,
+MaaC Studio lets you mount your own **VST3, CLAP, and macOS AUv2 plugins**,
+import **`.sf2`/`.sfz` SoundFonts**, drag in **`.mid` MIDI** or **`.wav` audio
+clips**, and **Freeze → `.maac`** so the entire project stays portable and
+renders bit-identically on the same machine and build. Across platforms the
+audio matches to within floating-point rounding, not bit for bit.
 
 It is built to be written by people and by AI models alike. `maac analyze`
 reports what a render sounds like in numbers: loudness per section, peaks,
@@ -60,7 +67,7 @@ from MaaC's synthesis nodes:
   [listen](docs/assets/audio/homeward.m4a) ·
   [source](examples/homeward/homeward.maac)
 
-  https://github.com/user-attachments/assets/abe40905-cf90-43e2-8d28-ccce06af1043
+  https://github.com/user-attachments/assets/79da8107-677c-4525-ba16-aeafc8333077
 
 - **"Afterlight"**, a 126 bpm progressive-house track with a supersaw lead
   and chords, a plucked arpeggio, a saw bass, piano, drums and a riser,
@@ -68,28 +75,28 @@ from MaaC's synthesis nodes:
   [listen](docs/assets/audio/afterlight.m4a) ·
   [source](examples/afterlight/afterlight.maac)
 
-  https://github.com/user-attachments/assets/9bc65d39-c3e9-4384-81bf-3af6a79a7636
+  https://github.com/user-attachments/assets/07cdbe8b-2524-45cf-b0c4-afd67a0178b8
 
 - **"Lantern Street"**, a 100 bpm pop song with piano, strummed acoustic
   guitar, an electric-guitar melody, bass, drums and pad (2:09):
   [listen](docs/assets/audio/lantern-street.m4a) ·
   [source](examples/lantern/lantern.maac)
 
-  https://github.com/user-attachments/assets/431b6c29-5ece-442a-a056-a11e0050cdbe
+  https://github.com/user-attachments/assets/29868f78-560e-4350-afea-912ce1f6f813
 
 - **"Morning Ferry"**, a 72 bpm rock ballad with electric guitars, picked
   acoustic guitar, bass, drums and pad (2:17):
   [listen](docs/assets/audio/morning-ferry.m4a) ·
   [source](examples/ferry/ferry.maac)
 
-  https://github.com/user-attachments/assets/8e2f0317-84f8-40d0-852b-5cfa182f3827
+  https://github.com/user-attachments/assets/08cad10d-707a-46e3-b48b-663df7c52db2
 
 - **"Late Window"**, a 90 bpm lo-fi hip-hop track with electric piano,
   nylon guitar, bass, drums and pad (1:18):
   [listen](docs/assets/audio/late-window.m4a) ·
   [source](examples/lofi/lofi.maac)
 
-  https://github.com/user-attachments/assets/0ff10c58-6695-4d53-a81c-c97c4fbe98b4
+  https://github.com/user-attachments/assets/34db0c5f-16aa-4764-b9f9-c19c0fe12088
 
 `maac analyze --images` draws what it measures. The spectrogram of "Morning
 Ferry"'s master, with its six sections marked:
@@ -107,6 +114,41 @@ Review Pins, and instant A/B auditioning), Harmony Chord Track, piano keyboard
 roll, automation curve, and drum hits:
 
 ![MaaC Studio AI-native DAW co-producing "Lantern Street" with AI Co-Producer panel, live 3-band spectral telemetry, Harmony Chord Track, piano keyboard roll, automation curve, and drum hits](docs/assets/maac-studio.png)
+
+## Bring your own plugins, MIDI & SoundFonts
+
+https://github.com/user-attachments/assets/2e1605af-ef48-4d25-bc7e-636e8fb0651a
+
+A 28-second walkthrough: drag a `.mid` file straight into `.maac`, then hear
+the exact same 2-bar phrase loudness-matched (`-16 LUFS`) across **A. Built-in
+MaaC Synth** → **B. Imported `.sfz` Yamaha C5 Concert Grand Piano (Salamander)**
+→ **C. External CLAP Plugins (`Dexed` + `Dragonfly Hall Reverb`)** with
+one-click **Freeze → `.maac`**.
+
+The built-in synthesizers let you and your AI agent sketch anywhere with zero
+downloads, and when you want commercial or studio-grade timbres you do not have
+to abandon your existing DAW gear. [**MaaC Studio**](studio/README.md) connects
+directly to your local plugin, sampler, MIDI, and audio workflow:
+
+- **VST3, CLAP & macOS AUv2 plugins + Native UI:** mount any installed synth or
+  effect on a track, bus, or master insert (`+ Inst`, `+ FX`, `+ Master FX`),
+  adjust live parameters or open floating native plugin UIs (macOS Cocoa,
+  Windows Win32, Linux X11), and click **Freeze → `.maac`** to render any
+  plugin chain into a SHA-256 pinned `frozen/*.pcm` asset wired into your
+  `.maac` score — so CLI renders, CI, and AI agents stay 100% deterministic
+  even on machines without the plugin.
+- **SoundFont (`.sf2`) & SFZ (`.sfz`) import:** click **Import SF2 / SFZ...**
+  (or drag-and-drop onto MaaC Studio) to convert existing sampler libraries
+  into portable, bit-identical native MaaC `synth.sample/1` instruments.
+- **Standard MIDI (`.mid`) round-trip:** drag in Format 0/1 `.mid` files to
+  auto-map tracks, Channel 10 drums, and exact rational rhythms into `.maac`;
+  record live from any class-compliant MIDI keyboard; and export multi-track
+  `.mid` or per-track `.wav` stems back to Ableton, Logic, Reaper, or FL Studio.
+- **Audio clips & multi-take mic recording:** drag in `.wav` recordings or
+  record live microphone takes with comping (`maac.takes/1`) directly inside
+  your `.maac` project.
+
+![MaaC Studio Live Mixer & FX Console hosting CLAP Dexed on the picking track and CLAP Dragonfly Hall Reverb on the master bus, with Import SF2/SFZ, Open UI, and Freeze controls](docs/assets/maac-studio-plugins.png)
 
 ## What a score looks like
 
