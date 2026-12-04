@@ -18,6 +18,7 @@ mod routing;
 mod sampler_import;
 mod takes;
 mod timeline;
+mod updater;
 mod watcher;
 
 #[cfg(target_os = "macos")]

@@ -58,6 +58,10 @@ impl StudioApp {
             root = root.push(self.view_audio_device_strip());
         }
 
+        if let Some(banner) = self.view_update_banner() {
+            root = root.push(banner);
+        }
+
         root = root.push(body);
 
         container(root)
@@ -115,6 +119,174 @@ impl StudioApp {
             .width(Length::Fill)
             .padding([5, 10])
             .style(sub_bar_style)
+            .into()
+    }
+
+    fn view_update_banner(&self) -> Option<Element<'_, Message>> {
+        if self.update_banner_dismissed {
+            return None;
+        }
+        let installing = matches!(self.update_status, UpdateStatus::Installing(_));
+        let err_msg = match &self.update_status {
+            UpdateStatus::Error(e) => Some(e.as_str()),
+            _ => None,
+        };
+        let installing_msg = match &self.update_status {
+            UpdateStatus::Installing(m) => Some(m.as_str()),
+            _ => None,
+        };
+
+        if self.available_update.is_none() && err_msg.is_none() && installing_msg.is_none() {
+            return None;
+        }
+
+        let (accent, bg) = if err_msg.is_some() {
+            (ACCENT_AMBER, Color::from_rgb(0.18, 0.13, 0.08))
+        } else {
+            (ACCENT_GREEN, Color::from_rgb(0.08, 0.16, 0.14))
+        };
+
+        let mut bar = Row::new().spacing(8).align_y(Alignment::Center);
+
+        if let Some(msg) = installing_msg {
+            bar = bar
+                .push(text("↑ UPDATING").size(10.5).color(ACCENT_CYAN))
+                .push(text(msg).size(11.5).color(TEXT_PRIMARY))
+                .push(space::horizontal());
+        } else if let Some(err) = err_msg {
+            bar = bar
+                .push(text("UPDATE").size(10.5).color(ACCENT_AMBER))
+                .push(text(err).size(11.5).color(TEXT_PRIMARY))
+                .push(space::horizontal());
+            if self.is_dirty() {
+                bar = bar.push(
+                    button(text("Save").size(11.0))
+                        .padding([3, 10])
+                        .style(|t, s| accent_button_style(ACCENT_BLUE, t, s))
+                        .on_press(Message::SaveToDisk),
+                );
+            }
+            if let Some(info) = &self.available_update {
+                if info.archive_url.is_some() {
+                    bar = bar.push(
+                        button(text("Retry").size(11.0))
+                            .padding([3, 10])
+                            .style(|t, s| accent_button_style(ACCENT_GREEN, t, s))
+                            .on_press(Message::InstallAvailableUpdate),
+                    );
+                }
+                bar = bar.push(
+                    button(text("Open Releases").size(11.0))
+                        .padding([3, 10])
+                        .style(studio_button_style)
+                        .on_press(Message::OpenUpdateReleasePage(info.release_url.clone())),
+                );
+            } else {
+                bar = bar.push(
+                    button(text("Open Releases").size(11.0))
+                        .padding([3, 10])
+                        .style(studio_button_style)
+                        .on_press(Message::OpenUpdateReleasePage(format!(
+                            "{RELEASES_PAGE_PREFIX}latest"
+                        ))),
+                );
+            }
+            bar = bar.push(
+                button(text("×").size(11.5))
+                    .padding([2, 7])
+                    .style(|t, s| ghost_button_style(false, None, t, s))
+                    .on_press(Message::DismissUpdateBanner),
+            );
+        } else if let Some(info) = &self.available_update {
+            let size_tag = info
+                .archive_size_bytes
+                .map(|b| format!(" · {:.1} MB", b as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_default();
+            bar = bar
+                .push(
+                    text(format!("↑ UPDATE {}", info.tag))
+                        .size(10.5)
+                        .color(ACCENT_GREEN),
+                )
+                .push(
+                    text(format!(
+                        "Current v{CURRENT_VERSION}{size_tag} — {}",
+                        info.release_summary
+                    ))
+                    .size(11.0)
+                    .color(TEXT_SECONDARY),
+                )
+                .push(space::horizontal());
+            if info.archive_url.is_some() && info.sha256_url.is_some() {
+                bar = bar.push(
+                    button(text(format!("Install v{} & Restart", info.version)).size(11.0))
+                        .padding([4, 11])
+                        .style(|t, s| accent_button_style(ACCENT_GREEN, t, s))
+                        .on_press_maybe((!installing).then_some(Message::InstallAvailableUpdate)),
+                );
+            } else {
+                bar = bar.push(
+                    button(text("Download Release").size(11.0))
+                        .padding([4, 11])
+                        .style(|t, s| accent_button_style(ACCENT_CYAN, t, s))
+                        .on_press(Message::OpenUpdateReleasePage(info.release_url.clone())),
+                );
+            }
+            bar = bar
+                .push(
+                    button(text("Notes").size(11.0))
+                        .padding([3, 9])
+                        .style(studio_button_style)
+                        .on_press(Message::OpenUpdateReleasePage(info.release_url.clone())),
+                )
+                .push(
+                    button(text("×").size(11.5))
+                        .padding([2, 7])
+                        .style(|t, s| ghost_button_style(false, None, t, s))
+                        .on_press(Message::DismissUpdateBanner),
+                );
+        }
+
+        Some(
+            container(bar)
+                .width(Length::Fill)
+                .padding([6, 12])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(bg)),
+                    border: Border {
+                        color: accent,
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .into(),
+        )
+    }
+
+    fn view_version_update_button(&self) -> Element<'_, Message> {
+        let (label, color, accent) = match &self.update_status {
+            UpdateStatus::Checking => (
+                format!("v{CURRENT_VERSION} · Checking…"),
+                TEXT_SECONDARY,
+                None,
+            ),
+            UpdateStatus::UpToDate => (
+                format!("v{CURRENT_VERSION} · Up to date"),
+                ACCENT_GREEN,
+                None,
+            ),
+            UpdateStatus::Installing(_) => ("Updating…".to_owned(), ACCENT_CYAN, Some(ACCENT_CYAN)),
+            _ if self.available_update.is_some() => {
+                let ver = &self.available_update.as_ref().unwrap().version;
+                (format!("↑ v{ver}"), ACCENT_GREEN, Some(ACCENT_GREEN))
+            }
+            _ => (format!("v{CURRENT_VERSION}"), TEXT_MUTED, None),
+        };
+        button(text(label).size(10.5).color(color))
+            .padding([2, 7])
+            .style(move |t, s| ghost_button_style(accent.is_some(), accent, t, s))
+            .on_press(Message::CheckForUpdates { manual: true })
             .into()
     }
 
@@ -692,9 +864,17 @@ impl StudioApp {
         }
 
         col = col.push(
-            text("Drag & drop .maac, .mid, .wav, .sf2, or .sfz files anywhere onto this window.")
+            row![
+                text(
+                    "Drag & drop .maac, .mid, .wav, .sf2, or .sfz files anywhere onto this window."
+                )
                 .size(11.0)
                 .color(TEXT_MUTED),
+                text("·").size(11.0).color(TEXT_MUTED),
+                self.view_version_update_button(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         );
 
         if let Some(err) = &self.compile_error {
@@ -1250,6 +1430,8 @@ impl StudioApp {
                 .padding([2, 7])
                 .style(|t, s| ghost_button_style(false, None, t, s))
                 .on_press(Message::ToggleAudioDevicePanel),
+                Space::new().width(6),
+                self.view_version_update_button(),
             ]
             .align_y(Alignment::Center)
             .padding([4, 12]),

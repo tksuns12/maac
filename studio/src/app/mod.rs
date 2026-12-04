@@ -96,6 +96,10 @@ use crate::takes::{
     add_pcm_take_to_group, promote_clip_to_take_group, select_take_for_region, split_comp_region,
 };
 use crate::timeline::{track_color, ScaleGuide, TimelineAction, TimelineView};
+use crate::updater::{
+    auto_check_enabled, check_for_updates, download_and_schedule_update, open_release_url,
+    UpdateCheckOutcome, UpdateInfo, UpdateStatus, CURRENT_VERSION, RELEASES_PAGE_PREFIX,
+};
 use crate::watcher::ProjectWatcher;
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -259,6 +263,11 @@ pub struct StudioApp {
     mic_target_take_group: Option<String>,
     selected_harmony_slot: Option<(String, usize)>,
     lfo_wave: LfoWave,
+
+    // Self-updater (GitHub Releases + SHA-256 verification)
+    available_update: Option<UpdateInfo>,
+    update_status: UpdateStatus,
+    update_banner_dismissed: bool,
 }
 
 impl StudioApp {
@@ -396,6 +405,9 @@ impl StudioApp {
             mic_target_take_group: None,
             selected_harmony_slot: None,
             lfo_wave: LfoWave::Sine,
+            available_update: None,
+            update_status: UpdateStatus::Idle,
+            update_banner_dismissed: false,
         };
 
         let scan_task = Task::perform(
@@ -405,15 +417,19 @@ impl StudioApp {
             },
             Message::PluginScanReady,
         );
-        let task = match initial_path {
-            Some(path) => match classify_dropped_file(&path) {
+        let mut startup_tasks = vec![scan_task];
+        if !cfg!(test) && auto_check_enabled() {
+            startup_tasks.push(Task::done(Message::CheckForUpdates { manual: false }));
+        }
+        if let Some(path) = initial_path {
+            match classify_dropped_file(&path) {
                 DroppedFileKind::MidiFile => {
-                    Task::batch([scan_task, Task::done(Message::FileDropped(path))])
+                    startup_tasks.push(Task::done(Message::FileDropped(path)));
                 }
-                _ => Task::batch([scan_task, spawn_compile(path, false)]),
-            },
-            None => scan_task,
-        };
+                _ => startup_tasks.push(spawn_compile(path, false)),
+            }
+        }
+        let task = Task::batch(startup_tasks);
         (app, task)
     }
 

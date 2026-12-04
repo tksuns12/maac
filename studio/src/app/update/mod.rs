@@ -4,6 +4,7 @@ mod collab;
 mod editing;
 mod playback;
 mod plugins;
+mod updater;
 
 use super::*;
 
@@ -118,6 +119,12 @@ impl StudioApp {
             | Message::JumpAndLoopAiEdit
             | Message::AcceptAiEdit
             | Message::RejectAiEdit => self.update_collab(message),
+            Message::CheckForUpdates { .. }
+            | Message::UpdateCheckFinished { .. }
+            | Message::InstallAvailableUpdate
+            | Message::UpdateInstallFinished(..)
+            | Message::OpenUpdateReleasePage(..)
+            | Message::DismissUpdateBanner => self.update_updater(message),
             other => self.update_playback(other),
         }
     }

@@ -16,6 +16,7 @@ use crate::plugins::{PluginDescriptor, PluginKind, SlotTarget};
 use crate::project::ProjectData;
 use crate::routing::{LfoWave, SendBusKind};
 use crate::timeline::TimelineAction;
+use crate::updater::UpdateCheckOutcome;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodeTab {
@@ -449,6 +450,17 @@ pub enum Message {
         summary: String,
         result: Result<Box<ProjectData>, String>,
     },
+    CheckForUpdates {
+        manual: bool,
+    },
+    UpdateCheckFinished {
+        manual: bool,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    InstallAvailableUpdate,
+    UpdateInstallFinished(Result<String, String>),
+    OpenUpdateReleasePage(String),
+    DismissUpdateBanner,
     Tick,
     Timeline(TimelineAction),
 }
