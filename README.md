@@ -8,17 +8,37 @@
 Start offline with zero downloads, or bring your existing **VST3 / CLAP / AUv2** plugins, **`.mid` MIDI**, **`.sf2`/`.sfz` SoundFonts**, and **`.wav`** clips into MaaC Studio.<br>
 Freeze any plugin track back into `.maac` for deterministic, versionable, byte-identical offline renders.
 
-[![CI](https://github.com/tksuns12/maac/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tksuns12/maac/actions/workflows/ci.yml)
-[![Latest release](https://img.shields.io/github/v/release/tksuns12/maac?label=release&color=orange)](https://github.com/tksuns12/maac/releases/latest)
-[![Status: experimental](https://img.shields.io/badge/status-experimental-orange.svg)](CHANGELOG.md)
-[![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platforms: macOS, Linux and Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#install)
-[![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e.svg?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![CI](https://img.shields.io/github/actions/workflow/status/tksuns12/maac/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white)](https://github.com/tksuns12/maac/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/tksuns12/maac?label=release&logo=github&color=orange)](https://github.com/tksuns12/maac/releases/latest)
+[![crates.io](https://img.shields.io/crates/v/maac?logo=rust&logoColor=white&color=fc8d62)](https://crates.io/crates/maac)
+[![crates.io downloads](https://img.shields.io/crates/d/maac?label=crate%20downloads&logo=rust&logoColor=white&color=2ea44f)](https://crates.io/crates/maac)
+[![GitHub release downloads](https://img.shields.io/github/downloads/tksuns12/maac/total?label=release%20downloads&logo=github&color=0969da)](https://github.com/tksuns12/maac/releases)
+[![docs.rs](https://img.shields.io/docsrs/maac?logo=docsdotrs&logoColor=white)](https://docs.rs/maac)
+[![License: Apache 2.0](https://img.shields.io/github/license/tksuns12/maac?color=blue)](LICENSE)
 
-[![Commits per month](https://img.shields.io/github/commit-activity/m/tksuns12/maac?label=commits)](https://github.com/tksuns12/maac/commits/main)
-[![Documentation](https://img.shields.io/badge/docs-guides%20and%20reference-blue.svg)](docs/README.md)
-[![For people and AI models](https://img.shields.io/badge/for-people%20and%20AI%20models-8250df.svg)](docs/ai-producer-guide.md)
-[![Discussions](https://img.shields.io/badge/discussions-ask%20or%20share-2ea44f.svg?logo=github)](https://github.com/tksuns12/maac/discussions)
+[![GitHub stars](https://img.shields.io/github/stars/tksuns12/maac?style=flat&logo=github&color=e3b341)](https://github.com/tksuns12/maac/stargazers)
+[![GitHub forks](https://img.shields.io/github/forks/tksuns12/maac?style=flat&logo=github&color=8b949e)](https://github.com/tksuns12/maac/network/members)
+[![Commits per month](https://img.shields.io/github/commit-activity/m/tksuns12/maac?label=commits&logo=github&color=1f6feb)](https://github.com/tksuns12/maac/commits/main)
+[![Last commit](https://img.shields.io/github/last-commit/tksuns12/maac?logo=git&logoColor=white&color=238636)](https://github.com/tksuns12/maac/commits/main)
+[![Open issues](https://img.shields.io/github/issues/tksuns12/maac?logo=github&color=d29922)](https://github.com/tksuns12/maac/issues)
+[![Discussions](https://img.shields.io/github/discussions/tksuns12/maac?logo=github&color=8957e5)](https://github.com/tksuns12/maac/discussions)
+[![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?logo=github)](CONTRIBUTING.md)
+
+[![Top language: Rust](https://img.shields.io/github/languages/top/tksuns12/maac?logo=rust&logoColor=white&color=b7410e)](https://www.rust-lang.org)
+[![Code size](https://img.shields.io/github/languages/code-size/tksuns12/maac?color=5865f2)](https://github.com/tksuns12/maac)
+[![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple&logoColor=white)](#install)
+[![Linux x86_64 and arm64](https://img.shields.io/badge/Linux-x86__64%20%7C%20arm64-FCC624?logo=linux&logoColor=black)](#install)
+[![Windows x86_64](https://img.shields.io/badge/Windows-x86__64-0078D4)](#install)
+[![Engine: Cranelift JIT and Bit-Identical](https://img.shields.io/badge/Engine-Cranelift%20JIT%20%2B%20Bit--Identical-06b6d4)](docs/reference.md)
+[![Core CLI: 100% Offline](https://img.shields.io/badge/Core%20CLI-100%25%20Offline-10b981)](#install)
+
+[![AI Agents: Claude, Codex and Gemini](https://img.shields.io/badge/AI%20Agents-Claude%20%7C%20Codex%20%7C%20Gemini-8b5cf6?logo=claude&logoColor=white)](docs/ai-producer-guide.md)
+[![Plugins: VST3, CLAP and AUv2](https://img.shields.io/badge/Plugins-VST3%20%7C%20CLAP%20%7C%20AUv2-7c3aed)](#bring-your-own-plugins-midi--soundfonts)
+[![MIDI: Import and Export .mid](https://img.shields.io/badge/MIDI-Import%20%26%20Export%20.mid-0284c7?logo=midi&logoColor=white)](#bring-your-own-plugins-midi--soundfonts)
+[![SoundFonts: .sf2 and .sfz](https://img.shields.io/badge/SoundFonts-.sf2%20%7C%20.sfz-0d9488)](#bring-your-own-plugins-midi--soundfonts)
+[![Freeze: Plugin to .maac](https://img.shields.io/badge/Freeze-Plugin%20%E2%86%92%20.maac-16a34a)](#bring-your-own-plugins-midi--soundfonts)
+[![Studio: SHA-256 Auto-Update](https://img.shields.io/badge/Studio-SHA--256%20Auto--Update-f59e0b)](studio/README.md)
+[![Status: experimental](https://img.shields.io/badge/status-experimental-orange)](CHANGELOG.md)
 
 [Listen](#listen) · [Bring your own plugins & MIDI](#bring-your-own-plugins-midi--soundfonts) · [What a score looks like](#what-a-score-looks-like) · [Install](#install) · [Quick start](#quick-start) · [Documentation](#documentation)
 

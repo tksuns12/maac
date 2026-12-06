@@ -1,5 +1,14 @@
 # MaaC Studio
 
+[![Latest release](https://img.shields.io/github/v/release/tksuns12/maac?label=release&logo=github&color=orange)](https://github.com/tksuns12/maac/releases/latest)
+[![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple&logoColor=white)](https://github.com/tksuns12/maac/releases/latest)
+[![Linux x86_64](https://img.shields.io/badge/Linux-x86__64-FCC624?logo=linux&logoColor=black)](https://github.com/tksuns12/maac/releases/latest)
+[![Windows x86_64](https://img.shields.io/badge/Windows-x86__64-0078D4)](https://github.com/tksuns12/maac/releases/latest)
+[![GUI: iced + cpal](https://img.shields.io/badge/GUI-iced%20%2B%20cpal-38bdf8)](#run--package)
+[![Plugins: VST3, CLAP and AUv2](https://img.shields.io/badge/Plugins-VST3%20%7C%20CLAP%20%7C%20AUv2-7c3aed)](#features)
+[![MIDI](https://img.shields.io/badge/MIDI-.mid%20Round--Trip-0284c7?logo=midi&logoColor=white)](#features)
+[![Auto-Update](https://img.shields.io/badge/Updates-SHA--256%20Auto--Update-f59e0b)](#features)
+
 An AI-native desktop workstation for [MaaC (Music as a Code)](../README.md), built in Rust with `iced`, `cpal`, and `maac` linked in-process inside this monorepo.
 
 ![MaaC Studio AI-native DAW co-producing "Lantern Street" with AI Co-Producer panel, live 3-band spectral telemetry, Harmony Chord Track, piano keyboard roll, automation curve, and drum hits](../docs/assets/maac-studio.png)
