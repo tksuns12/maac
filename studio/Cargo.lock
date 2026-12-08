@@ -2572,6 +2572,7 @@ dependencies = [
  "libc",
  "libloading",
  "maac",
+ "maac-workbench",
  "midir",
  "notify",
  "num-traits",
@@ -2579,6 +2580,17 @@ dependencies = [
  "serde",
  "serde_json",
  "vst3-host",
+]
+
+[[package]]
+name = "maac-workbench"
+version = "0.7.7"
+dependencies = [
+ "maac",
+ "notify",
+ "num-traits",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

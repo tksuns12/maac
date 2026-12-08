@@ -1,0 +1,2021 @@
+//! Real-time zero-latency DAW mixing analysis engine (`MaaC Listen`),
+//! multi-bus cross-instance IPC hub, reference WAV comparator, and AI mixing
+//! diagnostic report generator.
+//!
+//! Uses ITU-R BS.1770-5 bilinear K-weighting, Annex 2 4x oversampled true-peak
+//! interpolation, and 10 constant-peak-gain RBJ octave bands (`31.5 Hz – 16 kHz`)
+//! matching `maac analyze` while supporting arbitrary host DAW sample rates.
+
+use std::collections::BTreeMap;
+use std::f64::consts::{LN_2, PI, SQRT_2};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+pub const LISTEN_SCHEMA: &str = "maac.listen-session/1";
+
+pub const BAND_CENTERS_HZ: [f64; 10] = [
+    31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+
+pub const BAND_LABELS: [&str; 10] = [
+    "31.5", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+];
+
+const FLOOR_DB: f64 = -120.0;
+const GATE_LUFS: f64 = -70.0;
+const AUDIBLE_LUFS: f64 = -50.0;
+const TRUE_PEAK_WARN_DBTP: f64 = -1.0;
+const TRUE_PEAK_CRIT_DBTP: f64 = -0.1;
+const MONO_LOSS_LIMIT_DB: f64 = -6.0;
+const CORRELATION_WARN_MIN: f64 = 0.15;
+const BALANCE_LIMIT_DB: f64 = 3.0;
+const LOUDNESS_JUMP_LU: f64 = 6.0;
+const TONE_DELTA_WARN_DB: f64 = 4.0;
+const CREST_MIN_DB: f64 = 5.0;
+/// Active bus heartbeat expiry when reading `~/.maac/listen/buses/*.json`.
+const BUS_STALE_MS: u64 = 20_000;
+
+// Exact ITU-R BS.1770-5 48 kHz K-weighting coefficients.
+const SHELF_B_48K: [f64; 3] = [1.53512485958697, -2.69169618940638, 1.19839281085285];
+const SHELF_A_48K: [f64; 3] = [1.0, -1.69065929318241, 0.73248077421585];
+const PASS_B_48K: [f64; 3] = [1.0, -2.0, 1.0];
+const PASS_A_48K: [f64; 3] = [1.0, -1.99004745483398, 0.99007225036621];
+
+// Exact ITU-R BS.1770-5 Annex 2 4x true-peak polyphase FIR filter taps.
+const TRUE_PEAK_TAPS: [[f64; 4]; 12] = [
+    [
+        0.001708984375,
+        -0.0291748046875,
+        -0.0189208984375,
+        -0.00830078125,
+    ],
+    [0.010986328125, 0.029296875, 0.0330810546875, 0.014892578125],
+    [
+        -0.0196533203125,
+        -0.0517578125,
+        -0.0582275390625,
+        -0.026611328125,
+    ],
+    [0.033203125, 0.089111328125, 0.1015625, 0.047607421875],
+    [
+        -0.0594482421875,
+        -0.16650390625,
+        -0.2003173828125,
+        -0.102294921875,
+    ],
+    [
+        0.1373291015625,
+        0.465087890625,
+        0.77978515625,
+        0.97216796875,
+    ],
+    [
+        0.97216796875,
+        0.77978515625,
+        0.465087890625,
+        0.1373291015625,
+    ],
+    [
+        -0.102294921875,
+        -0.2003173828125,
+        -0.16650390625,
+        -0.0594482421875,
+    ],
+    [0.047607421875, 0.1015625, 0.089111328125, 0.033203125],
+    [
+        -0.026611328125,
+        -0.0582275390625,
+        -0.0517578125,
+        -0.0196533203125,
+    ],
+    [0.014892578125, 0.0330810546875, 0.029296875, 0.010986328125],
+    [
+        -0.00830078125,
+        -0.0189208984375,
+        -0.0291748046875,
+        0.001708984375,
+    ],
+];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BusRole {
+    #[default]
+    Master,
+    Bus,
+}
+
+impl BusRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Master => "MASTER",
+            Self::Bus => "BUS",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferencePreset {
+    #[default]
+    None,
+    PopRock,
+    EdmClub,
+    AcousticBallad,
+    HipHopTrap,
+    CustomWav,
+}
+
+impl ReferencePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "No Target",
+            Self::PopRock => "Pop / Rock (-14 LUFS)",
+            Self::EdmClub => "EDM / Club (-9 LUFS)",
+            Self::AcousticBallad => "Acoustic (-16 LUFS)",
+            Self::HipHopTrap => "Hip-Hop (-10 LUFS)",
+            Self::CustomWav => "Custom .wav",
+        }
+    }
+
+    pub fn profile(self) -> Option<ReferenceProfile> {
+        match self {
+            Self::None | Self::CustomWav => None,
+            // Relative 10-octave spectral slopes (mean-centered dB across 31.5 Hz..16 kHz)
+            // derived from balanced modern commercial reference targets.
+            Self::PopRock => Some(ReferenceProfile::from_preset(
+                "Pop / Rock (-14 LUFS)",
+                -14.0,
+                -1.0,
+                8.5,
+                0.78,
+                [-12.0, -3.5, 1.5, 2.5, 2.5, 2.0, 2.5, 2.0, 1.5, 1.0],
+            )),
+            Self::EdmClub => Some(ReferenceProfile::from_preset(
+                "EDM / Club (-9 LUFS)",
+                -9.0,
+                -0.8,
+                6.5,
+                0.72,
+                [-4.5, 3.0, 2.0, 0.0, -1.0, -0.5, 0.5, 1.5, 1.0, -2.0],
+            )),
+            Self::AcousticBallad => Some(ReferenceProfile::from_preset(
+                "Acoustic (-16 LUFS)",
+                -16.0,
+                -1.0,
+                11.5,
+                0.82,
+                [-18.0, -6.0, 1.5, 4.0, 4.5, 4.0, 3.5, 3.0, 2.5, 1.0],
+            )),
+            Self::HipHopTrap => Some(ReferenceProfile::from_preset(
+                "Hip-Hop (-10 LUFS)",
+                -10.0,
+                -0.8,
+                7.5,
+                0.76,
+                [-1.5, 4.5, 1.5, -1.0, -1.5, -0.5, 0.5, 1.0, 0.0, -3.0],
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceProfile {
+    pub name: String,
+    #[serde(default)]
+    pub source_path: Option<PathBuf>,
+    pub target_lufs: f64,
+    pub target_true_peak_dbtp: f64,
+    pub target_crest_db: f64,
+    pub target_correlation: f64,
+    /// Raw measured band levels (dBFS) when analyzed from a WAV file, or target-shifted
+    /// levels for built-in presets.
+    pub bands_db: [f64; 10],
+    /// Mean-centered spectral shape (dB relative to the mean of audible octave bands)
+    /// used for loudness-matched tonal comparisons.
+    pub relative_bands_db: [f64; 10],
+}
+
+impl ReferenceProfile {
+    fn from_preset(
+        name: &str,
+        target_lufs: f64,
+        target_true_peak_dbtp: f64,
+        target_crest_db: f64,
+        target_correlation: f64,
+        rel: [f64; 10],
+    ) -> Self {
+        let relative_bands_db = mean_center_bands(rel);
+        let bands_db = relative_bands_db.map(|r| round2(target_lufs - 6.0 + r));
+        Self {
+            name: name.to_owned(),
+            source_path: None,
+            target_lufs,
+            target_true_peak_dbtp,
+            target_crest_db,
+            target_correlation,
+            bands_db,
+            relative_bands_db,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BarTelemetry {
+    pub bar: u32,
+    pub frames: u64,
+    pub lufs: f64,
+    pub rms_db: f64,
+    pub true_peak_db: f64,
+    pub clipped_samples: u64,
+    pub correlation: f64,
+    pub lr_balance_db: f64,
+    pub mono_loss_db: f64,
+    pub bands_db: [f64; 10],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BusTelemetrySnapshot {
+    pub bus_id: String,
+    pub bus_name: String,
+    pub role: BusRole,
+    pub pid: u32,
+    pub updated_epoch_ms: u64,
+    pub sample_rate: u32,
+    pub host_playing: bool,
+    pub host_bpm: f64,
+    pub host_beat_q: f64,
+    pub host_bar: u32,
+    pub meter_num: u32,
+    pub meter_den: u32,
+    pub frozen: bool,
+    pub frames_measured: u64,
+    pub seconds_measured: f64,
+    pub momentary_lufs: f64,
+    pub short_term_lufs: f64,
+    pub integrated_lufs: f64,
+    pub loudness_range_lu: f64,
+    pub sample_peak_db: f64,
+    pub true_peak_db: f64,
+    pub clipped_samples: u64,
+    pub crest_db: f64,
+    pub lr_balance_db: f64,
+    pub correlation: f64,
+    pub mono_loss_db: f64,
+    pub realtime_bands_db: [f64; 10],
+    pub peak_hold_bands_db: [f64; 10],
+    pub avg_bands_db: [f64; 10],
+    pub available_bands: [bool; 10],
+    #[serde(default)]
+    pub reference: Option<ReferenceProfile>,
+    #[serde(default)]
+    pub bars: Vec<BarTelemetry>,
+}
+
+impl Default for BusTelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            bus_id: "master".into(),
+            bus_name: "Master".into(),
+            role: BusRole::Master,
+            pid: std::process::id(),
+            updated_epoch_ms: now_epoch_ms(),
+            sample_rate: 48_000,
+            host_playing: false,
+            host_bpm: 120.0,
+            host_beat_q: 0.0,
+            host_bar: 1,
+            meter_num: 4,
+            meter_den: 4,
+            frozen: false,
+            frames_measured: 0,
+            seconds_measured: 0.0,
+            momentary_lufs: FLOOR_DB,
+            short_term_lufs: FLOOR_DB,
+            integrated_lufs: FLOOR_DB,
+            loudness_range_lu: 0.0,
+            sample_peak_db: FLOOR_DB,
+            true_peak_db: FLOOR_DB,
+            clipped_samples: 0,
+            crest_db: 0.0,
+            lr_balance_db: 0.0,
+            correlation: 1.0,
+            mono_loss_db: 0.0,
+            realtime_bands_db: [FLOOR_DB; 10],
+            peak_hold_bands_db: [FLOOR_DB; 10],
+            avg_bands_db: [FLOOR_DB; 10],
+            available_bands: [true; 10],
+            reference: None,
+            bars: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingSeverity {
+    Critical,
+    Warning,
+    Info,
+}
+
+impl FindingSeverity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Critical => "CRIT",
+            Self::Warning => "WARN",
+            Self::Info => "INFO",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingCategory {
+    Peak,
+    Masking,
+    Mono,
+    Balance,
+    Loudness,
+    Tone,
+    Dynamics,
+}
+
+impl FindingCategory {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Peak => "PEAK",
+            Self::Masking => "MASK",
+            Self::Mono => "MONO",
+            Self::Balance => "BAL",
+            Self::Loudness => "JUMP",
+            Self::Tone => "TONE",
+            Self::Dynamics => "DYN",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MixFinding {
+    pub severity: FindingSeverity,
+    pub category: FindingCategory,
+    pub bus_names: Vec<String>,
+    #[serde(default)]
+    pub bar_start: Option<u32>,
+    #[serde(default)]
+    pub bar_end: Option<u32>,
+    #[serde(default)]
+    pub band_index: Option<usize>,
+    pub summary: String,
+    pub suggestion: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceDelta {
+    pub reference_name: String,
+    pub lufs_delta: f64,
+    pub crest_delta_db: f64,
+    pub correlation_delta: f64,
+    /// Per-band loudness-matched difference (`mix_relative - ref_relative`, dB).
+    /// Positive means the mix has MORE energy in that band than the reference.
+    pub band_deltas_db: [f64; 10],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MixSessionReport {
+    pub schema: String,
+    pub updated_epoch_ms: u64,
+    pub buses: Vec<BusTelemetrySnapshot>,
+    #[serde(default)]
+    pub reference_delta: Option<ReferenceDelta>,
+    #[serde(default)]
+    pub findings: Vec<MixFinding>,
+}
+
+impl Default for MixSessionReport {
+    fn default() -> Self {
+        Self {
+            schema: LISTEN_SCHEMA.into(),
+            updated_epoch_ms: now_epoch_ms(),
+            buses: Vec::new(),
+            reference_delta: None,
+            findings: Vec::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DSP Filters
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct Biquad {
+    b: [f64; 3],
+    a: [f64; 3],
+    z: [f64; 4],
+}
+
+impl Biquad {
+    fn from_48k_bilinear(b48: [f64; 3], a48: [f64; 3], rate: u32) -> Self {
+        let rate = rate.max(8_000);
+        if rate == 48_000 {
+            return Self {
+                b: b48,
+                a: a48,
+                z: [0.0; 4],
+            };
+        }
+        let transform = |c: [f64; 3]| -> [f64; 3] {
+            let fs0 = 48_000.0_f64;
+            let a0 = c[0] + c[1] + c[2];
+            let a1 = (c[0] - c[2]) / fs0;
+            let a2 = (c[0] - c[1] + c[2]) / (4.0 * fs0 * fs0);
+            let f = f64::from(rate);
+            [
+                a0 + 2.0 * f * a1 + 4.0 * f * f * a2,
+                2.0 * a0 - 8.0 * f * f * a2,
+                a0 - 2.0 * f * a1 + 4.0 * f * f * a2,
+            ]
+        };
+        let bt = transform(b48);
+        let at = transform(a48);
+        let norm = at[0];
+        Self {
+            b: [bt[0] / norm, bt[1] / norm, bt[2] / norm],
+            a: [1.0, at[1] / norm, at[2] / norm],
+            z: [0.0; 4],
+        }
+    }
+
+    fn octave_bandpass(center_hz: f64, rate: u32) -> Option<Self> {
+        let nyquist = f64::from(rate) * 0.5;
+        if center_hz * SQRT_2 >= nyquist {
+            return None;
+        }
+        let w0 = 2.0 * PI * center_hz / f64::from(rate);
+        let sin_w0 = w0.sin();
+        if sin_w0.abs() < 1e-12 {
+            return None;
+        }
+        let alpha = sin_w0 * (LN_2 * 0.5 * w0 / sin_w0).sinh();
+        let a0 = 1.0 + alpha;
+        Some(Self {
+            b: [alpha / a0, 0.0, -alpha / a0],
+            a: [1.0, -2.0 * w0.cos() / a0, (1.0 - alpha) / a0],
+            z: [0.0; 4],
+        })
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64) -> f64 {
+        let [x1, x2, y1, y2] = self.z;
+        let y = self.b[0] * x + self.b[1] * x1 + self.b[2] * x2 - self.a[1] * y1 - self.a[2] * y2;
+        let y = if y.is_finite() { y } else { 0.0 };
+        self.z = [x, x1, y, y1];
+        y
+    }
+
+    fn reset(&mut self) {
+        self.z = [0.0; 4];
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct TruePeakInterpolator {
+    history: [[f64; 2]; 12],
+    pos: usize,
+}
+
+impl TruePeakInterpolator {
+    #[inline]
+    fn push(&mut self, frame: [f64; 2]) -> f64 {
+        self.history[self.pos] = frame;
+        let mut max_tp = 0.0_f64;
+        for p in 0..4 {
+            let mut sum_l = 0.0_f64;
+            let mut sum_r = 0.0_f64;
+            for (k, taps) in TRUE_PEAK_TAPS.iter().enumerate() {
+                let h = self.history[(self.pos + 12 - k) % 12];
+                let t = taps[p];
+                sum_l += t * h[0];
+                sum_r += t * h[1];
+            }
+            max_tp = max_tp.max(sum_l.abs()).max(sum_r.abs());
+        }
+        self.pos = (self.pos + 1) % 12;
+        max_tp
+    }
+
+    fn reset(&mut self) {
+        self.history = [[0.0; 2]; 12];
+        self.pos = 0;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct EnergyAccum {
+    frames: u64,
+    k_sum: f64,
+    sq: [f64; 2],
+    lr: f64,
+    peak: f64,
+    true_peak: f64,
+    clipped: u64,
+    bands: [f64; 10],
+}
+
+impl EnergyAccum {
+    fn add_accum(&mut self, other: &Self) {
+        self.frames += other.frames;
+        self.k_sum += other.k_sum;
+        self.sq[0] += other.sq[0];
+        self.sq[1] += other.sq[1];
+        self.lr += other.lr;
+        self.peak = self.peak.max(other.peak);
+        self.true_peak = self.true_peak.max(other.true_peak);
+        self.clipped += other.clipped;
+        for (dst, src) in self.bands.iter_mut().zip(other.bands) {
+            *dst += src;
+        }
+    }
+
+    fn k_energy(&self) -> f64 {
+        if self.frames == 0 {
+            0.0
+        } else {
+            self.k_sum / self.frames as f64
+        }
+    }
+
+    fn lufs(&self) -> f64 {
+        loudness_db(self.k_energy())
+    }
+
+    fn rms_db(&self) -> f64 {
+        if self.frames == 0 {
+            return FLOOR_DB;
+        }
+        let mean_sq = (self.sq[0] + self.sq[1]) / (2.0 * self.frames as f64);
+        db_power(mean_sq)
+    }
+
+    fn bands_db(&self, available: &[bool; 10]) -> [f64; 10] {
+        let mut out = [FLOOR_DB; 10];
+        if self.frames == 0 {
+            return out;
+        }
+        let denom = 2.0 * self.frames as f64;
+        for i in 0..10 {
+            if available[i] {
+                out[i] = round2(db_power(self.bands[i] / denom));
+            }
+        }
+        out
+    }
+
+    fn stereo_metrics(&self) -> (f64, f64, f64) {
+        if self.frames == 0 {
+            return (0.0, 1.0, 0.0);
+        }
+        let l = self.sq[0];
+        let r = self.sq[1];
+        let balance_db = if l <= 1e-18 && r <= 1e-18 {
+            0.0
+        } else {
+            (db_power(r / self.frames as f64) - db_power(l / self.frames as f64)).clamp(-40.0, 40.0)
+        };
+        let denom = (l * r).sqrt();
+        let corr = if denom > 1e-18 {
+            (self.lr / denom).clamp(-1.0, 1.0)
+        } else {
+            1.0
+        };
+        // Mono sum energy = ((L + R)/2)^2 = (L^2 + R^2 + 2*L*R)/4; average stereo channel = (L^2 + R^2)/2.
+        // Ratio = (L^2 + R^2 + 2*LR) / (2*(L^2 + R^2)) -> 0 dB for mono, -3 dB for uncorrelated, -inf for out-of-phase.
+        let stereo_sum = l + r;
+        let mono_loss_db = if stereo_sum > 1e-18 {
+            let ratio = ((stereo_sum + 2.0 * self.lr) / (2.0 * stereo_sum)).max(0.0);
+            db_power(ratio).clamp(-40.0, 0.0)
+        } else {
+            0.0
+        };
+        (round2(balance_db), round3(corr), round2(mono_loss_db))
+    }
+
+    fn to_bar_telemetry(&self, bar: u32, available: &[bool; 10]) -> BarTelemetry {
+        let (lr_balance_db, correlation, mono_loss_db) = self.stereo_metrics();
+        BarTelemetry {
+            bar,
+            frames: self.frames,
+            lufs: round2(self.lufs()),
+            rms_db: round2(self.rms_db()),
+            true_peak_db: round2(db_amp(self.true_peak)),
+            clipped_samples: self.clipped,
+            correlation,
+            lr_balance_db,
+            mono_loss_db,
+            bands_db: self.bands_db(available),
+        }
+    }
+}
+
+/// Real-time streaming stereo audio telemetry meter supporting arbitrary host
+/// sample rates, bar-indexed accumulation, and BS.1770-5 gated loudness.
+pub struct StreamingMixMeter {
+    sample_rate: u32,
+    hop_frames: u64,
+    k_filters: [[Biquad; 2]; 2],
+    band_filters: [[Option<Biquad>; 10]; 2],
+    available_bands: [bool; 10],
+    true_peak_interp: TruePeakInterpolator,
+
+    current_hop: EnergyAccum,
+    recent_hops: Vec<EnergyAccum>, // ring of up to 30 hops (3.0 s)
+    gated_400ms_energies: Vec<f64>,
+    short_term_lufs_history: Vec<f64>,
+    total: EnergyAccum,
+    bars: BTreeMap<u32, EnergyAccum>,
+    last_bar: Option<u32>,
+    last_beat_q: f64,
+
+    peak_hold_bands_db: [f64; 10],
+    host_playing: bool,
+    host_bpm: f64,
+    host_beat_q: f64,
+    host_bar: u32,
+    meter_num: u32,
+    meter_den: u32,
+}
+
+impl StreamingMixMeter {
+    pub fn new(sample_rate: u32) -> Self {
+        let rate = sample_rate.max(8_000);
+        let hop_frames = ((f64::from(rate) * 0.1).round() as u64).max(128);
+        let make_k = || {
+            [
+                Biquad::from_48k_bilinear(SHELF_B_48K, SHELF_A_48K, rate),
+                Biquad::from_48k_bilinear(PASS_B_48K, PASS_A_48K, rate),
+            ]
+        };
+        let make_bands = || BAND_CENTERS_HZ.map(|hz| Biquad::octave_bandpass(hz, rate));
+        let available_bands = BAND_CENTERS_HZ.map(|hz| Biquad::octave_bandpass(hz, rate).is_some());
+        Self {
+            sample_rate: rate,
+            hop_frames,
+            k_filters: [make_k(), make_k()],
+            band_filters: [make_bands(), make_bands()],
+            available_bands,
+            true_peak_interp: TruePeakInterpolator::default(),
+            current_hop: EnergyAccum::default(),
+            recent_hops: Vec::with_capacity(32),
+            gated_400ms_energies: Vec::new(),
+            short_term_lufs_history: Vec::new(),
+            total: EnergyAccum::default(),
+            bars: BTreeMap::new(),
+            last_bar: None,
+            last_beat_q: -1.0,
+            peak_hold_bands_db: [FLOOR_DB; 10],
+            host_playing: false,
+            host_bpm: 120.0,
+            host_beat_q: 0.0,
+            host_bar: 1,
+            meter_num: 4,
+            meter_den: 4,
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let rate = sample_rate.max(8_000);
+        if rate != self.sample_rate {
+            *self = Self::new(rate);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for ch in &mut self.k_filters {
+            ch[0].reset();
+            ch[1].reset();
+        }
+        for ch in &mut self.band_filters {
+            for b in ch.iter_mut().flatten() {
+                b.reset();
+            }
+        }
+        self.true_peak_interp.reset();
+        self.current_hop = EnergyAccum::default();
+        self.recent_hops.clear();
+        self.gated_400ms_energies.clear();
+        self.short_term_lufs_history.clear();
+        self.total = EnergyAccum::default();
+        self.bars.clear();
+        self.last_bar = None;
+        self.last_beat_q = -1.0;
+        self.peak_hold_bands_db = [FLOOR_DB; 10];
+    }
+
+    /// Process a stereo audio chunk with host transport timing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_block(
+        &mut self,
+        left: &[f32],
+        right: &[f32],
+        playing: bool,
+        start_beat_q: f64,
+        bpm: f64,
+        meter_num: u32,
+        meter_den: u32,
+    ) {
+        let n = left.len().min(right.len());
+        let bpm = if bpm.is_finite() && (20.0..=400.0).contains(&bpm) {
+            bpm
+        } else {
+            120.0
+        };
+        let meter_num = meter_num.clamp(1, 32);
+        let meter_den = if matches!(meter_den, 1 | 2 | 4 | 8 | 16) {
+            meter_den
+        } else {
+            4
+        };
+        let beats_per_bar = f64::from(meter_num) * (4.0 / f64::from(meter_den));
+        let beats_per_sample = bpm / (60.0 * f64::from(self.sample_rate));
+
+        self.host_playing = playing;
+        self.host_bpm = bpm;
+        self.meter_num = meter_num;
+        self.meter_den = meter_den;
+        if playing && start_beat_q.is_finite() && start_beat_q >= 0.0 {
+            self.host_beat_q = start_beat_q;
+            self.host_bar = ((start_beat_q / beats_per_bar).floor() as u32)
+                .saturating_add(1)
+                .clamp(1, 9999);
+        }
+
+        // Detect seek/loop jump so re-playing a bar refreshes its measurements cleanly.
+        let jumped =
+            playing && self.last_beat_q >= 0.0 && (start_beat_q - self.last_beat_q).abs() > 0.75;
+
+        for i in 0..n {
+            let l = f64::from(left[i]);
+            let r = f64::from(right[i]);
+            let l = if l.is_finite() { l } else { 0.0 };
+            let r = if r.is_finite() { r } else { 0.0 };
+
+            let peak = l.abs().max(r.abs());
+            let clipped = u64::from(l.abs() >= 1.0) + u64::from(r.abs() >= 1.0);
+            let tp = self.true_peak_interp.push([l, r]);
+
+            let [kl_stages, kr_stages] = &mut self.k_filters;
+            let kl_mid = kl_stages[0].process(l);
+            let kl = kl_stages[1].process(kl_mid);
+            let kr_mid = kr_stages[0].process(r);
+            let kr = kr_stages[1].process(kr_mid);
+            let k_sq = kl * kl + kr * kr;
+
+            let [bands_l, bands_r] = &mut self.band_filters;
+            let mut bands = [0.0_f64; 10];
+            for b in 0..10 {
+                if let (Some(fl), Some(fr)) = (&mut bands_l[b], &mut bands_r[b]) {
+                    let yl = fl.process(l);
+                    let yr = fr.process(r);
+                    bands[b] = yl * yl + yr * yr;
+                }
+            }
+
+            let sample_accum = EnergyAccum {
+                frames: 1,
+                k_sum: k_sq,
+                sq: [l * l, r * r],
+                lr: l * r,
+                peak,
+                true_peak: tp,
+                clipped,
+                bands,
+            };
+
+            self.current_hop.add_accum(&sample_accum);
+            // Only accumulate integrated/session stats when audio is playing OR clearly audible
+            // (so idle silence between plays doesn't skew averages).
+            if playing || peak > 1e-5 {
+                self.total.add_accum(&sample_accum);
+            }
+
+            if playing && start_beat_q.is_finite() && start_beat_q >= 0.0 {
+                let beat_q = start_beat_q + (i as f64) * beats_per_sample;
+                let bar = ((beat_q / beats_per_bar).floor() as u32)
+                    .saturating_add(1)
+                    .clamp(1, 9999);
+                if self.last_bar != Some(bar) || (i == 0 && jumped) {
+                    // Fresh bar entry: reset bar stats when re-entering near bar start or on jump.
+                    let bar_frac = (beat_q / beats_per_bar).fract();
+                    if bar_frac < 0.15 || jumped {
+                        self.bars.insert(bar, EnergyAccum::default());
+                    }
+                    self.last_bar = Some(bar);
+                }
+                if self.bars.len() <= 512 || self.bars.contains_key(&bar) {
+                    self.bars.entry(bar).or_default().add_accum(&sample_accum);
+                }
+            }
+
+            if self.current_hop.frames >= self.hop_frames {
+                self.finish_hop();
+            }
+        }
+
+        if playing && start_beat_q.is_finite() && start_beat_q >= 0.0 {
+            self.last_beat_q = start_beat_q + (n as f64) * beats_per_sample;
+            self.host_beat_q = self.last_beat_q;
+            self.host_bar = ((self.host_beat_q / beats_per_bar).floor() as u32)
+                .saturating_add(1)
+                .clamp(1, 9999);
+        } else {
+            self.last_beat_q = -1.0;
+        }
+    }
+
+    fn finish_hop(&mut self) {
+        let finished = std::mem::take(&mut self.current_hop);
+        if self.recent_hops.len() >= 30 {
+            self.recent_hops.remove(0);
+        }
+        self.recent_hops.push(finished);
+
+        // Update 400 ms momentary window (last 4 hops) -> BS.1770 gating + peak-hold decay.
+        let m_count = self.recent_hops.len().min(4);
+        let mut m_accum = EnergyAccum::default();
+        for h in &self.recent_hops[self.recent_hops.len() - m_count..] {
+            m_accum.add_accum(h);
+        }
+
+        let rt_bands = m_accum.bands_db(&self.available_bands);
+        for i in 0..10 {
+            // Smooth 1.2 dB per 100 ms decay on peak-hold caps.
+            self.peak_hold_bands_db[i] = (self.peak_hold_bands_db[i] - 1.2)
+                .max(rt_bands[i])
+                .max(FLOOR_DB);
+        }
+
+        if m_count == 4 {
+            let e = m_accum.k_energy();
+            if loudness_db(e) > GATE_LUFS && self.gated_400ms_energies.len() < 120_000 {
+                self.gated_400ms_energies.push(e);
+            }
+        }
+
+        if self.recent_hops.len() >= 10 {
+            let mut st_accum = EnergyAccum::default();
+            for h in &self.recent_hops {
+                st_accum.add_accum(h);
+            }
+            let st_lufs = st_accum.lufs();
+            if st_lufs > GATE_LUFS && self.short_term_lufs_history.len() < 60_000 {
+                self.short_term_lufs_history.push(st_lufs);
+            }
+        }
+    }
+
+    pub fn flush_tail(&mut self) {
+        if self.current_hop.frames > 0 {
+            self.finish_hop();
+        }
+    }
+
+    pub fn snapshot(
+        &self,
+        bus_id: &str,
+        bus_name: &str,
+        role: BusRole,
+        frozen: bool,
+        reference: Option<ReferenceProfile>,
+    ) -> BusTelemetrySnapshot {
+        let mut m_accum = EnergyAccum::default();
+        if !self.recent_hops.is_empty() {
+            let m_count = self.recent_hops.len().min(4);
+            for h in &self.recent_hops[self.recent_hops.len() - m_count..] {
+                m_accum.add_accum(h);
+            }
+        } else {
+            m_accum.add_accum(&self.current_hop);
+        }
+
+        let mut st_accum = EnergyAccum::default();
+        for h in &self.recent_hops {
+            st_accum.add_accum(h);
+        }
+        if st_accum.frames == 0 {
+            st_accum.add_accum(&self.current_hop);
+        }
+
+        let momentary_lufs = round2(m_accum.lufs());
+        let short_term_lufs = round2(st_accum.lufs());
+        let integrated_lufs = round2(bs1770_integrated(&self.gated_400ms_energies, &self.total));
+        let loudness_range_lu = round2(compute_lra(&self.short_term_lufs_history));
+
+        let sample_peak_db = round2(db_amp(self.total.peak));
+        let true_peak_db = round2(db_amp(self.total.true_peak));
+        let rms_db = self.total.rms_db();
+        let crest_db = if rms_db > FLOOR_DB + 1.0 && true_peak_db > FLOOR_DB + 1.0 {
+            round2((true_peak_db - rms_db).max(0.0))
+        } else {
+            0.0
+        };
+
+        let (lr_balance_db, correlation, mono_loss_db) = if self.total.frames > 0 {
+            self.total.stereo_metrics()
+        } else {
+            m_accum.stereo_metrics()
+        };
+
+        let bars = self
+            .bars
+            .iter()
+            .filter(|(_, acc)| acc.frames > 0)
+            .map(|(&bar, acc)| acc.to_bar_telemetry(bar, &self.available_bands))
+            .collect();
+
+        BusTelemetrySnapshot {
+            bus_id: bus_id.to_owned(),
+            bus_name: bus_name.to_owned(),
+            role,
+            pid: std::process::id(),
+            updated_epoch_ms: now_epoch_ms(),
+            sample_rate: self.sample_rate,
+            host_playing: self.host_playing,
+            host_bpm: round2(self.host_bpm),
+            host_beat_q: round3(self.host_beat_q),
+            host_bar: self.host_bar,
+            meter_num: self.meter_num,
+            meter_den: self.meter_den,
+            frozen,
+            frames_measured: self.total.frames,
+            seconds_measured: round2(self.total.frames as f64 / f64::from(self.sample_rate)),
+            momentary_lufs,
+            short_term_lufs,
+            integrated_lufs,
+            loudness_range_lu,
+            sample_peak_db,
+            true_peak_db,
+            clipped_samples: self.total.clipped,
+            crest_db,
+            lr_balance_db,
+            correlation,
+            mono_loss_db,
+            realtime_bands_db: m_accum.bands_db(&self.available_bands),
+            peak_hold_bands_db: self.peak_hold_bands_db.map(round2),
+            avg_bands_db: self.total.bands_db(&self.available_bands),
+            available_bands: self.available_bands,
+            reference,
+            bars,
+        }
+    }
+}
+
+fn bs1770_integrated(gated_400ms: &[f64], total: &EnergyAccum) -> f64 {
+    if gated_400ms.is_empty() {
+        return total.lufs();
+    }
+    let abs_mean = gated_400ms.iter().sum::<f64>() / gated_400ms.len() as f64;
+    let rel_threshold_lufs = loudness_db(abs_mean) - 10.0;
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    for &e in gated_400ms {
+        if loudness_db(e) > rel_threshold_lufs {
+            sum += e;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        loudness_db(abs_mean)
+    } else {
+        loudness_db(sum / count as f64)
+    }
+}
+
+fn compute_lra(short_term: &[f64]) -> f64 {
+    if short_term.len() < 4 {
+        return 0.0;
+    }
+    let mut sorted = short_term.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let lo = sorted[(sorted.len() as f64 * 0.10) as usize];
+    let hi = sorted[((sorted.len() - 1) as f64 * 0.95) as usize];
+    (hi - lo).max(0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Reference WAV Analyzer (Pure-Rust RIFF/WAVE PCM16/24/32 + IEEE Float32)
+// ---------------------------------------------------------------------------
+
+/// Analyze any standard uncompressed WAV file (`PCM 8/16/24/32` or `IEEE Float 32`)
+/// through the exact same BS.1770-5 + 10-octave engine as live DAW audio.
+pub fn analyze_reference_wav(path: &Path) -> Result<ReferenceProfile, String> {
+    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let (sample_rate, left, right) = decode_wav_stereo(&bytes)?;
+    if left.is_empty() {
+        return Err("reference WAV contains no audio frames".into());
+    }
+
+    let mut meter = StreamingMixMeter::new(sample_rate);
+    const CHUNK: usize = 4096;
+    let mut off = 0usize;
+    while off < left.len() {
+        let end = (off + CHUNK).min(left.len());
+        meter.push_block(&left[off..end], &right[off..end], true, 0.0, 120.0, 4, 4);
+        off = end;
+    }
+    meter.flush_tail();
+    let snap = meter.snapshot("ref", "Reference", BusRole::Master, true, None);
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Reference")
+        .to_owned();
+    Ok(ReferenceProfile {
+        name,
+        source_path: Some(path.to_path_buf()),
+        target_lufs: snap.integrated_lufs,
+        target_true_peak_dbtp: snap.true_peak_db,
+        target_crest_db: snap.crest_db,
+        target_correlation: snap.correlation,
+        bands_db: snap.avg_bands_db,
+        relative_bands_db: mean_center_bands(snap.avg_bands_db),
+    })
+}
+
+fn decode_wav_stereo(bytes: &[u8]) -> Result<(u32, Vec<f32>, Vec<f32>), String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("unsupported file: expected uncompressed RIFF/WAVE (.wav)".into());
+    }
+    let mut pos = 12usize;
+    let mut audio_format = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(size).min(bytes.len());
+        let payload = &bytes[payload_start..payload_end];
+
+        if id == b"fmt " && payload.len() >= 16 {
+            audio_format = u16::from_le_bytes([payload[0], payload[1]]);
+            channels = u16::from_le_bytes([payload[2], payload[3]]);
+            sample_rate = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
+            if audio_format == 0xFFFE && payload.len() >= 40 {
+                // WAVE_FORMAT_EXTENSIBLE: inspect sub-format GUID first 2 bytes.
+                audio_format = u16::from_le_bytes([payload[24], payload[25]]);
+            }
+        } else if id == b"data" {
+            data_slice = Some(payload);
+        }
+
+        pos = payload_start.saturating_add(size + (size & 1));
+    }
+
+    let data = data_slice.ok_or_else(|| "WAV missing data chunk".to_string())?;
+    if channels == 0 || sample_rate < 8_000 {
+        return Err("invalid WAV header".into());
+    }
+    let bytes_per_sample = (bits_per_sample / 8) as usize;
+    if bytes_per_sample == 0 {
+        return Err("invalid WAV bit depth".into());
+    }
+    let frame_stride = bytes_per_sample * channels as usize;
+    let frame_count = data.len() / frame_stride;
+    let mut left = Vec::with_capacity(frame_count);
+    let mut right = Vec::with_capacity(frame_count);
+
+    let read_sample = |slice: &[u8]| -> Result<f32, String> {
+        match (audio_format, bits_per_sample) {
+            (1, 8) => Ok((f32::from(slice[0]) - 128.0) / 128.0),
+            (1, 16) => {
+                let v = i16::from_le_bytes([slice[0], slice[1]]);
+                Ok(f32::from(v) / 32768.0)
+            }
+            (1, 24) => {
+                let sign = if slice[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+                let v = i32::from_le_bytes([slice[0], slice[1], slice[2], sign]);
+                Ok((v as f64 / 8_388_608.0) as f32)
+            }
+            (1, 32) => {
+                let v = i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                Ok((v as f64 / 2_147_483_648.0) as f32)
+            }
+            (3, 32) => Ok(f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])),
+            _ => Err(format!(
+                "unsupported WAV encoding format={audio_format} bits={bits_per_sample}"
+            )),
+        }
+    };
+
+    for f_idx in 0..frame_count {
+        let base = f_idx * frame_stride;
+        let l = read_sample(&data[base..base + bytes_per_sample])?;
+        let r = if channels >= 2 {
+            read_sample(&data[base + bytes_per_sample..base + 2 * bytes_per_sample])?
+        } else {
+            l
+        };
+        left.push(l);
+        right.push(r);
+    }
+
+    Ok((sample_rate, left, right))
+}
+
+// ---------------------------------------------------------------------------
+// Reference Comparison & Automatic Mixing Findings Engine
+// ---------------------------------------------------------------------------
+
+pub fn compute_reference_delta(
+    master: &BusTelemetrySnapshot,
+    reference: &ReferenceProfile,
+) -> ReferenceDelta {
+    let mix_rel = mean_center_bands(master.avg_bands_db);
+    let ref_rel = mean_center_bands(reference.relative_bands_db);
+    let mut band_deltas_db = [0.0_f64; 10];
+    for i in 0..10 {
+        if master.available_bands[i] && master.avg_bands_db[i] > FLOOR_DB + 1.0 {
+            band_deltas_db[i] = round2(mix_rel[i] - ref_rel[i]);
+        }
+    }
+    ReferenceDelta {
+        reference_name: reference.name.clone(),
+        lufs_delta: round2(master.integrated_lufs - reference.target_lufs),
+        crest_delta_db: round2(master.crest_db - reference.target_crest_db),
+        correlation_delta: round3(master.correlation - reference.target_correlation),
+        band_deltas_db,
+    }
+}
+
+pub fn compute_mix_session(buses: Vec<BusTelemetrySnapshot>) -> MixSessionReport {
+    let mut buses = buses;
+    // Master bus first, then alphabetical by name.
+    buses.sort_by(|a, b| {
+        let rank = |r: BusRole| match r {
+            BusRole::Master => 0u8,
+            BusRole::Bus => 1u8,
+        };
+        rank(a.role)
+            .cmp(&rank(b.role))
+            .then_with(|| a.bus_name.to_lowercase().cmp(&b.bus_name.to_lowercase()))
+            .then_with(|| a.bus_id.cmp(&b.bus_id))
+    });
+
+    let master = buses
+        .iter()
+        .find(|b| b.role == BusRole::Master)
+        .or_else(|| buses.first());
+
+    let active_ref = master
+        .and_then(|m| m.reference.as_ref())
+        .or_else(|| buses.iter().find_map(|b| b.reference.as_ref()));
+
+    let reference_delta = match (master, active_ref) {
+        (Some(m), Some(r)) if m.frames_measured > 0 && m.integrated_lufs > AUDIBLE_LUFS => {
+            Some(compute_reference_delta(m, r))
+        }
+        _ => None,
+    };
+
+    let mut findings = Vec::new();
+
+    // 1. Per-bus technical checks (True Peak, Clipping, Mono Compatibility, L/R Balance, Jumps, Crest)
+    for bus in &buses {
+        if bus.frames_measured == 0 {
+            continue;
+        }
+        if bus.clipped_samples > 0 || bus.true_peak_db >= TRUE_PEAK_CRIT_DBTP {
+            let peak_bar = bus
+                .bars
+                .iter()
+                .max_by(|a, b| a.true_peak_db.total_cmp(&b.true_peak_db))
+                .map(|b| b.bar);
+            findings.push(MixFinding {
+                severity: FindingSeverity::Critical,
+                category: FindingCategory::Peak,
+                bus_names: vec![bus.bus_name.clone()],
+                bar_start: peak_bar,
+                bar_end: peak_bar,
+                band_index: None,
+                summary: format!(
+                    "{} true peak {:.2} dBTP ({} clipped samples)",
+                    bus.bus_name, bus.true_peak_db, bus.clipped_samples
+                ),
+                suggestion: "Lower channel trim or set limiter ceiling to -1.0 dBTP.".into(),
+            });
+        } else if bus.true_peak_db > TRUE_PEAK_WARN_DBTP {
+            let peak_bar = bus
+                .bars
+                .iter()
+                .max_by(|a, b| a.true_peak_db.total_cmp(&b.true_peak_db))
+                .map(|b| b.bar);
+            findings.push(MixFinding {
+                severity: FindingSeverity::Warning,
+                category: FindingCategory::Peak,
+                bus_names: vec![bus.bus_name.clone()],
+                bar_start: peak_bar,
+                bar_end: peak_bar,
+                band_index: None,
+                summary: format!(
+                    "{} true peak {:.2} dBTP exceeds -1.0 dBTP streaming ceiling",
+                    bus.bus_name, bus.true_peak_db
+                ),
+                suggestion:
+                    "Pull output ceiling down ~1 dB to prevent codec inter-sample clipping.".into(),
+            });
+        }
+
+        if bus.integrated_lufs > AUDIBLE_LUFS {
+            if bus.mono_loss_db < MONO_LOSS_LIMIT_DB || bus.correlation < CORRELATION_WARN_MIN {
+                let worst_bar = bus
+                    .bars
+                    .iter()
+                    .filter(|b| b.lufs > AUDIBLE_LUFS)
+                    .min_by(|a, b| a.correlation.total_cmp(&b.correlation))
+                    .map(|b| b.bar);
+                findings.push(MixFinding {
+                    severity: if bus.correlation < 0.0 {
+                        FindingSeverity::Critical
+                    } else {
+                        FindingSeverity::Warning
+                    },
+                    category: FindingCategory::Mono,
+                    bus_names: vec![bus.bus_name.clone()],
+                    bar_start: worst_bar,
+                    bar_end: worst_bar,
+                    band_index: None,
+                    summary: format!(
+                        "{} phase/mono risk: correlation {:+.2}, mono loss {:.1} dB",
+                        bus.bus_name, bus.correlation, bus.mono_loss_db
+                    ),
+                    suggestion:
+                        "Narrow stereo width below 200 Hz or check chorus/Haas delay phase.".into(),
+                });
+            }
+
+            if bus.lr_balance_db.abs() > BALANCE_LIMIT_DB {
+                let side = if bus.lr_balance_db > 0.0 {
+                    "Right"
+                } else {
+                    "Left"
+                };
+                findings.push(MixFinding {
+                    severity: FindingSeverity::Warning,
+                    category: FindingCategory::Balance,
+                    bus_names: vec![bus.bus_name.clone()],
+                    bar_start: None,
+                    bar_end: None,
+                    band_index: None,
+                    summary: format!(
+                        "{} leans {:.1} dB to the {}",
+                        bus.bus_name,
+                        bus.lr_balance_db.abs(),
+                        side
+                    ),
+                    suggestion: "Re-center main low-end/lead elements or counter-pan opposing parts."
+                        .into(),
+                });
+            }
+
+            if bus.role == BusRole::Master && bus.crest_db > 0.1 && bus.crest_db < CREST_MIN_DB {
+                findings.push(MixFinding {
+                    severity: FindingSeverity::Info,
+                    category: FindingCategory::Dynamics,
+                    bus_names: vec![bus.bus_name.clone()],
+                    bar_start: None,
+                    bar_end: None,
+                    band_index: None,
+                    summary: format!(
+                        "{} crest factor is tight ({:.1} dB) — mix may sound over-compressed",
+                        bus.bus_name, bus.crest_db
+                    ),
+                    suggestion: "Ease master limiter drive or lengthen bus compressor attack time."
+                        .into(),
+                });
+            }
+        }
+
+        // Bar-to-bar sudden loudness jumps on Master.
+        if bus.role == BusRole::Master && bus.bars.len() >= 2 {
+            for win in bus.bars.windows(2) {
+                let prev = &win[0];
+                let curr = &win[1];
+                if curr.bar == prev.bar + 1 && prev.lufs > AUDIBLE_LUFS && curr.lufs > AUDIBLE_LUFS
+                {
+                    let jump = curr.lufs - prev.lufs;
+                    if jump.abs() >= LOUDNESS_JUMP_LU {
+                        findings.push(MixFinding {
+                            severity: FindingSeverity::Info,
+                            category: FindingCategory::Loudness,
+                            bus_names: vec![bus.bus_name.clone()],
+                            bar_start: Some(prev.bar),
+                            bar_end: Some(curr.bar),
+                            band_index: None,
+                            summary: format!(
+                                "{} loudness jump {:+.1} LU entering Bar {} ({:.1} -> {:.1} LUFS)",
+                                bus.bus_name, jump, curr.bar, prev.lufs, curr.lufs
+                            ),
+                            suggestion: "Check section automation or transition swell/trim levels."
+                                .into(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Reference tonal balance deviations on Master.
+    if let (Some(m), Some(delta)) = (master, &reference_delta) {
+        for (idx, &d) in delta.band_deltas_db.iter().enumerate() {
+            // Focus tone findings on core audible bands 63 Hz .. 8 kHz.
+            if (1..=8).contains(&idx) && d.abs() >= TONE_DELTA_WARN_DB {
+                let dir = if d > 0.0 { "excess" } else { "deficit" };
+                let action = if d > 0.0 {
+                    format!(
+                        "Try a {:.1} dB bell cut around {} Hz.",
+                        d * 0.6,
+                        BAND_LABELS[idx]
+                    )
+                } else {
+                    format!(
+                        "Try a +{:.1} dB gentle boost around {} Hz.",
+                        d.abs() * 0.6,
+                        BAND_LABELS[idx]
+                    )
+                };
+                findings.push(MixFinding {
+                    severity: if d.abs() >= 6.5 {
+                        FindingSeverity::Warning
+                    } else {
+                        FindingSeverity::Info
+                    },
+                    category: FindingCategory::Tone,
+                    bus_names: vec![m.bus_name.clone()],
+                    bar_start: None,
+                    bar_end: None,
+                    band_index: Some(idx),
+                    summary: format!(
+                        "{} {} Hz {:+.1} dB {} vs '{}'",
+                        m.bus_name, BAND_LABELS[idx], d, dir, delta.reference_name
+                    ),
+                    suggestion: action,
+                });
+            }
+        }
+    }
+
+    // 3. Cross-Bus Frequency Clash / Masking Detection across non-master buses!
+    let stem_buses: Vec<&BusTelemetrySnapshot> = buses
+        .iter()
+        .filter(|b| {
+            b.role == BusRole::Bus && b.frames_measured > 0 && b.integrated_lufs > AUDIBLE_LUFS
+        })
+        .collect();
+    for i in 0..stem_buses.len() {
+        for j in (i + 1)..stem_buses.len() {
+            detect_pairwise_masking(stem_buses[i], stem_buses[j], &mut findings);
+        }
+    }
+
+    findings.sort_by_key(|a| a.severity);
+    findings.truncate(24);
+
+    MixSessionReport {
+        schema: LISTEN_SCHEMA.into(),
+        updated_epoch_ms: now_epoch_ms(),
+        buses,
+        reference_delta,
+        findings,
+    }
+}
+
+fn detect_pairwise_masking(
+    a: &BusTelemetrySnapshot,
+    b: &BusTelemetrySnapshot,
+    out: &mut Vec<MixFinding>,
+) {
+    let a_bars: BTreeMap<u32, &BarTelemetry> = a.bars.iter().map(|br| (br.bar, br)).collect();
+    let b_bars: BTreeMap<u32, &BarTelemetry> = b.bars.iter().map(|br| (br.bar, br)).collect();
+
+    // Check bands 63 Hz .. 4 kHz (indices 1..=7) where masking hurts clarity most.
+    for band_idx in 1..=7 {
+        if !a.available_bands[band_idx] || !b.available_bands[band_idx] {
+            continue;
+        }
+
+        // First look for bar-aligned overlaps.
+        let mut clash_bars: Vec<(u32, f64, f64, f64)> = Vec::new();
+        for (&bar, bar_a) in &a_bars {
+            if let Some(bar_b) = b_bars.get(&bar) {
+                if bar_a.lufs <= AUDIBLE_LUFS || bar_b.lufs <= AUDIBLE_LUFS {
+                    continue;
+                }
+                let max_a = bar_a.bands_db.iter().copied().fold(FLOOR_DB, f64::max);
+                let max_b = bar_b.bands_db.iter().copied().fold(FLOOR_DB, f64::max);
+                let va = bar_a.bands_db[band_idx];
+                let vb = bar_b.bands_db[band_idx];
+                let diff = (va - vb).abs();
+                if va >= -38.0
+                    && vb >= -38.0
+                    && va >= max_a - 12.0
+                    && vb >= max_b - 12.0
+                    && diff <= 6.5
+                {
+                    clash_bars.push((bar, va, vb, diff));
+                }
+            }
+        }
+
+        if !clash_bars.is_empty() {
+            let first_bar = clash_bars.first().unwrap().0;
+            let last_bar = clash_bars.last().unwrap().0;
+            let mean_a = clash_bars.iter().map(|c| c.1).sum::<f64>() / clash_bars.len() as f64;
+            let mean_b = clash_bars.iter().map(|c| c.2).sum::<f64>() / clash_bars.len() as f64;
+            let min_margin = clash_bars.iter().map(|c| c.3).fold(f64::INFINITY, f64::min);
+            let severity = if min_margin <= 3.0 && band_idx <= 3 {
+                FindingSeverity::Warning
+            } else {
+                FindingSeverity::Info
+            };
+            let range_txt = if first_bar == last_bar {
+                format!("Bar {first_bar}")
+            } else {
+                format!("Bar {first_bar}-{last_bar}")
+            };
+            let suggestion = if band_idx <= 2 {
+                format!(
+                    "Carve 2-4 dB at {} Hz on one bus or add subtle sidechain ducking.",
+                    BAND_LABELS[band_idx]
+                )
+            } else {
+                format!(
+                    "Dip 2-3 dB at {} Hz on the backing bus or pan elements apart to clear masking.",
+                    BAND_LABELS[band_idx]
+                )
+            };
+            out.push(MixFinding {
+                severity,
+                category: FindingCategory::Masking,
+                bus_names: vec![a.bus_name.clone(), b.bus_name.clone()],
+                bar_start: Some(first_bar),
+                bar_end: Some(last_bar),
+                band_index: Some(band_idx),
+                summary: format!(
+                    "{} & {} clash at {} Hz ({range_txt}): {:.1} vs {:.1} dBFS ({:.1} dB margin)",
+                    a.bus_name, b.bus_name, BAND_LABELS[band_idx], mean_a, mean_b, min_margin
+                ),
+                suggestion,
+            });
+            continue;
+        }
+
+        // Fallback when DAW bars weren't aligned (e.g., live free-play auditioning):
+        // compare session-average octave bands.
+        let max_a = a.avg_bands_db.iter().copied().fold(FLOOR_DB, f64::max);
+        let max_b = b.avg_bands_db.iter().copied().fold(FLOOR_DB, f64::max);
+        let va = a.avg_bands_db[band_idx];
+        let vb = b.avg_bands_db[band_idx];
+        let diff = (va - vb).abs();
+        if va >= -36.0 && vb >= -36.0 && va >= max_a - 10.0 && vb >= max_b - 10.0 && diff <= 5.0 {
+            out.push(MixFinding {
+                severity: if diff <= 2.5 && band_idx <= 3 {
+                    FindingSeverity::Warning
+                } else {
+                    FindingSeverity::Info
+                },
+                category: FindingCategory::Masking,
+                bus_names: vec![a.bus_name.clone(), b.bus_name.clone()],
+                bar_start: None,
+                bar_end: None,
+                band_index: Some(band_idx),
+                summary: format!(
+                    "{} & {} overlap at {} Hz: {:.1} vs {:.1} dBFS ({:.1} dB margin)",
+                    a.bus_name, b.bus_name, BAND_LABELS[band_idx], va, vb, diff
+                ),
+                suggestion: format!(
+                    "Create EQ separation around {} Hz so one bus leads cleanly.",
+                    BAND_LABELS[band_idx]
+                ),
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local Multi-Bus IPC Hub (`~/.maac/listen/`)
+// ---------------------------------------------------------------------------
+
+pub fn default_listen_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("MAAC_LISTEN_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        return PathBuf::from(home).join(".maac").join("listen");
+    }
+    std::env::temp_dir().join("maac-listen")
+}
+
+/// Publish one `MaaC Listen` bus snapshot atomically, read all active peer buses,
+/// compute cross-bus findings, and write merged `<dir>/mix-session.json`.
+pub fn publish_and_merge_session(
+    session_dir: &Path,
+    own_snapshot: &BusTelemetrySnapshot,
+) -> Result<MixSessionReport, String> {
+    let buses_dir = session_dir.join("buses");
+    fs::create_dir_all(&buses_dir)
+        .map_err(|e| format!("cannot create {}: {e}", buses_dir.display()))?;
+
+    let safe_id = sanitize_id(&own_snapshot.bus_id);
+    let bus_file = buses_dir.join(format!("{safe_id}.json"));
+    write_json_atomic(&bus_file, own_snapshot)?;
+
+    let report = load_live_session_from_dir(session_dir, BUS_STALE_MS)?;
+    let merged_file = session_dir.join("mix-session.json");
+    let _ = write_json_atomic(&merged_file, &report);
+    Ok(report)
+}
+
+/// Remove a bus's live file when its plugin instance is dropped/unloaded.
+pub fn remove_bus_snapshot(session_dir: &Path, bus_id: &str) {
+    let safe_id = sanitize_id(bus_id);
+    let bus_file = session_dir.join("buses").join(format!("{safe_id}.json"));
+    let _ = fs::remove_file(&bus_file);
+    if let Ok(report) = load_live_session_from_dir(session_dir, BUS_STALE_MS) {
+        let _ = write_json_atomic(&session_dir.join("mix-session.json"), &report);
+    }
+}
+
+/// Read all active buses in `session_dir/buses/` (pruning stale files older than
+/// `max_age_ms`) and compute the unified `MixSessionReport`.
+pub fn load_live_session_from_dir(
+    session_dir: &Path,
+    max_age_ms: u64,
+) -> Result<MixSessionReport, String> {
+    let buses_dir = session_dir.join("buses");
+    let now = now_epoch_ms();
+    let mut buses = Vec::new();
+    if let Ok(entries) = fs::read_dir(&buses_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(snap) = serde_json::from_str::<BusTelemetrySnapshot>(&raw) {
+                    if now.saturating_sub(snap.updated_epoch_ms) <= max_age_ms {
+                        buses.push(snap);
+                    }
+                }
+            }
+        }
+    }
+    Ok(compute_mix_session(buses))
+}
+
+/// Read the latest merged session file (`mix-session.json`), falling back to
+/// scanning `buses/` if `mix-session.json` is absent.
+pub fn read_session_report(session_dir: &Path) -> Result<MixSessionReport, String> {
+    let merged = session_dir.join("mix-session.json");
+    if merged.is_file() {
+        let raw = fs::read_to_string(&merged)
+            .map_err(|e| format!("cannot read {}: {e}", merged.display()))?;
+        let report: MixSessionReport =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid mix-session.json: {e}"))?;
+        return Ok(report);
+    }
+    load_live_session_from_dir(session_dir, BUS_STALE_MS * 30)
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value).map_err(|e| format!("serialize failed: {e}"))?;
+    let tmp = path.with_extension(format!("tmp.{}.json", std::process::id()));
+    fs::write(&tmp, json).map_err(|e| format!("write {} failed: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {} failed: {e}", tmp.display(), path.display())
+    })
+}
+
+fn sanitize_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        "bus".into()
+    } else {
+        cleaned
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact AI Mixing Report & Prompt Formatting
+// ---------------------------------------------------------------------------
+
+/// Format the live multi-bus DAW telemetry into a crisp, token-efficient
+/// Markdown report suitable for both humans and AI mixing agents.
+pub fn format_mix_report_markdown(
+    report: &MixSessionReport,
+    bar_window: Option<(u32, u32)>,
+) -> String {
+    let mut out = String::new();
+    out.push_str("# MaaC Listen — Live DAW Mix Telemetry\n\n");
+
+    if report.buses.is_empty() {
+        out.push_str("No active `MaaC Listen` plugin instances detected.\n");
+        out.push_str("Insert `MaaC Listen` (CLAP/VST3) on your Master and/or instrument buses and play your DAW.\n");
+        return out;
+    }
+
+    out.push_str("## Active Buses\n");
+    out.push_str("| Bus | Role | Int LUFS | Short LUFS | True Peak | Crest | Corr | Mono Loss | Dominant Band |\n");
+    out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
+    for b in &report.buses {
+        let dom = dominant_band_label(&b.avg_bands_db, &b.available_bands);
+        out.push_str(&format!(
+            "| {} | {} | {:.1} | {:.1} | {:.2} dBTP | {:.1} dB | {:+.2} | {:.1} dB | {} |\n",
+            b.bus_name,
+            b.role.label(),
+            b.integrated_lufs,
+            b.short_term_lufs,
+            b.true_peak_db,
+            b.crest_db,
+            b.correlation,
+            b.mono_loss_db,
+            dom
+        ));
+    }
+
+    if let Some(master) = report
+        .buses
+        .iter()
+        .find(|b| b.role == BusRole::Master)
+        .or_else(|| report.buses.first())
+    {
+        out.push_str(&format!(
+            "\n## 10-Octave Spectrum ({}, {:.1} BPM, {} Hz, {:.1}s measured)\n",
+            master.bus_name, master.host_bpm, master.sample_rate, master.seconds_measured
+        ));
+        out.push_str("| Band (Hz) | ");
+        for lbl in BAND_LABELS {
+            out.push_str(&format!("{lbl} | "));
+        }
+        out.push_str("\n| --- | ");
+        for _ in BAND_LABELS {
+            out.push_str("---: | ");
+        }
+        out.push_str("\n| Avg dBFS | ");
+        for (i, &v) in master.avg_bands_db.iter().enumerate() {
+            if master.available_bands[i] && v > FLOOR_DB + 1.0 {
+                out.push_str(&format!("{v:.1} | "));
+            } else {
+                out.push_str("- | ");
+            }
+        }
+        if let Some(delta) = &report.reference_delta {
+            out.push_str(&format!("\n| vs {} | ", delta.reference_name));
+            for &d in &delta.band_deltas_db {
+                out.push_str(&format!("{d:+.1} | "));
+            }
+        }
+        out.push('\n');
+
+        if let Some(delta) = &report.reference_delta {
+            out.push_str(&format!(
+                "\n**Reference Comparison (`{}`):** Loudness `{:+.1} LU`, Crest `{:+.1} dB`, Correlation `{:+.2}`.\n",
+                delta.reference_name, delta.lufs_delta, delta.crest_delta_db, delta.correlation_delta
+            ));
+        }
+
+        // Bar summary (filtered if requested).
+        let bars: Vec<&BarTelemetry> = master
+            .bars
+            .iter()
+            .filter(|br| {
+                bar_window
+                    .map(|(lo, hi)| br.bar >= lo && br.bar <= hi)
+                    .unwrap_or(true)
+            })
+            .collect();
+        if !bars.is_empty() {
+            out.push_str("\n## Bar-by-Bar Master Summary\n");
+            out.push_str(
+                "| Bar | LUFS | True Peak | Corr | Mono Loss | 63Hz | 250Hz | 1kHz | 4kHz |\n",
+            );
+            out.push_str("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+            for br in bars.iter().take(48) {
+                out.push_str(&format!(
+                    "| {} | {:.1} | {:.2} | {:+.2} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} |\n",
+                    br.bar,
+                    br.lufs,
+                    br.true_peak_db,
+                    br.correlation,
+                    br.mono_loss_db,
+                    br.bands_db[1],
+                    br.bands_db[3],
+                    br.bands_db[5],
+                    br.bands_db[7]
+                ));
+            }
+        }
+    }
+
+    out.push_str("\n## Automated Findings\n");
+    if report.findings.is_empty() {
+        out.push_str("- No technical mixing issues detected within profile thresholds.\n");
+    } else {
+        for f in &report.findings {
+            let loc = match (f.bar_start, f.bar_end) {
+                (Some(s), Some(e)) if s == e => format!(" [Bar {s}]"),
+                (Some(s), Some(e)) => format!(" [Bar {s}-{e}]"),
+                _ => String::new(),
+            };
+            out.push_str(&format!(
+                "- **[{} · {}]{loc}** {} — *{}*\n",
+                f.severity.label(),
+                f.category.tag(),
+                f.summary,
+                f.suggestion
+            ));
+        }
+    }
+    out
+}
+
+/// Build a focused mixing-engineer prompt combining live DAW telemetry and the
+/// user's question for local AI CLI agents (`claude`, `codex`, `gemini`, `agy`).
+pub fn build_mix_advisor_prompt(report: &MixSessionReport, user_prompt: &str) -> String {
+    let md = format_mix_report_markdown(report, None);
+    format!(
+        "You are an experienced mixing & mastering engineer reading live real-time DAW audio telemetry captured by `MaaC Listen`.\n\
+         Give concise, actionable, bar-specific mixing advice with exact frequencies (Hz), gain changes (dB), Q/slope, compression/sidechain settings, or stereo adjustments.\n\
+         Base every recommendation strictly on the measured data below — do not invent problems not supported by the numbers.\n\n\
+         {md}\n\n\
+         ## Producer's Question\n\
+         {user_prompt}\n"
+    )
+}
+
+pub fn dominant_band_label(bands_db: &[f64; 10], available: &[bool; 10]) -> String {
+    let mut best: Option<(usize, f64)> = None;
+    for i in 0..10 {
+        if !available[i] || bands_db[i] <= FLOOR_DB + 1.0 {
+            continue;
+        }
+        if best.map(|(_, v)| bands_db[i] > v).unwrap_or(true) {
+            best = Some((i, bands_db[i]));
+        }
+    }
+    match best {
+        Some((idx, val)) => format!("{} Hz ({val:.1} dB)", BAND_LABELS[idx]),
+        None => "-".into(),
+    }
+}
+
+pub fn mean_center_bands(bands: [f64; 10]) -> [f64; 10] {
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    for &v in &bands {
+        if v > FLOOR_DB + 1.0 {
+            sum += v;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return [0.0; 10];
+    }
+    let mean = sum / count as f64;
+    bands.map(|v| {
+        if v > FLOOR_DB + 1.0 {
+            round2(v - mean)
+        } else {
+            0.0
+        }
+    })
+}
+
+pub fn db_power(power: f64) -> f64 {
+    if power <= 1e-12 {
+        FLOOR_DB
+    } else {
+        (10.0 * power.log10()).max(FLOOR_DB)
+    }
+}
+
+pub fn db_amp(amp: f64) -> f64 {
+    if amp <= 1e-6 {
+        FLOOR_DB
+    } else {
+        (20.0 * amp.log10()).max(FLOOR_DB)
+    }
+}
+
+pub fn loudness_db(k_energy: f64) -> f64 {
+    if k_energy <= 1e-12 {
+        FLOOR_DB
+    } else {
+        (-0.691 + 10.0 * k_energy.log10()).max(FLOOR_DB)
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine_block(freq: f64, amp: f32, rate: u32, frames: usize) -> Vec<f32> {
+        (0..frames)
+            .map(|i| {
+                let t = i as f64 / f64::from(rate);
+                (2.0 * PI * freq * t).sin() as f32 * amp
+            })
+            .collect()
+    }
+
+    #[test]
+    fn calibrates_1khz_stereo_sine_lufs_and_octave_selectivity() {
+        // ITU-R BS.1770 reference check: a 997 Hz stereo sine at 0 dBFS peak (amp=1.0)
+        // has mean square 0.5 per channel -> sum = 1.0 -> ~ -0.69 LUFS (+ ~0.0 dB K-wt at 1 kHz).
+        // At amp = 0.25 (-12.04 dBFS peak, -15.05 dBFS RMS), stereo K-sum ~= -12.7 LUFS.
+        let rate = 48_000u32;
+        let n = rate as usize * 2;
+        let s = sine_block(1000.0, 0.25, rate, n);
+
+        let mut meter = StreamingMixMeter::new(rate);
+        meter.push_block(&s, &s, true, 0.0, 120.0, 4, 4);
+        meter.flush_tail();
+        let snap = meter.snapshot("master", "Master", BusRole::Master, false, None);
+
+        // Expect integrated LUFS around -12.7 LUFS (±0.6 LU).
+        assert!(
+            (snap.integrated_lufs - (-12.7)).abs() < 0.8,
+            "unexpected 1kHz LUFS: {}",
+            snap.integrated_lufs
+        );
+        // 1 kHz is band index 5; must strongly dominate 63 Hz (index 1) and 8 kHz (index 8).
+        assert!(
+            snap.avg_bands_db[5] > snap.avg_bands_db[1] + 15.0,
+            "1kHz band should dominate 63Hz: {:?}",
+            snap.avg_bands_db
+        );
+        assert!(
+            snap.avg_bands_db[5] > snap.avg_bands_db[8] + 15.0,
+            "1kHz band should dominate 8kHz: {:?}",
+            snap.avg_bands_db
+        );
+        // Identical L/R -> correlation +1.0, balance 0.0, mono loss 0.0.
+        assert!((snap.correlation - 1.0).abs() < 0.01);
+        assert!(snap.lr_balance_db.abs() < 0.1);
+        assert!(snap.mono_loss_db.abs() < 0.1);
+        // 2 seconds at 120 BPM = 4 beats = 1 full bar.
+        assert_eq!(snap.bars.len(), 1);
+        assert_eq!(snap.bars[0].bar, 1);
+    }
+
+    #[test]
+    fn detects_out_of_phase_mono_loss_and_cross_bus_kick_bass_clash() {
+        let rate = 44_100u32;
+        let n = rate as usize * 2;
+
+        // Kick & Bass both heavy at 63 Hz across Bar 1!
+        let kick_l = sine_block(63.0, 0.40, rate, n);
+        let bass_l = sine_block(65.0, 0.35, rate, n);
+        // Pad is inverted right channel -> severe phase/mono cancellation.
+        let pad_l = sine_block(500.0, 0.25, rate, n);
+        let pad_r: Vec<f32> = pad_l.iter().map(|v| -*v).collect();
+
+        let mut m_kick = StreamingMixMeter::new(rate);
+        m_kick.push_block(&kick_l, &kick_l, true, 0.0, 120.0, 4, 4);
+        m_kick.flush_tail();
+        let snap_kick = m_kick.snapshot("kick", "Kick", BusRole::Bus, false, None);
+
+        let mut m_bass = StreamingMixMeter::new(rate);
+        m_bass.push_block(&bass_l, &bass_l, true, 0.0, 120.0, 4, 4);
+        m_bass.flush_tail();
+        let snap_bass = m_bass.snapshot("bass", "Bass", BusRole::Bus, false, None);
+
+        let mut m_pad = StreamingMixMeter::new(rate);
+        m_pad.push_block(&pad_l, &pad_r, true, 0.0, 120.0, 4, 4);
+        m_pad.flush_tail();
+        let snap_pad = m_pad.snapshot("pad", "Pad", BusRole::Bus, false, None);
+
+        assert!(
+            snap_pad.correlation < -0.9,
+            "inverted stereo should have negative correlation: {}",
+            snap_pad.correlation
+        );
+
+        let session = compute_mix_session(vec![snap_kick, snap_bass, snap_pad]);
+        assert!(
+            session.findings.iter().any(|f| {
+                f.category == FindingCategory::Masking
+                    && f.band_index == Some(1)
+                    && f.bus_names.contains(&"Kick".to_string())
+                    && f.bus_names.contains(&"Bass".to_string())
+            }),
+            "expected 63 Hz Kick/Bass masking finding, got: {:?}",
+            session.findings
+        );
+        assert!(
+            session.findings.iter().any(|f| {
+                f.category == FindingCategory::Mono && f.bus_names.contains(&"Pad".to_string())
+            }),
+            "expected Pad mono/phase finding, got: {:?}",
+            session.findings
+        );
+    }
+
+    #[test]
+    fn analyzes_reference_wav_and_merges_atomic_session_hub() {
+        let dir = std::env::temp_dir().join("maac_listen_unit_test_hub");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Write a tiny valid 16-bit stereo 48 kHz WAV containing a 1 kHz tone.
+        let wav_path = dir.join("ref_tone.wav");
+        let rate = 48_000u32;
+        let frames = 48_000usize; // 1 second
+        let data_bytes = (frames * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let s = ((2.0 * PI * 1000.0 * i as f64 / f64::from(rate)).sin() * 16000.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(&wav_path, &wav).unwrap();
+
+        let ref_prof = analyze_reference_wav(&wav_path).expect("analyze ref wav");
+        assert_eq!(ref_prof.name, "ref_tone");
+        assert!(ref_prof.target_lufs > -20.0 && ref_prof.target_lufs < -3.0);
+
+        let mut master = StreamingMixMeter::new(rate);
+        let sig = sine_block(250.0, 0.3, rate, frames);
+        master.push_block(&sig, &sig, true, 0.0, 120.0, 4, 4);
+        master.flush_tail();
+        let snap = master.snapshot("master", "Master", BusRole::Master, false, Some(ref_prof));
+
+        let merged = publish_and_merge_session(&dir, &snap).expect("publish session");
+        assert_eq!(merged.buses.len(), 1);
+        assert!(merged.reference_delta.is_some());
+        let read_back = read_session_report(&dir).expect("read merged session");
+        assert_eq!(read_back.buses.len(), 1);
+        let md = format_mix_report_markdown(&read_back, None);
+        assert!(md.contains("ref_tone"));
+        assert!(md.contains("Master"));
+
+        remove_bus_snapshot(&dir, "master");
+        let after = load_live_session_from_dir(&dir, BUS_STALE_MS).unwrap();
+        assert!(after.buses.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

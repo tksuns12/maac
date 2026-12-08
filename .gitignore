@@ -1,6 +1,9 @@
 # Rust build artifacts
 /target/
 /studio/target/
+/plugin/target/
+/crates/*/target/
+/crates/*/Cargo.lock
 
 # Local repository analysis output
 /graphify-out/
