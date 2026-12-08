@@ -872,4 +872,195 @@ mod tests {
         // MockPlugin outputs 0.5 on event block * 0.5 node FX gain = 0.25.
         assert!((samples[0][0] - 0.25).abs() < 1e-6);
     }
+
+    #[test]
+    fn hosts_built_maac_arranger_clap_and_vst3_bundles_if_present() {
+        let bundled_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../plugin/target/bundled");
+        let clap_bundle = bundled_dir.join("MaaC Arranger.clap");
+        let vst3_bundle = bundled_dir.join("MaaC Arranger.vst3");
+
+        if clap_bundle.exists() {
+            let descs =
+                clap::scan_clap_bundle(&clap_bundle).expect("scan built MaaC Arranger.clap bundle");
+            assert_eq!(descs.len(), 1);
+            let desc = &descs[0];
+            assert_eq!(desc.name, "MaaC Arranger");
+            assert_eq!(desc.kind, PluginKind::Instrument);
+
+            let mut inst =
+                instantiate_plugin(desc, 48_000.0, 512).expect("instantiate MaaC Arranger CLAP");
+            assert!(inst.has_native_ui(), "CLAP must expose native egui editor");
+            let param_names: Vec<&str> = inst.params().iter().map(|p| p.name.as_str()).collect();
+            assert!(
+                param_names.contains(&"Preview Gain"),
+                "params={param_names:?}"
+            );
+            assert!(
+                param_names.contains(&"Audio Preview"),
+                "params={param_names:?}"
+            );
+            assert!(
+                param_names.contains(&"Follow DAW Tempo"),
+                "params={param_names:?}"
+            );
+
+            let mut out = vec![0.0f64; 512 * 2];
+            let ctx = HostBlockContext {
+                start_frame: 0,
+                frames: 512,
+                sample_rate_hz: 48_000.0,
+                tempo_bpm: 124.0,
+            };
+            inst.process_instrument(ctx, &[], 2, &mut out);
+            assert!(out.iter().all(|s| s.is_finite()));
+
+            let state = inst.save_state().expect("save CLAP state");
+            assert!(!state.is_empty());
+            let mut inst2 = instantiate_plugin(desc, 48_000.0, 512).expect("second CLAP instance");
+            inst2.load_state(&state).expect("restore CLAP state");
+            inst2.reset();
+        }
+
+        if vst3_bundle.exists() {
+            let descs = vst3::descriptors_from_bundle(&vst3_bundle);
+            assert_eq!(
+                descs.len(),
+                1,
+                "expected 1 VST3 class in MaaC Arranger.vst3"
+            );
+            let desc = &descs[0];
+            assert_eq!(desc.name, "MaaC Arranger");
+            assert_eq!(desc.kind, PluginKind::Instrument);
+
+            let mut inst =
+                instantiate_plugin(desc, 48_000.0, 512).expect("instantiate MaaC Arranger VST3");
+            assert!(inst.has_native_ui(), "VST3 must expose native egui editor");
+            let param_names: Vec<&str> = inst.params().iter().map(|p| p.name.as_str()).collect();
+            assert!(
+                param_names.contains(&"Preview Gain"),
+                "params={param_names:?}"
+            );
+            assert!(
+                param_names.contains(&"Audio Preview"),
+                "params={param_names:?}"
+            );
+            assert!(
+                param_names.contains(&"Follow DAW Tempo"),
+                "params={param_names:?}"
+            );
+
+            let mut out = vec![0.0f64; 512 * 2];
+            let ctx = HostBlockContext {
+                start_frame: 0,
+                frames: 512,
+                sample_rate_hz: 48_000.0,
+                tempo_bpm: 124.0,
+            };
+            inst.process_instrument(ctx, &[], 2, &mut out);
+            assert!(out.iter().all(|s| s.is_finite()));
+
+            let state = inst.save_state().expect("save VST3 state");
+            assert!(!state.is_empty());
+            let mut inst2 = instantiate_plugin(desc, 48_000.0, 512).expect("second VST3 instance");
+            inst2.load_state(&state).expect("restore VST3 state");
+            inst2.reset();
+        }
+    }
+
+    #[test]
+    fn hosts_built_maac_listen_clap_and_vst3_bundles_if_present() {
+        let bundled_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../plugin/target/bundled");
+        let clap_bundle = bundled_dir.join("MaaC Listen.clap");
+        let vst3_bundle = bundled_dir.join("MaaC Listen.vst3");
+
+        // Test signal: stereo asymmetric tones to prove 0-latency bit-identical pass-through.
+        let reference_io: Vec<f64> = (0..512)
+            .flat_map(|i| {
+                let l = ((i as f64 * 0.07).sin() * 0.45) as f32 as f64;
+                let r = ((i as f64 * 0.11).cos() * 0.35) as f32 as f64;
+                [l, r]
+            })
+            .collect();
+
+        if clap_bundle.exists() {
+            let descs =
+                clap::scan_clap_bundle(&clap_bundle).expect("scan built MaaC Listen.clap bundle");
+            assert_eq!(descs.len(), 1);
+            let desc = &descs[0];
+            assert_eq!(desc.name, "MaaC Listen");
+            assert_eq!(desc.kind, PluginKind::Effect);
+
+            let mut inst =
+                instantiate_plugin(desc, 48_000.0, 512).expect("instantiate MaaC Listen CLAP");
+            assert!(inst.has_native_ui(), "CLAP must expose native egui editor");
+            let param_names: Vec<&str> = inst.params().iter().map(|p| p.name.as_str()).collect();
+            assert!(param_names.contains(&"Freeze"), "params={param_names:?}");
+
+            let mut io = reference_io.clone();
+            let ctx = HostBlockContext {
+                start_frame: 0,
+                frames: 512,
+                sample_rate_hz: 48_000.0,
+                tempo_bpm: 124.0,
+            };
+            inst.process_effect(ctx, 2, &mut io);
+            for (idx, (&got, &want)) in io.iter().zip(reference_io.iter()).enumerate() {
+                assert_eq!(
+                    (got as f32).to_bits(),
+                    (want as f32).to_bits(),
+                    "CLAP pass-through sample {idx} drifted: {got} vs {want}"
+                );
+            }
+
+            let state = inst.save_state().expect("save MaaC Listen CLAP state");
+            assert!(!state.is_empty());
+            let mut inst2 =
+                instantiate_plugin(desc, 48_000.0, 512).expect("second MaaC Listen CLAP");
+            inst2
+                .load_state(&state)
+                .expect("restore MaaC Listen CLAP state");
+            inst2.reset();
+        }
+
+        if vst3_bundle.exists() {
+            let descs = vst3::descriptors_from_bundle(&vst3_bundle);
+            assert_eq!(descs.len(), 1, "expected 1 VST3 class in MaaC Listen.vst3");
+            let desc = &descs[0];
+            assert_eq!(desc.name, "MaaC Listen");
+            assert_eq!(desc.kind, PluginKind::Effect);
+
+            let mut inst =
+                instantiate_plugin(desc, 48_000.0, 512).expect("instantiate MaaC Listen VST3");
+            assert!(inst.has_native_ui(), "VST3 must expose native egui editor");
+            let param_names: Vec<&str> = inst.params().iter().map(|p| p.name.as_str()).collect();
+            assert!(param_names.contains(&"Freeze"), "params={param_names:?}");
+
+            let mut io = reference_io.clone();
+            let ctx = HostBlockContext {
+                start_frame: 0,
+                frames: 512,
+                sample_rate_hz: 48_000.0,
+                tempo_bpm: 124.0,
+            };
+            inst.process_effect(ctx, 2, &mut io);
+            for (idx, (&got, &want)) in io.iter().zip(reference_io.iter()).enumerate() {
+                assert_eq!(
+                    (got as f32).to_bits(),
+                    (want as f32).to_bits(),
+                    "VST3 pass-through sample {idx} drifted: {got} vs {want}"
+                );
+            }
+
+            let state = inst.save_state().expect("save MaaC Listen VST3 state");
+            assert!(!state.is_empty());
+            let mut inst2 =
+                instantiate_plugin(desc, 48_000.0, 512).expect("second MaaC Listen VST3");
+            inst2
+                .load_state(&state)
+                .expect("restore MaaC Listen VST3 state");
+            inst2.reset();
+        }
+    }
 }

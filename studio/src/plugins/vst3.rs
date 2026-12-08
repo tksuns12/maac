@@ -60,7 +60,7 @@ fn normalize_uid(uid: &str) -> String {
     uid.trim().to_ascii_lowercase()
 }
 
-fn descriptors_from_bundle(path: &Path) -> Vec<PluginDescriptor> {
+pub(crate) fn descriptors_from_bundle(path: &Path) -> Vec<PluginDescriptor> {
     let probed = std::panic::catch_unwind(|| discovery::get_detailed_plugin_info(path));
     match probed {
         Ok(Ok(detailed)) => {

@@ -1,0 +1,43 @@
+[workspace]
+members = [".", "listen", "xtask"]
+
+[package]
+name = "maac-plugin"
+version = "0.7.7"
+edition = "2021"
+description = "MaaC Arranger VST3 and CLAP DAW plugin for live AI-assisted music composition"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = ["jit"]
+jit = ["maac/jit"]
+
+[dependencies]
+log = "0.4"
+maac = { path = ".." }
+maac-workbench = { path = "../crates/maac-workbench" }
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", branch = "master" }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", branch = "master" }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cocoa = "0.24"
+objc = "0.2"
+
+# Audio rendering runs 10-20x slower at opt-level 0; keep dev builds playable in DAWs.
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+# Patch upstream `baseview 0.1.0` macOS nil-receiver UB in `become_first_responder`
+# and `handle_notification` (traps on Rust 1.78+ debug null-reference checks).
+[patch."https://github.com/RustAudio/baseview.git"]
+baseview = { path = "patches/baseview" }

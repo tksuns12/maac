@@ -1,0 +1,5 @@
+[maac-plugin]
+name = "MaaC Arranger"
+
+[maac-listen]
+name = "MaaC Listen"

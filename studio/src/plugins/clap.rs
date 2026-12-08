@@ -129,7 +129,7 @@ pub fn scan_clap_plugins() -> Vec<PluginDescriptor> {
     out
 }
 
-fn scan_clap_bundle(clap_path: &Path) -> Result<Vec<PluginDescriptor>, String> {
+pub(crate) fn scan_clap_bundle(clap_path: &Path) -> Result<Vec<PluginDescriptor>, String> {
     let bin_path = resolve_clap_binary(clap_path)
         .ok_or_else(|| format!("no CLAP binary inside {}", clap_path.display()))?;
     let path_cstr = CString::new(clap_path.to_string_lossy().as_bytes())

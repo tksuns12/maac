@@ -1,0 +1,19 @@
+[package]
+name = "maac-listen"
+version = "0.7.7"
+edition = "2021"
+description = "MaaC Listen zero-latency DAW mixing analyzer FX plugin (VST3 & CLAP) with multi-bus masking hub and AI mix advisor"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+crossbeam-queue = "0.3"
+log = "0.4"
+maac-workbench = { path = "../../crates/maac-workbench" }
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", branch = "master" }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", branch = "master" }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

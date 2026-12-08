@@ -1,0 +1,1803 @@
+//! Tactile studio-hardware `egui` interface (780x520) for `MaaC Arranger`.
+//!
+//! Designed as a compact DAW instrument utility rather than a dashboard:
+//! - Warm matte graphite chassis (`#18181a`), recessed display wells (`#111113`),
+//!   single warm studio-amber accent (`#e68639`), and macOS native SF Pro / SF Mono fonts.
+//! - Zero emojis or generic stock sliders: custom vector icons, segmented hardware switches,
+//!   flat recessed dB fader, 14-segment stereo LED meter, and live custom-painted miniature
+//!   MIDI piano-roll clips per track that drag directly onto DAW timelines.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use maac_workbench::code_view::DiffLineKind;
+use nih_plug::prelude::*;
+use nih_plug_egui::egui::{
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText,
+    Sense, Stroke, StrokeKind, Vec2,
+};
+use nih_plug_egui::{create_egui_editor, EguiState};
+
+use crate::coordinator::{
+    AbReviewUi, CoordinatorCmd, PluginCoordinator, TrackClipPreview, UiSnapshot,
+};
+use crate::drag_out::start_native_file_drag;
+use crate::MaacArrangerParams;
+
+// Warm matte studio-hardware palette (Ableton / Teenage Engineering / SSL inspired).
+const CHASSIS: Color32 = Color32::from_rgb(24, 24, 27);
+const BAR_BG: Color32 = Color32::from_rgb(30, 30, 34);
+const WELL_BG: Color32 = Color32::from_rgb(16, 16, 19);
+const ROW_EVEN: Color32 = Color32::from_rgb(27, 27, 31);
+const ROW_ODD: Color32 = Color32::from_rgb(23, 23, 26);
+const KEYCAP: Color32 = Color32::from_rgb(39, 39, 44);
+const KEYCAP_HOVER: Color32 = Color32::from_rgb(49, 49, 56);
+const HAIRLINE: Color32 = Color32::from_rgb(45, 45, 51);
+const HAIRLINE_SOFT: Color32 = Color32::from_rgb(35, 35, 40);
+
+const TEXT_HI: Color32 = Color32::from_rgb(236, 235, 232);
+const TEXT_MID: Color32 = Color32::from_rgb(158, 158, 165);
+const TEXT_LO: Color32 = Color32::from_rgb(104, 104, 112);
+
+const AMBER: Color32 = Color32::from_rgb(230, 134, 57);
+const RED: Color32 = Color32::from_rgb(217, 78, 78);
+const GREEN: Color32 = Color32::from_rgb(83, 181, 122);
+
+// Muted earthy studio lane colors (cohesive, never neon).
+const LANE_COLORS: [Color32; 7] = [
+    Color32::from_rgb(217, 119, 66),  // terracotta
+    Color32::from_rgb(207, 160, 68),  // ochre
+    Color32::from_rgb(94, 168, 126),  // sage
+    Color32::from_rgb(92, 142, 196),  // slate blue
+    Color32::from_rgb(196, 102, 123), // dusty rose
+    Color32::from_rgb(84, 158, 155),  // muted teal
+    Color32::from_rgb(158, 149, 124), // warm sand
+];
+
+struct EditorUiState {
+    prompt_text: String,
+    show_diff: bool,
+    show_ai_reply: bool,
+    local_notice: Option<String>,
+    selected_agent_idx: usize,
+}
+
+impl Default for EditorUiState {
+    fn default() -> Self {
+        Self {
+            prompt_text: String::new(),
+            show_diff: false,
+            show_ai_reply: true,
+            local_notice: None,
+            selected_agent_idx: 0,
+        }
+    }
+}
+
+pub fn create_editor(
+    params: Arc<MaacArrangerParams>,
+    coordinator: Arc<PluginCoordinator>,
+    editor_state: Arc<EguiState>,
+) -> Option<Box<dyn Editor>> {
+    create_egui_editor(
+        editor_state,
+        EditorUiState::default(),
+        |egui_ctx, _| {
+            install_studio_fonts(egui_ctx);
+            apply_hardware_theme(egui_ctx);
+        },
+        move |egui_ctx, setter, ui_state| {
+            egui_ctx.request_repaint_after(std::time::Duration::from_millis(40));
+
+            let snap = coordinator.snapshot();
+
+            if let Some(pref) = &snap.session.selected_agent_bin {
+                if let Some(pos) = snap
+                    .detected_agents
+                    .iter()
+                    .position(|a| a.kind.binary_name() == pref)
+                {
+                    ui_state.selected_agent_idx = pos;
+                }
+            }
+            if ui_state.selected_agent_idx >= snap.detected_agents.len() {
+                ui_state.selected_agent_idx = 0;
+            }
+
+            // Accept dropped `.maac` or `.mid` files anywhere on the plugin window.
+            let dropped: Vec<PathBuf> = egui_ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect()
+            });
+            for path in dropped {
+                match path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("maac") => {
+                        coordinator.send(CoordinatorCmd::OpenFile(path));
+                        ui_state.local_notice = None;
+                    }
+                    Some("mid" | "midi") => {
+                        coordinator.send(CoordinatorCmd::ImportMidiFile(path));
+                        ui_state.local_notice = None;
+                    }
+                    _ => {
+                        ui_state.local_notice = Some("Drop a .maac or .mid file.".into());
+                    }
+                }
+            }
+
+            // 1. Top Hardware Console Bar
+            egui::TopBottomPanel::top("top_console")
+                .exact_height(46.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(BAR_BG)
+                        .inner_margin(Margin::symmetric(14, 0)),
+                )
+                .show(egui_ctx, |ui| {
+                    render_top_console(ui, &snap, &params, setter, &coordinator, ui_state);
+                    draw_bottom_hairline(ui, HAIRLINE);
+                });
+
+            // 2. Capture & Export Utility Strip
+            egui::TopBottomPanel::top("utility_strip")
+                .exact_height(34.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(CHASSIS)
+                        .inner_margin(Margin::symmetric(14, 0)),
+                )
+                .show(egui_ctx, |ui| {
+                    render_utility_strip(ui, &snap, &coordinator, ui_state);
+                    draw_bottom_hairline(ui, HAIRLINE_SOFT);
+                });
+
+            // 3. Bottom Command Console + Quiet Status Rail
+            egui::TopBottomPanel::bottom("bottom_console")
+                .frame(egui::Frame::new().fill(BAR_BG).inner_margin(Margin {
+                    left: 14,
+                    right: 14,
+                    top: 8,
+                    bottom: 7,
+                }))
+                .show(egui_ctx, |ui| {
+                    draw_top_hairline(ui, HAIRLINE);
+                    render_bottom_console(ui, &snap, &coordinator, ui_state);
+                });
+
+            // 4. Center Track Clips Deck (fills all remaining space cleanly)
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(CHASSIS).inner_margin(Margin {
+                    left: 14,
+                    right: 14,
+                    top: 8,
+                    bottom: 6,
+                }))
+                .show(egui_ctx, |ui| {
+                    if let Some(ab) = &snap.ab_review {
+                        render_ab_strip(ui, ab, &coordinator, ui_state);
+                        ui.add_space(6.0);
+                    }
+
+                    if let Some(err) = &snap.compile_error {
+                        render_error_strip(ui, err);
+                        ui.add_space(6.0);
+                    }
+
+                    render_track_deck(ui, &snap, &coordinator, ui_state);
+                });
+        },
+    )
+}
+
+fn render_top_console(
+    ui: &mut egui::Ui,
+    snap: &UiSnapshot,
+    params: &Arc<MaacArrangerParams>,
+    setter: &ParamSetter,
+    coord: &Arc<PluginCoordinator>,
+    ui_state: &mut EditorUiState,
+) {
+    ui.centered_and_justified(|ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            // Geometric 3-bar studio logo mark + wordmark
+            paint_logo_mark(ui);
+            ui.label(
+                RichText::new("MAAC")
+                    .strong()
+                    .size(12.5)
+                    .color(TEXT_HI),
+            );
+            ui.add_space(2.0);
+            paint_v_divider(ui, 16.0);
+            ui.add_space(2.0);
+
+            // Recessed score file indicator (fixed 22px height, never stretches)
+            let file_label = snap
+                .entry_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| snap.title.clone());
+            let (file_rect, file_resp) =
+                ui.allocate_exact_size(vec2(106.0, 22.0), Sense::hover());
+            {
+                let p = ui.painter();
+                p.rect_filled(file_rect, 3.0, WELL_BG);
+                p.rect_stroke(
+                    file_rect,
+                    3.0,
+                    Stroke::new(1.0_f32, HAIRLINE),
+                    StrokeKind::Inside,
+                );
+                let clipped = if file_label.chars().count() > 14 {
+                    format!("{}…", file_label.chars().take(13).collect::<String>())
+                } else {
+                    file_label.clone()
+                };
+                p.text(
+                    pos2(file_rect.left() + 8.0, file_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    clipped,
+                    FontId::monospace(11.0),
+                    TEXT_HI,
+                );
+            }
+            if let Some(p) = &snap.entry_path {
+                file_resp.on_hover_text(p.display().to_string());
+            }
+
+            if flat_button(ui, "Open", false, 44.0).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("MaaC Score", &["maac"])
+                    .pick_file()
+                {
+                    coord.send(CoordinatorCmd::OpenFile(path));
+                    ui_state.local_notice = None;
+                }
+            }
+            if flat_button(ui, "New", false, 40.0).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("MaaC Score", &["maac"])
+                    .set_file_name("arrangement.maac")
+                    .save_file()
+                {
+                    coord.send(CoordinatorCmd::NewStarterFile(path));
+                    ui_state.local_notice = None;
+                }
+            }
+
+            // Right side: Tempo LCD + Audio Preview fader + 14-seg LED meter + Watch LED
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+
+                // Watch / Status LED indicator (minimal dot + micro-label)
+                let (led_col, led_lbl, tip) = if snap.compile_error.is_some() {
+                    (RED, "ERR", "Compile error — previous audio remains active")
+                } else if snap.ai_running {
+                    (AMBER, "BUSY", "AI agent running on project")
+                } else if snap.using_embedded_snapshot {
+                    (
+                        AMBER,
+                        "BACKUP",
+                        "Disk .maac not found — playing embedded DAW snapshot",
+                    )
+                } else if snap.watcher_active {
+                    (GREEN, "LIVE", "Watching .maac on disk for live reloads")
+                } else {
+                    (TEXT_LO, "IDLE", "Open or create a .maac file")
+                };
+                let (led_rect, led_resp) =
+                    ui.allocate_exact_size(vec2(46.0, 20.0), Sense::hover());
+                let p = ui.painter();
+                p.circle_filled(
+                    pos2(led_rect.left() + 6.0, led_rect.center().y),
+                    3.0,
+                    led_col,
+                );
+                p.text(
+                    pos2(led_rect.left() + 14.0, led_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    led_lbl,
+                    FontId::monospace(9.5),
+                    if led_col == TEXT_LO { TEXT_LO } else { TEXT_MID },
+                );
+                led_resp.on_hover_text(tip);
+
+                // 14-segment stereo LED peak meter
+                paint_led_meter(ui, snap.peak_l, snap.peak_r);
+
+                // Flat recessed dB gain fader bar (replaces stock egui ball slider)
+                let cur_db = util::gain_to_db(params.preview_gain.value()).clamp(-48.0, 6.0);
+                if let Some(new_db) = flat_gain_fader(ui, cur_db, params.audio_preview.value()) {
+                    let new_gain = util::db_to_gain(new_db);
+                    setter.begin_set_parameter(&params.preview_gain);
+                    setter.set_parameter(&params.preview_gain, new_gain);
+                    setter.end_set_parameter(&params.preview_gain);
+                }
+
+                // Audio preview monitor hardware LED switch
+                let preview_on = params.audio_preview.value();
+                if led_toggle_pad(ui, "MON", preview_on, AMBER, 50.0)
+                    .on_hover_text(
+                        "Toggle built-in MaaC stereo audio preview (turn off when routing MIDI Out to external synths)",
+                    )
+                    .clicked()
+                {
+                    setter.begin_set_parameter(&params.audio_preview);
+                    setter.set_parameter(&params.audio_preview, !preview_on);
+                    setter.end_set_parameter(&params.audio_preview);
+                }
+
+                paint_v_divider(ui, 16.0);
+
+                // Sync BPM -> file button
+                if flat_button(ui, "Sync", false, 40.0)
+                    .on_hover_text("Write host DAW BPM permanently into the .maac file via Protocol-2")
+                    .clicked()
+                {
+                    coord.send(CoordinatorCmd::SyncBpmToFile);
+                }
+
+                // Segmented DAW | SCORE clock switch + recessed BPM LCD readout
+                let follow = params.follow_daw_tempo.value();
+                if let Some(choice) = segmented_switch(
+                    ui,
+                    &["DAW", "SCR"],
+                    if follow { 0 } else { 1 },
+                    34.0,
+                ) {
+                    let next = choice == 0;
+                    if next != follow {
+                        setter.begin_set_parameter(&params.follow_daw_tempo);
+                        setter.set_parameter(&params.follow_daw_tempo, next);
+                        setter.end_set_parameter(&params.follow_daw_tempo);
+                    }
+                }
+
+                let shown_bpm = if follow {
+                    snap.host_bpm
+                } else {
+                    snap.authored_bpm
+                };
+                let (bpm_rect, _) = ui.allocate_exact_size(vec2(52.0, 22.0), Sense::hover());
+                {
+                    let p = ui.painter();
+                    p.rect_filled(bpm_rect, 3.0, WELL_BG);
+                    p.rect_stroke(
+                        bpm_rect,
+                        3.0,
+                        Stroke::new(1.0_f32, HAIRLINE),
+                        StrokeKind::Inside,
+                    );
+                    p.text(
+                        bpm_rect.center(),
+                        Align2::CENTER_CENTER,
+                        format!("{shown_bpm:.1}"),
+                        FontId::monospace(11.0),
+                        if follow { AMBER } else { TEXT_HI },
+                    );
+                }
+            });
+        });
+    });
+}
+
+fn render_utility_strip(
+    ui: &mut egui::Ui,
+    snap: &UiSnapshot,
+    coord: &Arc<PluginCoordinator>,
+    ui_state: &mut EditorUiState,
+) {
+    ui.centered_and_justified(|ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            // Tactile REC MELODY hardware button
+            let (rec_rect, rec_resp) = ui.allocate_exact_size(
+                vec2(if snap.capture_armed { 142.0 } else { 126.0 }, 22.0),
+                Sense::click(),
+            );
+            {
+                let p = ui.painter();
+                let bg = if snap.capture_armed {
+                    RED
+                } else if rec_resp.hovered() {
+                    KEYCAP_HOVER
+                } else {
+                    KEYCAP
+                };
+                let stroke_col = if snap.capture_armed { RED } else { HAIRLINE };
+                p.rect_filled(rec_rect, 3.0, bg);
+                p.rect_stroke(
+                    rec_rect,
+                    3.0,
+                    Stroke::new(1.0_f32, stroke_col),
+                    StrokeKind::Inside,
+                );
+                let icon_c = pos2(rec_rect.left() + 12.0, rec_rect.center().y);
+                if snap.capture_armed {
+                    p.rect_filled(
+                        Rect::from_center_size(icon_c, vec2(6.5, 6.5)),
+                        1.0,
+                        Color32::WHITE,
+                    );
+                    p.text(
+                        pos2(rec_rect.left() + 22.0, rec_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("STOP & SAVE ({})", snap.capture_note_count),
+                        FontId::proportional(10.5),
+                        Color32::WHITE,
+                    );
+                } else {
+                    p.circle_filled(icon_c, 3.5, RED);
+                    p.text(
+                        pos2(rec_rect.left() + 22.0, rec_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        "CAPTURE MELODY",
+                        FontId::proportional(10.5),
+                        TEXT_HI,
+                    );
+                }
+            }
+            if rec_resp
+                .on_hover_text(
+                    "Record incoming DAW MIDI notes directly into a locked melody track in .maac",
+                )
+                .clicked()
+            {
+                if snap.capture_armed {
+                    coord.send(CoordinatorCmd::StopCaptureAndSave);
+                } else {
+                    coord.send(CoordinatorCmd::StartCapture);
+                }
+            }
+
+            // Segmented quantize grid switch
+            ui.label(RichText::new("GRID").size(9.5).color(TEXT_LO));
+            let grid_idx = match snap.session.capture_grid_subdiv {
+                4 => 0,
+                2 => 1,
+                _ => 2,
+            };
+            if let Some(choice) = segmented_switch(ui, &["1/16", "1/8", "RAW"], grid_idx, 34.0) {
+                let subdiv = match choice {
+                    0 => 4,
+                    1 => 2,
+                    _ => 48,
+                };
+                coord.send(CoordinatorCmd::SetCaptureGrid(subdiv));
+            }
+
+            // Protected melody lock chip (with custom vector padlock)
+            if let Some((node_id, _)) = &snap.session.protected_melody {
+                paint_v_divider(ui, 14.0);
+                let (l_rect, l_resp) = ui.allocate_exact_size(vec2(98.0, 20.0), Sense::click());
+                let p = ui.painter();
+                p.rect_filled(l_rect, 3.0, WELL_BG);
+                p.rect_stroke(
+                    l_rect,
+                    3.0,
+                    Stroke::new(1.0_f32, AMBER.linear_multiply(0.55)),
+                    StrokeKind::Inside,
+                );
+                paint_lock_icon(
+                    p,
+                    Rect::from_min_size(
+                        pos2(l_rect.left() + 6.0, l_rect.top() + 4.0),
+                        vec2(10.0, 12.0),
+                    ),
+                    AMBER,
+                );
+                p.text(
+                    pos2(l_rect.left() + 20.0, l_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    node_id,
+                    FontId::monospace(10.5),
+                    AMBER,
+                );
+                p.text(
+                    pos2(l_rect.right() - 8.0, l_rect.center().y),
+                    Align2::CENTER_CENTER,
+                    "x",
+                    FontId::monospace(10.0),
+                    TEXT_LO,
+                );
+                if l_resp
+                    .on_hover_text("Locked melody track — click to unlock")
+                    .clicked()
+                {
+                    coord.send(CoordinatorCmd::ClearMelodyLock);
+                }
+            }
+
+            // Right side: Import .mid + Protect toggle + Drag All MIDI + Export .mid
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                if !snap.tracks.is_empty() {
+                    if flat_button(ui, "Export .mid", false, 70.0)
+                        .on_hover_text("Save all tracks as a Format 1 multi-track MIDI file")
+                        .clicked()
+                    {
+                        save_midi_with_dialog(coord, None, &snap.title, ui_state);
+                    }
+
+                    // Tactile DRAG ALL handle with 6-dot vector grip
+                    let (d_rect, d_resp) =
+                        ui.allocate_exact_size(vec2(84.0, 22.0), Sense::click_and_drag());
+                    {
+                        let p = ui.painter();
+                        let hovered = d_resp.hovered();
+                        p.rect_filled(d_rect, 3.0, if hovered { KEYCAP_HOVER } else { KEYCAP });
+                        p.rect_stroke(
+                            d_rect,
+                            3.0,
+                            Stroke::new(1.0_f32, if hovered { AMBER } else { HAIRLINE }),
+                            StrokeKind::Inside,
+                        );
+                        paint_drag_grip(
+                            p,
+                            Rect::from_min_size(
+                                pos2(d_rect.left() + 8.0, d_rect.top() + 5.0),
+                                vec2(8.0, 12.0),
+                            ),
+                            if hovered { AMBER } else { TEXT_MID },
+                        );
+                        p.text(
+                            pos2(d_rect.left() + 22.0, d_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            "DRAG ALL",
+                            FontId::proportional(10.0),
+                            if hovered { TEXT_HI } else { TEXT_MID },
+                        );
+                    }
+                    if d_resp.drag_started() {
+                        trigger_drag_out(coord, None, ui_state);
+                    }
+                    d_resp.on_hover_text("Drag directly onto your DAW timeline (all tracks)");
+                }
+
+                if flat_button(ui, "Import .mid", false, 70.0)
+                    .on_hover_text("Import a Standard MIDI File (.mid) into a new .maac score")
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("MIDI File", &["mid", "midi"])
+                        .pick_file()
+                    {
+                        coord.send(CoordinatorCmd::ImportMidiFile(path));
+                        ui_state.local_notice = None;
+                    }
+                }
+
+                let guard_on = snap.session.protect_melody_on_ai;
+                if led_toggle_pad(ui, "GUARD", guard_on, AMBER, 62.0)
+                    .on_hover_text("Instruct AI to preserve locked melody notes and warn on edits")
+                    .clicked()
+                {
+                    coord.send(CoordinatorCmd::SetProtectMelodyOnAi(!guard_on));
+                }
+            });
+        });
+    });
+}
+
+fn render_ab_strip(
+    ui: &mut egui::Ui,
+    ab: &AbReviewUi,
+    coord: &Arc<PluginCoordinator>,
+    ui_state: &mut EditorUiState,
+) {
+    let melody_warn = ab.melody_guard.warning_badge();
+    let accent = if melody_warn.is_some() { RED } else { AMBER };
+
+    egui::Frame::new()
+        .fill(BAR_BG)
+        .stroke(Stroke::new(1.0_f32, accent.linear_multiply(0.65)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+
+                if let Some(choice) = segmented_switch(
+                    ui,
+                    &["A  BEFORE", "B  AFTER"],
+                    if ab.showing_after { 1 } else { 0 },
+                    68.0,
+                ) {
+                    coord.send(CoordinatorCmd::SetAbVariant(choice == 1));
+                }
+
+                ui.label(
+                    RichText::new(&ab.summary)
+                        .monospace()
+                        .size(10.5)
+                        .color(TEXT_MID),
+                );
+
+                if let Some(warn) = &melody_warn {
+                    egui::Frame::new()
+                        .fill(RED.linear_multiply(0.18))
+                        .stroke(Stroke::new(1.0_f32, RED.linear_multiply(0.8)))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            let clean = warn.trim_start_matches("⚠ ");
+                            ui.label(RichText::new(clean).size(10.0).color(RED));
+                        });
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if flat_button(ui, "Revert", false, 52.0).clicked() {
+                        coord.send(CoordinatorCmd::RejectAb);
+                    }
+                    if accent_button(ui, "Accept", GREEN, 54.0).clicked() {
+                        coord.send(CoordinatorCmd::AcceptAb);
+                    }
+                    if flat_button(
+                        ui,
+                        if ui_state.show_diff { "Hide" } else { "Diff" },
+                        ui_state.show_diff,
+                        42.0,
+                    )
+                    .clicked()
+                    {
+                        ui_state.show_diff = !ui_state.show_diff;
+                    }
+                });
+            });
+
+            if ui_state.show_diff && !ab.diff.hunks.is_empty() {
+                ui.add_space(5.0);
+                egui::Frame::new()
+                    .fill(WELL_BG)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE_SOFT))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("ab_diff_scroll")
+                            .max_height(104.0)
+                            .show(ui, |ui| {
+                                for hunk in &ab.diff.hunks {
+                                    ui.label(
+                                        RichText::new(&hunk.header)
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(AMBER),
+                                    );
+                                    for line in &hunk.lines {
+                                        let (prefix, col) = match line.kind {
+                                            DiffLineKind::Added => ("+", GREEN),
+                                            DiffLineKind::Removed => ("-", RED),
+                                            DiffLineKind::Context => (" ", TEXT_LO),
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("{prefix} {}", line.text))
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(col),
+                                        );
+                                    }
+                                }
+                            });
+                    });
+            }
+        });
+}
+
+fn render_error_strip(ui: &mut egui::Ui, err: &str) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(38, 22, 24))
+        .stroke(Stroke::new(1.0_f32, RED.linear_multiply(0.75)))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("COMPILE ERROR")
+                        .size(10.0)
+                        .strong()
+                        .color(RED),
+                );
+                let short: String = err.replace('\n', "  ").chars().take(190).collect();
+                ui.label(RichText::new(short).monospace().size(10.5).color(TEXT_HI));
+            });
+        });
+}
+
+fn render_track_deck(
+    ui: &mut egui::Ui,
+    snap: &UiSnapshot,
+    coord: &Arc<PluginCoordinator>,
+    ui_state: &mut EditorUiState,
+) {
+    // Column micro-header row
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_space(10.0);
+        ui.allocate_ui_with_layout(
+            vec2(126.0, 14.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(126.0);
+                ui.label(RichText::new("TRACK").size(9.5).color(TEXT_LO));
+            },
+        );
+        ui.allocate_ui_with_layout(
+            vec2(48.0, 14.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(48.0);
+                ui.label(RichText::new("M / S").size(9.5).color(TEXT_LO));
+            },
+        );
+        ui.allocate_ui_with_layout(
+            vec2(66.0, 14.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(66.0);
+                ui.label(RichText::new("MIDI OUT").size(9.5).color(TEXT_LO));
+            },
+        );
+        ui.label(
+            RichText::new(format!(
+                "CLIP PREVIEW  ({} BARS · {}/{})  —  DRAG DIRECTLY TO DAW",
+                snap.total_bars, snap.meter_num, snap.meter_den
+            ))
+            .size(9.5)
+            .color(TEXT_LO),
+        );
+    });
+
+    ui.add_space(4.0);
+
+    let span_q = (snap.score_end_q - snap.score_start_q).max(1.0);
+    let playhead_frac = if snap.host_playing || snap.host_beat_q > 0.0 {
+        Some(((snap.host_beat_q - snap.score_start_q) / span_q).clamp(0.0, 1.0) as f32)
+    } else {
+        None
+    };
+
+    egui::Frame::new()
+        .fill(WELL_BG)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::same(1))
+        .show(ui, |ui| {
+            let deck_h = ui.available_height().max(120.0);
+            egui::ScrollArea::vertical()
+                .id_salt("tracks_deck_scroll")
+                .max_height(deck_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if snap.tracks.is_empty() {
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), deck_h - 16.0),
+                            Layout::centered_and_justified(egui::Direction::TopDown),
+                            |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space((deck_h * 0.34).max(20.0));
+                                    ui.label(
+                                        RichText::new("NO SCORE LOADED")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(TEXT_MID),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Open a .maac project, capture MIDI from your DAW, or drop a .mid file here.",
+                                        )
+                                        .size(11.0)
+                                        .color(TEXT_LO),
+                                    );
+                                });
+                            },
+                        );
+                        return;
+                    }
+
+                    let empty_preview = TrackClipPreview::default();
+                    let row_h = ((deck_h / snap.tracks.len() as f32).clamp(38.0, 46.0)).floor();
+
+                    for (idx, tr) in snap.tracks.iter().enumerate() {
+                        let lane_col = LANE_COLORS[idx % LANE_COLORS.len()];
+                        let is_muted = snap.session.muted_tracks.contains(&tr.name);
+                        let is_solo = snap.session.solo_tracks.contains(&tr.name);
+                        let audible = snap.session.is_track_audible(&tr.name);
+                        let current_ch = snap.session.channel_for_track(tr);
+                        let is_protected = snap
+                            .session
+                            .protected_melody
+                            .as_ref()
+                            .is_some_and(|(n, _)| n == &tr.name);
+                        let preview = snap.track_previews.get(idx).unwrap_or(&empty_preview);
+
+                        let row_bg = if idx % 2 == 0 { ROW_EVEN } else { ROW_ODD };
+                        let (row_rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), row_h),
+                            Sense::hover(),
+                        );
+                        let p = ui.painter();
+                        p.rect_filled(row_rect, 0.0, row_bg);
+                        // Left 3px studio channel color bar
+                        p.rect_filled(
+                            Rect::from_min_size(row_rect.min, vec2(3.0, row_h)),
+                            0.0,
+                            if audible {
+                                lane_col
+                            } else {
+                                lane_col.linear_multiply(0.32)
+                            },
+                        );
+                        // Crisp 1px row bottom divider
+                        p.line_segment(
+                            [
+                                pos2(row_rect.left(), row_rect.bottom()),
+                                pos2(row_rect.right(), row_rect.bottom()),
+                            ],
+                            Stroke::new(1.0_f32, HAIRLINE_SOFT),
+                        );
+
+                        let inner_rect = Rect::from_min_max(
+                            pos2(row_rect.left() + 10.0, row_rect.top()),
+                            pos2(row_rect.right() - 8.0, row_rect.bottom()),
+                        );
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(inner_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        child.spacing_mut().item_spacing.x = 6.0;
+
+                        // 1. Track identity column (name + note count stacked tightly)
+                        child.allocate_ui_with_layout(
+                            vec2(124.0, row_h - 6.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_min_width(124.0);
+                                ui.add_space(((row_h - 32.0) * 0.5).max(1.0));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&tr.name)
+                                                .strong()
+                                                .size(12.0)
+                                                .color(if audible { TEXT_HI } else { TEXT_LO }),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if is_protected {
+                                        let (lr, lresp) = ui.allocate_exact_size(
+                                            vec2(10.0, 12.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_lock_icon(ui.painter(), lr, AMBER);
+                                        lresp.on_hover_text("Protected melody");
+                                    }
+                                });
+                                let meta = if tr.is_drum {
+                                    format!("{} hits", tr.hit_count)
+                                } else {
+                                    format!("{} notes", tr.note_count)
+                                };
+                                ui.label(RichText::new(meta).monospace().size(9.5).color(TEXT_LO));
+                            },
+                        );
+
+                        // 2. Square hardware M / S pads
+                        if toggle_pad(&mut child, "M", is_muted, RED, 22.0).clicked() {
+                            coord.send(CoordinatorCmd::ToggleMute(tr.name.clone()));
+                        }
+                        if toggle_pad(&mut child, "S", is_solo, AMBER, 22.0).clicked() {
+                            coord.send(CoordinatorCmd::ToggleSolo(tr.name.clone()));
+                        }
+
+                        // 3. Compact MIDI channel selector
+                        let ch_label = match current_ch {
+                            Some(c) => format!("CH {:02}", c + 1),
+                            None => "OFF".into(),
+                        };
+                        egui::ComboBox::from_id_salt(("midi_ch", &tr.name))
+                            .width(64.0)
+                            .selected_text(
+                                RichText::new(ch_label)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(if current_ch.is_some() { TEXT_HI } else { TEXT_LO }),
+                            )
+                            .show_ui(&mut child, |ui| {
+                                if ui
+                                    .selectable_label(current_ch.is_none(), "OFF")
+                                    .clicked()
+                                {
+                                    coord.send(CoordinatorCmd::SetTrackChannel(
+                                        tr.name.clone(),
+                                        None,
+                                    ));
+                                }
+                                for ch in 0u8..16 {
+                                    let lbl = if ch == 9 {
+                                        "CH 10  Drums".to_owned()
+                                    } else {
+                                        format!("CH {:02}", ch + 1)
+                                    };
+                                    if ui
+                                        .selectable_label(current_ch == Some(ch), lbl)
+                                        .clicked()
+                                    {
+                                        coord.send(CoordinatorCmd::SetTrackChannel(
+                                            tr.name.clone(),
+                                            Some(ch),
+                                        ));
+                                    }
+                                }
+                            });
+
+                        // 4. Wide live-painted miniature MIDI piano-roll clip (DRAGGABLE TO DAW!)
+                        let clip_w = (child.available_width() - 32.0).max(120.0);
+                        let clip_resp = paint_midi_clip_well(
+                            &mut child,
+                            vec2(clip_w, row_h - 10.0),
+                            preview,
+                            lane_col,
+                            audible,
+                            playhead_frac,
+                            snap.total_bars,
+                        );
+                        if clip_resp.drag_started() {
+                            trigger_drag_out(coord, Some(&tr.name), ui_state);
+                        }
+                        clip_resp.on_hover_text(format!(
+                            "Drag '{}' MIDI clip directly onto a DAW track",
+                            tr.name
+                        ));
+
+                        // 5. Minimal vector export button (zero emoji)
+                        let (ex_rect, ex_resp) =
+                            child.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                        {
+                            let p = child.painter();
+                            if ex_resp.hovered() {
+                                p.rect_filled(ex_rect, 3.0, KEYCAP_HOVER);
+                            }
+                            paint_save_icon(
+                                p,
+                                ex_rect.shrink(5.0),
+                                if ex_resp.hovered() { TEXT_HI } else { TEXT_LO },
+                            );
+                        }
+                        if ex_resp
+                            .on_hover_text(format!("Export '{}' as .mid", tr.name))
+                            .clicked()
+                        {
+                            save_midi_with_dialog(coord, Some(&tr.name), &snap.title, ui_state);
+                        }
+                    }
+                });
+        });
+}
+
+fn render_bottom_console(
+    ui: &mut egui::Ui,
+    snap: &UiSnapshot,
+    coord: &Arc<PluginCoordinator>,
+    ui_state: &mut EditorUiState,
+) {
+    // Optional compact AI reply toast line
+    if let Some(reply) = &snap.ai_last_reply {
+        if ui_state.show_ai_reply {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("REPLY").size(9.5).strong().color(AMBER));
+                let preview: String = reply.replace('\n', "  ").chars().take(135).collect();
+                ui.label(RichText::new(preview).size(10.5).color(TEXT_MID));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("x").monospace().size(10.0).color(TEXT_LO),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        ui_state.show_ai_reply = false;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        }
+    }
+
+    // Main single-line console prompt bar
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+
+        if !snap.detected_agents.is_empty() {
+            let cur_label = snap
+                .detected_agents
+                .get(ui_state.selected_agent_idx)
+                .map(|a| a.kind.label())
+                .unwrap_or("CLI");
+            egui::ComboBox::from_id_salt("agent_cli_select")
+                .width(74.0)
+                .selected_text(RichText::new(cur_label).size(11.0).color(TEXT_HI))
+                .show_ui(ui, |ui| {
+                    for (i, ag) in snap.detected_agents.iter().enumerate() {
+                        if ui
+                            .selectable_label(ui_state.selected_agent_idx == i, ag.kind.label())
+                            .clicked()
+                        {
+                            ui_state.selected_agent_idx = i;
+                            coord.send(CoordinatorCmd::SetSelectedAgent(Some(
+                                ag.kind.binary_name().to_owned(),
+                            )));
+                        }
+                    }
+                });
+        } else {
+            ui.label(RichText::new("NO CLI").monospace().size(10.0).color(TEXT_LO));
+        }
+
+        let input_w = (ui.available_width() - 122.0).max(160.0);
+        let resp = ui.add_sized(
+            [input_w, 25.0],
+            egui::TextEdit::singleline(&mut ui_state.prompt_text)
+                .margin(Margin::symmetric(8, 5))
+                .hint_text("Describe an arrangement edit (e.g. 'Add tight pocket drums and warm Rhodes chords')..."),
+        );
+
+        let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let can_send = !snap.ai_running
+            && !snap.detected_agents.is_empty()
+            && !ui_state.prompt_text.trim().is_empty();
+
+        let run_label = if snap.ai_running { "..." } else { "RUN" };
+        let run_clicked = if can_send {
+            accent_button(ui, run_label, AMBER, 54.0).clicked()
+        } else {
+            let _ = ui.add_enabled(
+                false,
+                egui::Button::new(RichText::new(run_label).size(10.5).color(TEXT_LO))
+                    .fill(KEYCAP)
+                    .min_size(vec2(54.0, 25.0)),
+            );
+            false
+        };
+
+        if (run_clicked || (enter_pressed && can_send)) && !snap.detected_agents.is_empty() {
+            let agent = snap.detected_agents[ui_state.selected_agent_idx].clone();
+            let instruction = ui_state.prompt_text.trim().to_owned();
+            ui_state.show_ai_reply = true;
+            coord.send(CoordinatorCmd::RunAiPrompt { agent, instruction });
+            ui_state.prompt_text.clear();
+        }
+
+        if flat_button(ui, "COPY", false, 54.0)
+            .on_hover_text("Copy .maac context, maac analyze telemetry, and melody lock rules to clipboard")
+            .clicked()
+        {
+            let instr = if ui_state.prompt_text.trim().is_empty() {
+                "Arrange complementary drums, bass, and harmony around this score.".to_owned()
+            } else {
+                ui_state.prompt_text.trim().to_owned()
+            };
+            coord.send(CoordinatorCmd::CopyAiContext(instr));
+        }
+    });
+
+    ui.add_space(5.0);
+
+    // Quiet monochrome hardware status rail
+    ui.horizontal(|ui| {
+        let bar_q = f64::from(snap.meter_num.max(1)) * (4.0 / f64::from(snap.meter_den.max(1)));
+        let bar = (snap.host_beat_q / bar_q).floor() as u64 + 1;
+        let beat = (snap.host_beat_q % bar_q).floor() as u64 + 1;
+
+        let (tri_rect, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
+        let p = ui.painter();
+        if snap.host_playing {
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(tri_rect.left() + 1.0, tri_rect.top() + 2.0),
+                    pos2(tri_rect.right() - 1.0, tri_rect.center().y),
+                    pos2(tri_rect.left() + 1.0, tri_rect.bottom() - 2.0),
+                ],
+                AMBER,
+                Stroke::NONE,
+            ));
+        } else {
+            p.rect_filled(
+                Rect::from_min_size(
+                    pos2(tri_rect.left() + 1.0, tri_rect.top() + 2.5),
+                    vec2(2.5, 7.0),
+                ),
+                0.0,
+                TEXT_LO,
+            );
+            p.rect_filled(
+                Rect::from_min_size(
+                    pos2(tri_rect.left() + 5.5, tri_rect.top() + 2.5),
+                    vec2(2.5, 7.0),
+                ),
+                0.0,
+                TEXT_LO,
+            );
+        }
+
+        ui.label(
+            RichText::new(format!("BAR {bar}.{beat}"))
+                .monospace()
+                .size(10.0)
+                .color(if snap.host_playing { AMBER } else { TEXT_MID }),
+        );
+        paint_v_divider(ui, 10.0);
+
+        let status = ui_state
+            .local_notice
+            .as_deref()
+            .unwrap_or(snap.status_message.as_str());
+        ui.label(RichText::new(status).size(10.0).color(TEXT_LO));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Custom Pro-Audio Hardware Widgets & Vector Icons
+// ---------------------------------------------------------------------------
+
+fn paint_midi_clip_well(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    preview: &TrackClipPreview,
+    color: Color32,
+    audible: bool,
+    playhead_frac: Option<f32>,
+    total_bars: u32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let p = ui.painter();
+
+    let hovered = resp.hovered();
+    p.rect_filled(rect, 3.0, WELL_BG);
+    p.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(
+            1.0_f32,
+            if hovered {
+                color.linear_multiply(0.85)
+            } else {
+                HAIRLINE_SOFT
+            },
+        ),
+        StrokeKind::Inside,
+    );
+
+    // Subtle bar division ticks (every 4 bars for long songs, every bar for short loops).
+    let inner = Rect::from_min_max(
+        pos2(rect.left() + 4.0, rect.top() + 3.0),
+        pos2(rect.right() - 18.0, rect.bottom() - 3.0),
+    );
+    let step_bars = if total_bars > 16 {
+        4
+    } else if total_bars > 8 {
+        2
+    } else {
+        1
+    };
+    let bars = total_bars.max(1);
+    let mut b = step_bars;
+    while b < bars {
+        let x = inner.left() + (b as f32 / bars as f32) * inner.width();
+        p.line_segment(
+            [pos2(x, rect.top() + 1.0), pos2(x, rect.bottom() - 1.0)],
+            Stroke::new(1.0_f32, Color32::from_rgb(26, 26, 30)),
+        );
+        b += step_bars;
+    }
+
+    // Paint real MIDI note / drum-hit bars
+    let note_h = (inner.height() / 11.0).clamp(1.8, 3.0);
+    for n in &preview.notes {
+        let x0 = inner.left() + n.start_frac * inner.width();
+        let x1 = (inner.left() + n.end_frac * inner.width()).max(x0 + 2.0);
+        let y = inner.bottom() - note_h - n.pitch_norm * (inner.height() - note_h).max(1.0);
+        let alpha = if audible {
+            (0.45 + 0.55 * n.velocity).clamp(0.4, 1.0)
+        } else {
+            0.22
+        };
+        let fill = color.linear_multiply(alpha);
+        p.rect_filled(
+            Rect::from_min_max(pos2(x0, y), pos2(x1.min(inner.right()), y + note_h)),
+            0.8,
+            fill,
+        );
+    }
+
+    // Moving DAW playhead hairline
+    if let Some(frac) = playhead_frac {
+        let px = inner.left() + frac * inner.width();
+        p.line_segment(
+            [pos2(px, rect.top() + 1.0), pos2(px, rect.bottom() - 1.0)],
+            Stroke::new(1.2_f32, AMBER),
+        );
+    }
+
+    // Right-edge tactile 6-dot drag grip handle
+    let grip_rect = Rect::from_min_max(
+        pos2(rect.right() - 14.0, rect.top() + 4.0),
+        pos2(rect.right() - 4.0, rect.bottom() - 4.0),
+    );
+    paint_drag_grip(p, grip_rect, if hovered { TEXT_HI } else { TEXT_LO });
+
+    resp
+}
+
+fn flat_gain_fader(ui: &mut egui::Ui, gain_db: f32, enabled: bool) -> Option<f32> {
+    let (rect, resp) = ui.allocate_exact_size(vec2(86.0, 22.0), Sense::click_and_drag());
+    let mut updated = None;
+
+    if resp.double_clicked() {
+        updated = Some(0.0);
+    } else if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            updated = Some(-48.0 + t * 54.0);
+        }
+    }
+
+    let shown_db = updated.unwrap_or(gain_db);
+    let norm = ((shown_db + 48.0) / 54.0).clamp(0.0, 1.0);
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0, WELL_BG);
+    p.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0_f32, if resp.hovered() { TEXT_LO } else { HAIRLINE }),
+        StrokeKind::Inside,
+    );
+
+    let fill_w = (rect.width() - 2.0) * norm;
+    if fill_w > 0.5 {
+        let fill_col = if enabled {
+            AMBER.linear_multiply(0.32)
+        } else {
+            TEXT_LO.linear_multiply(0.22)
+        };
+        p.rect_filled(
+            Rect::from_min_size(
+                pos2(rect.left() + 1.0, rect.top() + 1.0),
+                vec2(fill_w, rect.height() - 2.0),
+            ),
+            2.0,
+            fill_col,
+        );
+        let thumb_x = (rect.left() + 1.0 + fill_w).min(rect.right() - 2.0);
+        p.line_segment(
+            [
+                pos2(thumb_x, rect.top() + 2.0),
+                pos2(thumb_x, rect.bottom() - 2.0),
+            ],
+            Stroke::new(1.8_f32, if enabled { AMBER } else { TEXT_LO }),
+        );
+    }
+
+    // Zero-dB unity reference tick
+    let zero_x = rect.left() + 1.0 + (rect.width() - 2.0) * (48.0 / 54.0);
+    p.line_segment(
+        [
+            pos2(zero_x, rect.top() + 1.0),
+            pos2(zero_x, rect.top() + 4.0),
+        ],
+        Stroke::new(1.0_f32, TEXT_LO),
+    );
+
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        format!("{shown_db:+.0} dB"),
+        FontId::monospace(10.0),
+        if enabled { TEXT_HI } else { TEXT_LO },
+    );
+
+    resp.on_hover_text("Drag to adjust preview output gain (double-click resets to 0 dB)");
+    updated
+}
+
+fn paint_led_meter(ui: &mut egui::Ui, peak_l: f32, peak_r: f32) {
+    let segs = 12usize;
+    let (rect, _) = ui.allocate_exact_size(vec2(64.0, 18.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0, WELL_BG);
+    p.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0_f32, HAIRLINE),
+        StrokeKind::Inside,
+    );
+
+    let to_norm = |v: f32| -> f32 {
+        if v <= 1e-5 {
+            0.0
+        } else {
+            ((20.0 * v.log10() + 48.0) / 48.0).clamp(0.0, 1.0)
+        }
+    };
+    let nl = to_norm(peak_l);
+    let nr = to_norm(peak_r);
+
+    let pad = 3.0;
+    let gap = 1.5;
+    let seg_w = ((rect.width() - pad * 2.0 - gap * (segs as f32 - 1.0)) / segs as f32).max(2.0);
+    let row_h = ((rect.height() - pad * 2.0 - 2.0) * 0.5).max(2.0);
+
+    for (row_idx, level) in [(0usize, nl), (1usize, nr)] {
+        let lit = (level * segs as f32).round() as usize;
+        let y = rect.top() + pad + (row_idx as f32) * (row_h + 2.0);
+        for s in 0..segs {
+            let x = rect.left() + pad + (s as f32) * (seg_w + gap);
+            let col = if s < lit {
+                if s >= 10 {
+                    RED
+                } else if s >= 8 {
+                    AMBER
+                } else {
+                    GREEN
+                }
+            } else {
+                Color32::from_rgb(31, 31, 36)
+            };
+            p.rect_filled(
+                Rect::from_min_size(pos2(x, y), vec2(seg_w, row_h)),
+                0.8,
+                col,
+            );
+        }
+    }
+}
+
+fn segmented_switch(
+    ui: &mut egui::Ui,
+    labels: &[&str],
+    active: usize,
+    seg_w: f32,
+) -> Option<usize> {
+    let total_w = seg_w * labels.len() as f32 + 2.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(total_w, 22.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0, WELL_BG);
+    p.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0_f32, HAIRLINE),
+        StrokeKind::Inside,
+    );
+
+    let mut clicked = None;
+    for (i, label) in labels.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(
+            pos2(rect.left() + 1.0 + i as f32 * seg_w, rect.top() + 1.0),
+            vec2(seg_w, rect.height() - 2.0),
+        );
+        let resp = ui.interact(seg_rect, ui.id().with(("seg", label, i)), Sense::click());
+        let is_on = i == active;
+        if is_on {
+            p.rect_filled(seg_rect, 2.0, KEYCAP_HOVER);
+        } else if resp.hovered() {
+            p.rect_filled(seg_rect, 2.0, KEYCAP.linear_multiply(0.7));
+        }
+        p.text(
+            seg_rect.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            FontId::proportional(9.5),
+            if is_on { TEXT_HI } else { TEXT_LO },
+        );
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    clicked
+}
+
+fn flat_button(ui: &mut egui::Ui, label: &str, active: bool, width: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click());
+    let p = ui.painter();
+    let bg = if active || resp.hovered() {
+        KEYCAP_HOVER
+    } else {
+        KEYCAP
+    };
+    p.rect_filled(rect, 3.0, bg);
+    p.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0_f32, if active { TEXT_MID } else { HAIRLINE }),
+        StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(10.5),
+        if active || resp.hovered() {
+            TEXT_HI
+        } else {
+            TEXT_MID
+        },
+    );
+    resp
+}
+
+fn accent_button(ui: &mut egui::Ui, label: &str, accent: Color32, width: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click());
+    let p = ui.painter();
+    let fill = if resp.hovered() {
+        accent
+    } else {
+        accent.linear_multiply(0.9)
+    };
+    p.rect_filled(rect, 3.0, fill);
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(10.5),
+        Color32::from_rgb(18, 18, 20),
+    );
+    resp
+}
+
+fn led_toggle_pad(
+    ui: &mut egui::Ui,
+    label: &str,
+    on: bool,
+    accent: Color32,
+    width: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(
+        rect,
+        3.0,
+        if resp.hovered() { KEYCAP_HOVER } else { KEYCAP },
+    );
+    p.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0_f32, if resp.hovered() { TEXT_LO } else { HAIRLINE }),
+        StrokeKind::Inside,
+    );
+    p.circle_filled(
+        pos2(rect.left() + 10.0, rect.center().y),
+        2.8,
+        if on {
+            accent
+        } else {
+            Color32::from_rgb(56, 56, 62)
+        },
+    );
+    p.text(
+        pos2(rect.left() + 19.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(10.0),
+        if on || resp.hovered() {
+            TEXT_HI
+        } else {
+            TEXT_LO
+        },
+    );
+    resp
+}
+
+fn toggle_pad(
+    ui: &mut egui::Ui,
+    label: &str,
+    on: bool,
+    accent: Color32,
+    width: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click());
+    let p = ui.painter();
+    let bg = if on {
+        accent
+    } else if resp.hovered() {
+        KEYCAP_HOVER
+    } else {
+        KEYCAP
+    };
+    p.rect_filled(rect, 3.0, bg);
+    p.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0_f32, if on { accent } else { HAIRLINE }),
+        StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(10.0),
+        if on {
+            Color32::from_rgb(18, 18, 20)
+        } else if resp.hovered() {
+            TEXT_HI
+        } else {
+            TEXT_MID
+        },
+    );
+    resp
+}
+
+fn paint_logo_mark(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+    let p = ui.painter();
+    // 3 precision rhythmic bars (signature MaaC mark)
+    p.rect_filled(
+        Rect::from_min_size(pos2(rect.left() + 1.0, rect.top() + 5.0), vec2(2.5, 8.0)),
+        0.5,
+        TEXT_MID,
+    );
+    p.rect_filled(
+        Rect::from_min_size(pos2(rect.left() + 5.5, rect.top() + 1.5), vec2(2.5, 11.5)),
+        0.5,
+        AMBER,
+    );
+    p.rect_filled(
+        Rect::from_min_size(pos2(rect.left() + 10.0, rect.top() + 4.0), vec2(2.5, 9.0)),
+        0.5,
+        TEXT_HI,
+    );
+}
+
+fn paint_drag_grip(p: &egui::Painter, rect: Rect, col: Color32) {
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    for dx in [-2.0_f32, 2.0] {
+        for dy in [-3.5_f32, 0.0, 3.5] {
+            p.circle_filled(pos2(cx + dx, cy + dy), 1.05, col);
+        }
+    }
+}
+
+fn paint_save_icon(p: &egui::Painter, rect: Rect, col: Color32) {
+    let s = Stroke::new(1.3_f32, col);
+    let cx = rect.center().x;
+    // Downward arrow
+    p.line_segment(
+        [pos2(cx, rect.top() + 1.0), pos2(cx, rect.bottom() - 4.0)],
+        s,
+    );
+    p.line_segment(
+        [
+            pos2(cx - 3.0, rect.bottom() - 6.5),
+            pos2(cx, rect.bottom() - 3.5),
+        ],
+        s,
+    );
+    p.line_segment(
+        [
+            pos2(cx + 3.0, rect.bottom() - 6.5),
+            pos2(cx, rect.bottom() - 3.5),
+        ],
+        s,
+    );
+    // Tray base
+    p.line_segment(
+        [
+            pos2(rect.left() + 1.5, rect.bottom() - 1.0),
+            pos2(rect.right() - 1.5, rect.bottom() - 1.0),
+        ],
+        s,
+    );
+}
+
+fn paint_lock_icon(p: &egui::Painter, rect: Rect, col: Color32) {
+    let body = Rect::from_min_max(
+        pos2(rect.left() + 1.0, rect.top() + rect.height() * 0.45),
+        pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+    );
+    p.rect_filled(body, 1.2, col);
+    let shackle_rect = Rect::from_min_max(
+        pos2(rect.left() + 2.5, rect.top() + 1.5),
+        pos2(rect.right() - 2.5, rect.top() + rect.height() * 0.55),
+    );
+    p.rect_stroke(
+        shackle_rect,
+        2.5,
+        Stroke::new(1.3_f32, col),
+        StrokeKind::Outside,
+    );
+}
+
+fn paint_v_divider(ui: &mut egui::Ui, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(1.0, height), Sense::hover());
+    ui.painter().line_segment(
+        [
+            pos2(rect.center().x, rect.top()),
+            pos2(rect.center().x, rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, HAIRLINE),
+    );
+}
+
+fn draw_bottom_hairline(ui: &mut egui::Ui, color: Color32) {
+    let r = ui.max_rect();
+    ui.painter().line_segment(
+        [
+            pos2(r.left() - 20.0, r.bottom()),
+            pos2(r.right() + 20.0, r.bottom()),
+        ],
+        Stroke::new(1.0_f32, color),
+    );
+}
+
+fn draw_top_hairline(ui: &mut egui::Ui, color: Color32) {
+    let r = ui.max_rect();
+    ui.painter().line_segment(
+        [
+            pos2(r.left() - 20.0, r.top() - 8.0),
+            pos2(r.right() + 20.0, r.top() - 8.0),
+        ],
+        Stroke::new(1.0_f32, color),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Actions, Native Drag, Theme & Fonts
+// ---------------------------------------------------------------------------
+
+fn trigger_drag_out(
+    coord: &Arc<PluginCoordinator>,
+    track_filter: Option<&str>,
+    ui_state: &mut EditorUiState,
+) {
+    match coord.export_midi_to_temp(track_filter) {
+        Ok(path) => match start_native_file_drag(&path) {
+            Ok(()) => {
+                ui_state.local_notice = Some(format!(
+                    "Dragging {} into DAW...",
+                    path.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ));
+            }
+            Err(err) => {
+                ui_state.local_notice = Some(format!("Exported {} ({err})", path.display()));
+            }
+        },
+        Err(err) => {
+            ui_state.local_notice = Some(format!("MIDI export failed: {err}"));
+        }
+    }
+}
+
+fn save_midi_with_dialog(
+    coord: &Arc<PluginCoordinator>,
+    track_filter: Option<&str>,
+    title: &str,
+    ui_state: &mut EditorUiState,
+) {
+    let default_name = match track_filter {
+        Some(tr) => format!("{title}-{tr}.mid"),
+        None => format!("{title}-all.mid"),
+    };
+    let Some(dest) = rfd::FileDialog::new()
+        .add_filter("MIDI File", &["mid"])
+        .set_file_name(&default_name)
+        .save_file()
+    else {
+        return;
+    };
+    match coord.export_midi_to_temp(track_filter) {
+        Ok(tmp_path) => match std::fs::copy(&tmp_path, &dest) {
+            Ok(_) => {
+                ui_state.local_notice = Some(format!("Exported {}", dest.display()));
+            }
+            Err(e) => {
+                ui_state.local_notice = Some(format!("Export error: {e}"));
+            }
+        },
+        Err(e) => {
+            ui_state.local_notice = Some(format!("MIDI export failed: {e}"));
+        }
+    }
+}
+
+fn apply_hardware_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = CHASSIS;
+    visuals.window_fill = BAR_BG;
+    visuals.extreme_bg_color = WELL_BG;
+    visuals.faint_bg_color = ROW_EVEN;
+    visuals.popup_shadow = egui::Shadow::NONE;
+    visuals.window_shadow = egui::Shadow::NONE;
+    visuals.widgets.noninteractive.bg_fill = BAR_BG;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_HI);
+    visuals.widgets.inactive.bg_fill = KEYCAP;
+    visuals.widgets.inactive.weak_bg_fill = KEYCAP;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_MID);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(3);
+    visuals.widgets.hovered.bg_fill = KEYCAP_HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, TEXT_LO);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_HI);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(3);
+    visuals.widgets.active.bg_fill = KEYCAP_HOVER;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, AMBER);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_HI);
+    visuals.widgets.active.corner_radius = CornerRadius::same(3);
+    visuals.selection.bg_fill = AMBER.linear_multiply(0.28);
+    visuals.selection.stroke = Stroke::new(1.0_f32, AMBER);
+    ctx.set_visuals(visuals);
+}
+
+fn install_studio_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut modified = false;
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
+            fonts.font_data.insert(
+                "sf_pro".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "sf_pro".to_owned());
+            modified = true;
+        }
+        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNSMono.ttf") {
+            fonts.font_data.insert(
+                "sf_mono".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .insert(0, "sf_mono".to_owned());
+            modified = true;
+        }
+        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Supplemental/AppleGothic.ttf") {
+            fonts.font_data.insert(
+                "system_cjk".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push("system_cjk".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("system_cjk".to_owned());
+            modified = true;
+        }
+    }
+
+    if modified {
+        ctx.set_fonts(fonts);
+    }
+}
