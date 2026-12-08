@@ -3,7 +3,7 @@ members = [".", "listen", "xtask"]
 
 [package]
 name = "maac-plugin"
-version = "0.7.7"
+version = "0.8.0"
 edition = "2021"
 description = "MaaC Arranger VST3 and CLAP DAW plugin for live AI-assisted music composition"
 license = "Apache-2.0"

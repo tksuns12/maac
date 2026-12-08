@@ -5,6 +5,54 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-08
+
+Minor release introducing native **DAW plugins** (**`MaaC Arranger`** and
+**`MaaC Listen`** in **CLAP**, **VST3**, and Apple `auval`-validated macOS
+**AUv2** formats), the **`maac listen`** CLI telemetry bridge for AI mixing
+workflows, and the shared pure-Rust **`crates/maac-workbench`** crate. Core
+`maac` rendering and DSP remain strictly offline, free of GUI and audio-device
+dependencies, and bit-identical to `0.7.7`.
+
+### Added
+
+- **`MaaC Arranger` DAW Instrument Plugin (`plugin/` — CLAP, VST3, macOS AUv2):**
+  - Beat-locked host DAW clock and tempo sync across arbitrary sample rates
+    (44.1 / 48 / 88.2 / 96 / 192 kHz) with in-memory host BPM override (`DAW`
+    mode) and explicit `.maac` tempo sync (`Sync`).
+  - Built-in stereo audio preview (`MON`), exact multi-channel live MIDI Out
+    routing (`CH 01–16`) into host DAW instruments, and native macOS MIDI clip
+    drag-and-drop (per-track miniature piano-roll clips or `DRAG ALL` Format 1
+    `.mid`).
+  - Live MIDI melody capture (`CAPTURE MELODY`, `1/16` / `1/8` / `RAW`) with
+    Melody Preservation Guard (`GUARD`), zero-stop `.maac` live reload &
+    `A BEFORE | B AFTER` diff review, embedded DAW project snapshot backup,
+    and an integrated local AI CLI console (`Claude`, `Codex`, `Gemini`, `AGY`).
+- **`MaaC Listen` DAW Mixing Analyzer FX Plugin (`plugin/listen/` — CLAP, VST3, macOS AUv2):**
+  - Zero-latency, bit-identical stereo/mono pass-through analyzer measuring
+    ITU-R BS.1770-5 Momentary / Short-Term / Integrated LUFS, LRA, 4× true
+    peak (dBTP), 10-octave RBJ spectrum (`31.5 Hz – 16 kHz`), crest factor,
+    stereo correlation, L/R balance, and mono-sum loss bucketed by exact DAW
+    musical bar (`Bar 1..N`).
+  - Cross-bus masking and clash detection hub (`~/.maac/listen/mix-session.json`,
+    overridable via `MAAC_LISTEN_DIR`) pinpointing overlapping octave bands
+    across simultaneous `MASTER` and `BUS` instances, loudness-matched genre or
+    custom `.wav` reference comparison, Markdown report export, and AI Mix
+    Advisor console.
+- **`maac listen` CLI Subcommand (`src/cli.rs`):**
+  - Read-only terminal bridge (`maac listen [--session-dir <dir>] [--bars <start>-<end>] [--json]`)
+    allowing coding agents and scripts to inspect live multi-bus DAW mixing
+    telemetry directly.
+- **Shared Workbench Crate (`crates/maac-workbench/`):**
+  - Extracted pure-Rust MIDI, line diff, local AI CLI agent runner, filesystem
+    watcher, score compilation, and streaming mix telemetry logic shared across
+    `studio/` and `plugin/`.
+- **Cross-Platform Plugin Packaging, CI & Docs (`plugin/scripts/`, `docs/plugins.md`):**
+  - Added macOS AUv2 bundling via `clap-wrapper`, Apple `auval` validation in
+    CI, release archives with one-click installers (`Install-macOS.command`,
+    `install-linux.sh`, `install-windows.ps1`), optional Apple Developer ID
+    signing & notarization support, and the [DAW Plugins guide](docs/plugins.md).
+
 ## [0.7.7] — 2026-12-04
 
 Feature release adding a **cross-platform built-in self-updater** to
