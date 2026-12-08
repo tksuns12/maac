@@ -255,6 +255,15 @@ pub enum Command {
         #[command(subcommand)]
         command: ArchiveCommand,
     },
+    /// Read live multi-bus DAW mixing telemetry published by `MaaC Listen` FX plugins.
+    Listen {
+        /// Session directory holding `mix-session.json` (defaults to `$MAAC_LISTEN_DIR` or `~/.maac/listen`).
+        #[arg(long)]
+        session_dir: Option<PathBuf>,
+        /// Optional inclusive bar window `FIRST-LAST` (e.g. `5-12`).
+        #[arg(long)]
+        bars: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2082,6 +2091,28 @@ fn execute_impl(
         }
         Command::VerifyImport { project } => verify_import_project_with_hook(project, || {}),
         Command::Archive { command } => execute_archive(command, counts),
+        Command::Listen { session_dir, .. } => {
+            let dir = resolve_listen_dir(session_dir.as_deref());
+            let _ = read_listen_session_value(&dir)?;
+            Ok(CommandResult {
+                ok: true,
+                command: "listen".into(),
+                input: dir.display().to_string(),
+                output: None,
+                format: Some("maac.listen-session/1".into()),
+                notes: None,
+                frames: None,
+                digest: None,
+                exports: None,
+                catalog: None,
+                instrument: None,
+                kit: None,
+                library: None,
+                libraries: None,
+                delivery: None,
+                freeze: None,
+            })
+        }
     }
 }
 
@@ -4042,6 +4073,9 @@ where
         }
     };
     let json = cli.json;
+    if let Command::Listen { session_dir, bars } = &cli.command {
+        return run_listen_cli(session_dir.as_deref(), bars.as_deref(), json);
+    }
     // The profile a patch compiles its candidate under: a disk-media patch
     // always compiles it, any other only with --check-compile.
     let patch_profile = options.disk_media_profile.unwrap_or(ProfileArg::Default);
@@ -4272,6 +4306,317 @@ mod disk_media_patch_snapshot_tests {
     }
 }
 
+fn resolve_listen_dir(explicit: Option<&Path>) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir.to_path_buf();
+    }
+    if let Ok(env_dir) = std::env::var("MAAC_LISTEN_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        return PathBuf::from(home).join(".maac").join("listen");
+    }
+    std::env::temp_dir().join("maac-listen")
+}
+
+fn parse_bar_window(spec: Option<&str>) -> Result<Option<(u32, u32)>, CliError> {
+    let Some(raw) = spec else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if let Some((a, b)) = trimmed.split_once('-') {
+        let lo = a
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| CliError::new("E_USAGE", "--bars must be FIRST-LAST or BAR"))?;
+        let hi = b
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| CliError::new("E_USAGE", "--bars must be FIRST-LAST or BAR"))?;
+        if lo == 0 || hi < lo {
+            return Err(CliError::new(
+                "E_USAGE",
+                "--bars must use 1-based bars with FIRST <= LAST",
+            ));
+        }
+        Ok(Some((lo, hi)))
+    } else {
+        let bar = trimmed
+            .parse::<u32>()
+            .map_err(|_| CliError::new("E_USAGE", "--bars must be FIRST-LAST or BAR"))?;
+        if bar == 0 {
+            return Err(CliError::new("E_USAGE", "--bars must be >= 1"));
+        }
+        Ok(Some((bar, bar)))
+    }
+}
+
+fn read_listen_session_value(dir: &Path) -> Result<serde_json::Value, CliError> {
+    let merged = dir.join("mix-session.json");
+    if !merged.is_file() {
+        return Err(CliError::new(
+            "E_LISTEN_NO_SESSION",
+            format!(
+                "no live MaaC Listen session at {} (insert `MaaC Listen` FX in your DAW and press Play)",
+                merged.display()
+            ),
+        ));
+    }
+    let raw = fs::read_to_string(&merged)
+        .map_err(|e| CliError::new("E_IO", format!("failed to read {}: {e}", merged.display())))?;
+    serde_json::from_str(&raw).map_err(|e| {
+        CliError::new(
+            "E_LISTEN_INVALID",
+            format!("invalid JSON in {}: {e}", merged.display()),
+        )
+    })
+}
+
+fn format_listen_human(session: &serde_json::Value, bar_window: Option<(u32, u32)>) -> String {
+    let mut out = String::new();
+    out.push_str("# MaaC Listen — Live DAW Mix Telemetry\n\n");
+    let buses = session
+        .get("buses")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if buses.is_empty() {
+        out.push_str("No active `MaaC Listen` instances found in session.\n");
+        return out;
+    }
+
+    out.push_str("## Active Buses\n");
+    out.push_str("| Bus | Role | Int LUFS | Short LUFS | True Peak | Crest | Corr | Mono Loss |\n");
+    out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    for b in &buses {
+        let name = b.get("bus_name").and_then(|v| v.as_str()).unwrap_or("Bus");
+        let role = b
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("bus")
+            .to_uppercase();
+        let ilufs = b
+            .get("integrated_lufs")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(-120.0);
+        let slufs = b
+            .get("short_term_lufs")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(-120.0);
+        let tp = b
+            .get("true_peak_db")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(-120.0);
+        let crest = b.get("crest_db").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let corr = b.get("correlation").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let mono = b
+            .get("mono_loss_db")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        out.push_str(&format!(
+            "| {name} | {role} | {ilufs:.1} | {slufs:.1} | {tp:.2} dBTP | {crest:.1} dB | {corr:+.2} | {mono:.1} dB |\n"
+        ));
+    }
+
+    if let Some(master) = buses
+        .iter()
+        .find(|b| b.get("role").and_then(|v| v.as_str()) == Some("master"))
+        .or_else(|| buses.first())
+    {
+        let mname = master
+            .get("bus_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Master");
+        let bpm = master
+            .get("host_bpm")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(120.0);
+        let sr = master
+            .get("sample_rate")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(48_000);
+        let secs = master
+            .get("seconds_measured")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let labels = [
+            "31.5", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+        ];
+        out.push_str(&format!(
+            "\n## 10-Octave Spectrum ({mname}, {bpm:.1} BPM, {sr} Hz, {secs:.1}s)\n"
+        ));
+        out.push_str("| Band (Hz) | ");
+        for l in labels {
+            out.push_str(&format!("{l} | "));
+        }
+        out.push_str("\n| --- | ");
+        for _ in labels {
+            out.push_str("---: | ");
+        }
+        if let Some(bands) = master.get("avg_bands_db").and_then(|v| v.as_array()) {
+            out.push_str("\n| Avg dBFS | ");
+            for b in bands.iter().take(10) {
+                let v = b.as_f64().unwrap_or(-120.0);
+                if v > -119.0 {
+                    out.push_str(&format!("{v:.1} | "));
+                } else {
+                    out.push_str("- | ");
+                }
+            }
+        }
+        if let Some(rd) = session.get("reference_delta").filter(|v| v.is_object()) {
+            let rname = rd
+                .get("reference_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Ref");
+            if let Some(deltas) = rd.get("band_deltas_db").and_then(|v| v.as_array()) {
+                out.push_str(&format!("\n| vs {rname} | "));
+                for d in deltas.iter().take(10) {
+                    let v = d.as_f64().unwrap_or(0.0);
+                    out.push_str(&format!("{v:+.1} | "));
+                }
+            }
+            let ld = rd.get("lufs_delta").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let cd = rd
+                .get("crest_delta_db")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            out.push_str(&format!(
+                "\n\n**Reference `{rname}`:** Loudness `{ld:+.1} LU`, Crest `{cd:+.1} dB`\n"
+            ));
+        } else {
+            out.push('\n');
+        }
+
+        if let Some(bars) = master.get("bars").and_then(|v| v.as_array()) {
+            let filtered: Vec<&serde_json::Value> = bars
+                .iter()
+                .filter(|br| {
+                    let bn = br.get("bar").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    bar_window
+                        .map(|(lo, hi)| bn >= lo && bn <= hi)
+                        .unwrap_or(true)
+                })
+                .collect();
+            if !filtered.is_empty() {
+                out.push_str("\n## Bar-by-Bar Master Summary\n");
+                out.push_str(
+                    "| Bar | LUFS | True Peak | Corr | Mono Loss | 63Hz | 250Hz | 1kHz | 4kHz |\n",
+                );
+                out.push_str("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+                for br in filtered.iter().take(48) {
+                    let bn = br.get("bar").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let lufs = br.get("lufs").and_then(|v| v.as_f64()).unwrap_or(-120.0);
+                    let tp = br
+                        .get("true_peak_db")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(-120.0);
+                    let corr = br
+                        .get("correlation")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(1.0);
+                    let mono = br
+                        .get("mono_loss_db")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let bands = br.get("bands_db").and_then(|v| v.as_array());
+                    let band_at = |i: usize| -> f64 {
+                        bands
+                            .and_then(|a| a.get(i))
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(-120.0)
+                    };
+                    out.push_str(&format!(
+                        "| {bn} | {lufs:.1} | {tp:.2} | {corr:+.2} | {mono:.1} | {:.1} | {:.1} | {:.1} | {:.1} |\n",
+                        band_at(1),
+                        band_at(3),
+                        band_at(5),
+                        band_at(7)
+                    ));
+                }
+            }
+        }
+    }
+
+    out.push_str("\n## Automated Findings\n");
+    let findings = session
+        .get("findings")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if findings.is_empty() {
+        out.push_str("- No technical mixing issues detected.\n");
+    } else {
+        for f in &findings {
+            let sev = f
+                .get("severity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("info")
+                .to_uppercase();
+            let cat = f
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mix")
+                .to_uppercase();
+            let sum = f.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            let sug = f.get("suggestion").and_then(|v| v.as_str()).unwrap_or("");
+            out.push_str(&format!("- **[{sev} · {cat}]** {sum} — *{sug}*\n"));
+        }
+    }
+    out
+}
+
+fn run_listen_cli(session_dir: Option<&Path>, bars: Option<&str>, json: bool) -> i32 {
+    let dir = resolve_listen_dir(session_dir);
+    let bar_window = match parse_bar_window(bars) {
+        Ok(w) => w,
+        Err(err) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&err).expect("CLI error is serializable")
+                );
+            } else {
+                eprintln!("{err}");
+            }
+            return 1;
+        }
+    };
+    match read_listen_session_value(&dir) {
+        Ok(session) => {
+            if json {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "command": "listen",
+                    "session_dir": dir.display().to_string(),
+                    "session": session,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).expect("listen JSON is serializable")
+                );
+            } else {
+                print!("{}", format_listen_human(&session, bar_window));
+            }
+            0
+        }
+        Err(err) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&err).expect("CLI error is serializable")
+                );
+            } else {
+                eprintln!("{err}");
+            }
+            1
+        }
+    }
+}
+
 #[cfg(test)]
 mod export_error_display_tests {
     use super::*;
@@ -4321,5 +4666,73 @@ mod export_error_display_tests {
             }),
             "E_VOICE_LIMIT: at piano: voice capacity exceeded for n1"
         );
+    }
+
+    #[test]
+    fn listen_cli_parses_bars_and_formats_session_report() {
+        assert_eq!(parse_bar_window(Some("5-12")).unwrap(), Some((5, 12)));
+        assert_eq!(parse_bar_window(Some("8")).unwrap(), Some((8, 8)));
+        assert!(parse_bar_window(Some("12-5")).is_err());
+
+        let dir = std::env::temp_dir().join("maac_cli_listen_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sample = serde_json::json!({
+            "schema": "maac.listen-session/1",
+            "updated_epoch_ms": 1733600000000u64,
+            "buses": [{
+                "bus_id": "master",
+                "bus_name": "Master",
+                "role": "master",
+                "host_bpm": 124.0,
+                "sample_rate": 48000,
+                "seconds_measured": 8.0,
+                "integrated_lufs": -13.4,
+                "short_term_lufs": -12.8,
+                "true_peak_db": -1.2,
+                "crest_db": 9.5,
+                "correlation": 0.85,
+                "mono_loss_db": -0.4,
+                "avg_bands_db": [-32.0, -21.0, -18.0, -17.5, -19.0, -20.0, -21.5, -23.0, -26.0, -34.0],
+                "bars": [{
+                    "bar": 5,
+                    "lufs": -12.9,
+                    "true_peak_db": -1.2,
+                    "correlation": 0.86,
+                    "mono_loss_db": -0.3,
+                    "bands_db": [-32.0, -20.0, -18.0, -17.0, -19.0, -20.0, -21.0, -22.5, -26.0, -34.0]
+                }]
+            }],
+            "findings": [{
+                "severity": "warning",
+                "category": "masking",
+                "summary": "Kick & Bass clash at 63 Hz",
+                "suggestion": "Carve 3 dB at 63 Hz"
+            }]
+        });
+        fs::write(
+            dir.join("mix-session.json"),
+            serde_json::to_string(&sample).unwrap(),
+        )
+        .unwrap();
+
+        let val = read_listen_session_value(&dir).unwrap();
+        let md = format_listen_human(&val, Some((5, 8)));
+        assert!(md.contains("Master"));
+        assert!(md.contains("Kick & Bass clash at 63 Hz"));
+        assert!(md.contains("| 5 | -12.9 |"));
+        assert_eq!(
+            run_from_args([
+                "maac",
+                "--json",
+                "listen",
+                "--session-dir",
+                dir.to_str().unwrap(),
+                "--bars",
+                "5-8",
+            ]),
+            0
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
