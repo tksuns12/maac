@@ -280,9 +280,167 @@ jobs:
             "maac-studio-$env:GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip" `
             "maac-studio-$env:GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip.sha256"
 
+  build-plugins-macos:
+    name: Build MaaC Plugins (aarch64-apple-darwin CLAP/VST3/AUv2)
+    needs: draft
+    runs-on: macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Build CLAP, VST3, and AUv2 release bundles
+        run: |
+          cd plugin
+          cargo run --package xtask --locked -- bundle --all --release --locked
+
+      - name: Validate AUv2 bundles with Apple auval
+        run: bash plugin/scripts/install_local_macos.sh
+
+      - name: Import Apple Developer ID signing certificate (optional)
+        if: ${{ env.APPLE_CERTIFICATE_P12_BASE64 != '' }}
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/maac-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/dev-id.p12"
+          security import "$RUNNER_TEMP/dev-id.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          if [ -n "${APPLE_NOTARY_KEY_BASE64:-}" ]; then
+            echo "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+            echo "APPLE_NOTARY_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+          fi
+
+      - name: Package, sign, optionally notarize, and checksum macOS plugins
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          bash plugin/scripts/bundle_macos.sh "$version" plugin/target/bundled .
+
+      - name: Upload macOS plugin archive to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: >
+          gh release upload "$GITHUB_REF_NAME"
+          --repo "$GITHUB_REPOSITORY"
+          "maac-plugins-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz"
+          "maac-plugins-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz.sha256"
+
+  build-plugins-linux:
+    name: Build MaaC Plugins (x86_64-unknown-linux-gnu CLAP/VST3)
+    needs: draft
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux audio, X11, and OpenGL development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-dri2-0-dev \
+            libxcursor-dev
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Build Linux CLAP and VST3 release bundles
+        run: |
+          cd plugin
+          cargo run --package xtask --locked -- bundle --all --release --locked
+
+      - name: Package Linux plugins archive and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          bash plugin/scripts/bundle_linux.sh "$version" x86_64-unknown-linux-gnu plugin/target/bundled .
+
+      - name: Upload Linux plugin archive to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: >
+          gh release upload "$GITHUB_REF_NAME"
+          --repo "$GITHUB_REPOSITORY"
+          "maac-plugins-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz"
+          "maac-plugins-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz.sha256"
+
+  build-plugins-windows:
+    name: Build MaaC Plugins (x86_64-pc-windows-msvc CLAP/VST3)
+    needs: draft
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Build Windows CLAP and VST3 release bundles
+        shell: pwsh
+        run: |
+          Set-Location plugin
+          cargo run --package xtask --locked -- bundle --all --release --locked
+
+      - name: Package Windows plugins archive and checksum
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          & plugin/scripts/bundle_windows.ps1 `
+            -Version $version `
+            -Target x86_64-pc-windows-msvc `
+            -BundledDir plugin/target/bundled `
+            -OutDir .
+
+      - name: Upload Windows plugin archive to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release upload "$env:GITHUB_REF_NAME" `
+            --repo "$env:GITHUB_REPOSITORY" `
+            "maac-plugins-$env:GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip" `
+            "maac-plugins-$env:GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip.sha256"
+
   publish:
     name: Publish release
-    needs: [build, build-windows, build-studio-macos, build-studio-linux, build-studio-windows]
+    needs:
+      - build
+      - build-windows
+      - build-studio-macos
+      - build-studio-linux
+      - build-studio-windows
+      - build-plugins-macos
+      - build-plugins-linux
+      - build-plugins-windows
     runs-on: ubuntu-latest
     steps:
       - name: Publish the draft

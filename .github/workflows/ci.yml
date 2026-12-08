@@ -168,6 +168,7 @@ jobs:
       - name: Run Studio unit tests
         run: cargo test --manifest-path studio/Cargo.toml --locked --offline
 
+
   studio-linux:
     name: Studio Linux checks
     runs-on: ubuntu-latest
@@ -203,6 +204,7 @@ jobs:
       - name: Run Studio unit tests
         run: cargo test --manifest-path studio/Cargo.toml --locked --offline
 
+
   studio-windows:
     name: Studio Windows checks
     runs-on: windows-latest
@@ -227,3 +229,115 @@ jobs:
 
       - name: Run Studio unit tests
         run: cargo test --manifest-path studio/Cargo.toml --locked --offline
+
+  plugins-macos:
+    name: Plugins macOS checks & AUv2 auval
+    runs-on: macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Fetch locked plugin dependencies
+        run: cargo fetch --manifest-path plugin/Cargo.toml --locked
+
+      - name: Check workbench & plugin formatting
+        run: |
+          cargo fmt --manifest-path crates/maac-workbench/Cargo.toml -- --check
+          cargo fmt --manifest-path plugin/Cargo.toml --all -- --check
+
+      - name: Run workbench & plugin Clippy
+        run: |
+          cargo clippy --manifest-path crates/maac-workbench/Cargo.toml --all-targets --offline -- -D warnings
+          cargo clippy --manifest-path plugin/Cargo.toml --workspace --all-targets --locked --offline -- -D warnings -A semicolon_in_expressions_from_non_local_macros
+
+      - name: Run workbench & plugin unit tests
+        run: |
+          cargo test --manifest-path crates/maac-workbench/Cargo.toml --offline
+          cargo test --manifest-path plugin/Cargo.toml -p maac-listen --locked --offline
+          cargo test --manifest-path plugin/Cargo.toml -p maac-plugin --locked --offline
+
+      - name: Bundle CLAP, VST3, and AUv2 release plugins
+        run: |
+          cd plugin
+          cargo run --package xtask --locked --offline -- bundle --all --release --locked --offline
+
+      - name: Install AUv2 components and validate with Apple auval
+        run: bash plugin/scripts/install_local_macos.sh
+
+  plugins-linux:
+    name: Plugins Linux checks & bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux audio, X11, and OpenGL development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-dri2-0-dev \
+            libxcursor-dev
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Fetch locked plugin dependencies
+        run: cargo fetch --manifest-path plugin/Cargo.toml --locked
+
+      - name: Check plugin formatting & Clippy
+        run: |
+          cargo fmt --manifest-path plugin/Cargo.toml --all -- --check
+          cargo clippy --manifest-path plugin/Cargo.toml --workspace --all-targets --locked --offline -- -D warnings -A semicolon_in_expressions_from_non_local_macros
+
+      - name: Run plugin unit tests
+        run: |
+          cargo test --manifest-path plugin/Cargo.toml -p maac-listen --locked --offline
+          cargo test --manifest-path plugin/Cargo.toml -p maac-plugin --locked --offline
+
+      - name: Bundle Linux CLAP and VST3 plugins
+        run: |
+          cd plugin
+          cargo run --package xtask --locked --offline -- bundle --all --release --locked --offline
+
+  plugins-windows:
+    name: Plugins Windows checks & bundle
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Fetch locked plugin dependencies
+        run: cargo fetch --manifest-path plugin/Cargo.toml --locked
+
+      - name: Check plugin formatting & Clippy
+        run: |
+          cargo fmt --manifest-path plugin/Cargo.toml --all -- --check
+          cargo clippy --manifest-path plugin/Cargo.toml --workspace --all-targets --locked --offline -- -D warnings -A semicolon_in_expressions_from_non_local_macros
+
+      - name: Run plugin unit tests
+        run: |
+          cargo test --manifest-path plugin/Cargo.toml -p maac-listen --locked --offline
+          cargo test --manifest-path plugin/Cargo.toml -p maac-plugin --locked --offline
+
+      - name: Bundle Windows CLAP and VST3 plugins
+        shell: pwsh
+        run: |
+          Set-Location plugin
+          cargo run --package xtask --locked --offline -- bundle --all --release --locked --offline

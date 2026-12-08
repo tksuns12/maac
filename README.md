@@ -327,7 +327,7 @@ Existing files are kept unless you pass `--force`. Long songs need
   pressure on overlapping notes.
 - **Analysis:** loudness, peaks, spectra, stereo image and per-note findings,
   plus spectrogram and piano-roll images ([analyze](docs/analyze.md)).
-- **Interactive playback & companion GUI:** the Rust library provides
+- **Interactive playback, companion GUI & DAW plugins:** the Rust library provides
   checkpointed sessions, seamless looping, real-time mute/parameter overrides
   and an optional Cranelift `jit` renderer
   ([reference](docs/reference.md#interactive-sessions-and-playback)). A
@@ -335,6 +335,10 @@ Existing files are kept unless you pass `--force`. Long songs need
   separate workspace (excluded from the core `maac` crate) with piano-roll,
   drum-hit, automation and mixer editing, AI co-producer collaboration,
   AUv2/CLAP/VST3 hosting with **Freeze → .maac**, and `.sf2`/`.sfz` import.
+  Native **CLAP, VST3, and macOS AUv2** plugins (`MaaC Arranger` and
+  `MaaC Listen`, plus `maac listen`) live in [`plugin/`](plugin/Cargo.toml)
+  for using MaaC directly inside REAPER, Logic Pro, Ableton Live, FL Studio,
+  Bitwig, and Cubase ([DAW plugins guide](docs/plugins.md)).
 
 The [feature tour](docs/features.md) walks through each with a runnable
 example, and the [capability matrix](docs/capabilities.md) gives exact

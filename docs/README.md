@@ -59,6 +59,9 @@ first example.
   [matrix](core-matrix.md), [delay](core-delay.md) and
   [noise](core-noise.md).
 - [`maac analyze`](analyze.md): loudness, spectra and findings, with images.
+- [DAW Plugins (`MaaC Arranger` & `MaaC Listen`)](plugins.md): CLAP, VST3,
+  and macOS AUv2 plugins for REAPER, Logic Pro, Ableton Live, FL Studio,
+  Bitwig, and Cubase, plus the `maac listen` live mixing CLI bridge.
 - [Range export](render-range.md): rendering an excerpt.
 
 ## Reference
