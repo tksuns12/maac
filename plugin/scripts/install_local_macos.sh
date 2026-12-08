@@ -34,6 +34,7 @@ killall -9 AudioComponentRegistrar 2>/dev/null || true
 
 if command -v auval >/dev/null 2>&1; then
   echo "Validating AUv2 components with Apple auval..."
+  auval -a >/dev/null 2>&1 || true
   auval -v aumu MArg MaaC
   auval -v aufx MLst MaaC
 fi

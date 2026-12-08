@@ -1752,9 +1752,14 @@ fn install_studio_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut modified = false;
 
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
+    let prop_candidates = [
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+    ];
+    for path in prop_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
             fonts.font_data.insert(
                 "sf_pro".to_owned(),
                 Arc::new(egui::FontData::from_owned(bytes)),
@@ -1765,8 +1770,18 @@ fn install_studio_fonts(ctx: &egui::Context) {
                 .or_default()
                 .insert(0, "sf_pro".to_owned());
             modified = true;
+            break;
         }
-        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNSMono.ttf") {
+    }
+
+    let mono_candidates = [
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "C:\\Windows\\Fonts\\consola.ttf",
+    ];
+    for path in mono_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
             fonts.font_data.insert(
                 "sf_mono".to_owned(),
                 Arc::new(egui::FontData::from_owned(bytes)),
@@ -1777,8 +1792,16 @@ fn install_studio_fonts(ctx: &egui::Context) {
                 .or_default()
                 .insert(0, "sf_mono".to_owned());
             modified = true;
+            break;
         }
-        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Supplemental/AppleGothic.ttf") {
+    }
+
+    let cjk_candidates = [
+        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    ];
+    for path in cjk_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
             fonts.font_data.insert(
                 "system_cjk".to_owned(),
                 Arc::new(egui::FontData::from_owned(bytes)),
@@ -1794,6 +1817,7 @@ fn install_studio_fonts(ctx: &egui::Context) {
                 .or_default()
                 .push("system_cjk".to_owned());
             modified = true;
+            break;
         }
     }
 

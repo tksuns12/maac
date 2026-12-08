@@ -278,16 +278,20 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Linux audio, X11, and OpenGL development headers
+      - name: Install Linux audio, X11, Wayland, and OpenGL development headers
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
             libasound2-dev \
             libgl1-mesa-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
             libx11-dev \
+            libx11-xcb-dev \
             libxcb1-dev \
             libxcb-dri2-0-dev \
+            libxcb-icccm4-dev \
             libxcursor-dev
 
       - name: Install the pinned Rust toolchain

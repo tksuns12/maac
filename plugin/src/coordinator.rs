@@ -230,6 +230,12 @@ pub struct PluginCoordinator {
 
 impl PluginCoordinator {
     pub fn start(persist_slot: Arc<PersistedSessionSlot>) -> Arc<Self> {
+        // `nih_plug` installs a Trace logger in dev/test builds via a library constructor,
+        // which causes Cranelift JIT to flood stderr with millions of trace lines per compile
+        // unless capped here (including when unit tests construct `PluginCoordinator` directly).
+        if std::env::var_os("NIH_LOG").is_none() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let metrics = Arc::new(SharedAudioMetrics::default());
         let playback_mailbox = Arc::new(PlaybackMailbox::new());

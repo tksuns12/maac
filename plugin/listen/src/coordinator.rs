@@ -112,6 +112,9 @@ impl ListenCoordinator {
     }
 
     pub fn start_in_dir(persist_slot: Arc<PersistedListenSlot>, session_dir: PathBuf) -> Arc<Self> {
+        if std::env::var_os("NIH_LOG").is_none() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
         let tap_queue = Arc::new(ArrayQueue::new(TAP_QUEUE_CAPACITY));
         let frozen_flag = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel();

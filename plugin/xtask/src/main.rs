@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
 struct Auv2Spec {
     package: &'static str,
     bundle_name: &'static str,
@@ -10,6 +11,7 @@ struct Auv2Spec {
     au_manufacturer: &'static str,
 }
 
+#[cfg(target_os = "macos")]
 const AUV2_SPECS: &[Auv2Spec] = &[
     Auv2Spec {
         package: "maac-plugin",
