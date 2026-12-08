@@ -317,6 +317,8 @@ impl Vst3Plugin for MaacArranger {
 
 nih_export_clap!(MaacArranger);
 nih_export_vst3!(MaacArranger);
+#[cfg(target_os = "macos")]
+clap_wrapper::export_auv2!();
 
 #[cfg(test)]
 mod tests {

@@ -1095,4 +1095,39 @@ mod tests {
             "expected audible audio from DLSMusicDevice, got peak {peak}"
         );
     }
+
+    #[test]
+    fn discovers_installed_maac_auv2_components_if_present() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let comp_dir = std::path::PathBuf::from(home)
+            .join("Library")
+            .join("Audio")
+            .join("Plug-Ins")
+            .join("Components");
+        let has_arranger = comp_dir.join("MaaC Arranger.component").is_dir();
+        let has_listen = comp_dir.join("MaaC Listen.component").is_dir();
+        if !has_arranger && !has_listen {
+            return;
+        }
+
+        let units = scan_audio_units();
+        if has_arranger {
+            assert!(
+                units
+                    .iter()
+                    .any(|u| u.name.contains("MaaC Arranger") && u.kind == PluginKind::Instrument),
+                "expected macOS AudioComponent registrar to discover MaaC Arranger AUv2 Instrument"
+            );
+        }
+        if has_listen {
+            assert!(
+                units
+                    .iter()
+                    .any(|u| u.name.contains("MaaC Listen") && u.kind == PluginKind::Effect),
+                "expected macOS AudioComponent registrar to discover MaaC Listen AUv2 Effect"
+            );
+        }
+    }
 }
