@@ -1,8 +1,8 @@
 //! Opaque, independently validated standalone plan artifacts.
 
 use crate::plan::{
-    err, EventKind, OutputSettings, PlanError, PlanLimits, PlanView, PortRef, Rational,
-    SourceMapping,
+    err, AutomationAnchorView, AutomationClock, AutomationPoint, EventKind, NoteJoin,
+    OutputSettings, PlanError, PlanLimits, PlanView, PortRef, Rational, SourceMapping, TempoMap,
 };
 use crate::plan_v3::VersionedPlan;
 use crate::plan_v4::PlanV4;
@@ -41,6 +41,16 @@ pub struct PerformanceDispatch {
     pub address: String,
     pub target: PortRef,
     pub dispatch: PerformanceDispatchKind,
+}
+
+/// Read-only view of one score-clock automation lane stored inside a
+/// [`PlanArtifact`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanScoreAutomation {
+    pub id: String,
+    pub target: PortRef,
+    pub anchor_q: Rational,
+    pub points: Vec<AutomationPoint>,
 }
 
 /// A complete, owned event selected by a score window. A sounding note keeps
@@ -277,6 +287,39 @@ impl PlanArtifact {
     }
     pub fn output(&self) -> &OutputSettings {
         self.view().output
+    }
+    pub fn tempo(&self) -> &TempoMap {
+        self.view().tempo
+    }
+    /// Return all score-clock automation lanes (with points in lane-local
+    /// quarter-note coordinates anchored at `anchor_q`).
+    pub fn score_automations(&self) -> Vec<PlanScoreAutomation> {
+        self.view()
+            .automations()
+            .filter_map(|lane| {
+                if lane.clock != AutomationClock::Score {
+                    return None;
+                }
+                let anchor_q = match lane.anchor {
+                    AutomationAnchorView::Score(q) => q.clone(),
+                    AutomationAnchorView::Seconds(_) => return None,
+                };
+                Some(PlanScoreAutomation {
+                    id: lane.id.clone(),
+                    target: lane.target.clone(),
+                    anchor_q,
+                    points: lane.points.to_vec(),
+                })
+            })
+            .collect()
+    }
+    /// Return per-event `NoteJoin` (`slur` / `slide_seconds`) keyed by resolved
+    /// event address for all events that carry a join.
+    pub fn note_joins(&self) -> BTreeMap<String, NoteJoin> {
+        self.view()
+            .events()
+            .filter_map(|ev| ev.join.map(|j| (ev.address.clone(), j.clone())))
+            .collect()
     }
     pub fn audio_clip_count(&self) -> usize {
         self.view()

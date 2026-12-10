@@ -124,6 +124,10 @@ pub struct PluginSessionState {
     pub selected_agent_bin: Option<String>,
     #[serde(default = "default_true")]
     pub protect_melody_on_ai: bool,
+    /// Emit MIDI expression controls (CC1 Dynamics, CC11 Expression, CC74 Timbre,
+    /// and 14-bit Pitch Bend) to live MIDI Out and exported `.mid` clips.
+    #[serde(default = "default_true")]
+    pub emit_midi_expression: bool,
 }
 
 impl Default for PluginSessionState {
@@ -140,6 +144,7 @@ impl Default for PluginSessionState {
             capture_grid_subdiv: default_capture_grid(),
             selected_agent_bin: None,
             protect_melody_on_ai: true,
+            emit_midi_expression: true,
         }
     }
 }

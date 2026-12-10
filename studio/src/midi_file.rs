@@ -84,6 +84,7 @@ pub fn export_project_to_midi(project: &ProjectData) -> Result<MidiExportSummary
             channel: None,
             notes,
             hits,
+            controls: Vec::new(),
         });
     }
 

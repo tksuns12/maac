@@ -46,7 +46,7 @@ mod plan_artifact;
 mod warp_clip;
 pub use plan_artifact::{
     MessageAdapterCapability, PerformanceDispatch, PerformanceDispatchKind, PlanArtifact,
-    WindowedEvent,
+    PlanScoreAutomation, WindowedEvent,
 };
 pub mod bow;
 mod core_control;

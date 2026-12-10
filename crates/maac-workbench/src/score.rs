@@ -11,15 +11,15 @@ use maac::bundle_fs::load_bundle;
 use maac::compiler::compile_bundle_artifact_with_limits;
 use maac::editing::{BundleEditContext, Operation, SourceDocument, Transaction};
 use maac::interchange::{export_midi1_smf, AdapterPolicy};
-use maac::plan::{EventKind, PlanLimits};
+use maac::plan::{EventKind, ExpressionClock, Interpolation, PlanLimits};
 use maac::PlanArtifact;
 use num_traits::ToPrimitive;
 use serde_json::{json, Value};
 
 use crate::midi::{
     export_smf_format1, midi_to_pitch_symbol, reduce_frac, slugify_ident,
-    studio_drum_key_to_gm_note, MidiExportHit, MidiExportNote, MidiExportRequest,
-    MidiExportSummary, MidiExportTrack,
+    studio_drum_key_to_gm_note, MidiExportControl, MidiExportControlKind, MidiExportHit,
+    MidiExportNote, MidiExportRequest, MidiExportSummary, MidiExportTrack,
 };
 
 #[derive(Clone, Debug)]
@@ -48,6 +48,14 @@ pub struct ScoreMidiEvent {
     pub hit_key: Option<String>,
 }
 
+/// One resolved MIDI CC or 14-bit Pitch Bend event in exact quarter-note beats.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScoreMidiControlEvent {
+    pub track_idx: usize,
+    pub at_q: f64,
+    pub kind: MidiExportControlKind,
+}
+
 /// Lightweight compiled `.maac` score ready for DAW playback, MIDI Out,
 /// drag-and-drop SMF export, and AI collaboration.
 #[derive(Clone, Debug)]
@@ -68,8 +76,12 @@ pub struct CompiledScore {
     pub total_frames: u64,
     pub score_start_q: f64,
     pub score_end_q: f64,
+    /// Resolved `(at_q, bpm)` tempo points (with linear ramps sampled smoothly).
+    pub tempo_points: Vec<(f64, f64)>,
     pub tracks: Vec<ScoreTrackInfo>,
     pub events: Vec<ScoreMidiEvent>,
+    /// Resolved CC1 (Dynamics), CC11 (Expression), CC74 (Timbre), and 14-bit Pitch Bend curves.
+    pub controls: Vec<ScoreMidiControlEvent>,
 }
 
 impl CompiledScore {
@@ -222,7 +234,7 @@ pub fn compile_score_from_bundle(
         .filter(|b| b.is_finite() && (20.0..=360.0).contains(b))
         .unwrap_or(authored_bpm);
 
-    let (tracks, events) = extract_score_midi_events(&plan, &limits)?;
+    let (tracks, events, controls, tempo_points) = extract_score_midi_data(&plan, &limits)?;
 
     Ok(CompiledScore {
         entry_path,
@@ -240,8 +252,10 @@ pub fn compile_score_from_bundle(
         total_frames,
         score_start_q,
         score_end_q,
+        tempo_points,
         tracks,
         events,
+        controls,
     })
 }
 
@@ -382,15 +396,127 @@ pub fn sync_bpm_to_source(
     Ok(doc.source().to_owned())
 }
 
+const CC_DYNAMICS: u8 = 1;
+const CC_EXPRESSION: u8 = 11;
+const CC_TIMBRE: u8 = 74;
+const EXPR_STEP_Q: f64 = 1.0 / 16.0;
+const REARTIC_GAP_Q: f64 = 1.0 / 32.0;
+const SLUR_OVERLAP_Q: f64 = 0.015;
+const PITCH_BEND_RANGE_CENTS: f64 = 200.0;
+
+fn eval_piecewise_f64(points: &[(f64, f64, Interpolation)], coord: f64) -> f64 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    if coord <= points[0].0 {
+        return points[0].1;
+    }
+    for pair in points.windows(2) {
+        let (x0, y0, shape) = pair[0];
+        let (x1, y1, _) = pair[1];
+        if coord <= x1 {
+            if shape == Interpolation::Step || x1 <= x0 {
+                return y0;
+            }
+            let t = ((coord - x0) / (x1 - x0)).clamp(0.0, 1.0);
+            if shape == Interpolation::Exponential && y0 > 1e-6 && y1 > 1e-6 {
+                return y0 * (y1 / y0).powf(t);
+            }
+            return y0 + t * (y1 - y0);
+        }
+    }
+    points.last().map(|p| p.1).unwrap_or(0.0)
+}
+
+fn expression_coord(clock: ExpressionClock, frac: f64, dur_q: f64, dur_seconds: f64) -> f64 {
+    match clock {
+        ExpressionClock::Normalized => frac.clamp(0.0, 1.0),
+        ExpressionClock::Score => frac.clamp(0.0, 1.0) * dur_q.max(0.0),
+        ExpressionClock::Seconds => frac.clamp(0.0, 1.0) * dur_seconds.max(0.0),
+    }
+}
+
+fn extract_sampled_tempo_points(plan: &PlanArtifact, score_end_q: f64) -> Vec<(f64, f64)> {
+    let raw: Vec<(f64, f64, Interpolation)> = plan
+        .tempo()
+        .points
+        .iter()
+        .filter_map(|pt| {
+            let q = pt.q.to_f64()?.max(0.0);
+            let bpm = pt.bpm.to_f64()?;
+            (bpm.is_finite() && bpm > 1.0).then_some((q, bpm, pt.shape))
+        })
+        .collect();
+    if raw.is_empty() {
+        return vec![(0.0, 120.0)];
+    }
+
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for (idx, &(q0, bpm0, shape)) in raw.iter().enumerate() {
+        out.push((q0, bpm0));
+        if shape != Interpolation::Step {
+            if let Some(&(q1, bpm1, _)) = raw.get(idx + 1) {
+                let end_q = q1.min(score_end_q.max(q0));
+                if end_q > q0 + 0.5 && (bpm1 - bpm0).abs() > 0.05 {
+                    let steps = ((end_q - q0) / 0.5).floor() as usize;
+                    for s in 1..steps {
+                        let q = q0 + (s as f64) * 0.5;
+                        let t = ((q - q0) / (q1 - q0)).clamp(0.0, 1.0);
+                        let bpm = bpm0 + t * (bpm1 - bpm0);
+                        out.push((q, bpm));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn eval_tempo_at_q(plan: &PlanArtifact, q: f64) -> f64 {
+    let pts: Vec<(f64, f64, Interpolation)> = plan
+        .tempo()
+        .points
+        .iter()
+        .filter_map(|pt| Some((pt.q.to_f64()?, pt.bpm.to_f64()?, pt.shape)))
+        .collect();
+    if pts.is_empty() {
+        120.0
+    } else {
+        eval_piecewise_f64(&pts, q).clamp(20.0, 360.0)
+    }
+}
+
 /// Extract all resolved note and hit events from a `PlanArtifact` with exact
 /// rational beat positions (`score_on_q` / `score_off_q`).
 pub fn extract_score_midi_events(
     plan: &PlanArtifact,
     limits: &PlanLimits,
 ) -> Result<(Vec<ScoreTrackInfo>, Vec<ScoreMidiEvent>), String> {
+    let (tracks, events, _, _) = extract_score_midi_data(plan, limits)?;
+    Ok((tracks, events))
+}
+
+/// Extract tracks, notes/hits (with same-pitch re-articulation and slur shaping),
+/// MIDI CC1/CC11/CC74 + 14-bit Pitch Bend expression curves, and sampled tempo map.
+#[allow(clippy::type_complexity)]
+pub fn extract_score_midi_data(
+    plan: &PlanArtifact,
+    limits: &PlanLimits,
+) -> Result<
+    (
+        Vec<ScoreTrackInfo>,
+        Vec<ScoreMidiEvent>,
+        Vec<ScoreMidiControlEvent>,
+        Vec<(f64, f64)>,
+    ),
+    String,
+> {
     let output = plan.output();
     let sample_rate_hz = output.sample_rate_hz.max(1);
     let total_frames = output.total_frames;
+    let score_end_q = output.score_end_q.to_f64().unwrap_or(16.0).max(0.0);
+    let tempo_points = extract_sampled_tempo_points(plan, score_end_q);
+    let joins = plan.note_joins();
 
     let raw_events = plan
         .query_events_score_window_with_limits(&output.score_start_q, &output.score_end_q, limits)
@@ -399,6 +525,23 @@ pub fn extract_score_midi_events(
     let mut track_map: BTreeMap<String, usize> = BTreeMap::new();
     let mut tracks: Vec<ScoreTrackInfo> = Vec::new();
     let mut events: Vec<ScoreMidiEvent> = Vec::new();
+
+    struct NoteExprMeta {
+        address: String,
+        track_idx: usize,
+        midi_note: u8,
+        start_q: f64,
+        end_q: f64,
+        dur_seconds: f64,
+        velocity: f32,
+        pressure: Option<(ExpressionClock, Vec<(f64, f64, Interpolation)>)>,
+        gain: Option<(ExpressionClock, Vec<(f64, f64, Interpolation)>)>,
+        timbre: Option<(ExpressionClock, Vec<(f64, f64, Interpolation)>)>,
+        pitch: Option<(ExpressionClock, Vec<(f64, f64, Interpolation)>)>,
+    }
+
+    let mut note_meta: Vec<NoteExprMeta> = Vec::new();
+    let mut addr_to_pitch: BTreeMap<String, (usize, u8, usize)> = BTreeMap::new();
 
     for ev in raw_events {
         let name = ev.target.node.clone();
@@ -423,7 +566,12 @@ pub fn extract_score_midi_events(
 
         match ev.kind {
             EventKind::Note {
-                pitch_hz, velocity, ..
+                pitch_hz,
+                pitch_expression,
+                gain_expression,
+                timbre_expression,
+                pressure_expression,
+                velocity,
             } => {
                 let midi = if pitch_hz > 0.0 {
                     (69.0 + 12.0 * (pitch_hz / 440.0).log2())
@@ -442,8 +590,11 @@ pub fn extract_score_midi_events(
                     .unwrap_or_else(|| ev.on_frame.saturating_add(u64::from(sample_rate_hz) / 8))
                     .min(total_frames)
                     .max(ev.on_frame + 1);
+                let dur_seconds =
+                    (off_frame.saturating_sub(ev.on_frame) as f64) / f64::from(sample_rate_hz);
                 let vel = velocity.to_f32().unwrap_or(0.72).clamp(0.05, 1.0);
                 tracks[track_idx].note_count += 1;
+                let event_idx = events.len();
                 events.push(ScoreMidiEvent {
                     track_idx,
                     track_name: name,
@@ -456,6 +607,53 @@ pub fn extract_score_midi_events(
                     velocity: vel,
                     is_hit: false,
                     hit_key: None,
+                });
+                addr_to_pitch.insert(ev.address.clone(), (track_idx, midi, event_idx));
+
+                let pressure = pressure_expression.map(|pe| {
+                    let pts = pe
+                        .points
+                        .iter()
+                        .filter_map(|p| Some((p.position.to_f64()?, p.value.to_f64()?, p.shape)))
+                        .collect();
+                    (pe.clock, pts)
+                });
+                let gain = gain_expression.map(|ge| {
+                    let pts = ge
+                        .points
+                        .iter()
+                        .filter_map(|p| Some((p.position.to_f64()?, p.gain.to_f64()?, p.shape)))
+                        .collect();
+                    (ge.clock, pts)
+                });
+                let timbre = timbre_expression.map(|te| {
+                    let pts = te
+                        .points
+                        .iter()
+                        .filter_map(|p| Some((p.position.to_f64()?, p.value.to_f64()?, p.shape)))
+                        .collect();
+                    (te.clock, pts)
+                });
+                let pitch = pitch_expression.map(|pe| {
+                    let pts = pe
+                        .points
+                        .iter()
+                        .filter_map(|p| Some((p.position.to_f64()?, p.cents.to_f64()?, p.shape)))
+                        .collect();
+                    (pe.clock, pts)
+                });
+                note_meta.push(NoteExprMeta {
+                    address: ev.address,
+                    track_idx,
+                    midi_note: midi,
+                    start_q,
+                    end_q,
+                    dur_seconds,
+                    velocity: vel,
+                    pressure,
+                    gain,
+                    timbre,
+                    pitch,
                 });
             }
             EventKind::Hit { key, velocity } => {
@@ -486,6 +684,283 @@ pub fn extract_score_midi_events(
         }
     }
 
+    // Apply slur legato handoff (different pitch) and same-pitch re-articulation gap.
+    for meta in &note_meta {
+        if let Some(join) = joins.get(&meta.address) {
+            if join.slur {
+                if let Some(&(prev_tr, prev_midi, prev_ev_idx)) = addr_to_pitch.get(&join.from) {
+                    if prev_tr == meta.track_idx && prev_midi != meta.midi_note {
+                        let prev = &mut events[prev_ev_idx];
+                        if (meta.start_q - prev.end_q).abs() < 0.025 {
+                            prev.end_q = (meta.start_q + SLUR_OVERLAP_Q)
+                                .min(meta.end_q - 0.02)
+                                .max(prev.end_q);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Same-pitch re-articulation guard: ensure NoteOff fires cleanly before retriggering
+    // the exact same key on the same track so orchestral/synth VSTs never swallow NoteOn.
+    let mut note_indices_by_track: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (idx, ev) in events.iter().enumerate() {
+        if !ev.is_hit {
+            note_indices_by_track
+                .entry(ev.track_idx)
+                .or_default()
+                .push(idx);
+        }
+    }
+    for indices in note_indices_by_track.values_mut() {
+        indices.sort_by(|&a, &b| {
+            events[a]
+                .start_q
+                .total_cmp(&events[b].start_q)
+                .then_with(|| events[a].midi_note.cmp(&events[b].midi_note))
+        });
+        let mut last_by_pitch: BTreeMap<u8, usize> = BTreeMap::new();
+        for &cur_idx in indices.iter() {
+            let pitch = events[cur_idx].midi_note;
+            let cur_start = events[cur_idx].start_q;
+            if let Some(&prev_idx) = last_by_pitch.get(&pitch) {
+                let prev = &mut events[prev_idx];
+                if prev.end_q > cur_start - REARTIC_GAP_Q {
+                    prev.end_q = (cur_start - REARTIC_GAP_Q).max(prev.start_q + 0.02);
+                }
+            }
+            last_by_pitch.insert(pitch, cur_idx);
+        }
+    }
+
+    // Build per-track MIDI expression control events:
+    //   - CC1  (Dynamics) & CC11 (Expression) from `pressure_expression`
+    //   - CC11 (Expression) from `gain_expression` and track `level`/`gain` score automations
+    //   - CC74 (Brightness) from `timbre_expression`
+    //   - 14-bit Pitch Bend (±200ct) from `pitch_expression` and `NoteJoin::slide_seconds`
+    let mut tracks_with_pressure: BTreeSet<usize> = BTreeSet::new();
+    for m in &note_meta {
+        if m.pressure.is_some() {
+            tracks_with_pressure.insert(m.track_idx);
+        }
+    }
+
+    // Bucketed per-track CC maps: (track_idx, bucket_16th) -> max value
+    let mut cc1_grid: BTreeMap<(usize, i64), f32> = BTreeMap::new();
+    let mut cc11_grid: BTreeMap<(usize, i64), f32> = BTreeMap::new();
+    let mut cc74_grid: BTreeMap<(usize, i64), f32> = BTreeMap::new();
+    let mut raw_pitch_bends: Vec<(usize, f64, f32)> = Vec::new();
+
+    for m in &note_meta {
+        let dur_q = (m.end_q - m.start_q).max(0.02);
+        let n_steps = ((dur_q / EXPR_STEP_Q).ceil() as usize).clamp(1, 2048);
+
+        if let Some((clock, ref pts)) = m.pressure {
+            if !pts.is_empty() {
+                for step in 0..=n_steps {
+                    let frac = (step as f64 / n_steps as f64).min(1.0);
+                    let at_q = m.start_q + frac * dur_q;
+                    let coord = expression_coord(clock, frac, dur_q, m.dur_seconds);
+                    let p_val = eval_piecewise_f64(pts, coord).clamp(0.0, 1.0) as f32;
+                    let cc1 = (0.14 + 0.86 * (0.25 * m.velocity + 0.75 * p_val)).clamp(0.10, 1.0);
+                    let cc11 = (0.38 + 0.62 * (0.35 * m.velocity + 0.65 * p_val)).clamp(0.25, 1.0);
+                    let bucket = (at_q / EXPR_STEP_Q).round() as i64;
+                    cc1_grid
+                        .entry((m.track_idx, bucket))
+                        .and_modify(|v| *v = v.max(cc1))
+                        .or_insert(cc1);
+                    cc11_grid
+                        .entry((m.track_idx, bucket))
+                        .and_modify(|v| *v = v.max(cc11))
+                        .or_insert(cc11);
+                }
+            }
+        } else if tracks_with_pressure.contains(&m.track_idx) {
+            // Reset/update CC1 & CC11 from velocity on non-pressure notes of pressure-bearing
+            // tracks so a quiet `breath` phrase never leaves subsequent loud notes stuck soft.
+            let cc1 = (0.15 + 0.85 * m.velocity).clamp(0.15, 1.0);
+            let cc11 = (0.35 + 0.65 * m.velocity).clamp(0.35, 1.0);
+            let bucket = (m.start_q / EXPR_STEP_Q).round() as i64;
+            cc1_grid
+                .entry((m.track_idx, bucket))
+                .and_modify(|v| *v = v.max(cc1))
+                .or_insert(cc1);
+            cc11_grid
+                .entry((m.track_idx, bucket))
+                .and_modify(|v| *v = v.max(cc11))
+                .or_insert(cc11);
+        }
+
+        if let Some((clock, ref pts)) = m.gain {
+            if !pts.is_empty() {
+                for step in 0..=n_steps {
+                    let frac = (step as f64 / n_steps as f64).min(1.0);
+                    let at_q = m.start_q + frac * dur_q;
+                    let coord = expression_coord(clock, frac, dur_q, m.dur_seconds);
+                    let g_val = eval_piecewise_f64(pts, coord).clamp(0.0, 1.0) as f32;
+                    let bucket = (at_q / EXPR_STEP_Q).round() as i64;
+                    cc11_grid
+                        .entry((m.track_idx, bucket))
+                        .and_modify(|v| *v = (*v * g_val).clamp(0.0, 1.0))
+                        .or_insert(g_val);
+                }
+            }
+        }
+
+        if let Some((clock, ref pts)) = m.timbre {
+            if !pts.is_empty() {
+                for step in 0..=n_steps {
+                    let frac = (step as f64 / n_steps as f64).min(1.0);
+                    let at_q = m.start_q + frac * dur_q;
+                    let coord = expression_coord(clock, frac, dur_q, m.dur_seconds);
+                    let t_val = eval_piecewise_f64(pts, coord).clamp(0.0, 1.0) as f32;
+                    let bucket = (at_q / EXPR_STEP_Q).round() as i64;
+                    cc74_grid
+                        .entry((m.track_idx, bucket))
+                        .and_modify(|v| *v = v.max(t_val))
+                        .or_insert(t_val);
+                }
+            }
+        }
+
+        if let Some((clock, ref pts)) = m.pitch {
+            if !pts.is_empty() {
+                for step in 0..=n_steps {
+                    let frac = (step as f64 / n_steps as f64).min(1.0);
+                    let at_q = m.start_q + frac * dur_q;
+                    let coord = expression_coord(clock, frac, dur_q, m.dur_seconds);
+                    let cents = eval_piecewise_f64(pts, coord);
+                    let bend =
+                        (0.5 + cents / (2.0 * PITCH_BEND_RANGE_CENTS)).clamp(0.0, 1.0) as f32;
+                    raw_pitch_bends.push((m.track_idx, at_q, bend));
+                }
+                // Always return cleanly to center at note end.
+                raw_pitch_bends.push((m.track_idx, m.end_q, 0.5));
+            }
+        } else if let Some(join) = joins.get(&m.address) {
+            if let Some(slide_s_rat) = &join.slide_seconds {
+                let slide_s = slide_s_rat.to_f64().unwrap_or(0.0);
+                if slide_s > 1e-4 {
+                    if let Some(&(prev_tr, prev_midi, _)) = addr_to_pitch.get(&join.from) {
+                        if prev_tr == m.track_idx && prev_midi != m.midi_note {
+                            let delta_cents =
+                                (f64::from(prev_midi) - f64::from(m.midi_note)) * 100.0;
+                            let clamped_cents =
+                                delta_cents.clamp(-PITCH_BEND_RANGE_CENTS, PITCH_BEND_RANGE_CENTS);
+                            let local_bpm = eval_tempo_at_q(plan, m.start_q);
+                            let slide_q = (slide_s * local_bpm / 60.0).min(dur_q * 0.85).max(0.02);
+                            let glide_steps =
+                                ((slide_q / (EXPR_STEP_Q * 0.5)).ceil() as usize).clamp(4, 16);
+                            for s in 0..=glide_steps {
+                                let u = s as f64 / glide_steps as f64;
+                                let cents = clamped_cents * (1.0 - u);
+                                let bend = (0.5 + cents / (2.0 * PITCH_BEND_RANGE_CENTS))
+                                    .clamp(0.0, 1.0)
+                                    as f32;
+                                raw_pitch_bends.push((m.track_idx, m.start_q + u * slide_q, bend));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Map score-clock node `level` / `gain` automations (e.g. `roll_dynamics` on `timpani_roll`)
+    // onto CC11 Expression along active note regions of that track.
+    for lane in plan.score_automations() {
+        let port = lane.target.port.as_str();
+        if port != "level" && port != "gain" {
+            continue;
+        }
+        let Some(&track_idx) = track_map.get(&lane.target.node) else {
+            continue;
+        };
+        let anchor_q = lane.anchor_q.to_f64().unwrap_or(0.0);
+        let pts: Vec<(f64, f64, Interpolation)> = lane
+            .points
+            .iter()
+            .filter_map(|p| Some((anchor_q + p.position.to_f64()?, p.value.to_f64()?, p.shape)))
+            .collect();
+        if pts.is_empty() {
+            continue;
+        }
+        let max_val = pts
+            .iter()
+            .map(|p| p.1.abs())
+            .fold(0.0_f64, f64::max)
+            .max(1e-6);
+        let Some(track_note_idxs) = note_indices_by_track.get(&track_idx) else {
+            continue;
+        };
+        for &ev_idx in track_note_idxs {
+            let ev = &events[ev_idx];
+            let dur_q = (ev.end_q - ev.start_q).max(0.02);
+            let n_steps = ((dur_q / EXPR_STEP_Q).ceil() as usize).clamp(1, 256);
+            for step in 0..=n_steps {
+                let frac = (step as f64 / n_steps as f64).min(1.0);
+                let at_q = ev.start_q + frac * dur_q;
+                let val = eval_piecewise_f64(&pts, at_q).max(0.0);
+                let norm = (val / max_val).clamp(0.0, 1.0) as f32;
+                let cc11 = (0.08 + 0.92 * norm).clamp(0.08, 1.0);
+                let bucket = (at_q / EXPR_STEP_Q).round() as i64;
+                cc11_grid.insert((track_idx, bucket), cc11);
+            }
+        }
+    }
+
+    // Emit deduplicated CC1, CC11, CC74 streams per track.
+    let mut controls: Vec<ScoreMidiControlEvent> = Vec::new();
+    let emit_dedup_cc =
+        |grid: &BTreeMap<(usize, i64), f32>, cc: u8, out: &mut Vec<ScoreMidiControlEvent>| {
+            let mut last_byte_by_track: BTreeMap<usize, u8> = BTreeMap::new();
+            for (&(track_idx, bucket), &val) in grid {
+                let byte = ((val.clamp(0.0, 1.0) * 127.0).round() as u8).min(127);
+                if last_byte_by_track.get(&track_idx).copied() == Some(byte) {
+                    continue;
+                }
+                last_byte_by_track.insert(track_idx, byte);
+                out.push(ScoreMidiControlEvent {
+                    track_idx,
+                    at_q: (bucket as f64 * EXPR_STEP_Q).max(0.0),
+                    kind: MidiExportControlKind::Cc {
+                        cc,
+                        value: f32::from(byte) / 127.0,
+                    },
+                });
+            }
+        };
+    emit_dedup_cc(&cc1_grid, CC_DYNAMICS, &mut controls);
+    emit_dedup_cc(&cc11_grid, CC_EXPRESSION, &mut controls);
+    emit_dedup_cc(&cc74_grid, CC_TIMBRE, &mut controls);
+
+    // Emit deduplicated 14-bit Pitch Bend stream per track.
+    raw_pitch_bends.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut last_pb_by_track: BTreeMap<usize, u16> = BTreeMap::new();
+    for (track_idx, at_q, val) in raw_pitch_bends {
+        let bend14 = ((val.clamp(0.0, 1.0) * 16_383.0).round() as u16).min(16_383);
+        let is_center = bend14.abs_diff(8_192) <= 1;
+        if let Some(&prev) = last_pb_by_track.get(&track_idx) {
+            if prev == bend14 || (!is_center && prev.abs_diff(bend14) < 8) {
+                continue;
+            }
+        }
+        let snapped = if is_center { 8_192 } else { bend14 };
+        last_pb_by_track.insert(track_idx, snapped);
+        controls.push(ScoreMidiControlEvent {
+            track_idx,
+            at_q: at_q.max(0.0),
+            kind: MidiExportControlKind::PitchBend {
+                value: if is_center {
+                    0.5
+                } else {
+                    f32::from(snapped) / 16_383.0
+                },
+            },
+        });
+    }
+
     // Assign default MIDI channels (GM Ch 10 / index 9 for drum kits, sequential 0..15 skipping 9 otherwise).
     let mut next_melodic: u8 = 0;
     for tr in &mut tracks {
@@ -508,16 +983,40 @@ pub fn extract_score_midi_events(
             .then_with(|| a.midi_note.cmp(&b.midi_note))
     });
 
-    Ok((tracks, events))
+    controls.sort_by(|a, b| {
+        a.at_q
+            .total_cmp(&b.at_q)
+            .then_with(|| a.track_idx.cmp(&b.track_idx))
+            .then_with(|| {
+                let ord = |k: MidiExportControlKind| match k {
+                    MidiExportControlKind::Cc { cc, .. } => (0u8, cc),
+                    MidiExportControlKind::PitchBend { .. } => (1u8, 0),
+                };
+                ord(a.kind).cmp(&ord(b.kind))
+            })
+    });
+
+    Ok((tracks, events, controls, tempo_points))
 }
 
 /// Export either the full `CompiledScore` (`track_filter == None`) or one single
 /// track (`track_filter == Some(track_name)`) as a Format 1 `.mid` file for OS
-/// drag-and-drop into a host DAW.
+/// drag-and-drop into a host DAW (including MIDI CC1/CC11/CC74 & Pitch Bend).
 pub fn export_score_to_midi(
     score: &CompiledScore,
     track_filter: Option<&str>,
     channel_overrides: Option<&BTreeMap<String, u8>>,
+) -> Result<MidiExportSummary, String> {
+    export_score_to_midi_with_options(score, track_filter, channel_overrides, true)
+}
+
+/// Same as [`export_score_to_midi`] with explicit toggle for MIDI expression
+/// controls (CC1/CC11/CC74 and 14-bit Pitch Bend).
+pub fn export_score_to_midi_with_options(
+    score: &CompiledScore,
+    track_filter: Option<&str>,
+    channel_overrides: Option<&BTreeMap<String, u8>>,
+    include_expression: bool,
 ) -> Result<MidiExportSummary, String> {
     let interchange_losses = if track_filter.is_none() {
         export_midi1_smf(&score.plan, &AdapterPolicy::default())
@@ -555,6 +1054,19 @@ pub fn export_score_to_midi(
         if notes.is_empty() && hits.is_empty() {
             continue;
         }
+        let controls = if include_expression {
+            score
+                .controls
+                .iter()
+                .filter(|c| c.track_idx == idx)
+                .map(|c| MidiExportControl {
+                    at_q: c.at_q,
+                    kind: c.kind,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let ch = channel_overrides
             .and_then(|m| m.get(&tr.name).copied())
             .or(Some(tr.default_channel));
@@ -563,6 +1075,7 @@ pub fn export_score_to_midi(
             channel: ch,
             notes,
             hits,
+            controls,
         });
     }
 
@@ -584,10 +1097,16 @@ pub fn export_score_to_midi(
         None => score.title.clone(),
     };
 
+    let tempo_points = if score.tempo_points.is_empty() {
+        vec![(0.0, score.effective_bpm)]
+    } else {
+        score.tempo_points.clone()
+    };
+
     export_smf_format1(&MidiExportRequest {
         title,
         initial_bpm: score.effective_bpm,
-        tempo_points: vec![(0.0, score.effective_bpm)],
+        tempo_points,
         meter_num: score.meter_num.clamp(1, 16) as u8,
         meter_den_exp,
         tracks,
@@ -1348,5 +1867,135 @@ mod tests {
             "expected Modified(changed: 1), got {status:?}"
         );
         assert!(status.warning_badge().is_some());
+    }
+
+    #[test]
+    fn extracts_homeward_midi_expression_curves_pitch_slides_automations_and_smf_bytes() {
+        let homeward_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/homeward/homeward.maac");
+        assert!(
+            homeward_path.is_file(),
+            "expected homeward.maac at {}",
+            homeward_path.display()
+        );
+        let score = load_and_compile_score(&homeward_path, None).expect("compile homeward");
+
+        // 1. Authored tempo ramps (76 -> 84 -> 72 bpm) must be sampled into tempo_points.
+        assert!(
+            score.tempo_points.len() > 10,
+            "expected sampled tempo ramp points, got {}",
+            score.tempo_points.len()
+        );
+        assert!(score
+            .tempo_points
+            .iter()
+            .any(|&(_, b)| (b - 84.0).abs() < 0.2));
+        assert!(score
+            .tempo_points
+            .iter()
+            .any(|&(_, b)| (b - 72.0).abs() < 0.2));
+
+        let track_idx_of = |name: &str| {
+            score
+                .tracks
+                .iter()
+                .position(|t| t.name == name)
+                .unwrap_or_else(|| panic!("missing track {name}"))
+        };
+
+        // 2. Violins must emit CC1/CC11 pressure curves AND 14-bit Pitch Bend from `slide = ...ms`.
+        let vln_idx = track_idx_of("violins");
+        let vln_cc1: Vec<_> = score
+            .controls
+            .iter()
+            .filter(|c| {
+                c.track_idx == vln_idx && matches!(c.kind, MidiExportControlKind::Cc { cc: 1, .. })
+            })
+            .collect();
+        let vln_pb: Vec<_> = score
+            .controls
+            .iter()
+            .filter(|c| {
+                c.track_idx == vln_idx && matches!(c.kind, MidiExportControlKind::PitchBend { .. })
+            })
+            .collect();
+        assert!(!vln_cc1.is_empty(), "violins should emit CC1 dynamics");
+        assert!(
+            vln_pb.iter().any(|c| match c.kind {
+                MidiExportControlKind::PitchBend { value } => (value - 0.5).abs() > 0.05,
+                _ => false,
+            }),
+            "violins should emit non-center PitchBend glides from slide="
+        );
+        // Final pitch bend on violins must return cleanly to center (0.5).
+        assert!(matches!(
+            vln_pb.last().map(|c| c.kind),
+            Some(MidiExportControlKind::PitchBend { value }) if (value - 0.5).abs() < 1e-4
+        ));
+
+        // 3. Horns have pressure crescendo in build (92q..96q) AND non-pressure climax melody (>=96q):
+        //    climax CC1 must rise high instead of getting stuck at soft earlier values.
+        let horn_idx = track_idx_of("horns");
+        let climax_horn_cc1 = score
+            .controls
+            .iter()
+            .filter(|c| c.track_idx == horn_idx && c.at_q >= 95.5)
+            .filter_map(|c| match c.kind {
+                MidiExportControlKind::Cc { cc: 1, value } => Some(value),
+                _ => None,
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(
+            climax_horn_cc1 > 0.85,
+            "climax horns CC1 should reach forte (>0.85), got {climax_horn_cc1}"
+        );
+
+        // 4. Timpani roll automation (`roll_dynamics` on `timpani_roll.level`) must drive CC11 swell.
+        let roll_idx = track_idx_of("timpani_roll");
+        let roll_cc11: Vec<f32> = score
+            .controls
+            .iter()
+            .filter(|c| c.track_idx == roll_idx && c.at_q >= 88.0 && c.at_q <= 96.5)
+            .filter_map(|c| match c.kind {
+                MidiExportControlKind::Cc { cc: 11, value } => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            roll_cc11.len() >= 5,
+            "timpani_roll should emit CC11 automation curve across bar 23-24 roll"
+        );
+        let first_cc11 = *roll_cc11.first().unwrap();
+        let max_cc11 = roll_cc11.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            max_cc11 - first_cc11 > 0.4,
+            "timpani_roll CC11 should crescendo sharply ({first_cc11} -> {max_cc11})"
+        );
+
+        // 5. Same-pitch consecutive notes on `timpani_roll` must have a clean re-articulation gap.
+        let roll_notes: Vec<_> = score
+            .events
+            .iter()
+            .filter(|e| e.track_idx == roll_idx && e.start_q >= 88.0)
+            .collect();
+        for pair in roll_notes.windows(2) {
+            if pair[0].midi_note == pair[1].midi_note {
+                assert!(
+                    pair[0].end_q < pair[1].start_q,
+                    "consecutive same-pitch notes must leave re-articulation gap: {:?} vs {:?}",
+                    pair[0].end_q,
+                    pair[1].start_q
+                );
+            }
+        }
+
+        // 6. Expressive Format-1 SMF export includes CC/PitchBend events; toggled off omits them.
+        let with_expr =
+            export_score_to_midi_with_options(&score, None, None, true).expect("export with expr");
+        let no_expr =
+            export_score_to_midi_with_options(&score, None, None, false).expect("export no expr");
+        assert!(with_expr.control_count > 100);
+        assert_eq!(no_expr.control_count, 0);
+        assert!(with_expr.bytes.len() > no_expr.bytes.len());
     }
 }

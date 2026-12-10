@@ -587,6 +587,16 @@ fn render_utility_strip(
                 {
                     coord.send(CoordinatorCmd::SetProtectMelodyOnAi(!guard_on));
                 }
+
+                let expr_on = snap.session.emit_midi_expression;
+                if led_toggle_pad(ui, "EXPR", expr_on, GREEN, 56.0)
+                    .on_hover_text(
+                        "Emit MIDI expression curves (CC1 Dynamics, CC11 Expression, CC74 Timbre, 14-bit Pitch Bend) to live MIDI Out and exported .mid files",
+                    )
+                    .clicked()
+                {
+                    coord.send(CoordinatorCmd::SetEmitMidiExpression(!expr_on));
+                }
             });
         });
     });

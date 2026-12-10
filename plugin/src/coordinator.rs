@@ -24,9 +24,9 @@ use maac_workbench::code_view::{compute_line_diff, DiffSummary};
 use maac_workbench::midi::midi_bytes_to_maac_source;
 use maac_workbench::score::{
     build_plugin_agent_prompt, check_melody_guard, compile_score_from_bundle,
-    create_starter_project_source, export_score_to_midi, insert_captured_melody_into_source,
-    load_and_compile_score, summarize_analysis_for_prompt, sync_bpm_to_source, CompiledScore,
-    MelodyGuardStatus, ScoreTrackInfo,
+    create_starter_project_source, export_score_to_midi_with_options,
+    insert_captured_melody_into_source, load_and_compile_score, summarize_analysis_for_prompt,
+    sync_bpm_to_source, CompiledScore, MelodyGuardStatus, ScoreTrackInfo,
 };
 use maac_workbench::watcher::ProjectWatcher;
 
@@ -142,6 +142,7 @@ pub enum CoordinatorCmd {
     SetCaptureGrid(i64),
     ClearMelodyLock,
     SetProtectMelodyOnAi(bool),
+    SetEmitMidiExpression(bool),
     SetSelectedAgent(Option<String>),
     SetAbVariant(bool),
     AcceptAb,
@@ -327,7 +328,12 @@ impl PluginCoordinator {
                 overrides.insert(tr.name.clone(), ch);
             }
         }
-        let summary = export_score_to_midi(&score, track_filter, Some(&overrides))?;
+        let summary = export_score_to_midi_with_options(
+            &score,
+            track_filter,
+            Some(&overrides),
+            snap.session.emit_midi_expression,
+        )?;
         let dir = std::env::temp_dir().join("maac-arranger-drag");
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create drag temp dir: {e}"))?;
         let safe_title = sanitize_filename(&score.title);
@@ -723,6 +729,15 @@ impl WorkerState {
             CoordinatorCmd::SetProtectMelodyOnAi(on) => {
                 self.session_state.protect_melody_on_ai = on;
                 self.persist_session_state();
+            }
+            CoordinatorCmd::SetEmitMidiExpression(on) => {
+                self.session_state.emit_midi_expression = on;
+                self.refresh_routing_and_persist();
+                self.status_message = if on {
+                    "MIDI expression enabled (CC1 / CC11 / CC74 / Pitch Bend).".into()
+                } else {
+                    "MIDI expression disabled (notes only).".into()
+                };
             }
             CoordinatorCmd::SetSelectedAgent(bin) => {
                 self.session_state.selected_agent_bin = bin;

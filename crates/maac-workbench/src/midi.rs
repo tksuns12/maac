@@ -63,6 +63,25 @@ pub struct MidiExportHit {
     pub velocity: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MidiExportControlKind {
+    /// Standard 7-bit MIDI Control Change (`cc`: `0..=127`, `value`: `0.0..=1.0`).
+    /// Standard orchestra/synth bindings:
+    /// - CC1  = Modulation / Dynamics (`pressure` expression)
+    /// - CC11 = Expression (`pressure` / `gain` expression & track `level` automation)
+    /// - CC74 = Brightness / Timbre (`timbre` expression)
+    Cc { cc: u8, value: f32 },
+    /// 14-bit MIDI Pitch Bend normalized to `0.0..=1.0` (`0.5` = center / 0 cents,
+    /// using standard ±2 semitones / ±200 cents bend range).
+    PitchBend { value: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MidiExportControl {
+    pub at_q: f64,
+    pub kind: MidiExportControlKind,
+}
+
 #[derive(Clone, Debug)]
 pub struct MidiExportTrack {
     pub name: String,
@@ -71,6 +90,8 @@ pub struct MidiExportTrack {
     pub channel: Option<u8>,
     pub notes: Vec<MidiExportNote>,
     pub hits: Vec<MidiExportHit>,
+    /// Optional time-ordered MIDI CC / Pitch Bend expression events for this track.
+    pub controls: Vec<MidiExportControl>,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +112,7 @@ pub struct MidiExportSummary {
     pub track_count: usize,
     pub note_count: usize,
     pub hit_count: usize,
+    pub control_count: usize,
     pub interchange_losses: usize,
 }
 
@@ -196,7 +218,7 @@ pub fn export_smf_format1(req: &MidiExportRequest) -> Result<MidiExportSummary, 
 
         let mut tempo_points: Vec<(u64, u32)> = Vec::new();
         for &(q, pt_bpm) in &req.tempo_points {
-            if pt_bpm > 1.0 {
+            if pt_bpm.is_finite() && pt_bpm > 1.0 {
                 let tick = (q.max(0.0) * EXPORT_TPQ as f64).round() as u64;
                 let us = ((60_000_000.0 / pt_bpm).round() as u32).clamp(166_667, 3_000_000);
                 tempo_points.push((tick, us));
@@ -205,7 +227,21 @@ pub fn export_smf_format1(req: &MidiExportRequest) -> Result<MidiExportSummary, 
         if tempo_points.is_empty() {
             tempo_points.push((0, us_per_quarter));
         }
+        tempo_points.sort_by_key(|&(tick, _)| tick);
+        let mut dedup_tempo: Vec<(u64, u32)> = Vec::with_capacity(tempo_points.len());
         for (tick, us) in tempo_points {
+            if let Some(last) = dedup_tempo.last_mut() {
+                if last.0 == tick {
+                    last.1 = us;
+                    continue;
+                }
+                if last.1 == us {
+                    continue;
+                }
+            }
+            dedup_tempo.push((tick, us));
+        }
+        for (tick, us) in dedup_tempo {
             events.push((
                 tick,
                 2,
@@ -227,6 +263,7 @@ pub fn export_smf_format1(req: &MidiExportRequest) -> Result<MidiExportSummary, 
     let mut exported_tracks = 0usize;
     let mut exported_notes = 0usize;
     let mut exported_hits = 0usize;
+    let mut exported_controls = 0usize;
 
     for track in &req.tracks {
         if track.notes.is_empty() && track.hits.is_empty() {
@@ -258,14 +295,38 @@ pub fn export_smf_format1(req: &MidiExportRequest) -> Result<MidiExportSummary, 
             events.push((0, 1, vec![0xC0 | (ch & 0x0F), prog & 0x7F]));
         }
 
+        // Priority order at identical ticks:
+        //   0 = Track name meta
+        //   1 = Program change
+        //   2 = Note Off (release previous note before new CC/NoteOn)
+        //   3 = Control Change / Pitch Bend (expression arrives right before NoteOn)
+        //   4 = Note On
+        for ctrl in &track.controls {
+            let tick = (ctrl.at_q.max(0.0) * EXPORT_TPQ as f64).round() as u64;
+            let bytes = match ctrl.kind {
+                MidiExportControlKind::Cc { cc, value } => {
+                    let v7 = ((value.clamp(0.0, 1.0) * 127.0).round() as u8).min(127);
+                    vec![0xB0 | (ch & 0x0F), cc & 0x7F, v7]
+                }
+                MidiExportControlKind::PitchBend { value } => {
+                    let bend14 = ((value.clamp(0.0, 1.0) * 16_383.0).round() as u16).min(16_383);
+                    let lsb = (bend14 & 0x7F) as u8;
+                    let msb = ((bend14 >> 7) & 0x7F) as u8;
+                    vec![0xE0 | (ch & 0x0F), lsb, msb]
+                }
+            };
+            events.push((tick, 3, bytes));
+            exported_controls += 1;
+        }
+
         for note in &track.notes {
             let on_q = note.start_q.max(0.0);
-            let off_q = note.end_q.max(on_q + 0.05);
+            let off_q = note.end_q.max(on_q + 0.02);
             let on_tick = (on_q * EXPORT_TPQ as f64).round() as u64;
             let off_tick = ((off_q * EXPORT_TPQ as f64).round() as u64).max(on_tick + 1);
             let key = note.midi_pitch.min(127);
             let vel = ((note.velocity.clamp(0.01, 1.0) * 127.0).round() as u8).clamp(1, 127);
-            events.push((on_tick, 3, vec![0x90 | (ch & 0x0F), key, vel]));
+            events.push((on_tick, 4, vec![0x90 | (ch & 0x0F), key, vel]));
             events.push((off_tick, 2, vec![0x80 | (ch & 0x0F), key, 0]));
             exported_notes += 1;
         }
@@ -277,7 +338,7 @@ pub fn export_smf_format1(req: &MidiExportRequest) -> Result<MidiExportSummary, 
             let key = studio_drum_key_to_gm_note(&hit.key);
             let vel = ((hit.velocity.clamp(0.01, 1.0) * 127.0).round() as u8).clamp(1, 127);
             let drum_ch = track.channel.unwrap_or(9).min(15);
-            events.push((on_tick, 3, vec![0x90 | drum_ch, key, vel]));
+            events.push((on_tick, 4, vec![0x90 | drum_ch, key, vel]));
             events.push((off_tick, 2, vec![0x80 | drum_ch, key, 0]));
             exported_hits += 1;
         }
@@ -303,6 +364,7 @@ pub fn export_smf_format1(req: &MidiExportRequest) -> Result<MidiExportSummary, 
         track_count: exported_tracks,
         note_count: exported_notes,
         hit_count: exported_hits,
+        control_count: exported_controls,
         interchange_losses: req.interchange_losses,
     })
 }
