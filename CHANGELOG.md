@@ -64,6 +64,12 @@ GUI and audio-device dependencies, and bit-identical to `0.8.0`.
 - Locked `maac-workbench` CI checks against `plugin/Cargo.lock` and updated
   `serde` from yanked `1.0.229` to `1.0.230` across workspace lockfiles.
 
+### Fixed
+
+- Fixed a coordinator panic in **`MaaC Arranger`** when building miniature piano-roll
+  clip previews for scores containing notes right at the end of the timeline
+  (`plugin/src/coordinator.rs`).
+
 ## [0.8.0] — 2026-12-08
 
 Minor release introducing native **DAW plugins** (**`MaaC Arranger`** and

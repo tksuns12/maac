@@ -1303,8 +1303,9 @@ fn build_track_clip_previews(score: &CompiledScore) -> Vec<TrackClipPreview> {
         if tidx >= n_tracks {
             continue;
         }
-        let s = ((ev.start_q - start_q) / span_q).clamp(0.0, 1.0) as f32;
-        let e = ((ev.end_q - start_q) / span_q).clamp(f64::from(s) + 0.004, 1.0) as f32;
+        let s = ((ev.start_q - start_q) / span_q).clamp(0.0, 0.996) as f32;
+        let min_e = (f64::from(s) + 0.004).min(1.0);
+        let e = ((ev.end_q - start_q) / span_q).clamp(min_e, 1.0) as f32;
         let lo = f32::from(min_pitch[tidx]);
         let hi = f32::from(max_pitch[tidx]);
         let pitch_norm = if hi > lo {
@@ -1342,5 +1343,28 @@ fn sanitize_filename(name: &str) -> String {
         "track".into()
     } else {
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_track_clip_previews_handles_notes_at_score_end_without_panicking() {
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("examples/homeward/homeward.maac");
+        let score = load_and_compile_score(&entry, Some(96.0)).expect("compile homeward");
+        let previews = build_track_clip_previews(&score);
+        assert_eq!(previews.len(), score.tracks.len());
+        assert!(previews.iter().any(|p| !p.notes.is_empty()));
+        for p in &previews {
+            for n in &p.notes {
+                assert!((0.0..=1.0).contains(&n.start_frac));
+                assert!((0.0..=1.0).contains(&n.end_frac));
+                assert!(n.end_frac >= n.start_frac);
+            }
+        }
     }
 }
