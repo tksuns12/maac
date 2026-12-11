@@ -252,12 +252,12 @@ jobs:
 
       - name: Run workbench & plugin Clippy
         run: |
-          cargo clippy --manifest-path crates/maac-workbench/Cargo.toml --all-targets --offline -- -D warnings
+          cargo clippy --manifest-path plugin/Cargo.toml -p maac-workbench --all-targets --locked --offline -- -D warnings
           cargo clippy --manifest-path plugin/Cargo.toml --workspace --all-targets --locked --offline -- -D warnings -A semicolon_in_expressions_from_non_local_macros
 
       - name: Run workbench & plugin unit tests
         run: |
-          cargo test --manifest-path crates/maac-workbench/Cargo.toml --offline
+          cargo test --manifest-path plugin/Cargo.toml -p maac-workbench --locked --offline
           cargo test --manifest-path plugin/Cargo.toml -p maac-listen --locked --offline
           cargo test --manifest-path plugin/Cargo.toml -p maac-plugin --locked --offline
 
