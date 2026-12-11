@@ -4124,9 +4124,10 @@ fn format_kit(kit: &crate::stdlib::KitInfo) -> String {
     );
     for piece in &kit.pieces {
         message.push_str(&format!(
-            "\n  \"{}\": {}, gate {} s{}",
+            "\n  \"{}\": {}, port :{}, gate {} s{}",
             piece.key,
             piece.instrument,
+            piece.port,
             piece.gate_seconds,
             piece
                 .choke
@@ -4137,20 +4138,36 @@ fn format_kit(kit: &crate::stdlib::KitInfo) -> String {
     }
     message.push_str("\n\nControls:");
     for (name, control) in &kit.controls {
-        message.push_str(&format!(
-            "\n  {name}: default {}; range {}{}, {}{}",
-            control.default,
-            if control.min_open { "(" } else { "[" },
-            control.min,
-            control.max,
-            if control.max_open { ")" } else { "]" },
-        ));
+        message.push_str(&format_control_line(name, control));
     }
     message.push_str(
         "\n\nSave the following as demo.maac, then run maac build demo.maac -o demo.wav:\n\n",
     );
     message.push_str(&kit.usage);
     message
+}
+
+fn format_control_line(name: &str, control: &crate::stdlib::ControlInfo) -> String {
+    let unit = match control.unit {
+        crate::graph::GraphUnit::Dimensionless => "dimensionless",
+        crate::graph::GraphUnit::Seconds => "seconds",
+        crate::graph::GraphUnit::Hertz => "hertz",
+        crate::graph::GraphUnit::Quarter => "quarter notes",
+    };
+    let rate = match control.rate {
+        crate::graph::ParameterRate::Sample => "sample",
+        crate::graph::ParameterRate::NoteOn => "note_on",
+        crate::graph::ParameterRate::NoteOff => "note_off",
+        crate::graph::ParameterRate::Reset => "reset",
+    };
+    format!(
+        "\n  {name}: default {} {unit}; range {}{}, {}{}; rate {rate}",
+        control.default,
+        if control.min_open { "(" } else { "[" },
+        control.min,
+        control.max,
+        if control.max_open { ")" } else { "]" },
+    )
 }
 
 fn format_instrument(instrument: &crate::stdlib::InstrumentInfo) -> String {
@@ -4167,26 +4184,7 @@ fn format_instrument(instrument: &crate::stdlib::InstrumentInfo) -> String {
         guidance.tested_pitches.join(", ")
     ));
     for (name, control) in &instrument.controls {
-        let unit = match control.unit {
-            crate::graph::GraphUnit::Dimensionless => "dimensionless",
-            crate::graph::GraphUnit::Seconds => "seconds",
-            crate::graph::GraphUnit::Hertz => "hertz",
-            crate::graph::GraphUnit::Quarter => "quarter notes",
-        };
-        let rate = match control.rate {
-            crate::graph::ParameterRate::Sample => "sample",
-            crate::graph::ParameterRate::NoteOn => "note_on",
-            crate::graph::ParameterRate::NoteOff => "note_off",
-            crate::graph::ParameterRate::Reset => "reset",
-        };
-        message.push_str(&format!(
-            "\n  {name}: default {} {unit}; range {}{}, {}{}; rate {rate}",
-            control.default,
-            if control.min_open { "(" } else { "[" },
-            control.min,
-            control.max,
-            if control.max_open { ")" } else { "]" },
-        ));
+        message.push_str(&format_control_line(name, control));
     }
     message.push_str(
         "\n\nSave the following as demo.maac, then run maac build demo.maac -o demo.wav:\n\n",
@@ -6048,5 +6046,24 @@ mod export_error_display_tests {
             0
         );
         assert!(json_out.is_file());
+    }
+
+    #[test]
+    fn format_kit_includes_control_units_and_rates() {
+        let catalog = crate::stdlib::catalog_for("std/studio/1.2.0").expect("studio 1.2.0");
+        let drums = catalog
+            .kits
+            .iter()
+            .find(|k| k.name == "drums")
+            .expect("drums kit");
+        let text = format_kit(drums);
+        assert!(
+            text.contains("\"snare\": snare, port :snare, gate 1/10 s"),
+            "unexpected kit piece line:\n{text}"
+        );
+        assert!(
+            text.contains("hat_brightness: default 14000 hertz; range (0, 24000); rate sample"),
+            "unexpected kit text:\n{text}"
+        );
     }
 }

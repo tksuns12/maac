@@ -273,7 +273,7 @@ lowers the gain before each peak arrives. Its only config fields are
 | Field | Evaluation | Default | Allowed range |
 | --- | --- | --- | --- |
 | `config.lookahead` | Immutable | `1.5ms` | 0.25 through 10 ms |
-| `params.gain` | Every sample | `0dB` | 0 through +24 dB |
+| `params.gain` | Every sample | `0dB` | −24 through +24 dB |
 | `params.ceiling` | Every sample | `-1dB` | −24 through 0 dB |
 | `params.release` | Every sample | `100ms` | 1 ms through 5 s |
 

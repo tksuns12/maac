@@ -122,7 +122,10 @@ fn overlapping_voices_start_with_independent_filter_history() {
 fn highpass_complements_existing_lowpass_exactly() {
     let high = program(1, true);
     let mut low = high.clone();
-    low.shared.as_mut().unwrap().nodes[0].processor = GraphProcessor::OnePole { channels: 1 };
+    low.shared.as_mut().unwrap().nodes[0].processor = GraphProcessor::OnePole {
+        channels: 1,
+        clamp: false,
+    };
     let mut high = runtime(&high);
     let mut low = runtime(&low);
     for runtime in [&mut high, &mut low] {
@@ -151,11 +154,22 @@ fn highpass_complements_existing_lowpass_exactly() {
 
 #[test]
 fn cutoff_contract_matches_lowpass_and_plan_rejects_bad_bounds_and_modulation_cycles() {
-    let high =
-        maac::graph::parameter_descriptor(&GraphProcessor::HighPass { channels: 1 }, "cutoff")
-            .unwrap();
-    let low = maac::graph::parameter_descriptor(&GraphProcessor::OnePole { channels: 1 }, "cutoff")
-        .unwrap();
+    let high = maac::graph::parameter_descriptor(
+        &GraphProcessor::HighPass {
+            channels: 1,
+            clamp: false,
+        },
+        "cutoff",
+    )
+    .unwrap();
+    let low = maac::graph::parameter_descriptor(
+        &GraphProcessor::OnePole {
+            channels: 1,
+            clamp: false,
+        },
+        "cutoff",
+    )
+    .unwrap();
     assert_eq!(high, low);
     let mut program = program(1, false);
     for cutoff in ["0", "24000", "-1"] {

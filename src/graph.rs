@@ -208,14 +208,24 @@ pub enum GraphProcessor {
     #[serde(rename = "synth.gain/1")]
     Gain { channels: u8 },
     #[serde(rename = "synth.onepole/1")]
-    OnePole { channels: u8 },
+    OnePole {
+        channels: u8,
+        #[serde(default, skip_serializing_if = "is_false")]
+        clamp: bool,
+    },
     #[serde(rename = "synth.highpass/1")]
-    HighPass { channels: u8 },
+    HighPass {
+        channels: u8,
+        #[serde(default, skip_serializing_if = "is_false")]
+        clamp: bool,
+    },
     /// A resonant two-pole state-variable filter.
     #[serde(rename = "synth.svf/1")]
     Svf {
         channels: u8,
         mode: crate::synth::SvfMode,
+        #[serde(default, skip_serializing_if = "is_false")]
+        clamp: bool,
     },
     /// Anti-aliased `tanh` saturation with an offset.
     #[serde(rename = "synth.drive/1")]
@@ -299,13 +309,23 @@ enum GraphProcessorWire {
     #[serde(rename = "synth.gain/1")]
     Gain { channels: u8 },
     #[serde(rename = "synth.onepole/1")]
-    OnePole { channels: u8 },
+    OnePole {
+        channels: u8,
+        #[serde(default)]
+        clamp: bool,
+    },
     #[serde(rename = "synth.highpass/1")]
-    HighPass { channels: u8 },
+    HighPass {
+        channels: u8,
+        #[serde(default)]
+        clamp: bool,
+    },
     #[serde(rename = "synth.svf/1")]
     Svf {
         channels: u8,
         mode: crate::synth::SvfMode,
+        #[serde(default)]
+        clamp: bool,
     },
     #[serde(rename = "synth.drive/1")]
     Drive { channels: u8 },
@@ -380,9 +400,17 @@ impl<'de> Deserialize<'de> for GraphProcessor {
             GraphProcessorWire::Key {} => Self::Key,
             GraphProcessorWire::Lfo {} => Self::Lfo,
             GraphProcessorWire::Gain { channels } => Self::Gain { channels },
-            GraphProcessorWire::OnePole { channels } => Self::OnePole { channels },
-            GraphProcessorWire::HighPass { channels } => Self::HighPass { channels },
-            GraphProcessorWire::Svf { channels, mode } => Self::Svf { channels, mode },
+            GraphProcessorWire::OnePole { channels, clamp } => Self::OnePole { channels, clamp },
+            GraphProcessorWire::HighPass { channels, clamp } => Self::HighPass { channels, clamp },
+            GraphProcessorWire::Svf {
+                channels,
+                mode,
+                clamp,
+            } => Self::Svf {
+                channels,
+                mode,
+                clamp,
+            },
             GraphProcessorWire::Drive { channels } => Self::Drive { channels },
             GraphProcessorWire::Mix { channels } => Self::Mix { channels },
             GraphProcessorWire::Pan {} => Self::Pan,

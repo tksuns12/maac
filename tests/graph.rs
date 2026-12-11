@@ -99,8 +99,14 @@ fn rational_fields_and_source_provenance_round_trip_strictly() {
 
 #[test]
 fn descriptors_publish_ranges_units_and_stage_specific_rates() {
-    let cutoff = parameter_descriptor(&GraphProcessor::OnePole { channels: 1 }, "cutoff")
-        .expect("cutoff descriptor");
+    let cutoff = parameter_descriptor(
+        &GraphProcessor::OnePole {
+            channels: 1,
+            clamp: false,
+        },
+        "cutoff",
+    )
+    .expect("cutoff descriptor");
     assert_eq!(cutoff.unit, GraphUnit::Hertz);
     assert_eq!(cutoff.rate, ParameterRate::Sample);
     assert!(cutoff.min_open);
@@ -454,9 +460,13 @@ fn voice_adsr_and_phase_event_rate_modulations_allow_signed_depths_only() {
     );
 
     let mut mixed_cycle = shared.clone();
-    mixed_cycle
-        .nodes
-        .push(node("filter", GraphProcessor::OnePole { channels: 1 }));
+    mixed_cycle.nodes.push(node(
+        "filter",
+        GraphProcessor::OnePole {
+            channels: 1,
+            clamp: false,
+        },
+    ));
     mixed_cycle
         .connections
         .push(connection("lfo_filter", ("lfo", "out"), ("filter", "in")));

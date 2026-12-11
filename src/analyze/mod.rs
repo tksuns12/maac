@@ -1597,9 +1597,36 @@ fn note_windows(
         if event.on_frame < start || event.on_frame >= end {
             continue;
         }
-        let Some(target) = sources
-            .iter()
-            .position(|source| source.port.node == *event.target.node)
+        let hit_piece = match event.kind {
+            EventKind::Hit { key, .. } => view
+                .nodes
+                .iter()
+                .find(|node| node.id.as_str() == event.target.node.as_str())
+                .and_then(|node| match node.processor {
+                    ProcessorView::Core(Processor::KitInstrument { kit, .. }) => view
+                        .kit_program(kit)
+                        .and_then(|program| program.piece_for_key(key))
+                        .map(|piece| piece.id.as_str()),
+                    _ => None,
+                }),
+            _ => None,
+        };
+        let Some(target) = hit_piece
+            .and_then(|piece_id| {
+                sources.iter().position(|source| {
+                    source.port.node == *event.target.node && source.port.port == piece_id
+                })
+            })
+            .or_else(|| {
+                sources.iter().position(|source| {
+                    source.port.node == *event.target.node && source.port.port == "out"
+                })
+            })
+            .or_else(|| {
+                sources
+                    .iter()
+                    .position(|source| source.port.node == *event.target.node)
+            })
         else {
             continue;
         };

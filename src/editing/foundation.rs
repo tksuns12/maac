@@ -1108,7 +1108,9 @@ impl Supplied {
     fn dependencies(&self) -> Vec<String> {
         match &self.supply {
             Supply::Voicing(id) => vec![id.clone()],
-            Supply::Harmony { harmony, voicings } => vec![harmony.clone(), voicings.clone()],
+            Supply::Harmony {
+                harmony, voicings, ..
+            } => vec![harmony.clone(), voicings.clone()],
         }
     }
 
@@ -1125,12 +1127,17 @@ impl Supplied {
         let zero = BigRational::zero();
         let (offset, scale) = match &self.supply {
             Supply::Voicing(_) => (zero.clone(), zero),
-            Supply::Harmony { harmony, .. } => {
+            Supply::Harmony {
+                harmony,
+                offset: supply_offset,
+                ..
+            } => {
+                let shifted = &self.offset + supply_offset;
                 let offset = match reading.models.harmonies.get(harmony) {
                     Some(harmony) => {
-                        &self.offset - (&self.offset / &harmony.length).floor() * &harmony.length
+                        &shifted - (&shifted / &harmony.length).floor() * &harmony.length
                     }
-                    None => self.offset.clone(),
+                    None => shifted,
                 };
                 (offset, self.scale.clone())
             }
@@ -1163,7 +1170,7 @@ pub(super) fn supplied_into(
     }
     // One that writes a supply that did not read never passes on the one
     // from further out.
-    if ["voicing", "harmony", "voicings"]
+    if ["voicing", "harmony", "voicings", "harmony_offset"]
         .iter()
         .any(|name| fields.get(name).is_some())
     {
@@ -1204,26 +1211,48 @@ impl Given<'_> {
     }
 }
 
+/// Optional `harmony_offset` field of a chord leaf, defaulting to `0q`.
+fn chord_harmony_offset(chord: &Value) -> Option<BigRational> {
+    match chord["fields"].get("harmony_offset") {
+        None => Some(BigRational::zero()),
+        Some(value) => typed_rational(value).ok(),
+    }
+}
+
 /// The voicing that chord `chord` at position `at` of its pattern plays
 /// under `supplied`: the voicing, or the part's voicing for the harmony's
-/// chord sounding there. The error is why the chord plays nothing there.
+/// chord sounding there (shifted by `chord_offset` and any supply offset).
+/// The error is why the chord plays nothing there.
 /// `None` is a harmony or voicings that did not read.
 fn given_voicing<'m>(
     reading: &'m Reading<'_>,
     chord: &str,
     supplied: Option<&'m Supplied>,
     at: &BigRational,
+    chord_offset: &BigRational,
 ) -> Option<Result<Given<'m>, Unplayable>> {
     let Some(supplied) = supplied else {
         return Some(Err(Unplayable::no_voicing(chord)));
     };
     Some(Ok(match &supplied.supply {
-        Supply::Voicing(id) => Given {
-            voicing: id,
-            name: None,
-        },
-        Supply::Harmony { harmony, voicings } => {
-            let position = &supplied.offset + &supplied.scale * at;
+        Supply::Voicing(id) => {
+            if !chord_offset.is_zero() {
+                return Some(Err(Unplayable::harmony_offset_needs_harmony(
+                    chord,
+                    &supplied.by,
+                )));
+            }
+            Given {
+                voicing: id,
+                name: None,
+            }
+        }
+        Supply::Harmony {
+            harmony,
+            voicings,
+            offset,
+        } => {
+            let position = &supplied.offset + &supplied.scale * (at + chord_offset) + offset;
             let name = reading.models.harmonies.get(harmony)?.chord_at(&position);
             let set = reading.models.voicing_sets.get(voicings)?;
             let Some(id) = set.chords.get(name) else {
@@ -1292,7 +1321,8 @@ pub(super) fn chord_pitches<'r>(
             let pattern_object = reading.objects.get(pattern)?;
             let chord_object = pattern_object["children"].get(chord)?;
             let at = child_onset(pattern_object, chord_object)?.0;
-            let given = given_voicing(reading, chord, Some(supplied?), &at)?.ok()?;
+            let chord_offset = chord_harmony_offset(chord_object)?;
+            let given = given_voicing(reading, chord, Some(supplied?), &at, &chord_offset)?.ok()?;
             &reading.models.voicings.get(given.voicing)?.pitches
         }
     };
@@ -1588,7 +1618,12 @@ impl ChordWalk<'_, '_> {
                             error.field.into_iter().map(str::to_owned).collect();
                         EditError::new(error.code.as_str(), error.message).at(&path, &field)
                     };
-                    let Some(given) = given_voicing(reading, child_id, supplied, &at) else {
+                    let Some(chord_offset) = chord_harmony_offset(child) else {
+                        continue;
+                    };
+                    let Some(given) =
+                        given_voicing(reading, child_id, supplied, &at, &chord_offset)
+                    else {
                         continue;
                     };
                     let given = given.map_err(refuse)?;
@@ -2028,8 +2063,9 @@ fn enumerate_pattern_occurrences(
                         let supplied = supplied?;
                         dependencies.extend(supplied.dependencies().into_iter().map(|id| vec![id]));
                         let at = child_onset(pattern, child)?.0;
+                        let chord_offset = chord_harmony_offset(child)?;
                         if let Some(Ok(given)) =
-                            given_voicing(reading, child_id, Some(supplied), &at)
+                            given_voicing(reading, child_id, Some(supplied), &at, &chord_offset)
                         {
                             dependencies.push(vec![given.voicing.to_owned()]);
                         }

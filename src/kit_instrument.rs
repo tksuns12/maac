@@ -122,6 +122,13 @@ impl KitProgram {
         for piece in &self.pieces {
             let piece_path = format!("{path}.pieces.{}", piece.id);
             validate_identifier(&piece.id, format!("{piece_path}.id"))?;
+            if matches!(piece.id.as_str(), "out" | "events") {
+                return Err(err(
+                    "E_RANGE",
+                    format!("{piece_path}.id"),
+                    "kit piece id cannot be reserved port name `out` or `events`",
+                ));
+            }
             if !ids.insert(piece.id.as_str()) {
                 return Err(err("E_DUPLICATE_ID", piece_path, "duplicate kit piece"));
             }
@@ -258,6 +265,7 @@ pub fn gate_frames(gate_seconds: &Rational, rate: u32) -> u64 {
 
 #[derive(Debug, Clone)]
 struct PieceRuntime {
+    id: String,
     key: String,
     runtime: InstrumentRuntime,
     pitch_hz: f64,
@@ -280,6 +288,8 @@ pub struct KitInstrumentRuntime {
     /// The kit controls last applied, so unchanged frames skip the pieces.
     applied: BTreeMap<String, f64>,
     output: [f64; 2],
+    /// Each piece's isolated output on the current frame, in piece order.
+    piece_outputs: Vec<[f64; 2]>,
 }
 
 impl KitInstrumentRuntime {
@@ -309,6 +319,7 @@ impl KitInstrumentRuntime {
                 .collect::<Vec<_>>();
             let initial = piece_controls(&fixed, &exposed, controls);
             pieces.push(PieceRuntime {
+                id: piece.id.clone(),
                 key: piece.key.clone(),
                 runtime: InstrumentRuntime::new(program, piece.voices, f64::from(rate), &initial)?,
                 pitch_hz: piece.pitch_hz,
@@ -318,12 +329,14 @@ impl KitInstrumentRuntime {
                 exposed,
             });
         }
+        let piece_count = pieces.len();
         Ok(Self {
             pieces,
             channels: usize::from(kit.channels),
             open: Vec::new(),
             applied: controls.clone(),
             output: [0.0; 2],
+            piece_outputs: vec![[0.0; 2]; piece_count],
         })
     }
 
@@ -408,14 +421,42 @@ impl KitInstrumentRuntime {
             .filter(|release| *release > frame)
             .fold(horizon, u64::min);
         let mut sum = [0.0; 2];
-        for piece in &mut self.pieces {
+        for (index, piece) in self.pieces.iter_mut().enumerate() {
             let output = piece.runtime.render_until(frame, horizon)?;
-            for (total, sample) in sum.iter_mut().zip(output) {
+            let mut isolated = [0.0; 2];
+            for (slot, (total, sample)) in isolated.iter_mut().zip(sum.iter_mut().zip(output)) {
+                *slot = *sample;
                 *total += sample;
             }
+            self.piece_outputs[index] = isolated;
         }
         self.output = sum;
         Ok(&self.output[..self.channels])
+    }
+
+    pub(crate) fn piece_count(&self) -> usize {
+        self.pieces.len()
+    }
+
+    pub(crate) fn piece_index(&self, port: &str) -> Option<usize> {
+        self.pieces.iter().position(|piece| piece.id == port)
+    }
+
+    pub(crate) fn piece_output(&self, index: usize) -> &[f64] {
+        &self.piece_outputs[index][..self.channels]
+    }
+
+    pub(crate) fn set_piece_output(&mut self, index: usize, samples: &[f64]) {
+        self.piece_outputs[index] = [0.0; 2];
+        self.piece_outputs[index][..self.channels].copy_from_slice(&samples[..self.channels]);
+    }
+
+    pub(crate) fn scale_piece_outputs(&mut self, gain: f64) {
+        for piece in &mut self.piece_outputs {
+            for sample in &mut piece[..self.channels] {
+                *sample *= gain;
+            }
+        }
     }
 
     pub(crate) fn has_frames_ahead(&self, frame: u64) -> bool {
@@ -427,6 +468,7 @@ impl KitInstrumentRuntime {
     pub(crate) fn reset_state(&mut self) {
         self.open.clear();
         self.output = [0.0; 2];
+        self.piece_outputs.fill([0.0; 2]);
         for piece in &mut self.pieces {
             piece.runtime.reset_state();
         }

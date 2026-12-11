@@ -4,9 +4,12 @@
 //! The nearest use or placement that supplies anything is a chord's
 //! supplier. A chord's own `pitches` or `voicing` ignores it.
 
+use num_rational::BigRational;
+use num_traits::Zero;
+
 use super::{ReferenceTarget, Validator};
 use crate::diagnostic::DiagnosticCode;
-use crate::syntax::Object;
+use crate::syntax::{Object, Unit};
 
 /// What a use or a placement supplies, as its fields declare it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -15,13 +18,18 @@ pub(crate) enum Supply {
     Voicing(String),
     /// For each chord, the voicing that the voicings with ID `voicings` map
     /// to the chord name of the harmony with ID `harmony` at the chord's
-    /// position.
-    Harmony { harmony: String, voicings: String },
+    /// position shifted by `offset` (in quarter notes).
+    Harmony {
+        harmony: String,
+        voicings: String,
+        offset: BigRational,
+    },
 }
 
 impl Validator<'_> {
-    /// Check the `voicing`, `harmony` and `voicings` of `object`, a use or
-    /// a placement, and keep what it supplies under its path.
+    /// Check the `voicing`, `harmony`, `voicings` and `harmony_offset` of
+    /// `object`, a use or a placement, and keep what it supplies under its
+    /// path.
     pub(super) fn validate_supply(&mut self, object: &Object, path: &[String]) {
         if let Some(supply) = self.read_supply(object, path) {
             self.models.supplies.insert(path.to_vec(), supply);
@@ -37,6 +45,9 @@ impl Validator<'_> {
                 _ => None,
             }
         });
+        let offset = object
+            .field("harmony_offset")
+            .and_then(|field| self.quantity(field, &[Unit::Q], path, "harmony_offset"));
         let kind = &object.kind;
         let problem = match (
             object.field("voicing"),
@@ -62,12 +73,27 @@ impl Validator<'_> {
                 vec![field.name.clone()],
             );
         }
+        if object.field("harmony").is_none() {
+            if let Some(field) = object.field("harmony_offset") {
+                self.push(
+                    DiagnosticCode::Range,
+                    format!("{kind}.harmony_offset needs a `harmony`"),
+                    Some(field.value.span),
+                    path.to_vec(),
+                    vec!["harmony_offset".into()],
+                );
+            }
+        }
         if self.reported() != reported {
             return None;
         }
         match (voicing, harmony, voicings) {
             (Some(voicing), None, None) => Some(Supply::Voicing(voicing)),
-            (None, Some(harmony), Some(voicings)) => Some(Supply::Harmony { harmony, voicings }),
+            (None, Some(harmony), Some(voicings)) => Some(Supply::Harmony {
+                harmony,
+                voicings,
+                offset: offset.unwrap_or_else(BigRational::zero),
+            }),
             _ => None,
         }
     }
@@ -109,10 +135,20 @@ mod tests {
         let harmony = Supply::Harmony {
             harmony: "h".into(),
             voicings: "v".into(),
+            offset: BigRational::zero(),
         };
         assert_eq!(
             supplies("harmony = &h; voicings = &v;"),
             [Some(harmony.clone()), Some(harmony)]
+        );
+        let shifted = Supply::Harmony {
+            harmony: "h".into(),
+            voicings: "v".into(),
+            offset: BigRational::new(3.into(), 2.into()),
+        };
+        assert_eq!(
+            supplies("harmony = &h; voicings = &v; harmony_offset = 3/2q;"),
+            [Some(shifted.clone()), Some(shifted)]
         );
         assert_eq!(supplies(""), [None, None]);
     }
@@ -122,6 +158,9 @@ mod tests {
         for fields in [
             "voicing = &g; harmony = &h; voicings = &v;",
             "voicing = &g; voicings = &v;",
+            "voicing = &g; harmony_offset = 4q;",
+            "harmony_offset = 4q;",
+            "harmony = &h; voicings = &v; harmony_offset = 1s;",
             "harmony = &h;",
             "voicings = &v;",
             "voicing = &h;",

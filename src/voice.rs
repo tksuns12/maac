@@ -133,9 +133,9 @@ enum ProcessorCode {
     Velocity,
     Key,
     Gain(usize),
-    OnePole(usize),
-    HighPass(usize),
-    Svf(usize, SvfMode),
+    OnePole(usize, bool),
+    HighPass(usize, bool),
+    Svf(usize, SvfMode, bool),
     Drive(usize),
     Mix(usize),
     Pan,
@@ -1421,7 +1421,7 @@ impl GraphState {
                 ProcessorCode::Lfo => {
                     ProcessorState::Lfo(Oscillator::new(Waveform::Sine, params[slot::LFO_PHASE])?)
                 }
-                ProcessorCode::OnePole(_) | ProcessorCode::HighPass(_) => {
+                ProcessorCode::OnePole(..) | ProcessorCode::HighPass(..) => {
                     ProcessorState::OnePole([0.0; 2])
                 }
                 ProcessorCode::Svf(..) => ProcessorState::Svf([[0.0; 2]; 2]),
@@ -2456,9 +2456,15 @@ fn process_graph_node(
             }
         }
         (
-            ProcessorCode::OnePole(channels) | ProcessorCode::HighPass(channels),
+            ProcessorCode::OnePole(channels, clamp) | ProcessorCode::HighPass(channels, clamp),
             ProcessorState::OnePole(previous),
         ) => {
+            let raw_cutoff = params[slot::ONEPOLE_CUTOFF];
+            let cutoff = if *clamp && raw_cutoff.is_finite() {
+                clamp_filter_cutoff(raw_cutoff, rate)
+            } else {
+                raw_cutoff
+            };
             let mut next = *previous;
             for ((output, previous), input) in output
                 .iter_mut()
@@ -2466,8 +2472,8 @@ fn process_graph_node(
                 .zip(audio_input)
                 .take(*channels)
             {
-                let lowpass = one_pole_step(input, previous, params[slot::ONEPOLE_CUTOFF], rate)?;
-                *output = if matches!(compiled.processor, ProcessorCode::HighPass(_)) {
+                let lowpass = one_pole_step(input, previous, cutoff, rate)?;
+                *output = if matches!(compiled.processor, ProcessorCode::HighPass(..)) {
                     input - lowpass
                 } else {
                     lowpass
@@ -2477,9 +2483,14 @@ fn process_graph_node(
                 *previous = next;
             }
         }
-        (ProcessorCode::Svf(channels, mode), ProcessorState::Svf(states)) => {
+        (ProcessorCode::Svf(channels, mode, clamp), ProcessorState::Svf(states)) => {
             // A shared graph renders with zero pitch, and its ratio is zero.
-            let cutoff = pitch_hz * params[slot::SVF_RATIO] + params[slot::SVF_CUTOFF];
+            let raw_cutoff = pitch_hz * params[slot::SVF_RATIO] + params[slot::SVF_CUTOFF];
+            let cutoff = if *clamp && raw_cutoff.is_finite() {
+                clamp_filter_cutoff(raw_cutoff, rate)
+            } else {
+                raw_cutoff
+            };
             let coefficients =
                 SvfCoefficients::new(cutoff, params[slot::SVF_Q], rate).map_err(|_| {
                     RenderError::Nonfinite(format!(
@@ -2603,6 +2614,12 @@ fn compile_graph(
         }
         let mut base_params = Vec::with_capacity(declaration.params.len());
         let mut specs = Vec::with_capacity(declaration.params.len());
+        let clamps_cutoff = matches!(
+            node.processor,
+            GraphProcessor::OnePole { clamp: true, .. }
+                | GraphProcessor::HighPass { clamp: true, .. }
+                | GraphProcessor::Svf { clamp: true, .. }
+        );
         for param in declaration.params {
             let spec = param.spec(stage);
             let value = node.params.get(param.name).map_or_else(
@@ -2610,10 +2627,18 @@ fn compile_graph(
                 |value| rational_f64(value, "graph parameter"),
             )?;
             base_params.push(value);
-            specs.push(compile_bounds(
-                &spec,
-                format!("node {} parameter {}", node.id, param.name),
-            )?);
+            let bounds = if clamps_cutoff && param.name == "cutoff" {
+                CompiledBounds {
+                    min: f64::NEG_INFINITY,
+                    max: f64::INFINITY,
+                    min_open: true,
+                    max_open: true,
+                    context: format!("node {} parameter {}", node.id, param.name),
+                }
+            } else {
+                compile_bounds(&spec, format!("node {} parameter {}", node.id, param.name))?
+            };
+            specs.push(bounds);
         }
         nodes.push(CompiledNode {
             id: node.id.clone(),
@@ -2767,9 +2792,17 @@ fn compile_processor(
         GraphProcessor::Key => ProcessorCode::Key,
         GraphProcessor::Lfo => ProcessorCode::Lfo,
         GraphProcessor::Gain { channels } => ProcessorCode::Gain(*channels as usize),
-        GraphProcessor::OnePole { channels } => ProcessorCode::OnePole(*channels as usize),
-        GraphProcessor::HighPass { channels } => ProcessorCode::HighPass(*channels as usize),
-        GraphProcessor::Svf { channels, mode } => ProcessorCode::Svf(*channels as usize, *mode),
+        GraphProcessor::OnePole { channels, clamp } => {
+            ProcessorCode::OnePole(*channels as usize, *clamp)
+        }
+        GraphProcessor::HighPass { channels, clamp } => {
+            ProcessorCode::HighPass(*channels as usize, *clamp)
+        }
+        GraphProcessor::Svf {
+            channels,
+            mode,
+            clamp,
+        } => ProcessorCode::Svf(*channels as usize, *mode, *clamp),
         GraphProcessor::Drive { channels } => ProcessorCode::Drive(*channels as usize),
         GraphProcessor::Mix { channels } => ProcessorCode::Mix(*channels as usize),
         GraphProcessor::Pan => ProcessorCode::Pan,
@@ -2989,6 +3022,20 @@ fn validate_value(value: f64, bounds: &CompiledBounds) -> Result<()> {
     Ok(())
 }
 
+const MIN_CLAMPED_CUTOFF_HZ: f64 = 1.0;
+const MAX_CLAMPED_CUTOFF_RATIO: f64 = 0.495;
+
+fn clamp_filter_cutoff(cutoff: f64, rate: f64) -> f64 {
+    let max_hz = rate * MAX_CLAMPED_CUTOFF_RATIO;
+    if cutoff < MIN_CLAMPED_CUTOFF_HZ {
+        MIN_CLAMPED_CUTOFF_HZ
+    } else if cutoff > max_hz {
+        max_hz
+    } else {
+        cutoff
+    }
+}
+
 fn validate_frequency(frequency: f64) -> Result<()> {
     if !frequency.is_finite() || !(-24_000.0..=24_000.0).contains(&frequency) {
         return Err(RenderError::Nonfinite(format!(
@@ -3059,21 +3106,24 @@ mod jit_bridge {
             ProcessorCode::Key => JitNodeKind::Key,
             ProcessorCode::Noise(..) => JitNodeKind::Noise,
             ProcessorCode::Velocity | ProcessorCode::Random(_) => JitNodeKind::VelocityOrRandom,
-            ProcessorCode::OnePole(channels) => JitNodeKind::OnePole {
+            ProcessorCode::OnePole(channels, clamp) => JitNodeKind::OnePole {
                 channels: *channels,
                 highpass: false,
+                clamp: *clamp,
             },
-            ProcessorCode::HighPass(channels) => JitNodeKind::OnePole {
+            ProcessorCode::HighPass(channels, clamp) => JitNodeKind::OnePole {
                 channels: *channels,
                 highpass: true,
+                clamp: *clamp,
             },
-            ProcessorCode::Svf(channels, mode) => JitNodeKind::Svf {
+            ProcessorCode::Svf(channels, mode, clamp) => JitNodeKind::Svf {
                 channels: *channels,
                 mode: match mode {
                     SvfMode::Lowpass => 0,
                     SvfMode::Bandpass => 1,
                     SvfMode::Highpass => 2,
                 },
+                clamp: *clamp,
                 slot_cutoff: slot::SVF_CUTOFF,
                 slot_ratio: slot::SVF_RATIO,
                 slot_q: slot::SVF_Q,
@@ -3219,7 +3269,7 @@ mod jit_bridge {
                     off += 4;
                 }
                 (
-                    ProcessorCode::OnePole(_) | ProcessorCode::HighPass(_),
+                    ProcessorCode::OnePole(..) | ProcessorCode::HighPass(..),
                     ProcessorState::OnePole(prev),
                 ) => {
                     buf[off] = prev[0].to_bits();
@@ -3257,7 +3307,7 @@ mod jit_bridge {
                     off += 4;
                 }
                 (
-                    ProcessorCode::OnePole(_) | ProcessorCode::HighPass(_),
+                    ProcessorCode::OnePole(..) | ProcessorCode::HighPass(..),
                     ProcessorState::OnePole(prev),
                 ) => {
                     prev[0] = f64::from_bits(buf[off]);
@@ -4186,7 +4236,10 @@ mod tests {
                 },
                 GraphNode {
                     id: "filter".into(),
-                    processor: GraphProcessor::OnePole { channels: 1 },
+                    processor: GraphProcessor::OnePole {
+                        channels: 1,
+                        clamp: false,
+                    },
                     params: BTreeMap::from([("cutoff".into(), rat(12_000))]),
                 },
                 GraphNode {
@@ -4687,6 +4740,45 @@ node sound { instrument = &wide; }
         for ahead in [false, true] {
             let (expected, expected_error, _) = play_with(&interpreter, 12_000, ahead, true);
             let (actual, actual_error, _) = play_with(&jit, 12_000, ahead, true);
+            assert!(expected_error.is_none(), "{expected_error:?}");
+            assert_eq!(expected_error, actual_error);
+            assert_eq!(bits_of(&expected), bits_of(&actual), "ahead={ahead}");
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_matches_the_interpreter_on_clamped_filters() {
+        let source = r#"maac 1;
+project p { score = [0q, 1q]; rate = 48000Hz; tempo = &clock; meter = &metre; output = &sound:out; }
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+instrument clamped { channels = 1;
+  voice v { channels = 1; amplitude = &amp; output = &hp:out;
+    node amp { type = "synth.adsr/1"; params = { sustain = 1; release = 50ms; }; }
+    node osc { type = "synth.saw/1"; }
+    node sweep { type = "synth.lfo/1"; params = { frequency = 6Hz; }; }
+    node svf { type = "synth.svf/1"; config = { channels = 1; mode = lowpass; clamp = true; }; params = { cutoff = 800Hz; ratio = 2; }; }
+    node lp { type = "synth.onepole/1"; config = { channels = 1; clamp = true; }; params = { cutoff = 1200Hz; }; }
+    node hp { type = "synth.highpass/1"; config = { channels = 1; clamp = true; }; params = { cutoff = 600Hz; }; }
+    connect c1 { from = &osc:out; to = &svf:in; }
+    connect c2 { from = &svf:out; to = &lp:in; }
+    connect c3 { from = &lp:out; to = &hp:in; }
+    modulate m1 { from = &sweep:out; to = &svf.params.cutoff; depth = 30000Hz; }
+    modulate m2 { from = &sweep:out; to = &lp.params.cutoff; depth = -3000Hz; }
+    modulate m3 { from = &sweep:out; to = &hp.params.cutoff; depth = 25000Hz; }
+  }
+}
+node sound { instrument = &clamped; }
+"#;
+        let jit = program(source, "clamped");
+        JIT_DISABLED.with(|flag| flag.set(true));
+        let interpreter = program(source, "clamped");
+        JIT_DISABLED.with(|flag| flag.set(false));
+        assert!(jit.voice.jit.is_some(), "clamped graph must JIT-compile");
+        for ahead in [false, true] {
+            let (expected, expected_error, _) = play(&interpreter, 12_000, ahead);
+            let (actual, actual_error, _) = play(&jit, 12_000, ahead);
             assert!(expected_error.is_none(), "{expected_error:?}");
             assert_eq!(expected_error, actual_error);
             assert_eq!(bits_of(&expected), bits_of(&actual), "ahead={ahead}");

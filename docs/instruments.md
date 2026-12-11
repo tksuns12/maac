@@ -262,7 +262,9 @@ track beat { target = &drums:events; }
 **Instance.** A kit node takes `instrument`, optional `preset`, and `params`
 for its controls. It takes no `config`: each piece declares its voices.
 Presets, automation, and modulation of kit controls follow the instrument
-rules. The node exposes `events` and `out`.
+rules. The node exposes `events`, `out`, and one parallel audio output port
+named after each piece ID (`:<piece_id>`, with the kit's channel count). Piece
+IDs cannot be the reserved port names `out` or `events` (`E_RANGE`).
 
 **Playing.**
 - The node accepts hits only. A note sent to it is `E_CAPABILITY`, and a hit
@@ -274,13 +276,19 @@ rules. The node exposes `events` and `out`.
 - A hit on a piece in a choke group first releases every still-gated voice of
   the group's other pieces at frame `n`. Repeated hits on one piece overlap
   normally. Releases, including choke releases, precede the same frame's hits.
-- **Output.** The kit's output is the sum of the pieces' instrument outputs
-  in piece ID order. A piece's voices and shared graph behave exactly as an
-  instance of its instrument with the piece's settings and exposed controls.
-  A kit therefore sounds identical to the same instruments as separate
-  nodes, played by notes with the same gates and summed in that order.
-- A kit has one output. A piece that needs its own send or processing
-  belongs on its own node.
+- **Output.** The kit's `:out` port is always the sum of all pieces' instrument
+  outputs in piece ID order, unaffected by whether any per-piece ports are also
+  connected. A piece's voices and shared graph behave exactly as an instance of
+  its instrument with the piece's settings and exposed controls. A kit's `:out`
+  therefore sounds bit-identically to the same instruments as separate nodes,
+  played by notes with the same gates and summed in that order.
+- **Per-piece parallel outputs.** Each `piece <id>` also exposes an isolated
+  audio output port `&kit:<id>` at the kit's channel count, carrying only that
+  piece's output on each frame. Piece ports can feed sends (such as
+  `&drums:snare` into a reverb or delay), sidechains (such as `&drums:kick`
+  into `fx.compressor/1:sidechain`), separate mix buses, `project.output`, or
+  named delivery stems, either alongside `&kit:out` or without connecting
+  `&kit:out` at all.
 
 **Plan and limits.**
 - Kits travel in the plan's instrument resources as `kits`, with each piece
@@ -406,9 +414,9 @@ topological ties and connection/modulation IDs for reductions.
 | `synth.key/1` | No inputs, parameters, or configuration; voice-only | Mono base frequency in octaves from C4 |
 | `synth.lfo/1` | `frequency` (1 Hz; −200…200 Hz), `phase` (0; 0…1), `level` (1; 0…16) | Mono control signal |
 | `synth.gain/1` | `level` (1; 0…16); required `config.channels` | Same channels as input |
-| `synth.onepole/1` | `cutoff` (1000 Hz; strictly between 0 and 24000 Hz); required `config.channels` | Same channels as input |
-| `synth.highpass/1` | `cutoff` (1000 Hz; strictly between 0 and 24000 Hz); required `config.channels` | Same channels as input |
-| `synth.svf/1` | `cutoff` (1000 Hz; 0 up to but not including 24000 Hz), `ratio` (0; 0…64, and 0 in a shared graph), `q` (707/1000; 1/10…40); required `config.channels` and `config.mode` (`lowpass`, `bandpass` or `highpass`) | Same channels as input |
+| `synth.onepole/1` | `cutoff` (1000 Hz; strictly between 0 and 24000 Hz); required `config.channels` and optional boolean `config.clamp` (false) | Same channels as input |
+| `synth.highpass/1` | `cutoff` (1000 Hz; strictly between 0 and 24000 Hz); required `config.channels` and optional boolean `config.clamp` (false) | Same channels as input |
+| `synth.svf/1` | `cutoff` (1000 Hz; 0 up to but not including 24000 Hz), `ratio` (0; 0…64, and 0 in a shared graph), `q` (707/1000; 1/10…40); required `config.channels` and `config.mode` (`lowpass`, `bandpass` or `highpass`), and optional boolean `config.clamp` (false) | Same channels as input |
 | `synth.drive/1` | `drive` (1; 0…64), `bias` (0; −4…4), `level` (1; 0…16), `reference` (0; 0…1); required `config.channels` | Same channels as input |
 | `synth.modal/1` | `ratio` (1; 1/8…8), `stretch` (0; 0…1/16), `decay` (2 s; 1/100…60 s), `damping` (0; 0…4), `position` (0; 0…1/2), `detune` (0; 0…50, a number of cents), `level` (1; 0…16); required `config.modes` (1…64) and optional `config.strings` (1; 1…3); voice-only (see [Modal bank](#modal-bank)) | Mono |
 | `synth.bow/1` | `ratio` (1; 1/8…8), `dynamics` (1/2; 0…1), `position` (1/8; 1/10…1/7), `vibrato` (25/2; 0…50, a number of cents), `rate` (28/5 Hz; 3…8 Hz), `attack` (80 ms; 5…500 ms), `timing` (18 ms; 0…40 ms), `spread` (1; 0…1), `width` (7/10; 0…2), `pan` (0; −1…1), `level` (1; 0…16); optional `config.players` (1; 1…16), `config.body` (`violin`, `viola`, `cello`, `bass` or `none`; `violin`), `config.channels` (1; 1…2) and `config.seed` (1); voice-only, no inputs (see [Bowed strings](#bowed-strings)) | Mono, or stereo with `channels = 2` |
@@ -626,7 +634,12 @@ initially zero. At every sample, with `a = exp(-2*pi*cutoff/48000)`, it computes
 `low_new`. It therefore subtracts the newly computed one-pole output, not the
 previous state. Mono/stereo channels must match the required `config.channels`.
 Cutoff is sampled each frame and must remain strictly between 0 and 24000 Hz,
-including after modulation. Its connection rules match the low-pass filter.
+including after modulation, unless optional boolean `config.clamp = true` is
+set (default `false`), which clamps any finite effective cutoff to
+`[1 Hz, 0.495 * rate]` (`23760 Hz` at 48 kHz) while still failing with
+`E_NONFINITE` on nonfinite values; `synth.onepole/1` supports the same
+`config.clamp` option. `clamp = false` is omitted from normalized execution
+identity. Its connection rules match the low-pass filter.
 Shared filter state continues through the project tail; voice state resets
 independently at note-on.
 
@@ -636,7 +649,10 @@ independently at note-on.
 (topology-preserving) form, so it stays stable when its cutoff moves every
 sample. Its effective cutoff is `note_hz * ratio + cutoff`, the oscillator
 convention, and must lie strictly between 0 and 24000 Hz after controls and
-modulation; otherwise rendering fails without clamping. A positive `ratio`
+modulation; otherwise rendering fails without clamping unless optional
+`config.clamp = true` (default `false`) is set, in which case any finite
+effective cutoff is clamped to `[1 Hz, 0.495 * rate]` (`23760 Hz` at 48 kHz)
+while nonfinite values still fail with `E_NONFINITE`. A positive `ratio`
 keeps the cutoff at the same place relative to each note's harmonics. A
 shared graph has no note, so its `ratio` must be 0. `config.mode` is the bare
 symbol `lowpass`, `bandpass` or `highpass`:

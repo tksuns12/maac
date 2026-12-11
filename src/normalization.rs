@@ -229,6 +229,7 @@ fn leave_out_late_defaults(kind: &str, fields: &mut Map<String, Value>) {
         "note" | "chord" => {
             remove_at(fields, "slur", &boolean(false));
             remove_at(fields, "slide", &quantity(0, 1, Unit::S));
+            remove_at(fields, "harmony_offset", &quantity(0, 1, Unit::Q));
             // `after(id)` follows at once.
             if let Some(args) = fields
                 .get_mut("at")
@@ -242,6 +243,7 @@ fn leave_out_late_defaults(kind: &str, fields: &mut Map<String, Value>) {
             }
         }
         "voice" => remove_at(fields, "connected", &boolean(false)),
+        "place" | "use" => remove_at(fields, "harmony_offset", &quantity(0, 1, Unit::Q)),
         "node" => {
             let Some(keys) = fields
                 .get("type")
@@ -416,6 +418,11 @@ impl<'a> NormalizationContext<'a> {
                     ("boundary", symbol("spill")),
                 ] {
                     fields.entry(name).or_insert(value);
+                }
+                if fields.contains_key("harmony") {
+                    fields
+                        .entry("harmony_offset")
+                        .or_insert_with(|| quantity(0, 1, Unit::Q));
                 }
             }
             "audio" => {

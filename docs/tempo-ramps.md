@@ -18,9 +18,14 @@ tempo clock {
 
 The outgoing `linear` segment changes BPM linearly with score position, not
 elapsed seconds. Both increasing and decreasing ramps are supported. Equal
-endpoint BPM uses the constant-tempo formula. Points remain strictly ordered,
-all BPM values are positive, the last shape is `step`, and endpoint tempos hold
-outside the map. Exponential tempo shapes remain invalid.
+endpoint BPM uses the constant-tempo formula. Points are strictly ordered,
+except that two adjacent points may share a score position `q` when ending a
+`linear` ramp with `step` and immediately jumping to a different BPM — for
+example `[(0q, 120bpm, linear), (8q, 90bpm, step), (8q, 140bpm, step)]` ramps
+down to 90 bpm at `8q` and instantly jumps to 140 bpm there (and may start a
+new `linear` ramp from `140bpm`). All BPM values are positive, the last shape
+is `step`, and endpoint tempos hold outside the map. Exponential tempo shapes
+remain invalid.
 
 The standalone [example](../examples/tempo-ramps.maac) combines acceleration,
 deceleration, and score-clock dynamics. Build it directly, or retain its plan:

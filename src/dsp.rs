@@ -222,6 +222,9 @@ pub struct DspEngine<'a> {
     /// parameter overrides are active so [`Self::clear_live_params`] can
     /// restore the plan's exact values.
     original_base_params: Option<Vec<BTreeMap<String, f64>>>,
+    /// When the project output port is a kit piece tap rather than `:out`,
+    /// its piece index on the output node.
+    output_piece: Option<usize>,
 }
 
 type CheckpointSink = Box<dyn FnMut(Checkpoint) -> Result<()> + Send + Sync>;
@@ -651,9 +654,11 @@ impl<'a> DspEngine<'a> {
                         connection.id
                     ))
                 })?;
+                let from_piece = nodes[from].resolve_output_piece(&connection.from.port)?;
                 Ok(ConnectionRuntime {
                     id: connection.id.clone(),
                     from,
+                    from_piece,
                     to,
                     to_port: connection.to.port.clone(),
                 })
@@ -753,7 +758,8 @@ impl<'a> DspEngine<'a> {
         let output_node = *node_indices
             .get(&plan.output.output.node)
             .ok_or_else(|| RenderError::RenderState("output node does not exist".into()))?;
-        if plan.output.output.port != "out" || nodes[output_node].output.len() != channels {
+        let output_piece = nodes[output_node].resolve_output_piece(&plan.output.output.port)?;
+        if nodes[output_node].output.len() != channels {
             return Err(RenderError::RenderState(
                 "output port or channel count does not match the plan".into(),
             ));
@@ -814,6 +820,7 @@ impl<'a> DspEngine<'a> {
             live_mute_gain: vec![1.0; node_count],
             has_live_mutes: false,
             original_base_params: None,
+            output_piece,
         })
     }
 
@@ -1326,12 +1333,12 @@ impl<'a> DspEngine<'a> {
                 .plan
                 .audio_output_channels(port)
                 .map_err(RenderError::Plan)?;
-            selections.push(
-                *self
-                    .node_indices
-                    .get(&port.node)
-                    .ok_or_else(|| RenderError::RenderState("capture node missing".into()))?,
-            );
+            let node_index = *self
+                .node_indices
+                .get(&port.node)
+                .ok_or_else(|| RenderError::RenderState("capture node missing".into()))?;
+            let piece = self.nodes[node_index].resolve_output_piece(&port.port)?;
+            selections.push((node_index, piece));
             let mut samples = Vec::new();
             samples
                 .try_reserve_exact(usize::from(channels))
@@ -1510,15 +1517,16 @@ impl<'a> DspEngine<'a> {
             }
             self.commit_delays()?;
 
-            self.frame
-                .copy_from_slice(&self.nodes[output_node].output[..self.channels]);
+            self.frame.copy_from_slice(
+                &self.nodes[output_node].port_output(self.output_piece)[..self.channels],
+            );
             if self.frame.iter().any(|sample| !sample.is_finite()) {
                 return Err(RenderError::Nonfinite(format!(
                     "nonfinite output at frame {frame_index}"
                 )));
             }
-            for (output, index) in outputs.iter_mut().zip(&selections) {
-                output.copy_from_slice(&self.nodes[*index].output);
+            for (output, &(index, piece)) in outputs.iter_mut().zip(&selections) {
+                output.copy_from_slice(self.nodes[index].port_output(piece));
             }
             for (reduction, &index) in reductions.iter_mut().zip(taps) {
                 *reduction = self.nodes[index].gain_reduction();
@@ -1820,6 +1828,9 @@ impl<'a> DspEngine<'a> {
             let g = *gain;
             for sample in &mut self.nodes[node_index].output {
                 *sample *= g;
+            }
+            if let Some(kit) = &mut self.nodes[node_index].kit_instrument {
+                kit.scale_piece_outputs(g);
             }
         }
     }
@@ -2181,6 +2192,16 @@ impl<'a> DspEngine<'a> {
             .iter()
             .map(|n| vec![0.0_f64; frames * n.output.len()])
             .collect();
+        let mut kit_piece_bufs: Vec<Vec<Vec<f64>>> = self
+            .nodes
+            .iter()
+            .map(|n| match &n.kit_instrument {
+                Some(kit) => (0..kit.piece_count())
+                    .map(|_| vec![0.0_f64; frames * n.output.len()])
+                    .collect(),
+                None => Vec::new(),
+            })
+            .collect();
         let mut produced_nodes: Vec<usize> = Vec::new();
 
         for (stage_idx, (stage_nodes, insert_target)) in stages.iter().enumerate() {
@@ -2227,6 +2248,11 @@ impl<'a> DspEngine<'a> {
                         self.nodes[prev_idx]
                             .output
                             .copy_from_slice(&node_bufs[prev_idx][t * ch..(t + 1) * ch]);
+                        if let Some(kit) = &mut self.nodes[prev_idx].kit_instrument {
+                            for (p, buf) in kit_piece_bufs[prev_idx].iter().enumerate() {
+                                kit.set_piece_output(p, &buf[t * ch..(t + 1) * ch]);
+                            }
+                        }
                     }
                 }
 
@@ -2245,6 +2271,11 @@ impl<'a> DspEngine<'a> {
                     let ch = self.nodes[node_index].output.len();
                     node_bufs[node_index][t * ch..(t + 1) * ch]
                         .copy_from_slice(&self.nodes[node_index].output);
+                    if let Some(kit) = &self.nodes[node_index].kit_instrument {
+                        for (p, buf) in kit_piece_bufs[node_index].iter_mut().enumerate() {
+                            buf[t * ch..(t + 1) * ch].copy_from_slice(kit.piece_output(p));
+                        }
+                    }
                 }
             }
 
@@ -2270,7 +2301,11 @@ impl<'a> DspEngine<'a> {
         if self.resume_frame == Some(RESUME_SPENT) {
             self.resume_frame = None;
         }
-        chunk_out.extend_from_slice(&node_bufs[output_node]);
+        if let Some(piece) = self.output_piece {
+            chunk_out.extend_from_slice(&kit_piece_bufs[output_node][piece]);
+        } else {
+            chunk_out.extend_from_slice(&node_bufs[output_node]);
+        }
         Ok(())
     }
 
@@ -2361,7 +2396,9 @@ impl<'a> DspEngine<'a> {
             };
             let connection = &self.connections[self.incoming[index][0]];
             let mut input = [0.0; 2];
-            input[..channels].copy_from_slice(&self.nodes[connection.from].output[..channels]);
+            input[..channels].copy_from_slice(
+                &self.nodes[connection.from].port_output(connection.from_piece)[..channels],
+            );
             self.nodes[index]
                 .delay
                 .as_mut()
@@ -2889,7 +2926,8 @@ impl<'a> DspEngine<'a> {
         if self.nodes[node_index].effect.is_some() {
             let mut input = [0.0; 2];
             for &connection_index in &self.incoming[node_index] {
-                let source = &self.nodes[self.connections[connection_index].from].output;
+                let connection = &self.connections[connection_index];
+                let source = self.nodes[connection.from].port_output(connection.from_piece);
                 for (channel, sample) in source.iter().enumerate().take(2) {
                     input[channel] += sample;
                 }
@@ -2913,8 +2951,9 @@ impl<'a> DspEngine<'a> {
         if let Some(matrix) = self.nodes[node_index].matrix {
             let connection = &self.connections[self.incoming[node_index][0]];
             let mut input = [0.0; 2];
-            input[..matrix.inputs]
-                .copy_from_slice(&self.nodes[connection.from].output[..matrix.inputs]);
+            input[..matrix.inputs].copy_from_slice(
+                &self.nodes[connection.from].port_output(connection.from_piece)[..matrix.inputs],
+            );
             let mut output = [0.0; 2];
             for (output_channel, sample) in output.iter_mut().enumerate().take(matrix.outputs) {
                 let mut sum = 0.0;
@@ -3020,10 +3059,11 @@ impl<'a> DspEngine<'a> {
                 let mut input = [0.0; 2];
                 for &connection_index in incoming {
                     let connection = &self.connections[connection_index];
+                    let source = self.nodes[connection.from].port_output(connection.from_piece);
                     for (channel, sample) in
                         input.iter_mut().enumerate().take(usize::from(channels))
                     {
-                        *sample += self.nodes[connection.from].output[channel];
+                        *sample += source[channel];
                     }
                 }
                 let node = &mut self.nodes[node_index];
@@ -3045,10 +3085,11 @@ impl<'a> DspEngine<'a> {
             Processor::Gain { channels } => {
                 let gain = self.nodes[node_index].current_param("gain");
                 let mut output = [0.0; 2];
+                let connection = &self.connections[incoming[0]];
+                let source = self.nodes[connection.from].port_output(connection.from_piece);
                 for (channel, sample) in output.iter_mut().enumerate().take(usize::from(channels)) {
                     // Plan validation guarantees exactly one audio input.
-                    let connection = &self.connections[incoming[0]];
-                    *sample = gain * self.nodes[connection.from].output[channel];
+                    *sample = gain * source[channel];
                     if !sample.is_finite() {
                         return Err(RenderError::Nonfinite(format!(
                             "gain node {} produced a nonfinite value",
@@ -3070,10 +3111,11 @@ impl<'a> DspEngine<'a> {
                     )));
                 }
                 let mut output = [0.0; 2];
+                let connection = &self.connections[incoming[0]];
+                let source = self.nodes[connection.from].port_output(connection.from_piece);
                 for (channel, sample) in output.iter_mut().enumerate().take(usize::from(channels)) {
                     // Plan validation guarantees exactly one audio input.
-                    let connection = &self.connections[incoming[0]];
-                    *sample = factor * self.nodes[connection.from].output[channel];
+                    *sample = factor * source[channel];
                     if !sample.is_finite() {
                         return Err(RenderError::Nonfinite(format!(
                             "fader node {} produced a nonfinite value",
@@ -3096,14 +3138,16 @@ impl<'a> DspEngine<'a> {
                     .find(|c| c.to_port == "in")
                     .ok_or_else(|| RenderError::RenderState("native main input missing".into()))?;
                 let mut input = [0.0; 2];
-                input[..channels].copy_from_slice(&self.nodes[main.from].output[..channels]);
+                input[..channels].copy_from_slice(
+                    &self.nodes[main.from].port_output(main.from_piece)[..channels],
+                );
                 let side = incoming
                     .iter()
                     .map(|i| &self.connections[*i])
                     .find(|c| c.to_port == "sidechain");
                 let mut side_input = [0.0; 2];
                 let side_channels = side.map(|c| {
-                    let output = &self.nodes[c.from].output;
+                    let output = self.nodes[c.from].port_output(c.from_piece);
                     side_input[..output.len()].copy_from_slice(output);
                     output.len()
                 });
@@ -3167,7 +3211,7 @@ impl<'a> DspEngine<'a> {
                 let mut input = 0.0;
                 for &connection_index in incoming {
                     let connection = &self.connections[connection_index];
-                    input += self.nodes[connection.from].output[0];
+                    input += self.nodes[connection.from].port_output(connection.from_piece)[0];
                 }
                 let pan = self.nodes[node_index].current_param("pan");
                 let pair = pan_sample(input, pan)?;
@@ -3179,7 +3223,8 @@ impl<'a> DspEngine<'a> {
                     let mut sum = 0.0;
                     for &connection_index in incoming {
                         let connection = &self.connections[connection_index];
-                        sum += self.nodes[connection.from].output[channel];
+                        sum +=
+                            self.nodes[connection.from].port_output(connection.from_piece)[channel];
                     }
                     if !sum.is_finite() {
                         return Err(RenderError::Nonfinite(format!(
@@ -4132,6 +4177,34 @@ impl NodeState {
         self.current_params.get(name).copied().unwrap_or(0.0)
     }
 
+    fn resolve_output_piece(&self, port: &str) -> Result<Option<usize>> {
+        if port == "out" {
+            return Ok(None);
+        }
+        if let Some(piece) = self
+            .kit_instrument
+            .as_ref()
+            .and_then(|kit| kit.piece_index(port))
+        {
+            return Ok(Some(piece));
+        }
+        Err(RenderError::RenderState(format!(
+            "node {} has no audio output port {port}",
+            self.id
+        )))
+    }
+
+    fn port_output(&self, piece: Option<usize>) -> &[f64] {
+        match piece {
+            Some(index) => self
+                .kit_instrument
+                .as_ref()
+                .expect("kit piece index belongs to a kit node")
+                .piece_output(index),
+            None => &self.output,
+        }
+    }
+
     /// A compressor's or limiter's gain reduction on its last frame, in dB;
     /// 0 for any other node.
     fn gain_reduction(&self) -> f64 {
@@ -4541,6 +4614,7 @@ impl EventRuntime {
 struct ConnectionRuntime {
     id: String,
     from: usize,
+    from_piece: Option<usize>,
     to: usize,
     to_port: String,
 }
@@ -4717,6 +4791,7 @@ impl TempoRuntime {
         let mut points = Vec::new();
         // Start at the exact reset coordinate, including a reset inside a ramp.
         // All score differences are rational before conversion to local doubles.
+        let mut last_q: Option<&Rational> = None;
         for q in std::iter::once(origin).chain(
             plan.tempo
                 .points
@@ -4724,6 +4799,10 @@ impl TempoRuntime {
                 .map(|p| &p.q)
                 .filter(|q| *q > origin && *q < end),
         ) {
+            if last_q == Some(q) {
+                continue;
+            }
+            last_q = Some(q);
             let index = plan
                 .tempo
                 .points
@@ -5645,6 +5724,7 @@ mod delay_scheduler_tests {
         let connections = vec![ConnectionRuntime {
             id: "delay_consumer".into(),
             from: 0,
+            from_piece: None,
             to: 1,
             to_port: "in".into(),
         }];

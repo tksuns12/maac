@@ -181,6 +181,8 @@ pub struct KitInfo {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct KitPieceInfo {
     pub key: String,
+    /// Per-piece parallel audio output port name (e.g. `&drums:snare`).
+    pub port: String,
     /// The piece's instrument export.
     pub instrument: String,
     #[serde(with = "rational_serde")]
@@ -314,6 +316,7 @@ pub fn catalog_for(library: &str) -> Result<Catalog, Diagnostics> {
                 .ok_or_else(|| catalog_error(format!("kit `{name}` plays a missing program")))?;
             pieces.push(KitPieceInfo {
                 key: piece.key.clone(),
+                port: piece.id.clone(),
                 instrument: instrument.source.object.clone(),
                 gate_seconds: piece.gate_seconds.clone(),
                 choke: piece.choke.clone(),

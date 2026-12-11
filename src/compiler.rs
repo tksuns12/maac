@@ -1283,6 +1283,7 @@ impl<'a> Compiler<'a> {
                     "voicing",
                     "harmony",
                     "voicings",
+                    "harmony_offset",
                 ][..],
                 "curve" => &["clock", "points"][..],
                 "automation" => &["target", "curve", "at"][..],
@@ -2494,6 +2495,7 @@ impl<'a> Compiler<'a> {
                 "dur",
                 "pitches",
                 "voicing",
+                "harmony_offset",
                 "top",
                 "bottom",
                 "pick",
@@ -2542,10 +2544,34 @@ impl<'a> Compiler<'a> {
         let Some(supplied) = supplied else {
             return Err(unplayable(Unplayable::no_voicing(&object.id), object));
         };
+        let chord_offset = match object.field("harmony_offset") {
+            Some(field) => self.q_value(&field.value, object, Some(field), true)?,
+            None => Rational::zero(),
+        };
         let (voicing_id, name) = match &supplied.supply {
-            Supply::Voicing(id) => (id, None),
-            Supply::Harmony { harmony, voicings } => {
-                let name = self.harmony_chord_at(object, harmony, supplied, origin, scale)?;
+            Supply::Voicing(id) => {
+                if !chord_offset.is_zero() {
+                    return Err(unplayable(
+                        Unplayable::harmony_offset_needs_harmony(&object.id, &supplied.by),
+                        object,
+                    ));
+                }
+                (id, None)
+            }
+            Supply::Harmony {
+                harmony,
+                voicings,
+                offset,
+            } => {
+                let name = self.harmony_chord_at(
+                    object,
+                    harmony,
+                    offset,
+                    &chord_offset,
+                    supplied,
+                    origin,
+                    scale,
+                )?;
                 let Some(set) = self.models.voicing_sets.get(voicings) else {
                     return Err(unread(self.object(voicings)?));
                 };
@@ -2579,13 +2605,17 @@ impl<'a> Compiler<'a> {
             })
     }
 
-    /// The name of the chord sounding at `object`'s onset in `harmony`: its
-    /// position in the supplier's pattern, before stretch and groove, with
-    /// the harmony repeating every length.
+    /// The name of the chord sounding at `object`'s onset (shifted by
+    /// `chord_offset` and `supply_offset`) in `harmony`: its position in the
+    /// supplier's pattern, before stretch and groove, with the harmony
+    /// repeating every length.
+    #[allow(clippy::too_many_arguments)]
     fn harmony_chord_at(
         &self,
         object: &Object,
         harmony: &str,
+        supply_offset: &Rational,
+        chord_offset: &Rational,
         supplied: &SuppliedVoicing,
         origin: &Rational,
         scale: &Rational,
@@ -2593,12 +2623,14 @@ impl<'a> Compiler<'a> {
         let span = Some(object.span);
         let at_field = self.field(object, "at")?;
         let at = self.q_value(&at_field.value, object, Some(at_field), false)?;
-        let onset = checked_add(origin, &checked_mul(scale, &at, span)?, span)?;
-        let position = checked_div(
+        let at_lookup = checked_add(&at, chord_offset, span)?;
+        let onset = checked_add(origin, &checked_mul(scale, &at_lookup, span)?, span)?;
+        let rel = checked_div(
             &checked_sub(&onset, &supplied.origin, span)?,
             &supplied.scale,
             span,
         )?;
+        let position = checked_add(&rel, supply_offset, span)?;
         let Some(def) = self.models.harmonies.get(harmony) else {
             return Err(unread(self.object(harmony)?));
         };
@@ -2640,7 +2672,15 @@ impl<'a> Compiler<'a> {
                 let mut note = object.clone();
                 note.kind = "note".into();
                 for name in [
-                    "pitches", "voicing", "top", "bottom", "pick", "strum", "stagger", "tilt",
+                    "pitches",
+                    "voicing",
+                    "harmony_offset",
+                    "top",
+                    "bottom",
+                    "pick",
+                    "strum",
+                    "stagger",
+                    "tilt",
                 ] {
                     note.fields.remove(name);
                 }
@@ -3029,6 +3069,7 @@ impl<'a> Compiler<'a> {
                 "voicing",
                 "harmony",
                 "voicings",
+                "harmony_offset",
             ],
         )?;
         let pattern = self.one_reference(
@@ -3106,7 +3147,7 @@ impl<'a> Compiler<'a> {
     /// nothing.
     fn supply_of(&self, path: &[String], object: &Object) -> CResult<Option<Supply>> {
         let supply = self.models.supplies.get(path);
-        let written = ["voicing", "harmony", "voicings"]
+        let written = ["voicing", "harmony", "voicings", "harmony_offset"]
             .iter()
             .any(|name| object.field(name).is_some());
         if supply.is_none() && written {
@@ -6441,6 +6482,7 @@ fn instance_descriptor(
         input_channels: instance.effect_input,
         controls,
         receives: libraries.instance_receives(instance),
+        output_ports: libraries.instance_output_ports(instance),
     })
 }
 

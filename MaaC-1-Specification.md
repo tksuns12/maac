@@ -270,7 +270,7 @@ Source event durations may extend past score end, but effective note-offs are tr
 
 ### 5.1 Tempo map
 
-`tempo.points` is a nonempty list `(q_position, positive_bpm, shape)`, strictly increasing in score position. Shape is `step` or `linear`; the last shape must be `step`. Shape describes the outgoing interval. Before the first and after the last point, the nearest endpoint tempo is held.
+`tempo.points` is a nonempty list `(q_position, positive_bpm, shape)`, strictly increasing in score position except that two adjacent points may share a score position `q` when terminating a `linear` ramp and immediately jumping to a new tempo: `points[i].q == points[i-1].q` is permitted iff `i >= 2`, `points[i-2].q < points[i-1].q`, `points[i-2].shape == linear`, `points[i-1].shape == step`, and `points[i].bpm != points[i-1].bpm`. In that case `points[i-1]` provides the right endpoint of the incoming ramp and `points[i]` sets the instantaneous tempo and outgoing shape at `q` (right-continuous: `B(q) = points[i].bpm`). Shape is `step` or `linear`; the last shape must be `step`. Shape describes the outgoing interval. Before the first and after the last point, the nearest endpoint tempo is held.
 
 Let `B(q)` be the resulting positive quarter-notes-per-minute function. The
 absolute physical-time origin is `T(0) = 0`. Absolute physical time is:
@@ -510,12 +510,13 @@ addresses `d1.5` where a four-pitch voicing is supplied is `E_INSTANCE_TARGET`,
 as for any missing occurrence.
 
 A use or placement may instead supply a harmony: `harmony = &h` with
-`voicings = &v`, which come together and not beside `voicing` (`E_RANGE`). A
-`harmony` requires a positive musical `length` and `chords`, a nonempty list
-of `(position, name)` pairs: positions start at 0q, strictly increase and
-stay under `length`, and names are nonempty strings. A `voicings` requires
-`chords`, a nonempty list of `(name, &voicing)` pairs with distinct names.
-Names are compared exactly and never parsed as chord symbols.
+`voicings = &v`, which come together and not beside `voicing` (`E_RANGE`), and
+an optional `harmony_offset` in `q` units (default `0q`, rejected without
+`harmony` as `E_RANGE`). A `harmony` requires a positive musical `length` and
+`chords`, a nonempty list of `(position, name)` pairs: positions start at 0q,
+strictly increase and stay under `length`, and names are nonempty strings. A
+`voicings` requires `chords`, a nonempty list of `(name, &voicing)` pairs with
+distinct names. Names are compared exactly and never parsed as chord symbols.
 
 ```maac
 harmony verse_chords { length = 8q; chords = [(0q, "G"), (4q, "D")]; }
@@ -523,17 +524,26 @@ voicings guitar_voicings { chords = [("G", &g_open), ("D", &d_four)]; }
 place strums { pattern = &strum_bar; track = &guitar; at = 0q; count = 4; harmony = &verse_chords; voicings = &guitar_voicings; }
 ```
 
-A chord without `pitches` or `voicing` whose nearest supplier names a
-harmony plays the voicing that `voicings` maps to the harmony's chord at the
-chord's position: its onset in the supplier's pattern, counting the
-supplier's repetitions (repetition `i` of a pattern of length `L` adds
-`i*L`), placed by nested uses as §9 says, before the supplier's own
-`stretch` and before the groove. The chord at position `p` is the last entry
-at or before `p mod length`, so a harmony repeats every `length`. Above,
-`strums` plays G, D, G, D. A name that `voicings` does not map is
-`E_REFERENCE` at the chord occurrence, naming the chord, the name, the
-harmony, the voicings and the supplier. All other rules for supplied
-voicings apply to the voicing found.
+A chord without `pitches` or `voicing` may also declare an optional
+`harmony_offset` in `q` units (default `0q`; rejected beside `pitches` or
+`voicing`, or when nonzero under a plain supplied `voicing`, as `E_RANGE`). A
+chord whose nearest supplier names a harmony plays the voicing that `voicings`
+maps to the harmony's chord at the chord's lookup position: its onset in the
+supplier's pattern, counting the supplier's repetitions (repetition `i` of a
+pattern of length `L` adds `i*L`), placed by nested uses as §9 says, before the
+supplier's own `stretch` and before the groove, plus the supplier's
+`harmony_offset` and the chord's own `harmony_offset` (scaled by any enclosing
+nested uses' `stretch`). The chord at position `p` is the last entry at or
+before `p mod length` (Euclidean modulo, so negative offsets wrap cleanly), so
+a harmony repeats every `length`. A supplier `harmony_offset` lets a placement
+or `use` enter a progression mid-cycle; a chord `harmony_offset` lets an
+individual chord anticipate a coming harmony change (positive offset) or
+suspend the previous harmony (negative offset) without moving its sounding
+onset. The execution hash (§20.2) leaves out `harmony_offset` when it equals
+`0q`, so existing documents keep their hash. Above, `strums` plays G, D, G, D.
+A name that `voicings` does not map is `E_REFERENCE` at the chord occurrence,
+naming the chord, the name, the harmony, the voicings and the supplier. All
+other rules for supplied voicings apply to the voicing found.
 
 Because `pick` counts positions rather than naming pitches, one pattern can
 arpeggiate every chord of a harmony. Placed with `count = 4`, `harmony =

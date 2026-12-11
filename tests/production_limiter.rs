@@ -186,7 +186,11 @@ fn configuration_and_parameters_are_validated() {
         DiagnosticCode::Range
     );
     assert_eq!(
-        code(limiter("channels = 1;", "gain = -1dB;")),
+        code(limiter("channels = 1;", "gain = -25dB;")),
+        DiagnosticCode::Range
+    );
+    assert_eq!(
+        code(limiter("channels = 1;", "gain = 25dB;")),
         DiagnosticCode::Range
     );
     assert_eq!(
@@ -233,4 +237,28 @@ fn an_engine_renders_the_same_twice() {
     };
     let first = render();
     assert_eq!(render(), first);
+}
+
+#[test]
+fn negative_gain_attenuates_input_without_limiting() {
+    let reference = frames(&source(
+        TONE,
+        &limiter("channels = 1;", "gain = 0dB; ceiling = 0dB;"),
+    ));
+    let attenuated = frames(&source(
+        TONE,
+        &limiter("channels = 1;", "gain = -6dB; ceiling = 0dB;"),
+    ));
+    let expected_scale = 10.0_f64.powf(-6.0 / 20.0);
+    let peak_ref = reference.iter().map(|f| f[0].abs()).fold(0.0_f64, f64::max);
+    let peak_att = attenuated
+        .iter()
+        .map(|f| f[0].abs())
+        .fold(0.0_f64, f64::max);
+    assert!(peak_ref > 0.4);
+    assert!(
+        (peak_att - peak_ref * expected_scale).abs() < 1e-6,
+        "peak_att={peak_att} expected={}",
+        peak_ref * expected_scale
+    );
 }

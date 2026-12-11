@@ -466,7 +466,12 @@ fn extract_sampled_tempo_points(plan: &PlanArtifact, score_end_q: f64) -> Vec<(f
 
     let mut out: Vec<(f64, f64)> = Vec::new();
     for (idx, &(q0, bpm0, shape)) in raw.iter().enumerate() {
-        out.push((q0, bpm0));
+        let followed_by_jump = raw
+            .get(idx + 1)
+            .is_some_and(|&(next_q, _, _)| (next_q - q0).abs() < 1e-9);
+        if !followed_by_jump {
+            out.push((q0, bpm0));
+        }
         if shape != Interpolation::Step {
             if let Some(&(q1, bpm1, _)) = raw.get(idx + 1) {
                 let end_q = q1.min(score_end_q.max(q0));
@@ -493,10 +498,28 @@ fn eval_tempo_at_q(plan: &PlanArtifact, q: f64) -> f64 {
         .filter_map(|pt| Some((pt.q.to_f64()?, pt.bpm.to_f64()?, pt.shape)))
         .collect();
     if pts.is_empty() {
-        120.0
-    } else {
-        eval_piecewise_f64(&pts, q).clamp(20.0, 360.0)
+        return 120.0;
     }
+    if q < pts[0].0 {
+        return pts[0].1.clamp(20.0, 360.0);
+    }
+    for pair in pts.windows(2) {
+        let (x0, y0, shape) = pair[0];
+        let (x1, y1, _) = pair[1];
+        if x1 <= x0 {
+            continue;
+        }
+        if q < x1 {
+            let bpm = if shape == Interpolation::Step {
+                y0
+            } else {
+                let t = ((q - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                y0 + t * (y1 - y0)
+            };
+            return bpm.clamp(20.0, 360.0);
+        }
+    }
+    pts.last().map(|p| p.1).unwrap_or(120.0).clamp(20.0, 360.0)
 }
 
 fn extract_plan_midi(

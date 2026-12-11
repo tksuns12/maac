@@ -459,8 +459,8 @@ impl GraphProcessor {
             ],
             Self::Sample { channels, .. }
             | Self::Gain { channels }
-            | Self::OnePole { channels }
-            | Self::HighPass { channels }
+            | Self::OnePole { channels, .. }
+            | Self::HighPass { channels, .. }
             | Self::Svf { channels, .. }
             | Self::Drive { channels }
             | Self::Mix { channels }
@@ -1199,7 +1199,10 @@ pub(crate) const ONEPOLE: Declaration = Declaration {
     input: Input::One(Channels::Config, Read::Now),
     work: Work::Units(1),
     memory: Memory::None,
-    config: CHANNELS_ONLY,
+    config: Config::Keys(&[
+        required("channels", CHANNELS),
+        late("clamp", Holds::Boolean, ConfigValue::Boolean(false)),
+    ]),
 };
 
 pub(crate) const HIGHPASS: Declaration = Declaration {
@@ -1217,7 +1220,10 @@ pub(crate) const HIGHPASS: Declaration = Declaration {
     input: Input::One(Channels::Config, Read::Now),
     work: Work::Units(1),
     memory: Memory::None,
-    config: CHANNELS_ONLY,
+    config: Config::Keys(&[
+        required("channels", CHANNELS),
+        late("clamp", Holds::Boolean, ConfigValue::Boolean(false)),
+    ]),
 };
 
 pub(crate) const SVF: Declaration = Declaration {
@@ -1256,6 +1262,7 @@ pub(crate) const SVF: Declaration = Declaration {
     memory: Memory::None,
     config: Config::Keys(&[
         required("channels", CHANNELS),
+        late("clamp", Holds::Boolean, ConfigValue::Boolean(false)),
         required("mode", Holds::Symbol(&["lowpass", "bandpass", "highpass"])),
     ]),
 };

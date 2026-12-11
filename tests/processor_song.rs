@@ -214,11 +214,13 @@ fn the_song_of_every_processor_compiles_normalizes_and_is_charged_as_pinned() {
     assert_eq!(actual, PINNED, "{actual}");
 }
 
-/// Measured on the code before any processor fact moved (5a85b4e).
+/// Measured on the code before any processor fact moved (5a85b4e), with `N(A)`
+/// updated for F59 (`late("clamp", false)` on `synth.onepole/1`, `synth.highpass/1`,
+/// and `synth.svf/1`); `plan`, `execution`, and `work` are unchanged.
 const PINNED: &str = "\
 plan sha256:ad8279137b72e555f4a3641ddfc841d829e4dc233debb608d82237e69dec28e2
 execution sha256:d70e2a3f3921bc07037e8036fb36c19feef59edbdba49cb0ccbc3006bdbe627c
-N(A) sha256:bb3692fc6e535cf416c78f5a6c628f7b7b5f2638fb42843fa0517221bc759969
+N(A) sha256:346ea2eb46b76797e2a834cdab3ad158f24262dbdf5c56a511367616ced6e26e
 work 7354084
 ";
 

@@ -59,6 +59,18 @@ impl Unplayable {
         }
     }
 
+    /// Chord `chord` sets a nonzero `harmony_offset`, but its supplier gave
+    /// one voicing rather than a harmony.
+    pub(crate) fn harmony_offset_needs_harmony(chord: &str, by: &str) -> Self {
+        Self {
+            code: DiagnosticCode::Range,
+            message: format!(
+                "chord `{chord}` sets `harmony_offset`, which needs a `harmony` (from {by})"
+            ),
+            field: Some("harmony_offset"),
+        }
+    }
+
     /// The chord's `top`, `bottom`, `pick` or a per-member list does not
     /// fit its pitches.
     pub(crate) fn misfit(misfit: &Misfit) -> Self {
@@ -214,6 +226,7 @@ mod tests {
         let harmony = Supply::Harmony {
             harmony: "turn".into(),
             voicings: "strings".into(),
+            offset: BigRational::from_integer(0.into()),
         };
         assert_eq!(
             origin(&harmony, "d", Some("D"), "placement `main`"),

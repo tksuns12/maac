@@ -65,7 +65,10 @@ listen before you call a track finished.
   harmony and the part's voicings:
   `place piano_verse { pattern = &pno_pulse; track = &piano_notes; at = 16q; count = 8; harmony = &verse_chords; voicings = &piano_voicings; }`.
   Each chord plays the voicing for the chord sounding at its own position,
-  and every part reads the same harmony. A rhythm that changes within a
+  and every part reads the same harmony. Use `harmony_offset = 16q` on a
+  `place` or `use` to enter mid-progression, and `harmony_offset = 1/2q` (or
+  negative) on an individual `chord` leaf for syncopated anticipations or
+  suspensions. A rhythm that changes within a
   section is a short pattern of `use` lines. Name these objects by role,
   such as `verse_chords` and `piano_voicings`: a harmony called `bridge`
   clashes with a region of that name, and voicings called `piano` with the
@@ -147,8 +150,12 @@ listen before you call a track finished.
   `node drums { instrument = &studio.drums; }`, and write `hit` leaves such as
   `hit k1 { at = 0q; key = "kick"; velocity = 0.85; }`. Keys are `kick`,
   `snare`, `clap`, `hat`, `open_hat`, `low_tom`, `high_tom` and `crash`; set
-  each drum with `kick_level`, `hat_pan` and so on. A kit has one output, so
-  a drum that needs its own send or effect stays a separate instrument node.
+  each drum with `kick_level`, `hat_pan` and so on. Alongside `&drums:out`
+  (the full mix), every kit also exposes per-piece parallel output ports such as
+  `&drums:snare` and `&drums:kick` — tap `&drums:snare` straight into a reverb
+  or delay send, route `&drums:kick` straight into a compressor `:sidechain`, or
+  split pieces onto separate buses without splitting the kit into separate
+  nodes.
 - Connect everything to an explicit stereo `core.sum/1` bus.
 - Name nodes by their role, such as `strum` or `picking`, not after an
   instrument library. Imports, nodes and every other top-level object share

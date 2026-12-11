@@ -111,7 +111,7 @@ impl Limiter {
             ));
         }
         for (name, value, minimum, maximum) in [
-            ("gain", params.gain, 0.0, 24.0),
+            ("gain", params.gain, -24.0, 24.0),
             ("ceiling", params.ceiling, -24.0, 0.0),
             ("release", params.release, 0.001, 5.0),
         ] {

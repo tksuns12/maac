@@ -243,7 +243,7 @@
   audio input in the same sample: yes
   sample work: 1
   slots: cutoff
-  N(A) config defaults: {}
+  N(A) config defaults: {"clamp":{"t":"boolean","v":false}}
   cutoff: Hz, sample, default 1000, (0, 24000)
 {"kind":"synth.onepole/1","channels":2}
   channels: out 2, audio in 2, many inputs no
@@ -251,7 +251,7 @@
   audio input in the same sample: yes
   sample work: 1
   slots: cutoff
-  N(A) config defaults: {}
+  N(A) config defaults: {"clamp":{"t":"boolean","v":false}}
   cutoff: Hz, sample, default 1000, (0, 24000)
 {"kind":"synth.highpass/1","channels":1}
   channels: out 1, audio in 1, many inputs no
@@ -259,7 +259,7 @@
   audio input in the same sample: yes
   sample work: 1
   slots: cutoff
-  N(A) config defaults: {}
+  N(A) config defaults: {"clamp":{"t":"boolean","v":false}}
   cutoff: Hz, sample, default 1000, (0, 24000)
 {"kind":"synth.highpass/1","channels":2}
   channels: out 2, audio in 2, many inputs no
@@ -267,7 +267,7 @@
   audio input in the same sample: yes
   sample work: 1
   slots: cutoff
-  N(A) config defaults: {}
+  N(A) config defaults: {"clamp":{"t":"boolean","v":false}}
   cutoff: Hz, sample, default 1000, (0, 24000)
 {"kind":"synth.svf/1","channels":1,"mode":"lowpass"}
   channels: out 1, audio in 1, many inputs no
@@ -275,7 +275,7 @@
   audio input in the same sample: yes
   sample work: 2
   slots: cutoff ratio q
-  N(A) config defaults: {}
+  N(A) config defaults: {"clamp":{"t":"boolean","v":false}}
   cutoff: Hz, sample, default 1000, [0, 24000)
   q: 1, sample, default 707/1000, [1/10, 40]
   ratio: 1, sample, default 0, [0, 64]
@@ -286,7 +286,7 @@
   audio input in the same sample: yes
   sample work: 2
   slots: cutoff ratio q
-  N(A) config defaults: {}
+  N(A) config defaults: {"clamp":{"t":"boolean","v":false}}
   cutoff: Hz, sample, default 1000, [0, 24000)
   q: 1, sample, default 707/1000, [1/10, 40]
   ratio: 1, sample, default 0, [0, 64]

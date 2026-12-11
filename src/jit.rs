@@ -92,10 +92,12 @@ pub enum JitNodeKind {
     OnePole {
         channels: usize,
         highpass: bool,
+        clamp: bool,
     },
     Svf {
         channels: usize,
         mode: u8,
+        clamp: bool,
         slot_cutoff: usize,
         slot_ratio: usize,
         slot_q: usize,
@@ -1021,9 +1023,45 @@ pub fn compile_graph_jit(
                         node_l[node_idx] = out_l;
                         node_r[node_idx] = out_r;
                     }
-                    JitNodeKind::OnePole { channels, highpass } => {
+                    JitNodeKind::OnePole {
+                        channels,
+                        highpass,
+                        clamp,
+                    } => {
                         // inline_state: [0]=prev0, [1]=prev1, [2]=cached_cutoff_bits, [3]=cached_a
-                        let cutoff = load_param(fb, 0); // slot::ONEPOLE_CUTOFF == 0
+                        let raw_cutoff = load_param(fb, 0); // slot::ONEPOLE_CUTOFF == 0
+                        let cutoff = if clamp {
+                            let inf = fb.ins().f64const(f64::INFINITY);
+                            let c_ord = fb.ins().fcmp(FloatCC::Ordered, raw_cutoff, raw_cutoff);
+                            let c_abs = fb.ins().fabs(raw_cutoff);
+                            let c_ninf = fb.ins().fcmp(FloatCC::LessThan, c_abs, inf);
+                            let c_fin = fb.ins().band(c_ord, c_ninf);
+                            let fin_ok_b = fb.create_block();
+                            let fin_fail_b = fb.create_block();
+                            fb.ins().brif(c_fin, fin_ok_b, &[], fin_fail_b, &[]);
+                            fb.switch_to_block(fin_fail_b);
+                            fb.seal_block(fin_fail_b);
+                            let err_c = fb
+                                .ins()
+                                .iconst(ptr_type, errors.onepole_invalid as usize as i64);
+                            fb.ins().call_indirect(
+                                nonfinite_sig_ref,
+                                err_c,
+                                &[compiled_node, error_out],
+                            );
+                            fb.ins().return_(&[offset]);
+                            fb.switch_to_block(fin_ok_b);
+                            fb.seal_block(fin_ok_b);
+                            let min_c = fb.ins().f64const(1.0);
+                            let max_ratio = fb.ins().f64const(0.495);
+                            let max_c = fb.ins().fmul(rate, max_ratio);
+                            let lt_min = fb.ins().fcmp(FloatCC::LessThan, raw_cutoff, min_c);
+                            let gt_max = fb.ins().fcmp(FloatCC::GreaterThan, raw_cutoff, max_c);
+                            let hi_clamped = fb.ins().select(gt_max, max_c, raw_cutoff);
+                            fb.ins().select(lt_min, min_c, hi_clamped)
+                        } else {
+                            raw_cutoff
+                        };
                         let cutoff_bits = fb.ins().bitcast(I64, mem, cutoff);
                         let cached_bits =
                             fb.ins()
@@ -1128,6 +1166,7 @@ pub fn compile_graph_jit(
                     JitNodeKind::Svf {
                         channels,
                         mode,
+                        clamp,
                         slot_cutoff,
                         slot_ratio,
                         slot_q,
@@ -1137,7 +1176,39 @@ pub fn compile_graph_jit(
                         let q = load_param(fb, slot_q);
                         let ratio = load_param(fb, slot_ratio);
                         let p_rat = fb.ins().fmul(pitch_hz, ratio);
-                        let cutoff = fb.ins().fadd(p_rat, base_cutoff);
+                        let raw_cutoff = fb.ins().fadd(p_rat, base_cutoff);
+                        let cutoff = if clamp {
+                            let inf = fb.ins().f64const(f64::INFINITY);
+                            let c_ord = fb.ins().fcmp(FloatCC::Ordered, raw_cutoff, raw_cutoff);
+                            let c_abs = fb.ins().fabs(raw_cutoff);
+                            let c_ninf = fb.ins().fcmp(FloatCC::LessThan, c_abs, inf);
+                            let c_fin = fb.ins().band(c_ord, c_ninf);
+                            let fin_ok_b = fb.create_block();
+                            let fin_fail_b = fb.create_block();
+                            fb.ins().brif(c_fin, fin_ok_b, &[], fin_fail_b, &[]);
+                            fb.switch_to_block(fin_fail_b);
+                            fb.seal_block(fin_fail_b);
+                            let err_c = fb
+                                .ins()
+                                .iconst(ptr_type, errors.svf_cutoff_invalid as usize as i64);
+                            fb.ins().call_indirect(
+                                svf_err_sig_ref,
+                                err_c,
+                                &[compiled_node, raw_cutoff, rate, error_out],
+                            );
+                            fb.ins().return_(&[offset]);
+                            fb.switch_to_block(fin_ok_b);
+                            fb.seal_block(fin_ok_b);
+                            let min_c = fb.ins().f64const(1.0);
+                            let max_ratio = fb.ins().f64const(0.495);
+                            let max_c = fb.ins().fmul(rate, max_ratio);
+                            let lt_min = fb.ins().fcmp(FloatCC::LessThan, raw_cutoff, min_c);
+                            let gt_max = fb.ins().fcmp(FloatCC::GreaterThan, raw_cutoff, max_c);
+                            let hi_clamped = fb.ins().select(gt_max, max_c, raw_cutoff);
+                            fb.ins().select(lt_min, min_c, hi_clamped)
+                        } else {
+                            raw_cutoff
+                        };
 
                         let c_bits = fb.ins().bitcast(I64, mem, cutoff);
                         let q_bits = fb.ins().bitcast(I64, mem, q);

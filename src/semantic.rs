@@ -326,6 +326,9 @@ pub(crate) struct InstrumentNodeDescriptor {
     pub controls: BTreeMap<String, ParameterSpec>,
     /// What its event port plays; an effect has none.
     pub receives: Option<Receives>,
+    /// Additional per-piece audio output port names (e.g. kit piece IDs)
+    /// exposed alongside the standard `out` port.
+    pub output_ports: Vec<String>,
 }
 
 /// Normalized processor metadata retained for compiler consumers.
@@ -1488,7 +1491,8 @@ impl<'a> Validator<'a> {
                 vec!["points".into()],
             );
         }
-        let mut previous: Option<BigRational> = None;
+        let mut prev2: Option<(BigRational, BigRational, Option<&str>)> = None;
+        let mut prev1: Option<(BigRational, BigRational, Option<&str>)> = None;
         for (index, point) in points.iter().enumerate() {
             let point_path = field_path(path, "points");
             let ValueKind::Tuple(items) = &point.kind else {
@@ -1514,18 +1518,6 @@ impl<'a> Validator<'a> {
             ) else {
                 continue;
             };
-            if let Some(previous) = &previous {
-                if position <= *previous {
-                    self.push(
-                        DiagnosticCode::Tempo,
-                        "tempo point positions must be strictly increasing",
-                        Some(items[0].span),
-                        point_path.clone(),
-                        vec![index.to_string()],
-                    );
-                }
-            }
-            previous = Some(position.clone());
             let Some(bpm) = self.quantity_at(
                 &items[1],
                 &[Unit::Bpm],
@@ -1545,6 +1537,35 @@ impl<'a> Validator<'a> {
                 );
             }
             let shape = items[2].as_symbol();
+            if let Some((ref p1_pos, ref p1_bpm, p1_shape)) = prev1 {
+                if position < *p1_pos {
+                    self.push(
+                        DiagnosticCode::Tempo,
+                        "tempo point positions must be strictly increasing",
+                        Some(items[0].span),
+                        point_path.clone(),
+                        vec![index.to_string()],
+                    );
+                } else if position == *p1_pos {
+                    let valid_jump = self.allow_ramps
+                        && prev2.as_ref().is_some_and(|(p2_pos, _, p2_shape)| {
+                            p2_pos < p1_pos && *p2_shape == Some("linear")
+                        })
+                        && p1_shape == Some("step")
+                        && bpm != *p1_bpm;
+                    if !valid_jump {
+                        self.push(
+                            DiagnosticCode::Tempo,
+                            "tempo point positions must strictly increase unless jumping from a linear ramp's step end to a new BPM",
+                            Some(items[0].span),
+                            point_path.clone(),
+                            vec![index.to_string()],
+                        );
+                    }
+                }
+            }
+            prev2 = prev1;
+            prev1 = Some((position, bpm, shape));
             if !matches!(shape, Some("step" | "linear")) {
                 self.push(
                     DiagnosticCode::Tempo,
@@ -1931,6 +1952,7 @@ impl<'a> Validator<'a> {
                 "dur",
                 "pitches",
                 "voicing",
+                "harmony_offset",
                 "top",
                 "bottom",
                 "pick",
@@ -1951,6 +1973,18 @@ impl<'a> Validator<'a> {
         self.validate_note_gate(object, path);
         self.validate_join_fields(object, path);
         self.validate_strum(object, path);
+        self.validate_quantity_field(object, path, "harmony_offset", &[Unit::Q]);
+        if let Some(field) = object.field("harmony_offset") {
+            if object.field("pitches").is_some() || object.field("voicing").is_some() {
+                self.push(
+                    DiagnosticCode::Range,
+                    "chord.harmony_offset cannot sit beside `pitches` or `voicing`",
+                    Some(field.value.span),
+                    path.to_vec(),
+                    vec!["harmony_offset".into()],
+                );
+            }
+        }
         let members = self.validate_played(object, path);
         if let Some(members) = members {
             self.validate_tilt(object, path, members);
@@ -2148,6 +2182,7 @@ impl<'a> Validator<'a> {
                 "voicing",
                 "harmony",
                 "voicings",
+                "harmony_offset",
                 "label",
             ],
             &[],
@@ -2198,6 +2233,7 @@ impl<'a> Validator<'a> {
                 "voicing",
                 "harmony",
                 "voicings",
+                "harmony_offset",
                 "label",
             ],
             &[],
@@ -5219,6 +5255,18 @@ impl<'a> Validator<'a> {
                         );
                     }
                     if let Some(instrument) = self.instrument_nodes.get(&id) {
+                        for port in &instrument.output_ports {
+                            self.references.insert(
+                                format!("&{id}:{port}"),
+                                ReferenceTarget::Port {
+                                    node: id.to_owned(),
+                                    port: port.clone(),
+                                    direction: PortDirection::Output,
+                                    kind: PortKind::Audio,
+                                    channels: u32::from(instrument.channels),
+                                },
+                            );
+                        }
                         for (name, spec) in &instrument.controls {
                             self.references.insert(
                                 format!("&{id}.params.{name}"),
@@ -5401,7 +5449,25 @@ impl<'a> Validator<'a> {
             );
             return None;
         };
-        let Some(port) = ports.into_iter().find(|port| port.name == port_name) else {
+        let port = ports
+            .into_iter()
+            .find(|port| port.name == port_name)
+            .or_else(|| {
+                let instrument = self.instrument_nodes.get(node_id)?;
+                instrument
+                    .output_ports
+                    .iter()
+                    .any(|port| port == port_name)
+                    .then_some(PortDescriptor {
+                        name: "piece",
+                        direction: PortDirection::Output,
+                        kind: PortKind::Audio,
+                        channels: u32::from(instrument.channels),
+                        accepts_multiple: false,
+                        zero_default: true,
+                    })
+            });
+        let Some(port) = port else {
             self.push(
                 DiagnosticCode::Reference,
                 format!("node `{node_id}` has no port `{port_name}`"),

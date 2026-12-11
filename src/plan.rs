@@ -2541,13 +2541,38 @@ impl<'a> PlanView<'a> {
             .iter()
             .find(|node| *node.id == output.node)
             .ok_or_else(|| err("E_REFERENCE", "output", "target node does not exist"))?;
-        let port = port_descriptor(node, &output.port, false)
+        let port = self
+            .node_port_descriptor(node, &output.port, false)
             .filter(|p| p.kind == PortKind::Audio)
             .ok_or_else(|| err("E_PORT_TYPE", "output", "target is not an audio output"))?;
         if !(1..=2).contains(&port.channels) {
             return Err(err("E_PORT_TYPE", "output", "target layout is unsupported"));
         }
         Ok(port.channels)
+    }
+
+    fn node_port_descriptor(
+        &self,
+        node: NodeView<'_>,
+        port: &str,
+        input: bool,
+    ) -> Option<PortDescriptor> {
+        if let Some(descriptor) = port_descriptor(node, port, input) {
+            return Some(descriptor);
+        }
+        if !input {
+            if let ProcessorView::Core(Processor::KitInstrument { kit, channels }) = node.processor
+            {
+                if self.kit_program(kit).and_then(|k| k.piece(port)).is_some() {
+                    return Some(PortDescriptor {
+                        kind: PortKind::Audio,
+                        channels: *channels,
+                        summing: false,
+                    });
+                }
+            }
+        }
+        None
     }
 
     /// Look up a reusable graph program embedded in this standalone plan.
@@ -3735,8 +3760,9 @@ impl<'a> PlanView<'a> {
                     "output node does not exist",
                 )
             })?;
-        let output_port =
-            port_descriptor(output_node, &output.output.port, false).ok_or_else(|| {
+        let output_port = self
+            .node_port_descriptor(output_node, &output.output.port, false)
+            .ok_or_else(|| {
                 err(
                     "E_PORT_TYPE",
                     "output.output",
@@ -3856,7 +3882,7 @@ impl<'a> PlanView<'a> {
                 "tempo map must not be empty",
             ));
         }
-        let mut previous: Option<&Rational> = None;
+        let allow_jumps = matches!(self.version, 3..=7);
         for (index, point) in self.tempo.points.iter().enumerate() {
             rational_bit_limit(&point.q, limits, format!("tempo.points[{index}].q"))?;
             rational_bit_limit(&point.bpm, limits, format!("tempo.points[{index}].bpm"))?;
@@ -3867,13 +3893,28 @@ impl<'a> PlanView<'a> {
                     "tempo must be positive",
                 ));
             }
-            if let Some(previous) = previous {
-                if point.q <= *previous {
+            if index > 0 {
+                let prev = &self.tempo.points[index - 1];
+                if point.q < prev.q {
                     return Err(err(
                         "E_TEMPO",
                         "tempo.points",
                         "tempo positions must increase",
                     ));
+                } else if point.q == prev.q {
+                    let valid_jump = allow_jumps
+                        && index >= 2
+                        && self.tempo.points[index - 2].q < prev.q
+                        && self.tempo.points[index - 2].shape == Interpolation::Linear
+                        && prev.shape == Interpolation::Step
+                        && point.bpm != prev.bpm;
+                    if !valid_jump {
+                        return Err(err(
+                            "E_TEMPO",
+                            "tempo.points",
+                            "tempo positions must increase",
+                        ));
+                    }
                 }
             }
             if point.shape != Interpolation::Step
@@ -3885,7 +3926,6 @@ impl<'a> PlanView<'a> {
                     "standalone plans require step tempo for exact inverse scheduling",
                 ));
             }
-            previous = Some(&point.q);
         }
         if !matches!(self.version, 3..=7) {
             self.tempo.checked()?;
@@ -4502,8 +4542,9 @@ impl<'a> PlanView<'a> {
                     "destination node does not exist",
                 )
             })?;
-            let from =
-                port_descriptor(*from_node, &connection.from.port, false).ok_or_else(|| {
+            let from = self
+                .node_port_descriptor(*from_node, &connection.from.port, false)
+                .ok_or_else(|| {
                     err(
                         "E_PORT_TYPE",
                         format!("connections.{}.from", connection.id),
@@ -7024,7 +7065,7 @@ pub(crate) fn production_parameter_bounds(
         (Processor::Compressor { .. }, "makeup") => (-24, 24, 1, false),
         (Processor::Reverb { .. }, "decay") => (1, 300, 10, false),
         (Processor::Reverb { .. }, "mix") => (0, 1, 1, false),
-        (Processor::Limiter { .. }, "gain") => (0, 24, 1, false),
+        (Processor::Limiter { .. }, "gain") => (-24, 24, 1, false),
         (Processor::Limiter { .. }, "ceiling") => (-24, 0, 1, false),
         (Processor::Limiter { .. }, "release") => (1, 5000, 1000, false),
         _ => return None,

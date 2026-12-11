@@ -167,6 +167,7 @@ fn the_wire_form_is_strict_and_round_trips() {
     let processor = GraphProcessor::Svf {
         channels: 2,
         mode: SvfMode::Bandpass,
+        clamp: false,
     };
     assert_eq!(processor.identity(), "synth.svf/1");
     let wire = serde_json::json!({"kind": "synth.svf/1", "channels": 2, "mode": "bandpass"});

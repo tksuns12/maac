@@ -582,6 +582,21 @@ impl LibrarySet {
         }
     }
 
+    /// Additional per-piece audio output port names exposed by a resolved kit
+    /// instance, alongside its standard `out` port. Non-kit instances expose
+    /// only `out`.
+    pub(crate) fn instance_output_ports(&self, instance: &ResolvedInstance) -> Vec<String> {
+        if instance.kit {
+            self.kits
+                .iter()
+                .find(|kit| kit.id == instance.program_id)
+                .map(|kit| kit.pieces.iter().map(|piece| piece.id.clone()).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn entry_document(&self) -> Document {
         self.entry_document.clone()
     }
@@ -1910,6 +1925,14 @@ fn lower_kit(
         .values()
         .filter(|child| child.kind == "piece")
     {
+        if matches!(piece.id.as_str(), "out" | "events") {
+            return Err(object_error(
+                DiagnosticCode::Range,
+                file,
+                piece,
+                "kit piece id cannot be reserved port name `out` or `events`",
+            ));
+        }
         exact_fields(
             piece,
             &[
@@ -2373,13 +2396,16 @@ fn lower_graph_node(
         },
         "synth.onepole/1" => GraphProcessor::OnePole {
             channels: config.count("channels"),
+            clamp: config.boolean("clamp"),
         },
         "synth.highpass/1" => GraphProcessor::HighPass {
             channels: config.count("channels"),
+            clamp: config.boolean("clamp"),
         },
         "synth.svf/1" => GraphProcessor::Svf {
             channels: config.count("channels"),
             mode: config.symbol("mode"),
+            clamp: config.boolean("clamp"),
         },
         "synth.drive/1" => GraphProcessor::Drive {
             channels: config.count("channels"),

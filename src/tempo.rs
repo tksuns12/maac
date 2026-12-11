@@ -365,10 +365,25 @@ impl RampTempoMap {
             );
             point.bpm = Rational::new(point.bpm.numer().clone(), point.bpm.denom().clone());
         }
+        let ordered = points.iter().enumerate().all(|(i, p)| {
+            if i == 0 {
+                return true;
+            }
+            let prev = &points[i - 1];
+            if p.position_q > prev.position_q {
+                true
+            } else if p.position_q == prev.position_q {
+                i >= 2
+                    && points[i - 2].position_q < prev.position_q
+                    && points[i - 2].shape == TempoShape::Linear
+                    && prev.shape == TempoShape::Step
+                    && p.bpm != prev.bpm
+            } else {
+                false
+            }
+        });
         if points.iter().any(|p| p.bpm <= Rational::zero())
-            || points
-                .windows(2)
-                .any(|p| p[0].position_q >= p[1].position_q)
+            || !ordered
             || points.last().unwrap().shape != TempoShape::Step
         {
             return Err(error(
