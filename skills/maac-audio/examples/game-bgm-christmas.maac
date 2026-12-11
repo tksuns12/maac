@@ -1,0 +1,250 @@
+maac 1;
+
+// Seasonal variation of game-bgm-base.maac: keeps 100% of the original melody,
+// chords, bass, pad, and drums untouched, and layers only a sparkling glockenspiel
+// chime + subtle sleigh-bell shaker on top.
+
+project bgm_christmas {
+  score = [0q, 32q];
+  rate = 48000Hz;
+  tempo = &clock;
+  meter = &metre;
+  output = &master:out;
+  tail = 2s;
+  requires = ["maac.production/1"];
+}
+
+tempo clock { points = [(0q, 112bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+
+import studio { builtin = "std/studio/1.2.0"; }
+import basic { builtin = "std/basic/1.0.0"; }
+
+// Custom airy sleigh-bell burst (high-passed noise + dense shimmer, avoids metallic ringing)
+instrument sleigh_shaker {
+  channels = 2;
+  voice v {
+    channels = 1;
+    amplitude = &amp;
+    output = &bp:out;
+    node amp { type = "synth.adsr/1"; params = { attack = 4ms; decay = 110ms; sustain = 0; release = 80ms; }; }
+    node burst { type = "synth.noise/1"; config = { seed = 41; per_note = true; }; params = { level = 0.45; }; }
+    node hp { type = "synth.highpass/1"; config = { channels = 1; clamp = true; }; params = { cutoff = 6200Hz; }; }
+    node bp { type = "synth.svf/1"; config = { channels = 1; mode = bandpass; clamp = true; }; params = { cutoff = 9400Hz; q = 1.4; }; }
+    connect c1 { from = &burst:out; to = &hp:in; }
+    connect c2 { from = &hp:out; to = &bp:in; }
+  }
+  shared s {
+    channels = 2;
+    output = &pan:out;
+    node g { type = "synth.gain/1"; config = { channels = 1; }; params = { level = 0.26; }; }
+    node pan { type = "synth.pan/1"; params = { pan = 1/4; }; }
+    connect c1 { from = &input:out; to = &g:in; }
+    connect c2 { from = &g:out; to = &pan:in; }
+  }
+  control level { target = &s.g.params.level; default = 0.26; }
+}
+
+// Original instruments (identical to game-bgm-base.maac)
+node keys { instrument = &studio.piano; params = { level = 2.2; brightness = 2400Hz; }; }
+node lead { instrument = &studio.electric_piano; params = { level = 0.36; brightness = 1600Hz; pan = 1/10; }; }
+node bass_inst { instrument = &studio.bass; params = { level = 1.3; brightness = 180Hz; }; }
+node pad_inst { instrument = &studio.pad; params = { level = 0.30; brightness = 900Hz; }; }
+node drums {
+  instrument = &studio.drums;
+  params = {
+    kick_level = 0.94;
+    snare_level = 1.45;
+    hat_level = 0.46;
+    hat_pan = -1/6;
+  };
+}
+
+// Added seasonal layers
+node chimes { instrument = &basic.bell; params = { level = 0.14; brightness = 9000Hz; pan = -1/4; }; }
+node sleigh { instrument = &sleigh_shaker; params = { level = 0.32; }; }
+
+// Mix routing
+node pad_duck {
+  type = "fx.compressor/1";
+  config = { channels = 2; detector = external; sidechain_channels = 2; };
+  params = { threshold = -26dB; ratio = 4; knee = 4dB; attack = 5ms; release = 140ms; makeup = 0dB; };
+}
+node rev_bus { type = "core.sum/1"; config = { channels = 2; }; }
+node rev_snare_send { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.28; }; }
+node rev_lead_send { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.22; }; }
+node rev_chime_send { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.45; }; }
+node verb { type = "fx.reverb/1"; config = { channels = 2; }; params = { decay = 1.6s; mix = 1.0; }; }
+node verb_return { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.35; }; }
+
+node mix_bus { type = "core.sum/1"; config = { channels = 2; }; }
+node master {
+  type = "fx.limiter/1";
+  config = { channels = 2; };
+  params = { gain = 2dB; ceiling = -1.2dB; release = 120ms; };
+}
+
+connect c_pad_in { from = &pad_inst:out; to = &pad_duck:in; }
+connect c_kick_sc { from = &drums:kick; to = &pad_duck:sidechain; }
+
+connect c_snare_send { from = &drums:snare; to = &rev_snare_send:in; }
+connect c_snare_rev { from = &rev_snare_send:out; to = &rev_bus:in; }
+connect c_lead_send { from = &lead:out; to = &rev_lead_send:in; }
+connect c_lead_rev { from = &rev_lead_send:out; to = &rev_bus:in; }
+connect c_chime_send { from = &chimes:out; to = &rev_chime_send:in; }
+connect c_chime_rev { from = &rev_chime_send:out; to = &rev_bus:in; }
+connect c_rev_in { from = &rev_bus:out; to = &verb:in; }
+connect c_rev_ret { from = &verb:out; to = &verb_return:in; }
+
+connect c_keys_mix { from = &keys:out; to = &mix_bus:in; }
+connect c_lead_mix { from = &lead:out; to = &mix_bus:in; }
+connect c_bass_mix { from = &bass_inst:out; to = &mix_bus:in; }
+connect c_pad_mix { from = &pad_duck:out; to = &mix_bus:in; }
+connect c_drums_mix { from = &drums:out; to = &mix_bus:in; }
+connect c_chimes_mix { from = &chimes:out; to = &mix_bus:in; }
+connect c_sleigh_mix { from = &sleigh:out; to = &mix_bus:in; }
+connect c_verb_mix { from = &verb_return:out; to = &mix_bus:in; }
+connect c_master { from = &mix_bus:out; to = &master:in; }
+
+// Shared progression
+harmony prog {
+  length = 16q;
+  chords = [(0q, "C"), (4q, "G"), (8q, "Am"), (12q, "F")];
+}
+
+voicing v_c { pitches = [C3, E3, G3, B3]; }
+voicing v_g { pitches = [B2, D3, G3, A3]; }
+voicing v_am { pitches = [A2, C3, E3, G3]; }
+voicing v_f { pitches = [A2, C3, F3, G3]; }
+voicings key_voicings { chords = [("C", &v_c), ("G", &v_g), ("Am", &v_am), ("F", &v_f)]; }
+
+voicing b_c { pitches = [C2, G2]; }
+voicing b_g { pitches = [G1, D2]; }
+voicing b_am { pitches = [A1, E2]; }
+voicing b_f { pitches = [F1, C2]; }
+voicings bass_voicings { chords = [("C", &b_c), ("G", &b_g), ("Am", &b_am), ("F", &b_f)]; }
+
+voicing chime_c { pitches = [G5, C6, E6]; }
+voicing chime_g { pitches = [G5, B5, D6]; }
+voicing chime_am { pitches = [A5, C6, E6]; }
+voicing chime_f { pitches = [A5, C6, F6]; }
+voicings chime_voicings { chords = [("C", &chime_c), ("G", &chime_g), ("Am", &chime_am), ("F", &chime_f)]; }
+
+vary soft_vel { seed = 17; velocity = 3/50; }
+vary groove_feel { seed = 23; velocity = 1/20; timing = 6ms; }
+
+// Original patterns
+pattern comp_bar {
+  length = 4q;
+  chord c1 { at = 0q; dur = 3/2q; velocity = 0.62; strum = down; }
+  chord c2 { at = 2q; dur = 1q; velocity = 0.54; }
+  chord c_push { at = 7/2q; dur = 1/2q; velocity = 0.58; harmony_offset = 1/2q; }
+}
+
+pattern pad_bar {
+  length = 4q;
+  chord hold { at = 0q; dur = 4q; velocity = 0.52; }
+}
+
+pattern bass_bar {
+  length = 4q;
+  chord r1 { at = 0q; dur = 3/2q; pick = 1; velocity = 0.78; }
+  chord r2 { at = 2q; dur = 1q; pick = 2; velocity = 0.65; }
+  chord r3 { at = 3q; dur = 1q; pick = 1; velocity = 0.72; }
+}
+
+pattern melody_8bar {
+  length = 32q;
+  note m1 { at = 0q; dur = 1q; pitch = E5; velocity = 0.78; }
+  note m2 { at = 1q; dur = 1/2q; pitch = G5; velocity = 0.74; }
+  note m3 { at = 3/2q; dur = 3/2q; pitch = A5; velocity = 0.82; }
+  note m4 { at = 3q; dur = 1q; pitch = G5; velocity = 0.72; }
+
+  note m5 { at = 4q; dur = 3/2q; pitch = D5; velocity = 0.76; }
+  note m6 { at = 11/2q; dur = 1/2q; pitch = E5; velocity = 0.70; }
+  note m7 { at = 6q; dur = 2q; pitch = G5; velocity = 0.78; }
+
+  note m8 { at = 8q; dur = 1q; pitch = E5; velocity = 0.76; }
+  note m9 { at = 9q; dur = 1/2q; pitch = C5; velocity = 0.72; }
+  note m10 { at = 19/2q; dur = 3/2q; pitch = D5; velocity = 0.78; }
+  note m11 { at = 11q; dur = 1q; pitch = E5; velocity = 0.74; }
+
+  note m12 { at = 12q; dur = 2q; pitch = C5; velocity = 0.75; }
+  note m13 { at = 14q; dur = 2q; pitch = D5; velocity = 0.72; }
+
+  note m14 { at = 16q; dur = 1q; pitch = G5; velocity = 0.82; }
+  note m15 { at = 17q; dur = 1/2q; pitch = A5; velocity = 0.78; }
+  note m16 { at = 35/2q; dur = 3/2q; pitch = C6; velocity = 0.86; }
+  note m17 { at = 19q; dur = 1q; pitch = B5; velocity = 0.76; }
+
+  note m18 { at = 20q; dur = 3/2q; pitch = A5; velocity = 0.80; }
+  note m19 { at = 43/2q; dur = 1/2q; pitch = G5; velocity = 0.74; }
+  note m20 { at = 22q; dur = 2q; pitch = D5; velocity = 0.76; }
+
+  note m21 { at = 24q; dur = 1q; pitch = E5; velocity = 0.78; }
+  note m22 { at = 25q; dur = 1/2q; pitch = G5; velocity = 0.74; }
+  note m23 { at = 51/2q; dur = 3/2q; pitch = A5; velocity = 0.82; }
+  note m24 { at = 27q; dur = 1q; pitch = G5; velocity = 0.74; }
+
+  note m25 { at = 28q; dur = 3/2q; pitch = F5; velocity = 0.76; }
+  note m26 { at = 59/2q; dur = 1/2q; pitch = E5; velocity = 0.72; }
+  note m27 { at = 30q; dur = 2q; pitch = C5; velocity = 0.74; }
+}
+
+pattern drum_bar {
+  length = 4q;
+  hit k1 { at = 0q; key = "kick"; velocity = 0.84; }
+  hit k2 { at = 5/2q; key = "kick"; velocity = 0.68; }
+  hit s1 { at = 1q; key = "snare"; velocity = 0.76; }
+  hit s2 { at = 3q; key = "snare"; velocity = 0.80; }
+  hit h1 { at = 0q; key = "hat"; velocity = 0.56; }
+  hit h2 { at = 1/2q; key = "hat"; velocity = 0.36; }
+  hit h3 { at = 1q; key = "hat"; velocity = 0.52; }
+  hit h4 { at = 3/2q; key = "hat"; velocity = 0.34; }
+  hit h5 { at = 2q; key = "hat"; velocity = 0.56; }
+  hit h6 { at = 5/2q; key = "hat"; velocity = 0.36; }
+  hit h7 { at = 3q; key = "hat"; velocity = 0.52; }
+  hit h8 { at = 7/2q; key = "hat"; velocity = 0.38; }
+}
+
+// Added seasonal patterns (auto-follow the shared harmony!)
+pattern chime_sparkle {
+  length = 4q;
+  chord b1 { at = 0q; dur = 1/2q; pick = 1; velocity = 0.68; }
+  chord b2 { at = 1/2q; dur = 1/2q; pick = 2; velocity = 0.62; }
+  chord b3 { at = 1q; dur = 1q; pick = 3; velocity = 0.72; }
+  chord b4 { at = 3q; dur = 1q; pick = 2; velocity = 0.58; }
+}
+
+pattern sleigh_bar {
+  length = 4q;
+  note j1 { at = 0q; dur = 1/4q; pitch = C5; velocity = 0.82; }
+  note j2 { at = 1/2q; dur = 1/4q; pitch = C5; velocity = 0.45; }
+  note j3 { at = 1q; dur = 1/4q; pitch = C5; velocity = 0.76; }
+  note j4 { at = 3/2q; dur = 1/4q; pitch = C5; velocity = 0.42; }
+  note j5 { at = 2q; dur = 1/4q; pitch = C5; velocity = 0.80; }
+  note j6 { at = 5/2q; dur = 1/4q; pitch = C5; velocity = 0.45; }
+  note j7 { at = 3q; dur = 1/4q; pitch = C5; velocity = 0.76; }
+  note j8 { at = 7/2q; dur = 1/4q; pitch = C5; velocity = 0.48; }
+}
+
+// Tracks & Placements
+track t_keys { target = &keys:events; }
+track t_lead { target = &lead:events; }
+track t_bass { target = &bass_inst:events; }
+track t_pad { target = &pad_inst:events; }
+track t_drums { target = &drums:events; }
+track t_chimes { target = &chimes:events; }
+track t_sleigh { target = &sleigh:events; }
+
+place p_keys { pattern = &comp_bar; track = &t_keys; at = 0q; count = 8; harmony = &prog; voicings = &key_voicings; vary = &soft_vel; }
+place p_pad { pattern = &pad_bar; track = &t_pad; at = 0q; count = 8; harmony = &prog; voicings = &key_voicings; }
+place p_bass { pattern = &bass_bar; track = &t_bass; at = 0q; count = 8; harmony = &prog; voicings = &bass_voicings; vary = &soft_vel; }
+place p_lead { pattern = &melody_8bar; track = &t_lead; at = 0q; vary = &soft_vel; }
+place p_drums_bar1 { pattern = &drum_bar; track = &t_drums; at = 0q; count = 1; vary = &soft_vel; }
+place p_drums_rest { pattern = &drum_bar; track = &t_drums; at = 4q; count = 7; vary = &groove_feel; }
+place p_chimes { pattern = &chime_sparkle; track = &t_chimes; at = 0q; count = 8; harmony = &prog; voicings = &chime_voicings; vary = &soft_vel; }
+place p_sleigh { pattern = &sleigh_bar; track = &t_sleigh; at = 0q; count = 8; vary = &soft_vel; }
+
+region theme_a { span = [0q, 16q]; }
+region theme_b { span = [16q, 32q]; }

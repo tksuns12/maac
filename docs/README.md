@@ -11,6 +11,10 @@ first example.
 - [Authoring a first score](tutorial.md): the language, step by step.
 - [Feature tour](features.md): what MaaC can do, with a runnable example for
   each feature.
+- [`maac-audio` agent skill](../skills/maac-audio/SKILL.md): installable
+  runbook and verified starter templates for game BGM, seasonal/mood
+  variations, vertical-remixing stems, and custom synth SFX (`npx skills add
+  tksuns12/maac`).
 - [AI producer guide](ai-producer-guide.md): writing, measuring and
   delivering a whole track, as an AI model or anyone working without ears on
   the render.

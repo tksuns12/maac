@@ -269,6 +269,17 @@ cargo install --path . --locked
 
 This puts `maac` on your path. `maac` never contacts the network.
 
+### Agent Skill (Game BGM, Video Music & SFX)
+
+If you already use Claude Code, Codex, Cursor, or Antigravity to build games or
+content, install the [`maac-audio`](skills/maac-audio/SKILL.md) skill with
+starter templates for BGM, seasonal/mood variations, zero-bleed game stems, and
+custom synth SFX:
+
+```sh
+npx skills add tksuns12/maac
+```
+
 ## Quick start
 
 From the repository root, or the unpacked archive, render `examples/hello.maac`
@@ -426,7 +437,9 @@ The [documentation index](docs/README.md) lists every guide by topic.
 
 - **Start here:** [DAW plugins guide](docs/plugins.md),
   [quick start](docs/quickstart.md),
-  [tutorial](docs/tutorial.md), [AI producer guide](docs/ai-producer-guide.md)
+  [tutorial](docs/tutorial.md),
+  [`maac-audio` agent skill](skills/maac-audio/SKILL.md),
+  [AI producer guide](docs/ai-producer-guide.md)
 - **Reference:** [CLI and library reference](docs/reference.md),
   [diagnostics](docs/diagnostics.md),
   [performance-plan format](docs/performance-plan.md),

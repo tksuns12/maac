@@ -1,0 +1,183 @@
+maac 1;
+
+// Starter custom-synthesized game SFX showcase:
+// 0q: UI click | 2q: Coin pickup (2-note chime) | 4q: Jump sweep | 6q: Hit thud
+// Copy any `instrument` block into its own short `.maac` file to export individual SFX WAVs.
+
+project sfx_pack {
+  score = [0q, 8q];
+  rate = 48000Hz;
+  tempo = &clock;
+  meter = &metre;
+  output = &master:out;
+  tail = 1/2s;
+  requires = ["maac.production/1"];
+}
+
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+
+// 1. Crisp tactile UI click (short wood/pop transient)
+instrument ui_click {
+  channels = 2;
+  voice v {
+    channels = 1;
+    amplitude = &amp;
+    output = &mix:out;
+    node amp { type = "synth.adsr/1"; params = { attack = 1ms; decay = 22ms; sustain = 0; release = 10ms; curve = 2; }; }
+    node body { type = "synth.triangle/1"; params = { level = 0.7; }; }
+    node snap_env { type = "synth.adsr/1"; params = { attack = 1ms; decay = 8ms; sustain = 0; release = 4ms; }; }
+    node snap_noise { type = "synth.noise/1"; config = { seed = 11; per_note = true; }; params = { level = 0.35; }; }
+    node snap_bp { type = "synth.svf/1"; config = { channels = 1; mode = bandpass; clamp = true; }; params = { cutoff = 2800Hz; q = 2.0; }; }
+    node snap_g { type = "synth.gain/1"; config = { channels = 1; }; params = { level = 0; }; }
+    node mix { type = "synth.mix/1"; config = { channels = 1; }; }
+    connect c1 { from = &snap_noise:out; to = &snap_bp:in; }
+    connect c2 { from = &snap_bp:out; to = &snap_g:in; }
+    modulate m1 { from = &snap_env:out; to = &snap_g.params.level; depth = 1; }
+    connect c3 { from = &body:out; to = &mix:in; }
+    connect c4 { from = &snap_g:out; to = &mix:in; }
+  }
+  shared s {
+    channels = 2;
+    output = &pan:out;
+    node g { type = "synth.gain/1"; config = { channels = 1; }; params = { level = 0.45; }; }
+    node pan { type = "synth.pan/1"; params = { pan = 0; }; }
+    connect c1 { from = &input:out; to = &g:in; }
+    connect c2 { from = &g:out; to = &pan:in; }
+  }
+  control level { target = &s.g.params.level; default = 0.45; }
+}
+
+// 2. Bright coin / pickup chime (clean sine + harmonic shimmer)
+instrument coin_chime {
+  channels = 2;
+  voice v {
+    channels = 1;
+    amplitude = &amp;
+    output = &mix:out;
+    node amp { type = "synth.adsr/1"; params = { attack = 2ms; decay = 240ms; sustain = 0; release = 140ms; curve = 2; }; }
+    node fund { type = "synth.sine/1"; params = { level = 0.78; }; }
+    node oct { type = "synth.sine/1"; params = { ratio = 2; level = 0.22; }; }
+    node mix { type = "synth.mix/1"; config = { channels = 1; }; }
+    connect c1 { from = &fund:out; to = &mix:in; }
+    connect c2 { from = &oct:out; to = &mix:in; }
+  }
+  shared s {
+    channels = 2;
+    output = &pan:out;
+    node g { type = "synth.gain/1"; config = { channels = 1; }; params = { level = 0.35; }; }
+    node pan { type = "synth.pan/1"; params = { pan = 0; }; }
+    connect c1 { from = &input:out; to = &g:in; }
+    connect c2 { from = &g:out; to = &pan:in; }
+  }
+  control level { target = &s.g.params.level; default = 0.35; }
+}
+
+// 3. Upward jump / power-up sweep (filtered triangle driven by pitch expression)
+instrument jump_sweep {
+  channels = 2;
+  voice v {
+    channels = 1;
+    amplitude = &amp;
+    output = &filt:out;
+    node amp { type = "synth.adsr/1"; params = { attack = 4ms; decay = 180ms; sustain = 0.1; release = 80ms; }; }
+    node osc { type = "synth.triangle/1"; params = { level = 0.8; }; }
+    node filt { type = "synth.svf/1"; config = { channels = 1; mode = lowpass; clamp = true; }; params = { cutoff = 600Hz; ratio = 3; q = 1.4; }; }
+    connect c1 { from = &osc:out; to = &filt:in; }
+  }
+  shared s {
+    channels = 2;
+    output = &pan:out;
+    node g { type = "synth.gain/1"; config = { channels = 1; }; params = { level = 0.4; }; }
+    node pan { type = "synth.pan/1"; params = { pan = 0; }; }
+    connect c1 { from = &input:out; to = &g:in; }
+    connect c2 { from = &g:out; to = &pan:in; }
+  }
+  control level { target = &s.g.params.level; default = 0.4; }
+}
+
+// 4. Impact / damage thud (pitch-dropping sine sub + low-passed noise punch)
+instrument hit_thud {
+  channels = 2;
+  voice v {
+    channels = 1;
+    amplitude = &amp;
+    output = &mix:out;
+    node amp { type = "synth.adsr/1"; params = { attack = 1ms; decay = 150ms; sustain = 0; release = 60ms; curve = 2; }; }
+    node sub { type = "synth.sine/1"; params = { level = 0.85; }; }
+    node grit_env { type = "synth.adsr/1"; params = { attack = 1ms; decay = 65ms; sustain = 0; release = 20ms; }; }
+    node grit { type = "synth.noise/1"; config = { seed = 73; per_note = true; }; params = { level = 0.55; }; }
+    node grit_lp { type = "synth.svf/1"; config = { channels = 1; mode = lowpass; clamp = true; }; params = { cutoff = 900Hz; q = 1.1; }; }
+    node grit_g { type = "synth.gain/1"; config = { channels = 1; }; params = { level = 0; }; }
+    node mix { type = "synth.mix/1"; config = { channels = 1; }; }
+    connect c1 { from = &grit:out; to = &grit_lp:in; }
+    connect c2 { from = &grit_lp:out; to = &grit_g:in; }
+    modulate m1 { from = &grit_env:out; to = &grit_g.params.level; depth = 1; }
+    connect c3 { from = &sub:out; to = &mix:in; }
+    connect c4 { from = &grit_g:out; to = &mix:in; }
+  }
+  shared s {
+    channels = 2;
+    output = &pan:out;
+    node drv { type = "synth.drive/1"; config = { channels = 1; }; params = { drive = 2.5; reference = 0.4; level = 0.5; }; }
+    node pan { type = "synth.pan/1"; params = { pan = 0; }; }
+    connect c1 { from = &input:out; to = &drv:in; }
+    connect c2 { from = &drv:out; to = &pan:in; }
+  }
+  control level { target = &s.drv.params.level; default = 0.5; }
+}
+
+node n_click { instrument = &ui_click; }
+node n_coin { instrument = &coin_chime; }
+node n_jump { instrument = &jump_sweep; }
+node n_hit { instrument = &hit_thud; }
+
+node sfx_bus { type = "core.sum/1"; config = { channels = 2; }; }
+node master { type = "fx.limiter/1"; config = { channels = 2; }; params = { gain = 0dB; ceiling = -1.2dB; release = 80ms; }; }
+
+connect c_click { from = &n_click:out; to = &sfx_bus:in; }
+connect c_coin { from = &n_coin:out; to = &sfx_bus:in; }
+connect c_jump { from = &n_jump:out; to = &sfx_bus:in; }
+connect c_hit { from = &n_hit:out; to = &sfx_bus:in; }
+connect c_master { from = &sfx_bus:out; to = &master:in; }
+
+// Pitch curves for jump sweep (+12 semitones) and hit thud (-14 semitones)
+curve jump_rise { clock = seconds; points = [(0ms, 0ct, linear), (140ms, 1200ct, step)]; }
+curve thud_drop { clock = seconds; points = [(0ms, 500ct, linear), (75ms, -900ct, step)]; }
+
+pattern p_click_pat {
+  length = 2q;
+  note c1 { at = 0q; dur = 1/16q; pitch = A5; velocity = 0.85; }
+}
+
+pattern p_coin_pat {
+  length = 2q;
+  note c1 { at = 0q; dur = 1/8q; pitch = B5; velocity = 0.82; }
+  note c2 { at = 1/8q; dur = 1/2q; pitch = E6; velocity = 0.88; }
+}
+
+pattern p_jump_pat {
+  length = 2q;
+  note j1 {
+    at = 0q; dur = 3/8q; pitch = C4; velocity = 0.85;
+    expression pitch_up { kind = pitch; curve = &jump_rise; }
+  }
+}
+
+pattern p_hit_pat {
+  length = 2q;
+  note h1 {
+    at = 0q; dur = 1/4q; pitch = A2; velocity = 0.95;
+    expression pitch_dn { kind = pitch; curve = &thud_drop; }
+  }
+}
+
+track t_click { target = &n_click:events; }
+track t_coin { target = &n_coin:events; }
+track t_jump { target = &n_jump:events; }
+track t_hit { target = &n_hit:events; }
+
+place pl_click { pattern = &p_click_pat; track = &t_click; at = 0q; }
+place pl_coin { pattern = &p_coin_pat; track = &t_coin; at = 2q; }
+place pl_jump { pattern = &p_jump_pat; track = &t_jump; at = 4q; }
+place pl_hit { pattern = &p_hit_pat; track = &t_hit; at = 6q; }

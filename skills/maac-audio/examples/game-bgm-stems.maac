@@ -1,0 +1,157 @@
+maac 1;
+
+// Interactive vertical-remixing game BGM with zero-bleed stems delivered in one render.
+// Run: maac deliver game-bgm-stems.maac --delivery layers --output-dir out/ --profile song
+// Produces synchronized 24-bit WAV layers:
+//   - layers.master.wav   (full mix)
+//   - layers.explore.wav  (calm pad + piano bed)
+//   - layers.combat.wav   (bass + drums combat layer)
+//   - layers.lead.wav     (melody layer)
+//   - layers.kick.wav     (isolated kick tap from &drums:kick)
+
+project bgm_stems {
+  score = [0q, 16q];
+  rate = 48000Hz;
+  tempo = &clock;
+  meter = &metre;
+  output = &master:out;
+  tail = 1s;
+  requires = ["maac.production/1"];
+}
+
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+
+import studio { builtin = "std/studio/1.2.0"; }
+asset prod_schema { kind = descriptor; builtin = "maac.production/1"; }
+
+node keys { instrument = &studio.piano; params = { level = 2.0; brightness = 2200Hz; }; }
+node pad_inst { instrument = &studio.pad; params = { level = 0.30; brightness = 900Hz; }; }
+node bass_inst { instrument = &studio.bass; params = { level = 1.3; brightness = 180Hz; }; }
+node lead { instrument = &studio.electric_piano; params = { level = 0.36; brightness = 1600Hz; }; }
+node drums { instrument = &studio.drums; params = { kick_level = 0.94; snare_level = 1.45; hat_level = 0.46; }; }
+
+// Vertical remixing layer buses
+node explore_bus { type = "core.sum/1"; config = { channels = 2; }; }
+node combat_bus { type = "core.sum/1"; config = { channels = 2; }; }
+node mix_bus { type = "core.sum/1"; config = { channels = 2; }; }
+node master {
+  type = "fx.limiter/1";
+  config = { channels = 2; };
+  params = { gain = 2dB; ceiling = -1.2dB; release = 100ms; };
+}
+
+connect c_k_exp { from = &keys:out; to = &explore_bus:in; }
+connect c_p_exp { from = &pad_inst:out; to = &explore_bus:in; }
+connect c_b_cbt { from = &bass_inst:out; to = &combat_bus:in; }
+connect c_d_cbt { from = &drums:out; to = &combat_bus:in; }
+
+connect c_exp_mix { from = &explore_bus:out; to = &mix_bus:in; }
+connect c_cbt_mix { from = &combat_bus:out; to = &mix_bus:in; }
+connect c_lead_mix { from = &lead:out; to = &mix_bus:in; }
+connect c_master { from = &mix_bus:out; to = &master:in; }
+
+harmony prog {
+  length = 16q;
+  chords = [(0q, "Dm"), (4q, "Bb"), (8q, "F"), (12q, "C")];
+}
+
+voicing v_dm { pitches = [D3, F3, A3, C4]; }
+voicing v_bb { pitches = [Bb2, D3, F3, A3]; }
+voicing v_f { pitches = [C3, F3, A3, C4]; }
+voicing v_c { pitches = [C3, E3, G3, B3]; }
+voicings chord_voicings { chords = [("Dm", &v_dm), ("Bb", &v_bb), ("F", &v_f), ("C", &v_c)]; }
+
+voicing b_dm { pitches = [D2, A2]; }
+voicing b_bb { pitches = [Bb1, F2]; }
+voicing b_f { pitches = [F1, C2]; }
+voicing b_c { pitches = [C2, G2]; }
+voicings bass_voicings { chords = [("Dm", &b_dm), ("Bb", &b_bb), ("F", &b_f), ("C", &b_c)]; }
+
+pattern keys_bar {
+  length = 4q;
+  chord k1 { at = 0q; dur = 2q; velocity = 0.65; }
+  chord k2 { at = 2q; dur = 2q; velocity = 0.56; }
+}
+
+pattern pad_bar {
+  length = 4q;
+  chord p1 { at = 0q; dur = 4q; velocity = 0.54; }
+}
+
+pattern bass_bar {
+  length = 4q;
+  chord b1 { at = 0q; dur = 1q; pick = 1; velocity = 0.80; }
+  chord b2 { at = 1q; dur = 1q; pick = 1; velocity = 0.68; }
+  chord b3 { at = 2q; dur = 1q; pick = 2; velocity = 0.74; }
+  chord b4 { at = 3q; dur = 1q; pick = 1; velocity = 0.72; }
+}
+
+pattern lead_4bar {
+  length = 16q;
+  note l1 { at = 0q; dur = 3/2q; pitch = A5; velocity = 0.80; }
+  note l2 { at = 3/2q; dur = 1/2q; pitch = G5; velocity = 0.74; }
+  note l3 { at = 2q; dur = 2q; pitch = F5; velocity = 0.78; }
+  note l4 { at = 4q; dur = 2q; pitch = D5; velocity = 0.76; }
+  note l5 { at = 6q; dur = 2q; pitch = F5; velocity = 0.74; }
+  note l6 { at = 8q; dur = 3/2q; pitch = A5; velocity = 0.82; }
+  note l7 { at = 19/2q; dur = 1/2q; pitch = Bb5; velocity = 0.78; }
+  note l8 { at = 10q; dur = 2q; pitch = A5; velocity = 0.80; }
+  note l9 { at = 12q; dur = 2q; pitch = G5; velocity = 0.78; }
+  note l10 { at = 14q; dur = 2q; pitch = E5; velocity = 0.74; }
+}
+
+pattern drum_bar {
+  length = 4q;
+  hit k1 { at = 0q; key = "kick"; velocity = 0.88; }
+  hit k2 { at = 2q; key = "kick"; velocity = 0.84; }
+  hit s1 { at = 1q; key = "snare"; velocity = 0.80; }
+  hit s2 { at = 3q; key = "snare"; velocity = 0.84; }
+  hit h1 { at = 0q; key = "hat"; velocity = 0.54; }
+  hit h2 { at = 1/2q; key = "hat"; velocity = 0.36; }
+  hit h3 { at = 1q; key = "hat"; velocity = 0.50; }
+  hit h4 { at = 3/2q; key = "hat"; velocity = 0.36; }
+  hit h5 { at = 2q; key = "hat"; velocity = 0.54; }
+  hit h6 { at = 5/2q; key = "hat"; velocity = 0.36; }
+  hit h7 { at = 3q; key = "hat"; velocity = 0.50; }
+  hit h8 { at = 7/2q; key = "hat"; velocity = 0.38; }
+}
+
+track t_keys { target = &keys:events; }
+track t_pad { target = &pad_inst:events; }
+track t_bass { target = &bass_inst:events; }
+track t_lead { target = &lead:events; }
+track t_drums { target = &drums:events; }
+
+place p_keys { pattern = &keys_bar; track = &t_keys; at = 0q; count = 4; harmony = &prog; voicings = &chord_voicings; }
+place p_pad { pattern = &pad_bar; track = &t_pad; at = 0q; count = 4; harmony = &prog; voicings = &chord_voicings; }
+place p_bass { pattern = &bass_bar; track = &t_bass; at = 0q; count = 4; harmony = &prog; voicings = &bass_voicings; }
+place p_lead { pattern = &lead_4bar; track = &t_lead; at = 0q; }
+place p_drums { pattern = &drum_bar; track = &t_drums; at = 0q; count = 4; }
+
+extension deliveries {
+  namespace = "maac.production/1";
+  schema = &prod_schema;
+  render_affecting = true;
+  data = {
+    deliveries = {
+      layers = {
+        rate = 48000Hz;
+        resampler = "maac.src.kaiser/1";
+        targets = {
+          master = {
+            role = master;
+            output = &master:out;
+            encoding = wav_pcm24le;
+            dither = { type = none; };
+            limits = { true_peak = { unit = dBTP; max = -1; }; };
+          };
+          explore = { role = stem; output = &explore_bus:out; encoding = wav_pcm24le; dither = { type = none; }; };
+          combat = { role = stem; output = &combat_bus:out; encoding = wav_pcm24le; dither = { type = none; }; };
+          lead = { role = stem; output = &lead:out; encoding = wav_pcm24le; dither = { type = none; }; };
+          kick = { role = stem; output = &drums:kick; encoding = wav_pcm24le; dither = { type = none; }; };
+        };
+      };
+    };
+  };
+}
