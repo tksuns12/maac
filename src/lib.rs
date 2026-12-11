@@ -33,6 +33,7 @@ pub mod kit_instrument;
 pub mod library;
 mod located;
 pub mod media_import;
+pub mod midi_export;
 mod module_artifact;
 pub mod music;
 pub(crate) mod node_freeze;

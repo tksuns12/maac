@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 use crossbeam_queue::ArrayQueue;
 use maac_workbench::agent::{detect_local_agents, run_cli_agent_prompt, DetectedAgent};
 use maac_workbench::listen::{
-    analyze_reference_wav, build_mix_advisor_prompt, default_listen_dir,
-    format_mix_report_markdown, publish_and_merge_session, remove_bus_snapshot, BusRole,
-    BusTelemetrySnapshot, MixSessionReport, ReferencePreset, StreamingMixMeter,
+    analyze_reference_wav, build_mix_advisor_prompt_with_diff, compute_mix_diff,
+    default_listen_dir, format_mix_diff_markdown, format_mix_report_markdown,
+    load_baseline_snapshot, publish_and_merge_session, remove_baseline_snapshot,
+    remove_bus_snapshot, save_baseline_snapshot, BusRole, BusTelemetrySnapshot,
+    MixBaselineSnapshot, MixDiffReport, MixSessionReport, ReferencePreset, StreamingMixMeter,
 };
 
 use crate::state::{ListenPluginState, PersistedListenSlot};
@@ -56,6 +58,8 @@ pub struct UiListenSnapshot {
     pub state: ListenPluginState,
     pub own: BusTelemetrySnapshot,
     pub session: MixSessionReport,
+    pub baseline: Option<MixBaselineSnapshot>,
+    pub diff: Option<MixDiffReport>,
     pub session_dir: PathBuf,
     pub frozen: bool,
     pub status_line: String,
@@ -71,6 +75,8 @@ impl Default for UiListenSnapshot {
             state: ListenPluginState::default(),
             own: BusTelemetrySnapshot::default(),
             session: MixSessionReport::default(),
+            baseline: None,
+            diff: None,
             session_dir: default_listen_dir(),
             frozen: false,
             status_line: "Ready — insert on Master or any bus and play your DAW.".into(),
@@ -88,6 +94,8 @@ pub enum ListenCmd {
     LoadReferenceWav(PathBuf),
     SetFrozen(bool),
     ResetMeters,
+    SaveBaseline,
+    ClearBaseline,
     SelectAgent(String),
     RunAiMixAdvice(String),
     ClearError,
@@ -163,9 +171,23 @@ impl ListenCoordinator {
     }
 
     /// Format the latest live mix telemetry report as Markdown for clipboard copy.
+    /// Appends the Before -> After diff section automatically when Baseline A is active.
     pub fn format_markdown_report(&self) -> String {
         let snap = self.snapshot();
-        format_mix_report_markdown(&snap.session, None)
+        let mut md = format_mix_report_markdown(&snap.session, None);
+        if let Some(diff) = &snap.diff {
+            md.push_str("\n\n");
+            md.push_str(&format_mix_diff_markdown(diff, None));
+        }
+        md
+    }
+
+    /// Format only the Before -> After mix diff report as Markdown, if Baseline A is pinned.
+    pub fn format_diff_markdown(&self) -> Option<String> {
+        let snap = self.snapshot();
+        snap.diff
+            .as_ref()
+            .map(|diff| format_mix_diff_markdown(diff, None))
     }
 }
 
@@ -199,6 +221,8 @@ struct ListenWorker {
     status_line: String,
     error_banner: Option<String>,
     last_session: MixSessionReport,
+    baseline: Option<MixBaselineSnapshot>,
+    last_diff: Option<MixDiffReport>,
     dirty_audio: bool,
 }
 
@@ -240,6 +264,8 @@ impl ListenWorker {
             status_line: "Listening — transparent 0-latency tap active.".into(),
             error_banner: None,
             last_session: MixSessionReport::default(),
+            baseline: None,
+            last_diff: None,
             dirty_audio: false,
         }
     }
@@ -426,6 +452,39 @@ impl ListenWorker {
                 self.status_line = "Meters & bar history reset.".into();
                 self.publish_ipc_and_ui();
             }
+            ListenCmd::SaveBaseline => {
+                self.publish_ipc_and_ui();
+                match save_baseline_snapshot(&self.session_dir, None, &self.last_session) {
+                    Ok((_, snap)) => {
+                        let bus_cnt = snap.session.buses.len();
+                        let finding_cnt = snap.session.findings.len();
+                        self.last_diff = Some(compute_mix_diff(&snap, &self.last_session, None));
+                        self.baseline = Some(snap);
+                        self.error_banner = None;
+                        self.status_line = format!(
+                            "Pinned Baseline A ({bus_cnt} bus(es), {finding_cnt} finding(s))."
+                        );
+                    }
+                    Err(err) => {
+                        self.error_banner = Some(err);
+                    }
+                }
+                self.push_ui_snapshot();
+            }
+            ListenCmd::ClearBaseline => {
+                match remove_baseline_snapshot(&self.session_dir, None) {
+                    Ok(_) => {
+                        self.baseline = None;
+                        self.last_diff = None;
+                        self.error_banner = None;
+                        self.status_line = "Cleared Baseline A snapshot.".into();
+                    }
+                    Err(err) => {
+                        self.error_banner = Some(err);
+                    }
+                }
+                self.push_ui_snapshot();
+            }
             ListenCmd::SelectAgent(bin) => {
                 self.state.selected_agent_bin = Some(bin);
                 self.persist_state();
@@ -457,7 +516,11 @@ impl ListenWorker {
 
                 // Refresh merged session right before building prompt so all buses are fresh.
                 self.publish_ipc_and_ui();
-                let full_prompt = build_mix_advisor_prompt(&self.last_session, trimmed);
+                let full_prompt = build_mix_advisor_prompt_with_diff(
+                    &self.last_session,
+                    self.last_diff.as_ref(),
+                    trimmed,
+                );
                 let cwd = self.session_dir.clone();
                 let tx = self.ai_tx.clone();
                 self.ai_running = true;
@@ -504,6 +567,13 @@ impl ListenWorker {
                 self.error_banner = Some(err);
             }
         }
+        if let Ok(loaded_baseline) = load_baseline_snapshot(&self.session_dir, None) {
+            self.baseline = loaded_baseline;
+        }
+        self.last_diff = self
+            .baseline
+            .as_ref()
+            .map(|base| compute_mix_diff(base, &self.last_session, None));
         self.write_ui_snapshot(own);
     }
 
@@ -517,6 +587,8 @@ impl ListenWorker {
             state: self.state.clone(),
             own,
             session: self.last_session.clone(),
+            baseline: self.baseline.clone(),
+            diff: self.last_diff.clone(),
             session_dir: self.session_dir.clone(),
             frozen: self.frozen_flag.load(Ordering::Relaxed),
             status_line: self.status_line.clone(),

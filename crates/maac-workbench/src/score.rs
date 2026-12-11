@@ -1997,5 +1997,35 @@ mod tests {
         assert!(with_expr.control_count > 100);
         assert_eq!(no_expr.control_count, 0);
         assert!(with_expr.bytes.len() > no_expr.bytes.len());
+
+        // 7. Core `maac::midi_export` CLI engine matches workbench SMF export byte-for-byte.
+        let core_with_expr = maac::midi_export::export_plan_to_midi(
+            &score.plan,
+            &score.limits,
+            &maac::midi_export::MidiExportOptions {
+                title: score.title.clone(),
+                meter_num: score.meter_num,
+                meter_den: score.meter_den,
+                include_expression: true,
+                tracks: None,
+                channel_overrides: BTreeMap::new(),
+            },
+        )
+        .expect("core export with expr");
+        assert_eq!(core_with_expr.bytes, with_expr.bytes);
+        let core_no_expr = maac::midi_export::export_plan_to_midi(
+            &score.plan,
+            &score.limits,
+            &maac::midi_export::MidiExportOptions {
+                title: score.title.clone(),
+                meter_num: score.meter_num,
+                meter_den: score.meter_den,
+                include_expression: false,
+                tracks: None,
+                channel_overrides: BTreeMap::new(),
+            },
+        )
+        .expect("core export no expr");
+        assert_eq!(core_no_expr.bytes, no_expr.bytes);
     }
 }

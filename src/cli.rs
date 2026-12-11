@@ -263,6 +263,62 @@ pub enum Command {
         /// Optional inclusive bar window `FIRST-LAST` (e.g. `5-12`).
         #[arg(long)]
         bars: Option<String>,
+        /// Pin the current live session as a baseline snapshot (optional name; default: `baseline.json`).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "default",
+            value_name = "NAME",
+            conflicts_with_all = ["diff", "clear_baseline"]
+        )]
+        save_baseline: Option<String>,
+        /// Compare the current live session against a saved baseline snapshot (optional name; default: `baseline.json`).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "default",
+            value_name = "NAME",
+            conflicts_with_all = ["save_baseline", "clear_baseline"]
+        )]
+        diff: Option<String>,
+        /// Remove a saved baseline snapshot (optional name; default: `baseline.json`).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "default",
+            value_name = "NAME",
+            conflicts_with_all = ["save_baseline", "diff"]
+        )]
+        clear_baseline: Option<String>,
+    },
+    /// Export a composition bundle or retained performance plan to Format 1 MIDI (`.mid`).
+    ExportMidi {
+        /// Source file/project directory, or a plan JSON file when `--plan` is set (defaults to main.maac in cwd).
+        input: Option<PathBuf>,
+        /// Output `.mid` file path, or output directory when `--split-tracks` is set.
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        /// Write one Format 1 `.mid` file per track into `--output` directory.
+        #[arg(long)]
+        split_tracks: bool,
+        /// Export only the named track(s) (target node ID); repeat to select several.
+        #[arg(long = "track")]
+        tracks: Vec<String>,
+        /// Omit MIDI expression lanes (CC1 Dynamics, CC11 Expression, CC74 Brightness, Pitch Bend).
+        #[arg(long)]
+        no_expression: bool,
+        /// Interpret INPUT as a retained performance-plan JSON file.
+        #[arg(long, conflicts_with = "project_root")]
+        plan: bool,
+        /// Overwrite existing output `.mid` file(s).
+        #[arg(long)]
+        force: bool,
+        /// Root used to resolve project-relative imports and assets.
+        #[arg(long)]
+        project_root: Option<PathBuf>,
+        /// Finite execution-work allowance; other resource limits stay unchanged.
+        #[arg(long, value_enum, default_value_t = ProfileArg::Default)]
+        profile: ProfileArg,
     },
 }
 
@@ -541,6 +597,33 @@ pub struct ArtifactCommandResult {
     archive_group_patch: Option<ArchiveGroupPatchReport>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     archive_graph_patch: Option<ArchiveGraphPatchReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    midi_export: Option<MidiExportCliReport>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct MidiExportFileReport {
+    path: String,
+    track: crate::midi_export::MidiTrackSummary,
+    bytes: usize,
+    tempo_changes: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct MidiExportCliReport {
+    track_count: usize,
+    note_count: usize,
+    hit_count: usize,
+    control_count: usize,
+    tempo_changes: usize,
+    include_expression: bool,
+    split_tracks: bool,
+    interchange_losses: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<usize>,
+    tracks: Vec<crate::midi_export::MidiTrackSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<MidiExportFileReport>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -987,6 +1070,7 @@ fn selected_profile(command: &Command) -> Option<ProfileArg> {
         | Command::Analyze { profile, .. }
         | Command::Deliver { profile, .. }
         | Command::QueryEvents { profile, .. }
+        | Command::ExportMidi { profile, .. }
         | Command::Archive {
             command: ArchiveCommand::Create { profile, .. },
         } => Some(*profile),
@@ -1077,6 +1161,7 @@ pub fn execute_artifact_with_range(
         archive_import_patch: counts.archive_import_patch,
         archive_group_patch: counts.archive_group_patch,
         archive_graph_patch: counts.archive_graph_patch,
+        midi_export: counts.midi_export,
     })
 }
 
@@ -1105,6 +1190,7 @@ fn execute_disk_media(
             archive_import_patch: None,
             archive_group_patch: None,
             archive_graph_patch: None,
+            midi_export: None,
         });
     }
     let (input, project_root, profile) = match command {
@@ -1192,6 +1278,7 @@ fn execute_disk_media(
             archive_import_patch: None,
             archive_group_patch: None,
             archive_graph_patch: None,
+            midi_export: None,
         });
     }
     let limits = profile.limits();
@@ -1267,6 +1354,7 @@ fn execute_disk_media(
         archive_import_patch: None,
         archive_group_patch: None,
         archive_graph_patch: None,
+        midi_export: None,
     })
 }
 
@@ -1512,6 +1600,7 @@ struct EventCounts {
     archive_import_patch: Option<ArchiveImportPatchReport>,
     archive_group_patch: Option<ArchiveGroupPatchReport>,
     archive_graph_patch: Option<ArchiveGraphPatchReport>,
+    midi_export: Option<MidiExportCliReport>,
 }
 impl EventCounts {
     fn record(&mut self, plan: &PlanArtifact) {
@@ -2112,6 +2201,176 @@ fn execute_impl(
                 delivery: None,
                 freeze: None,
             })
+        }
+        Command::ExportMidi {
+            input,
+            output,
+            split_tracks,
+            tracks,
+            no_expression,
+            plan: is_plan,
+            force,
+            project_root,
+            profile,
+        } => {
+            let limits = profile.limits();
+            let (resolved_input, artifact, meter_num, meter_den) = if *is_plan {
+                let Some(plan_path) = input.as_deref() else {
+                    return Err(CliError::new(
+                        "E_USAGE",
+                        "--plan requires an explicit performance-plan JSON input path",
+                    ));
+                };
+                let artifact =
+                    PlanArtifact::from_json_with_limits(&read_bounded(plan_path)?, &limits)
+                        .map_err(CliError::from_plan)?;
+                (plan_path.to_path_buf(), artifact, 4u32, 4u32)
+            } else {
+                let (resolved, root) =
+                    resolve_source_input(input.as_deref(), project_root.as_deref());
+                let bundle = load_source_bundle(&resolved, root.as_deref())?;
+                let (m_num, m_den) = bundle
+                    .sources
+                    .get(&bundle.entry)
+                    .and_then(|src| crate::midi_export::read_initial_meter_from_source(src))
+                    .unwrap_or((4, 4));
+                let artifact = capability.compile(&bundle, &limits)?;
+                (resolved, artifact, m_num, m_den)
+            };
+            counts.record(&artifact);
+
+            let title = resolved_input
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "untitled".into());
+            let opts = crate::midi_export::MidiExportOptions {
+                title,
+                meter_num,
+                meter_den,
+                include_expression: !*no_expression,
+                tracks: if tracks.is_empty() {
+                    None
+                } else {
+                    Some(tracks.clone())
+                },
+                channel_overrides: std::collections::BTreeMap::new(),
+            };
+
+            if *split_tracks {
+                let split_results =
+                    crate::midi_export::export_plan_to_split_midi(&artifact, &limits, &opts)
+                        .map_err(|msg| CliError::new("E_MIDI_EXPORT", msg))?;
+                if !*force {
+                    for item in &split_results {
+                        let dest = output.join(&item.filename);
+                        if export::path_exists(&dest).map_err(CliError::from_export)? {
+                            return Err(CliError::from_export(ExportError::OutputExists {
+                                path: dest,
+                            }));
+                        }
+                    }
+                }
+                fs::create_dir_all(output).map_err(|e| {
+                    CliError::new(
+                        "E_IO",
+                        format!("failed to create directory {}: {e}", output.display()),
+                    )
+                })?;
+
+                let mut files = Vec::with_capacity(split_results.len());
+                let mut track_summaries = Vec::with_capacity(split_results.len());
+                let mut total_notes = 0usize;
+                let mut total_hits = 0usize;
+                let mut total_controls = 0usize;
+                let mut tempo_changes = 0usize;
+                for item in split_results {
+                    let dest = output.join(&item.filename);
+                    export::atomic_write(&dest, &item.bytes, *force)
+                        .map_err(CliError::from_export)?;
+                    total_notes += item.track.note_count;
+                    total_hits += item.track.hit_count;
+                    total_controls += item.track.control_count;
+                    tempo_changes = tempo_changes.max(item.tempo_changes);
+                    track_summaries.push(item.track.clone());
+                    files.push(MidiExportFileReport {
+                        path: dest.display().to_string(),
+                        track: item.track,
+                        bytes: item.bytes.len(),
+                        tempo_changes: item.tempo_changes,
+                    });
+                }
+
+                counts.midi_export = Some(MidiExportCliReport {
+                    track_count: files.len(),
+                    note_count: total_notes,
+                    hit_count: total_hits,
+                    control_count: total_controls,
+                    tempo_changes,
+                    include_expression: !*no_expression,
+                    split_tracks: true,
+                    interchange_losses: 0,
+                    bytes: None,
+                    tracks: track_summaries,
+                    files,
+                });
+                Ok(CommandResult {
+                    ok: true,
+                    command: "export-midi".into(),
+                    input: resolved_input.display().to_string(),
+                    output: Some(output.display().to_string()),
+                    format: Some("smf1/split".into()),
+                    notes: Some(total_notes),
+                    frames: None,
+                    digest: None,
+                    exports: None,
+                    catalog: None,
+                    instrument: None,
+                    kit: None,
+                    library: None,
+                    libraries: None,
+                    delivery: None,
+                    freeze: None,
+                })
+            } else {
+                let res = crate::midi_export::export_plan_to_midi(&artifact, &limits, &opts)
+                    .map_err(|msg| CliError::new("E_MIDI_EXPORT", msg))?;
+                export::atomic_write(output, &res.bytes, *force).map_err(CliError::from_export)?;
+                let digest = sha256_digest(&res.bytes);
+                let byte_len = res.bytes.len();
+                let total_notes = res.note_count;
+                counts.midi_export = Some(MidiExportCliReport {
+                    track_count: res.track_count,
+                    note_count: res.note_count,
+                    hit_count: res.hit_count,
+                    control_count: res.control_count,
+                    tempo_changes: res.tempo_changes,
+                    include_expression: res.include_expression,
+                    split_tracks: false,
+                    interchange_losses: res.interchange_losses,
+                    bytes: Some(byte_len),
+                    tracks: res.tracks,
+                    files: Vec::new(),
+                });
+                Ok(CommandResult {
+                    ok: true,
+                    command: "export-midi".into(),
+                    input: resolved_input.display().to_string(),
+                    output: Some(output.display().to_string()),
+                    format: Some("smf1".into()),
+                    notes: Some(total_notes),
+                    frames: None,
+                    digest: Some(digest),
+                    exports: None,
+                    catalog: None,
+                    instrument: None,
+                    kit: None,
+                    library: None,
+                    libraries: None,
+                    delivery: None,
+                    freeze: None,
+                })
+            }
         }
     }
 }
@@ -3168,6 +3427,7 @@ fn execute_checked_patch(
         archive_import_patch: None,
         archive_group_patch: None,
         archive_graph_patch: None,
+        midi_export: None,
     })
 }
 
@@ -3666,6 +3926,59 @@ pub fn format_human_artifact(result: &ArtifactCommandResult) -> String {
     if let Some(report) = &result.analysis {
         return format_analysis(&result.base().input, report);
     }
+    if let Some(midi) = &result.midi_export {
+        let dest = result.base().output.as_deref().unwrap_or("-");
+        let expr_label = if midi.include_expression {
+            format!("{} expr", midi.control_count)
+        } else {
+            "expr off".into()
+        };
+        let mut msg = if midi.split_tracks {
+            format!(
+                "export-midi {} -> {}/ ({} track files, {} notes, {} hits, {}, {} tempo pts)",
+                result.base().input,
+                dest.trim_end_matches('/'),
+                midi.files.len(),
+                midi.note_count,
+                midi.hit_count,
+                expr_label,
+                midi.tempo_changes
+            )
+        } else {
+            format!(
+                "export-midi {} -> {} ({} tracks, {} notes, {} hits, {}, {} tempo pts, {} bytes)",
+                result.base().input,
+                dest,
+                midi.track_count,
+                midi.note_count,
+                midi.hit_count,
+                expr_label,
+                midi.tempo_changes,
+                midi.bytes.unwrap_or(0)
+            )
+        };
+        if midi.split_tracks {
+            for f in &midi.files {
+                msg.push_str(&format!(
+                    "\n  {} | ch {} | {} notes | {} hits | {} expr | {} bytes",
+                    f.path,
+                    f.track.channel,
+                    f.track.note_count,
+                    f.track.hit_count,
+                    f.track.control_count,
+                    f.bytes
+                ));
+            }
+        } else {
+            for tr in &midi.tracks {
+                msg.push_str(&format!(
+                    "\n  {} | ch {} | {} notes | {} hits | {} expr",
+                    tr.name, tr.channel, tr.note_count, tr.hit_count, tr.control_count
+                ));
+            }
+        }
+        return msg;
+    }
     if let Some(query) = &result.windowed_query {
         let mut message = format!(
             "query-events {} [{}q, {}q) ({} events)",
@@ -4073,8 +4386,22 @@ where
         }
     };
     let json = cli.json;
-    if let Command::Listen { session_dir, bars } = &cli.command {
-        return run_listen_cli(session_dir.as_deref(), bars.as_deref(), json);
+    if let Command::Listen {
+        session_dir,
+        bars,
+        save_baseline,
+        diff,
+        clear_baseline,
+    } = &cli.command
+    {
+        return run_listen_cli(
+            session_dir.as_deref(),
+            bars.as_deref(),
+            save_baseline.as_deref(),
+            diff.as_deref(),
+            clear_baseline.as_deref(),
+            json,
+        );
     }
     // The profile a patch compiles its candidate under: a disk-media patch
     // always compiles it, any other only with --check-compile.
@@ -4569,52 +4896,794 @@ fn format_listen_human(session: &serde_json::Value, bar_window: Option<(u32, u32
     out
 }
 
-fn run_listen_cli(session_dir: Option<&Path>, bars: Option<&str>, json: bool) -> i32 {
+fn listen_baseline_path(dir: &Path, name: &str) -> Result<(String, PathBuf), CliError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return Ok(("default".into(), dir.join("baseline.json")));
+    }
+    if trimmed.len() > 48
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(CliError::new(
+            "E_USAGE",
+            format!(
+                "invalid baseline name `{trimmed}` (use 1-48 ASCII letters, digits, `-`, or `_`)"
+            ),
+        ));
+    }
+    Ok((
+        trimmed.to_owned(),
+        dir.join("snapshots").join(format!("{trimmed}.json")),
+    ))
+}
+
+fn now_epoch_ms_cli() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn round2_cli(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round3_cli(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn safe_db_delta_cli(after: f64, before: f64) -> f64 {
+    if after <= -119.0 || before <= -119.0 {
+        0.0
+    } else {
+        round2_cli(after - before)
+    }
+}
+
+fn json_finding_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let cat_a = a.get("category").and_then(|v| v.as_str()).unwrap_or("");
+    let cat_b = b.get("category").and_then(|v| v.as_str()).unwrap_or("");
+    if cat_a != cat_b {
+        return false;
+    }
+    let band_a = a.get("band_index").and_then(|v| v.as_u64());
+    let band_b = b.get("band_index").and_then(|v| v.as_u64());
+    if band_a != band_b {
+        return false;
+    }
+    let norm_buses = |v: &serde_json::Value| -> Vec<String> {
+        let mut names: Vec<String> = v
+            .get("bus_names")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.as_str().map(|t| t.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    if norm_buses(a) != norm_buses(b) {
+        return false;
+    }
+    let bar_range = |v: &serde_json::Value| -> Option<(u64, u64)> {
+        Some((
+            v.get("bar_start").and_then(|x| x.as_u64())?,
+            v.get("bar_end").and_then(|x| x.as_u64())?,
+        ))
+    };
+    match (bar_range(a), bar_range(b)) {
+        (Some((a0, a1)), Some((b0, b1))) => {
+            b0 <= a1.saturating_add(2) && b1 >= a0.saturating_sub(2)
+        }
+        _ => true,
+    }
+}
+
+fn compute_listen_diff_value(
+    baseline: &serde_json::Value,
+    current: &serde_json::Value,
+    bar_window: Option<(u32, u32)>,
+) -> serde_json::Value {
+    let base_label = baseline
+        .get("label")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+    let base_epoch = baseline
+        .get("saved_epoch_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cur_epoch = current
+        .get("updated_epoch_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let base_session = baseline.get("session").unwrap_or(baseline);
+
+    let prev_buses = base_session
+        .get("buses")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let cur_buses = current
+        .get("buses")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut used_prev = vec![false; prev_buses.len()];
+    let mut bus_diffs = Vec::new();
+    let mut added_buses = Vec::new();
+
+    for cur in &cur_buses {
+        let cur_id = cur.get("bus_id").and_then(|v| v.as_str()).unwrap_or("");
+        let cur_name = cur
+            .get("bus_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Bus");
+        let cur_role = cur.get("role").and_then(|v| v.as_str()).unwrap_or("bus");
+
+        let matched_idx = prev_buses
+            .iter()
+            .enumerate()
+            .find(|(idx, prev)| {
+                !used_prev[*idx] && prev.get("bus_id").and_then(|v| v.as_str()) == Some(cur_id)
+            })
+            .or_else(|| {
+                prev_buses.iter().enumerate().find(|(idx, prev)| {
+                    !used_prev[*idx]
+                        && prev.get("role").and_then(|v| v.as_str()) == Some(cur_role)
+                        && prev
+                            .get("bus_name")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(cur_name))
+                })
+            })
+            .map(|(idx, _)| idx);
+
+        let Some(prev_idx) = matched_idx else {
+            added_buses.push(cur_name.to_owned());
+            continue;
+        };
+        used_prev[prev_idx] = true;
+        let prev = &prev_buses[prev_idx];
+
+        let num = |v: &serde_json::Value, key: &str, default: f64| -> f64 {
+            v.get(key).and_then(|x| x.as_f64()).unwrap_or(default)
+        };
+        let bands = |v: &serde_json::Value, key: &str| -> [f64; 10] {
+            let mut arr = [-120.0; 10];
+            if let Some(xs) = v.get(key).and_then(|x| x.as_array()) {
+                for (i, item) in xs.iter().take(10).enumerate() {
+                    arr[i] = item.as_f64().unwrap_or(-120.0);
+                }
+            }
+            arr
+        };
+        let avail = |v: &serde_json::Value| -> [bool; 10] {
+            let mut arr = [true; 10];
+            if let Some(xs) = v.get("available_bands").and_then(|x| x.as_array()) {
+                for (i, item) in xs.iter().take(10).enumerate() {
+                    arr[i] = item.as_bool().unwrap_or(true);
+                }
+            }
+            arr
+        };
+
+        let before_lufs = num(prev, "integrated_lufs", -120.0);
+        let after_lufs = num(cur, "integrated_lufs", -120.0);
+        let before_tp = num(prev, "true_peak_db", -120.0);
+        let after_tp = num(cur, "true_peak_db", -120.0);
+        let before_crest = num(prev, "crest_db", 0.0);
+        let after_crest = num(cur, "crest_db", 0.0);
+        let before_corr = num(prev, "correlation", 1.0);
+        let after_corr = num(cur, "correlation", 1.0);
+        let before_mono = num(prev, "mono_loss_db", 0.0);
+        let after_mono = num(cur, "mono_loss_db", 0.0);
+        let before_bands = bands(prev, "avg_bands_db");
+        let after_bands = bands(cur, "avg_bands_db");
+        let prev_avail = avail(prev);
+        let cur_avail = avail(cur);
+        let mut avail_both = [false; 10];
+        let mut delta_bands = [0.0; 10];
+        for i in 0..10 {
+            avail_both[i] = prev_avail[i] && cur_avail[i];
+            if avail_both[i] {
+                delta_bands[i] = safe_db_delta_cli(after_bands[i], before_bands[i]);
+            }
+        }
+
+        let mut prev_bars = std::collections::BTreeMap::new();
+        if let Some(arr) = prev.get("bars").and_then(|v| v.as_array()) {
+            for br in arr {
+                if let Some(bn) = br.get("bar").and_then(|v| v.as_u64()) {
+                    prev_bars.insert(bn as u32, br);
+                }
+            }
+        }
+        let mut bar_diffs = Vec::new();
+        if let Some(arr) = cur.get("bars").and_then(|v| v.as_array()) {
+            for cur_br in arr {
+                let bn = cur_br.get("bar").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                if let Some((lo, hi)) = bar_window {
+                    if bn < lo || bn > hi {
+                        continue;
+                    }
+                }
+                if let Some(&prev_br) = prev_bars.get(&bn) {
+                    let b_lufs = num(prev_br, "lufs", -120.0);
+                    let a_lufs = num(cur_br, "lufs", -120.0);
+                    let b_tp = num(prev_br, "true_peak_db", -120.0);
+                    let a_tp = num(cur_br, "true_peak_db", -120.0);
+                    let b_corr = num(prev_br, "correlation", 1.0);
+                    let a_corr = num(cur_br, "correlation", 1.0);
+                    let b_mono = num(prev_br, "mono_loss_db", 0.0);
+                    let a_mono = num(cur_br, "mono_loss_db", 0.0);
+                    let b_bands = bands(prev_br, "bands_db");
+                    let a_bands = bands(cur_br, "bands_db");
+                    let mut d_bands = [0.0; 10];
+                    for i in 0..10 {
+                        d_bands[i] = safe_db_delta_cli(a_bands[i], b_bands[i]);
+                    }
+                    bar_diffs.push(serde_json::json!({
+                        "bar": bn,
+                        "before_lufs": b_lufs,
+                        "after_lufs": a_lufs,
+                        "delta_lufs": safe_db_delta_cli(a_lufs, b_lufs),
+                        "before_true_peak_db": b_tp,
+                        "after_true_peak_db": a_tp,
+                        "delta_true_peak_db": safe_db_delta_cli(a_tp, b_tp),
+                        "before_correlation": b_corr,
+                        "after_correlation": a_corr,
+                        "delta_correlation": round3_cli(a_corr - b_corr),
+                        "before_mono_loss_db": b_mono,
+                        "after_mono_loss_db": a_mono,
+                        "delta_mono_loss_db": round2_cli(a_mono - b_mono),
+                        "delta_bands_db": d_bands,
+                    }));
+                }
+            }
+        }
+
+        bus_diffs.push(serde_json::json!({
+            "bus_id": cur_id,
+            "bus_name": cur_name,
+            "role": cur_role,
+            "before_lufs": before_lufs,
+            "after_lufs": after_lufs,
+            "delta_lufs": safe_db_delta_cli(after_lufs, before_lufs),
+            "before_true_peak_db": before_tp,
+            "after_true_peak_db": after_tp,
+            "delta_true_peak_db": safe_db_delta_cli(after_tp, before_tp),
+            "before_crest_db": before_crest,
+            "after_crest_db": after_crest,
+            "delta_crest_db": round2_cli(after_crest - before_crest),
+            "before_correlation": before_corr,
+            "after_correlation": after_corr,
+            "delta_correlation": round3_cli(after_corr - before_corr),
+            "before_mono_loss_db": before_mono,
+            "after_mono_loss_db": after_mono,
+            "delta_mono_loss_db": round2_cli(after_mono - before_mono),
+            "before_bands_db": before_bands,
+            "after_bands_db": after_bands,
+            "delta_bands_db": delta_bands,
+            "available_bands": avail_both,
+            "bars": bar_diffs,
+        }));
+    }
+
+    let mut removed_buses = Vec::new();
+    for (idx, prev) in prev_buses.iter().enumerate() {
+        if !used_prev[idx] {
+            removed_buses.push(
+                prev.get("bus_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Bus")
+                    .to_owned(),
+            );
+        }
+    }
+
+    let prev_findings = base_session
+        .get("findings")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let cur_findings = current
+        .get("findings")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut matched_prev = vec![false; prev_findings.len()];
+    let mut persistent_findings = Vec::new();
+    let mut new_findings = Vec::new();
+    for cur_f in &cur_findings {
+        if let Some((idx, _)) = prev_findings
+            .iter()
+            .enumerate()
+            .find(|(idx, prev_f)| !matched_prev[*idx] && json_finding_matches(prev_f, cur_f))
+        {
+            matched_prev[idx] = true;
+            persistent_findings.push(cur_f.clone());
+        } else {
+            new_findings.push(cur_f.clone());
+        }
+    }
+    let mut resolved_findings = Vec::new();
+    for (idx, prev_f) in prev_findings.iter().enumerate() {
+        if !matched_prev[idx] {
+            resolved_findings.push(prev_f.clone());
+        }
+    }
+
+    serde_json::json!({
+        "schema": "maac.listen-diff/1",
+        "baseline_label": base_label,
+        "baseline_epoch_ms": base_epoch,
+        "current_epoch_ms": cur_epoch,
+        "buses": bus_diffs,
+        "added_buses": added_buses,
+        "removed_buses": removed_buses,
+        "resolved_findings": resolved_findings,
+        "persistent_findings": persistent_findings,
+        "new_findings": new_findings,
+    })
+}
+
+fn format_listen_diff_human(diff: &serde_json::Value) -> String {
+    let label = diff
+        .get("baseline_label")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+    let mut out = format!("# MaaC Listen — Mix Diff (Baseline: `{label}`)\n\n");
+
+    let buses = diff
+        .get("buses")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if buses.is_empty() {
+        out.push_str("No overlapping buses found between baseline and current session.\n");
+    } else {
+        out.push_str("## Bus Deltas (Before -> After)\n");
+        out.push_str("| Bus | Role | Int LUFS (Δ) | True Peak (Δ) | Crest (Δ) | Corr (Δ) | Mono Loss (Δ) |\n");
+        out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: |\n");
+        for b in &buses {
+            let name = b.get("bus_name").and_then(|v| v.as_str()).unwrap_or("Bus");
+            let role = b
+                .get("role")
+                .and_then(|v| v.as_str())
+                .unwrap_or("bus")
+                .to_uppercase();
+            let a_lufs = b
+                .get("after_lufs")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(-120.0);
+            let d_lufs = b.get("delta_lufs").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let a_tp = b
+                .get("after_true_peak_db")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(-120.0);
+            let d_tp = b
+                .get("delta_true_peak_db")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let a_crest = b
+                .get("after_crest_db")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let d_crest = b
+                .get("delta_crest_db")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let a_corr = b
+                .get("after_correlation")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0);
+            let d_corr = b
+                .get("delta_correlation")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let a_mono = b
+                .get("after_mono_loss_db")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let d_mono = b
+                .get("delta_mono_loss_db")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            out.push_str(&format!(
+                "| {name} | {role} | {a_lufs:.1} ({d_lufs:+.1} LU) | {a_tp:.2} ({d_tp:+.2} dB) | {a_crest:.1} ({d_crest:+.1} dB) | {a_corr:+.2} ({d_corr:+.2}) | {a_mono:.1} ({d_mono:+.1} dB) |\n"
+            ));
+        }
+
+        if let Some(master) = buses
+            .iter()
+            .find(|b| b.get("role").and_then(|v| v.as_str()) == Some("master"))
+            .or_else(|| buses.first())
+        {
+            let mname = master
+                .get("bus_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Master");
+            let labels = [
+                "31.5", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+            ];
+            out.push_str(&format!("\n## 10-Octave Spectrum Delta ({mname})\n"));
+            out.push_str("| Band (Hz) | ");
+            for l in labels {
+                out.push_str(&format!("{l} | "));
+            }
+            out.push_str("\n| --- | ");
+            for _ in labels {
+                out.push_str("---: | ");
+            }
+            if let (Some(before), Some(after), Some(delta)) = (
+                master.get("before_bands_db").and_then(|v| v.as_array()),
+                master.get("after_bands_db").and_then(|v| v.as_array()),
+                master.get("delta_bands_db").and_then(|v| v.as_array()),
+            ) {
+                out.push_str("\n| Before dBFS | ");
+                for v in before.iter().take(10) {
+                    let x = v.as_f64().unwrap_or(-120.0);
+                    if x > -119.0 {
+                        out.push_str(&format!("{x:.1} | "));
+                    } else {
+                        out.push_str("- | ");
+                    }
+                }
+                out.push_str("\n| After dBFS | ");
+                for v in after.iter().take(10) {
+                    let x = v.as_f64().unwrap_or(-120.0);
+                    if x > -119.0 {
+                        out.push_str(&format!("{x:.1} | "));
+                    } else {
+                        out.push_str("- | ");
+                    }
+                }
+                out.push_str("\n| Delta dB | ");
+                for i in 0..10 {
+                    let b = before.get(i).and_then(|v| v.as_f64()).unwrap_or(-120.0);
+                    let a = after.get(i).and_then(|v| v.as_f64()).unwrap_or(-120.0);
+                    let d = delta.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    if b > -119.0 && a > -119.0 {
+                        out.push_str(&format!("{d:+.1} | "));
+                    } else {
+                        out.push_str("- | ");
+                    }
+                }
+            }
+            out.push('\n');
+
+            if let Some(bars) = master.get("bars").and_then(|v| v.as_array()) {
+                if !bars.is_empty() {
+                    out.push_str("\n## Bar-by-Bar Delta\n");
+                    out.push_str(
+                        "| Bar | Δ LUFS | Δ True Peak | Δ Corr | Δ Mono | Δ 63Hz | Δ 250Hz | Δ 1kHz | Δ 4kHz |\n",
+                    );
+                    out.push_str(
+                        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+                    );
+                    for br in bars.iter().take(48) {
+                        let bn = br.get("bar").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let dl = br.get("delta_lufs").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let dtp = br
+                            .get("delta_true_peak_db")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                        let dc = br
+                            .get("delta_correlation")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                        let dm = br
+                            .get("delta_mono_loss_db")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                        let dbands = br.get("delta_bands_db").and_then(|v| v.as_array());
+                        let at = |i: usize| -> f64 {
+                            dbands
+                                .and_then(|a| a.get(i))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0)
+                        };
+                        out.push_str(&format!(
+                            "| {bn} | {dl:+.1} | {dtp:+.2} | {dc:+.2} | {dm:+.1} | {:+.1} | {:+.1} | {:+.1} | {:+.1} |\n",
+                            at(1),
+                            at(3),
+                            at(5),
+                            at(7)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let resolved = diff
+        .get("resolved_findings")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let new_f = diff
+        .get("new_findings")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let persist = diff
+        .get("persistent_findings")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    out.push_str(&format!(
+        "\n## Findings Diff (Resolved: {}, New: {}, Persistent: {})\n",
+        resolved.len(),
+        new_f.len(),
+        persist.len()
+    ));
+    if !resolved.is_empty() {
+        out.push_str("### Resolved\n");
+        for f in &resolved {
+            let cat = f
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mix")
+                .to_uppercase();
+            let sum = f.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            out.push_str(&format!("- **[RESOLVED · {cat}]** {sum}\n"));
+        }
+    }
+    if !new_f.is_empty() {
+        out.push_str("### New\n");
+        for f in &new_f {
+            let sev = f
+                .get("severity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("info")
+                .to_uppercase();
+            let cat = f
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mix")
+                .to_uppercase();
+            let sum = f.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            let sug = f.get("suggestion").and_then(|v| v.as_str()).unwrap_or("");
+            out.push_str(&format!("- **[NEW · {sev} · {cat}]** {sum} — *{sug}*\n"));
+        }
+    }
+    if !persist.is_empty() {
+        out.push_str("### Persistent\n");
+        for f in &persist {
+            let sev = f
+                .get("severity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("info")
+                .to_uppercase();
+            let cat = f
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mix")
+                .to_uppercase();
+            let sum = f.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            let sug = f.get("suggestion").and_then(|v| v.as_str()).unwrap_or("");
+            out.push_str(&format!("- **[{sev} · {cat}]** {sum} — *{sug}*\n"));
+        }
+    }
+    if resolved.is_empty() && new_f.is_empty() && persist.is_empty() {
+        out.push_str("- No technical mixing issues in either baseline or current mix.\n");
+    }
+    out
+}
+
+fn emit_listen_error(err: &CliError, json: bool) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(err).expect("CLI error is serializable")
+        );
+    } else {
+        eprintln!("{err}");
+    }
+    1
+}
+
+fn run_listen_cli(
+    session_dir: Option<&Path>,
+    bars: Option<&str>,
+    save_baseline: Option<&str>,
+    diff_baseline: Option<&str>,
+    clear_baseline: Option<&str>,
+    json: bool,
+) -> i32 {
     let dir = resolve_listen_dir(session_dir);
     let bar_window = match parse_bar_window(bars) {
         Ok(w) => w,
-        Err(err) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&err).expect("CLI error is serializable")
-                );
-            } else {
-                eprintln!("{err}");
-            }
-            return 1;
-        }
+        Err(err) => return emit_listen_error(&err, json),
     };
-    match read_listen_session_value(&dir) {
-        Ok(session) => {
-            if json {
-                let payload = serde_json::json!({
-                    "ok": true,
-                    "command": "listen",
-                    "session_dir": dir.display().to_string(),
-                    "session": session,
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload).expect("listen JSON is serializable")
+
+    if let Some(name) = clear_baseline {
+        let (label, path) = match listen_baseline_path(&dir, name) {
+            Ok(v) => v,
+            Err(err) => return emit_listen_error(&err, json),
+        };
+        let existed = path.is_file();
+        if existed {
+            if let Err(e) = fs::remove_file(&path) {
+                return emit_listen_error(
+                    &CliError::new("E_IO", format!("failed to remove {}: {e}", path.display())),
+                    json,
                 );
-            } else {
-                print!("{}", format_listen_human(&session, bar_window));
             }
-            0
         }
-        Err(err) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&err).expect("CLI error is serializable")
-                );
-            } else {
-                eprintln!("{err}");
-            }
-            1
+        if json {
+            let payload = serde_json::json!({
+                "ok": true,
+                "command": "listen",
+                "action": "clear_baseline",
+                "baseline_label": label,
+                "path": path.display().to_string(),
+                "removed": existed,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).expect("listen JSON is serializable")
+            );
+        } else if existed {
+            println!(
+                "Cleared MaaC Listen baseline `{label}` ({}).",
+                path.display()
+            );
+        } else {
+            println!(
+                "No MaaC Listen baseline `{label}` found at {}.",
+                path.display()
+            );
         }
+        return 0;
     }
+
+    let session = match read_listen_session_value(&dir) {
+        Ok(s) => s,
+        Err(err) => return emit_listen_error(&err, json),
+    };
+
+    if let Some(name) = save_baseline {
+        let (label, path) = match listen_baseline_path(&dir, name) {
+            Ok(v) => v,
+            Err(err) => return emit_listen_error(&err, json),
+        };
+        if let Some(parent) = path.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                return emit_listen_error(
+                    &CliError::new(
+                        "E_IO",
+                        format!("failed to create {}: {e}", parent.display()),
+                    ),
+                    json,
+                );
+            }
+        }
+        let saved_epoch_ms = now_epoch_ms_cli();
+        let baseline = serde_json::json!({
+            "schema": "maac.listen-baseline/1",
+            "label": label,
+            "saved_epoch_ms": saved_epoch_ms,
+            "session": session,
+        });
+        let bytes = serde_json::to_vec_pretty(&baseline).expect("baseline JSON is serializable");
+        if let Err(err) = export::atomic_write(&path, &bytes, true).map_err(CliError::from_export) {
+            return emit_listen_error(&err, json);
+        }
+        let bus_count = baseline
+            .pointer("/session/buses")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let finding_count = baseline
+            .pointer("/session/findings")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if json {
+            let payload = serde_json::json!({
+                "ok": true,
+                "command": "listen",
+                "action": "save_baseline",
+                "session_dir": dir.display().to_string(),
+                "baseline_label": label,
+                "path": path.display().to_string(),
+                "saved_epoch_ms": saved_epoch_ms,
+                "bus_count": bus_count,
+                "finding_count": finding_count,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).expect("listen JSON is serializable")
+            );
+        } else {
+            println!(
+                "Saved MaaC Listen baseline `{label}` ({bus_count} bus(es), {finding_count} finding(s)) -> {}",
+                path.display()
+            );
+        }
+        return 0;
+    }
+
+    if let Some(name) = diff_baseline {
+        let (label, path) = match listen_baseline_path(&dir, name) {
+            Ok(v) => v,
+            Err(err) => return emit_listen_error(&err, json),
+        };
+        if !path.is_file() {
+            return emit_listen_error(
+                &CliError::new(
+                    "E_LISTEN_NO_BASELINE",
+                    format!(
+                        "no saved baseline `{label}` at {} (run `maac listen --save-baseline` or click SNAP A in `MaaC Listen` first)",
+                        path.display()
+                    ),
+                ),
+                json,
+            );
+        }
+        let raw = match fs::read_to_string(&path) {
+            Ok(r) => r,
+            Err(e) => {
+                return emit_listen_error(
+                    &CliError::new("E_IO", format!("failed to read {}: {e}", path.display())),
+                    json,
+                );
+            }
+        };
+        let baseline: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return emit_listen_error(
+                    &CliError::new(
+                        "E_LISTEN_INVALID",
+                        format!("invalid baseline JSON in {}: {e}", path.display()),
+                    ),
+                    json,
+                );
+            }
+        };
+        let diff = compute_listen_diff_value(&baseline, &session, bar_window);
+        if json {
+            let payload = serde_json::json!({
+                "ok": true,
+                "command": "listen",
+                "action": "diff",
+                "session_dir": dir.display().to_string(),
+                "baseline_label": label,
+                "diff": diff,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).expect("listen diff JSON is serializable")
+            );
+        } else {
+            print!("{}", format_listen_diff_human(&diff));
+        }
+        return 0;
+    }
+
+    if json {
+        let payload = serde_json::json!({
+            "ok": true,
+            "command": "listen",
+            "session_dir": dir.display().to_string(),
+            "session": session,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).expect("listen JSON is serializable")
+        );
+    } else {
+        print!("{}", format_listen_human(&session, bar_window));
+    }
+    0
 }
 
 #[cfg(test)]
@@ -4733,6 +5802,251 @@ mod export_error_display_tests {
             ]),
             0
         );
+
+        // Save default and named baseline snapshots.
+        assert_eq!(
+            run_from_args([
+                "maac",
+                "--json",
+                "listen",
+                "--session-dir",
+                dir.to_str().unwrap(),
+                "--save-baseline",
+            ]),
+            0
+        );
+        assert!(dir.join("baseline.json").is_file());
+        assert_eq!(
+            run_from_args([
+                "maac",
+                "listen",
+                "--session-dir",
+                dir.to_str().unwrap(),
+                "--save-baseline",
+                "pre-eq",
+            ]),
+            0
+        );
+        assert!(dir.join("snapshots/pre-eq.json").is_file());
+
+        // Reject traversal baseline names cleanly.
+        assert_eq!(
+            run_from_args([
+                "maac",
+                "--json",
+                "listen",
+                "--session-dir",
+                dir.to_str().unwrap(),
+                "--save-baseline",
+                "../escape",
+            ]),
+            1
+        );
+
+        // Mutate live mix session: Kick & Bass clash resolved, loudness lowered by 1.5 LU, new mono finding.
+        let updated = serde_json::json!({
+            "schema": "maac.listen-session/1",
+            "updated_epoch_ms": 1733600050000u64,
+            "buses": [{
+                "bus_id": "master",
+                "bus_name": "Master",
+                "role": "master",
+                "host_bpm": 124.0,
+                "sample_rate": 48000,
+                "seconds_measured": 8.0,
+                "integrated_lufs": -14.9,
+                "short_term_lufs": -14.2,
+                "true_peak_db": -2.0,
+                "crest_db": 10.7,
+                "correlation": 0.90,
+                "mono_loss_db": -0.2,
+                "avg_bands_db": [-33.0, -24.0, -18.5, -17.5, -19.0, -20.0, -21.5, -23.0, -26.0, -34.0],
+                "bars": [{
+                    "bar": 5,
+                    "lufs": -14.4,
+                    "true_peak_db": -2.0,
+                    "correlation": 0.90,
+                    "mono_loss_db": -0.2,
+                    "bands_db": [-33.0, -23.5, -18.5, -17.0, -19.0, -20.0, -21.0, -22.5, -26.0, -34.0]
+                }]
+            }],
+            "findings": [{
+                "severity": "warning",
+                "category": "mono",
+                "bus_names": ["Pad"],
+                "summary": "Pad mono cancellation",
+                "suggestion": "Narrow stereo width on Pad"
+            }]
+        });
+        fs::write(
+            dir.join("mix-session.json"),
+            serde_json::to_string(&updated).unwrap(),
+        )
+        .unwrap();
+
+        let base_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("baseline.json")).unwrap()).unwrap();
+        let diff_val = compute_listen_diff_value(&base_val, &updated, Some((5, 8)));
+        assert_eq!(
+            diff_val
+                .get("resolved_findings")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(1)
+        );
+        assert_eq!(
+            diff_val
+                .get("new_findings")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(1)
+        );
+        let diff_md = format_listen_diff_human(&diff_val);
+        assert!(diff_md.contains("Mix Diff (Baseline: `default`)"));
+        assert!(diff_md.contains("RESOLVED · MASKING"));
+        assert!(diff_md.contains("NEW · WARNING · MONO"));
+        assert!(diff_md.contains("| 5 | -1.5 |"));
+
+        assert_eq!(
+            run_from_args([
+                "maac",
+                "--json",
+                "listen",
+                "--session-dir",
+                dir.to_str().unwrap(),
+                "--diff",
+                "pre-eq",
+                "--bars",
+                "5-8",
+            ]),
+            0
+        );
+        assert_eq!(
+            run_from_args([
+                "maac",
+                "listen",
+                "--session-dir",
+                dir.to_str().unwrap(),
+                "--clear-baseline",
+            ]),
+            0
+        );
+        assert!(!dir.join("baseline.json").is_file());
+        // Diffing against a cleared baseline fails cleanly with non-zero status.
+        assert_eq!(
+            run_from_args([
+                "maac",
+                "--json",
+                "listen",
+                "--session-dir",
+                dir.to_str().unwrap(),
+                "--diff",
+            ]),
+            1
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_midi_cli_supports_source_plan_filter_split_and_force_guards() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let hello = root.join("examples/hello.maac");
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let single_out = tmp.path().join("hello.mid");
+        let cmd = Command::ExportMidi {
+            input: Some(hello.clone()),
+            output: single_out.clone(),
+            split_tracks: false,
+            tracks: Vec::new(),
+            no_expression: false,
+            plan: false,
+            force: false,
+            project_root: None,
+            profile: ProfileArg::Default,
+        };
+        let res = execute_artifact(&cmd).expect("export hello.mid");
+        assert!(res.base().ok);
+        assert_eq!(res.base().command, "export-midi");
+        assert_eq!(res.base().format.as_deref(), Some("smf1"));
+        assert!(single_out.is_file());
+        let bytes = fs::read(&single_out).unwrap();
+        assert!(bytes.starts_with(b"MThd"));
+        let human = format_human_artifact(&res);
+        assert!(human.contains("export-midi"));
+        assert!(human.contains("piano"));
+        assert!(human.contains("drums"));
+
+        // Overwriting without --force must fail with E_OUTPUT_EXISTS.
+        let dup_err = execute_artifact(&cmd).unwrap_err();
+        assert_eq!(dup_err.code, "E_OUTPUT_EXISTS");
+
+        // Compile to plan JSON, then export via `--plan --track piano --no-expression --force`.
+        let plan_path = tmp.path().join("hello.plan.json");
+        let compile_cmd = Command::Compile {
+            input: Some(hello.clone()),
+            output: plan_path.clone(),
+            force: true,
+            project_root: None,
+            profile: ProfileArg::Default,
+        };
+        execute_artifact(&compile_cmd).expect("compile hello plan");
+        let plan_export = Command::ExportMidi {
+            input: Some(plan_path),
+            output: single_out.clone(),
+            split_tracks: false,
+            tracks: vec!["piano".into()],
+            no_expression: true,
+            plan: true,
+            force: true,
+            project_root: None,
+            profile: ProfileArg::Default,
+        };
+        let plan_res = execute_artifact(&plan_export).expect("export from plan");
+        let midi_meta = plan_res.midi_export.as_ref().unwrap();
+        assert_eq!(midi_meta.track_count, 1);
+        assert_eq!(midi_meta.control_count, 0);
+        assert!(!midi_meta.include_expression);
+
+        // Split tracks into output directory.
+        let split_dir = tmp.path().join("stems");
+        let split_cmd = Command::ExportMidi {
+            input: Some(hello),
+            output: split_dir.clone(),
+            split_tracks: true,
+            tracks: Vec::new(),
+            no_expression: false,
+            plan: false,
+            force: false,
+            project_root: None,
+            profile: ProfileArg::Default,
+        };
+        let split_res = execute_artifact(&split_cmd).expect("split export");
+        let split_meta = split_res.midi_export.as_ref().unwrap();
+        assert_eq!(split_meta.files.len(), 2);
+        for f in &split_meta.files {
+            assert!(Path::new(&f.path).is_file());
+        }
+        // Re-running split without --force refuses cleanly.
+        assert_eq!(
+            execute_artifact(&split_cmd).unwrap_err().code,
+            "E_OUTPUT_EXISTS"
+        );
+
+        // End-to-end CLI entrypoint with --json flag.
+        let json_out = tmp.path().join("hello_cli.mid");
+        assert_eq!(
+            run_from_args([
+                "maac",
+                "--json",
+                "export-midi",
+                root.join("examples/hello.maac").to_str().unwrap(),
+                "-o",
+                json_out.to_str().unwrap(),
+                "--force",
+            ]),
+            0
+        );
+        assert!(json_out.is_file());
     }
 }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use maac_workbench::agent::copy_to_clipboard;
 use maac_workbench::listen::{
     mean_center_bands, BusRole, BusTelemetrySnapshot, FindingCategory, FindingSeverity,
-    MixSessionReport, ReferencePreset, BAND_LABELS,
+    MixDiffReport, MixSessionReport, ReferencePreset, BAND_LABELS,
 };
 use nih_plug::prelude::*;
 use nih_plug_egui::egui::{
@@ -47,6 +47,7 @@ enum LowerTab {
     Findings,
     Buses,
     Bars,
+    Diff,
 }
 
 struct ListenUiState {
@@ -54,6 +55,7 @@ struct ListenUiState {
     bus_name_synced_from: String,
     active_tab: LowerTab,
     spectrum_avg_mode: bool,
+    show_baseline_overlay: bool,
     selected_bar: Option<u32>,
     prompt_text: String,
     show_ai_reply: bool,
@@ -68,6 +70,7 @@ impl Default for ListenUiState {
             bus_name_synced_from: String::new(),
             active_tab: LowerTab::Findings,
             spectrum_avg_mode: false,
+            show_baseline_overlay: true,
             selected_bar: None,
             prompt_text: String::new(),
             show_ai_reply: true,
@@ -296,6 +299,20 @@ fn render_top_console(
         coord.send(ListenCmd::ResetMeters);
     }
 
+    let has_baseline = snap.baseline.is_some();
+    if led_toggle_button(ui, "SNAP A", has_baseline, GREEN, 60.0)
+        .on_hover_text(if has_baseline {
+            "Update Baseline A snapshot with current live mix (use DIFF tab to compare or clear)"
+        } else {
+            "Pin current live multi-bus mix as Baseline A for Before/After comparison"
+        })
+        .clicked()
+    {
+        coord.send(ListenCmd::SaveBaseline);
+        ui_state.show_baseline_overlay = true;
+        ui_state.local_notice = None;
+    }
+
     hairline_vsep(ui, 20.0);
 
     // Reference Target Selector + Load .wav
@@ -420,6 +437,15 @@ fn render_spectrum_panel(
                         segmented_pair(ui, "LIVE", "AVG", !ui_state.spectrum_avg_mode, 34.0, 32.0)
                     {
                         ui_state.spectrum_avg_mode = !sel_avg;
+                    }
+                    if snap.baseline.is_some()
+                        && flat_button(ui, "BASE A", ui_state.show_baseline_overlay, 48.0)
+                            .on_hover_text(
+                                "Overlay pinned Baseline A 10-octave curve & band deltas",
+                            )
+                            .clicked()
+                    {
+                        ui_state.show_baseline_overlay = !ui_state.show_baseline_overlay;
                     }
                     if let Some(rd) = &snap.session.reference_delta {
                         ui.label(
@@ -548,6 +574,18 @@ fn paint_octave_spectrum(
             .collect()
     });
 
+    let own_baseline_diff = snap.diff.as_ref().and_then(|d| {
+        d.buses
+            .iter()
+            .find(|b| b.bus_id == snap.own.bus_id)
+            .or_else(|| {
+                d.buses.iter().find(|b| {
+                    b.role == snap.own.role && b.bus_name.eq_ignore_ascii_case(&snap.own.bus_name)
+                })
+            })
+    });
+    let show_base_curve = ui_state.show_baseline_overlay && own_baseline_diff.is_some();
+
     for i in 0..10 {
         let cx = plot.left() + (i as f32 + 0.5) * col_w;
         let avail = snap.own.available_bands[i];
@@ -609,8 +647,8 @@ fn paint_octave_spectrum(
             }
         }
 
-        // Reference tonal delta tag if deviating >= 3.5 dB (and not obscured by MASK tag)
-        if !clash_bands[i] {
+        // Reference tonal delta tag if deviating >= 3.5 dB (and not obscured by MASK or BASE A tags)
+        if !clash_bands[i] && !show_base_curve {
             if let Some(rd) = &snap.session.reference_delta {
                 let d = rd.band_deltas_db[i];
                 if d.abs() >= 3.5 && (1..=8).contains(&i) {
@@ -642,6 +680,43 @@ fn paint_octave_spectrum(
         }
         for pt in pts {
             p.circle_filled(pt, 2.2, TEAL);
+        }
+    }
+
+    // Draw Baseline A 10-octave curve overlay + per-band Δ dB tags when enabled
+    if show_base_curve {
+        if let Some(bd) = own_baseline_diff {
+            let mut base_pts: Vec<egui::Pos2> = Vec::with_capacity(10);
+            for i in 0..10 {
+                let cx = plot.left() + (i as f32 + 0.5) * col_w;
+                if bd.available_bands[i] && bd.before_bands_db[i] > -60.0 {
+                    base_pts.push(pos2(cx, db_to_y(bd.before_bands_db[i])));
+                }
+                if !clash_bands[i]
+                    && bd.available_bands[i]
+                    && bd.before_bands_db[i] > -60.0
+                    && bd.after_bands_db[i] > -60.0
+                    && bd.delta_bands_db[i].abs() >= 1.5
+                {
+                    let d = bd.delta_bands_db[i];
+                    p.text(
+                        pos2(cx, rect.top() + 5.0),
+                        Align2::CENTER_CENTER,
+                        format!("{d:+.0}"),
+                        FontId::monospace(8.5),
+                        if d < 0.0 { GREEN } else { AMBER },
+                    );
+                }
+            }
+            for seg in base_pts.windows(2) {
+                p.line_segment(
+                    [seg[0], seg[1]],
+                    Stroke::new(1.5_f32, GREEN.linear_multiply(0.85)),
+                );
+            }
+            for pt in base_pts {
+                p.circle_filled(pt, 2.2, GREEN);
+            }
         }
     }
 }
@@ -954,6 +1029,27 @@ fn render_lower_deck(
         {
             ui_state.active_tab = LowerTab::Bars;
         }
+        let (diff_lbl, diff_alert) = match &snap.diff {
+            Some(d) => (
+                format!(
+                    "DIFF (-{}/+{})",
+                    d.resolved_findings.len(),
+                    d.new_findings.len()
+                ),
+                !d.new_findings.is_empty(),
+            ),
+            None => ("DIFF".into(), false),
+        };
+        if tab_pill(
+            ui,
+            &diff_lbl,
+            ui_state.active_tab == LowerTab::Diff,
+            diff_alert,
+        )
+        .clicked()
+        {
+            ui_state.active_tab = LowerTab::Diff;
+        }
 
         // Quick 1-click bus presets right-aligned
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -992,6 +1088,7 @@ fn render_lower_deck(
                 LowerTab::Findings => render_findings_list(ui, &snap.session, h),
                 LowerTab::Buses => render_buses_table(ui, &snap.session, &snap.state.bus_id, h),
                 LowerTab::Bars => render_bars_strip(ui, snap, ui_state, h),
+                LowerTab::Diff => render_diff_panel(ui, snap, coord, ui_state, h),
             }
         });
 }
@@ -1223,6 +1320,284 @@ fn render_bars_strip(
             }
         }
     }
+}
+
+fn render_diff_panel(
+    ui: &mut egui::Ui,
+    snap: &UiListenSnapshot,
+    coord: &Arc<ListenCoordinator>,
+    ui_state: &mut ListenUiState,
+    h: f32,
+) {
+    let Some(diff) = &snap.diff else {
+        ui.add_space((h * 0.28).max(14.0));
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("NO BASELINE A PINNED YET")
+                    .size(10.5)
+                    .strong()
+                    .color(TEXT_MID),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Click SNAP A (or run `maac listen --save-baseline`) to capture a Before snapshot, then tweak EQ/dynamics and compare.",
+                )
+                .size(10.0)
+                .color(TEXT_LO),
+            );
+            ui.add_space(8.0);
+            if flat_button(ui, "SNAP BASELINE A", true, 128.0).clicked() {
+                coord.send(ListenCmd::SaveBaseline);
+                ui_state.show_baseline_overlay = true;
+            }
+        });
+        return;
+    };
+
+    render_diff_contents(ui, diff, &snap.state.bus_id, coord, ui_state, h);
+}
+
+fn render_diff_contents(
+    ui: &mut egui::Ui,
+    diff: &MixDiffReport,
+    own_id: &str,
+    coord: &Arc<ListenCoordinator>,
+    ui_state: &mut ListenUiState,
+    h: f32,
+) {
+    // Compact baseline control strip
+    egui::Frame::new()
+        .fill(BAR_BG)
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(format!("BASELINE: {}", diff.baseline_label.to_uppercase()))
+                        .monospace()
+                        .size(9.5)
+                        .strong()
+                        .color(GREEN),
+                );
+                badge_chip(
+                    ui,
+                    &format!("RESOLVED {}", diff.resolved_findings.len()),
+                    GREEN,
+                );
+                if !diff.new_findings.is_empty() {
+                    badge_chip(ui, &format!("NEW {}", diff.new_findings.len()), RED);
+                }
+                if !diff.persistent_findings.is_empty() {
+                    badge_chip(
+                        ui,
+                        &format!("PERSIST {}", diff.persistent_findings.len()),
+                        AMBER,
+                    );
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if flat_button(ui, "CLEAR A", false, 58.0).clicked() {
+                        coord.send(ListenCmd::ClearBaseline);
+                    }
+                    if flat_button(ui, "COPY DIFF", false, 68.0).clicked() {
+                        if let Some(md) = coord.format_diff_markdown() {
+                            match copy_to_clipboard(&md) {
+                                Ok(()) => {
+                                    ui_state.local_notice =
+                                        Some("Copied Before/After mix diff to clipboard.".into());
+                                }
+                                Err(err) => {
+                                    ui_state.local_notice =
+                                        Some(format!("Clipboard failed: {err}"));
+                                }
+                            }
+                        }
+                    }
+                    if flat_button(ui, "RE-SNAP A", false, 66.0).clicked() {
+                        coord.send(ListenCmd::SaveBaseline);
+                    }
+                });
+            });
+        });
+
+    egui::ScrollArea::vertical()
+        .id_salt("listen_diff_scroll")
+        .max_height((h - 32.0).max(56.0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            for (idx, b) in diff.buses.iter().enumerate() {
+                let is_self = b.bus_id == own_id;
+                let row_bg = if idx % 2 == 0 { ROW_EVEN } else { ROW_ODD };
+                let (row_rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(row_rect, 0.0, row_bg);
+                if is_self {
+                    p.rect_filled(
+                        Rect::from_min_size(row_rect.min, vec2(3.0, row_rect.height())),
+                        0.0,
+                        GREEN,
+                    );
+                }
+                p.line_segment(
+                    [
+                        pos2(row_rect.left(), row_rect.bottom()),
+                        pos2(row_rect.right(), row_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, HAIRLINE_SOFT),
+                );
+
+                let inner = Rect::from_min_max(
+                    pos2(row_rect.left() + 10.0, row_rect.top()),
+                    pos2(row_rect.right() - 8.0, row_rect.bottom()),
+                );
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                child.spacing_mut().item_spacing.x = 10.0;
+                badge_chip(
+                    &mut child,
+                    b.role.label(),
+                    if b.role == BusRole::Master {
+                        AMBER
+                    } else {
+                        TEAL
+                    },
+                );
+                child.allocate_ui_with_layout(
+                    vec2(96.0, 20.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(&b.bus_name)
+                                .strong()
+                                .size(10.5)
+                                .color(if is_self { TEXT_HI } else { TEXT_MID }),
+                        );
+                    },
+                );
+                child.label(
+                    RichText::new(format!("LUFS {:+.1}", b.delta_lufs))
+                        .monospace()
+                        .size(10.0)
+                        .color(if b.delta_lufs.abs() >= 0.5 {
+                            AMBER
+                        } else {
+                            TEXT_MID
+                        }),
+                );
+                child.label(
+                    RichText::new(format!("TP {:+.2}", b.delta_true_peak_db))
+                        .monospace()
+                        .size(10.0)
+                        .color(if b.delta_true_peak_db > 0.3 {
+                            RED
+                        } else if b.delta_true_peak_db < -0.3 {
+                            GREEN
+                        } else {
+                            TEXT_MID
+                        }),
+                );
+                child.label(
+                    RichText::new(format!("CREST {:+.1}", b.delta_crest_db))
+                        .monospace()
+                        .size(10.0)
+                        .color(TEXT_MID),
+                );
+                child.label(
+                    RichText::new(format!("CORR {:+.2}", b.delta_correlation))
+                        .monospace()
+                        .size(10.0)
+                        .color(if b.delta_correlation > 0.05 {
+                            GREEN
+                        } else if b.delta_correlation < -0.05 {
+                            RED
+                        } else {
+                            TEXT_LO
+                        }),
+                );
+                child.label(
+                    RichText::new(format!("MONO {:+.1}", b.delta_mono_loss_db))
+                        .monospace()
+                        .size(10.0)
+                        .color(if b.delta_mono_loss_db > 0.5 {
+                            GREEN
+                        } else if b.delta_mono_loss_db < -0.5 {
+                            RED
+                        } else {
+                            TEXT_LO
+                        }),
+                );
+            }
+
+            let mut row_idx = diff.buses.len();
+            for f in &diff.resolved_findings {
+                let row_bg = if row_idx.is_multiple_of(2) {
+                    ROW_EVEN
+                } else {
+                    ROW_ODD
+                };
+                row_idx += 1;
+                egui::Frame::new()
+                    .fill(row_bg)
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            badge_chip(ui, "RESOLVED", GREEN);
+                            badge_chip(ui, f.category.tag(), GREEN);
+                            ui.label(RichText::new(&f.summary).size(10.5).color(TEXT_MID));
+                        });
+                    });
+            }
+            for f in &diff.new_findings {
+                let row_bg = if row_idx.is_multiple_of(2) {
+                    ROW_EVEN
+                } else {
+                    ROW_ODD
+                };
+                row_idx += 1;
+                egui::Frame::new()
+                    .fill(row_bg)
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            badge_chip(ui, "NEW", RED);
+                            badge_chip(ui, f.category.tag(), RED);
+                            ui.label(RichText::new(&f.summary).size(10.5).color(TEXT_HI));
+                        });
+                    });
+            }
+            for f in &diff.persistent_findings {
+                let row_bg = if row_idx.is_multiple_of(2) {
+                    ROW_EVEN
+                } else {
+                    ROW_ODD
+                };
+                row_idx += 1;
+                egui::Frame::new()
+                    .fill(row_bg)
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            badge_chip(ui, "PERSIST", AMBER);
+                            badge_chip(ui, f.category.tag(), AMBER);
+                            ui.label(RichText::new(&f.summary).size(10.5).color(TEXT_LO));
+                        });
+                    });
+            }
+        });
 }
 
 fn render_bottom_console(

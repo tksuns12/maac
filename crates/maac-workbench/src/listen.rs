@@ -15,6 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 pub const LISTEN_SCHEMA: &str = "maac.listen-session/1";
+pub const LISTEN_BASELINE_SCHEMA: &str = "maac.listen-baseline/1";
+pub const LISTEN_DIFF_SCHEMA: &str = "maac.listen-diff/1";
 
 pub const BAND_CENTERS_HZ: [f64; 10] = [
     31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
@@ -405,6 +407,79 @@ impl Default for MixSessionReport {
             findings: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MixBaselineSnapshot {
+    pub schema: String,
+    pub label: String,
+    pub saved_epoch_ms: u64,
+    pub session: MixSessionReport,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BarMixDiff {
+    pub bar: u32,
+    pub before_lufs: f64,
+    pub after_lufs: f64,
+    pub delta_lufs: f64,
+    pub before_true_peak_db: f64,
+    pub after_true_peak_db: f64,
+    pub delta_true_peak_db: f64,
+    pub before_correlation: f64,
+    pub after_correlation: f64,
+    pub delta_correlation: f64,
+    pub before_mono_loss_db: f64,
+    pub after_mono_loss_db: f64,
+    pub delta_mono_loss_db: f64,
+    pub delta_bands_db: [f64; 10],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BusMixDiff {
+    pub bus_id: String,
+    pub bus_name: String,
+    pub role: BusRole,
+    pub before_lufs: f64,
+    pub after_lufs: f64,
+    pub delta_lufs: f64,
+    pub before_true_peak_db: f64,
+    pub after_true_peak_db: f64,
+    pub delta_true_peak_db: f64,
+    pub before_crest_db: f64,
+    pub after_crest_db: f64,
+    pub delta_crest_db: f64,
+    pub before_correlation: f64,
+    pub after_correlation: f64,
+    pub delta_correlation: f64,
+    pub before_mono_loss_db: f64,
+    pub after_mono_loss_db: f64,
+    pub delta_mono_loss_db: f64,
+    pub before_bands_db: [f64; 10],
+    pub after_bands_db: [f64; 10],
+    pub delta_bands_db: [f64; 10],
+    pub available_bands: [bool; 10],
+    #[serde(default)]
+    pub bars: Vec<BarMixDiff>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MixDiffReport {
+    pub schema: String,
+    pub baseline_label: String,
+    pub baseline_epoch_ms: u64,
+    pub current_epoch_ms: u64,
+    pub buses: Vec<BusMixDiff>,
+    #[serde(default)]
+    pub added_buses: Vec<String>,
+    #[serde(default)]
+    pub removed_buses: Vec<String>,
+    #[serde(default)]
+    pub resolved_findings: Vec<MixFinding>,
+    #[serde(default)]
+    pub persistent_findings: Vec<MixFinding>,
+    #[serde(default)]
+    pub new_findings: Vec<MixFinding>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1632,6 +1707,441 @@ fn sanitize_id(raw: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Baseline Snapshots & Before/After Mix Diff
+// ---------------------------------------------------------------------------
+
+/// Resolve the baseline snapshot path inside `session_dir`.
+/// `None` / `""` / `"default"` maps to `<session_dir>/baseline.json`;
+/// any other valid identifier (`[A-Za-z0-9_-]{1,48}`) maps to
+/// `<session_dir>/snapshots/<name>.json`.
+pub fn baseline_snapshot_path(
+    session_dir: &Path,
+    name: Option<&str>,
+) -> Result<(String, PathBuf), String> {
+    let raw = name.map(str::trim).unwrap_or("");
+    if raw.is_empty() || raw.eq_ignore_ascii_case("default") {
+        return Ok(("default".into(), session_dir.join("baseline.json")));
+    }
+    if raw.len() > 48
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "invalid baseline name `{raw}` (use 1-48 ASCII letters, digits, `-`, or `_`)"
+        ));
+    }
+    Ok((
+        raw.to_owned(),
+        session_dir.join("snapshots").join(format!("{raw}.json")),
+    ))
+}
+
+/// Atomically persist a baseline snapshot of the current multi-bus session.
+pub fn save_baseline_snapshot(
+    session_dir: &Path,
+    name: Option<&str>,
+    session: &MixSessionReport,
+) -> Result<(PathBuf, MixBaselineSnapshot), String> {
+    let (label, path) = baseline_snapshot_path(session_dir, name)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let snapshot = MixBaselineSnapshot {
+        schema: LISTEN_BASELINE_SCHEMA.into(),
+        label,
+        saved_epoch_ms: now_epoch_ms(),
+        session: session.clone(),
+    };
+    write_json_atomic(&path, &snapshot)?;
+    Ok((path, snapshot))
+}
+
+/// Load a saved baseline snapshot from `session_dir`, returning `Ok(None)` if
+/// no baseline file exists yet.
+pub fn load_baseline_snapshot(
+    session_dir: &Path,
+    name: Option<&str>,
+) -> Result<Option<MixBaselineSnapshot>, String> {
+    let (_, path) = baseline_snapshot_path(session_dir, name)?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw =
+        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let snapshot: MixBaselineSnapshot = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid baseline snapshot {}: {e}", path.display()))?;
+    Ok(Some(snapshot))
+}
+
+/// Remove a saved baseline snapshot file, returning `true` if a file was removed.
+pub fn remove_baseline_snapshot(session_dir: &Path, name: Option<&str>) -> Result<bool, String> {
+    let (_, path) = baseline_snapshot_path(session_dir, name)?;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+fn safe_db_delta(after: f64, before: f64) -> f64 {
+    if after <= FLOOR_DB + 1.0 || before <= FLOOR_DB + 1.0 {
+        0.0
+    } else {
+        round2(after - before)
+    }
+}
+
+fn finding_matches(a: &MixFinding, b: &MixFinding) -> bool {
+    if a.category != b.category || a.band_index != b.band_index {
+        return false;
+    }
+    let mut a_buses: Vec<String> = a.bus_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let mut b_buses: Vec<String> = b.bus_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+    a_buses.sort();
+    b_buses.sort();
+    if a_buses != b_buses {
+        return false;
+    }
+    match (a.bar_start, a.bar_end, b.bar_start, b.bar_end) {
+        (Some(a0), Some(a1), Some(b0), Some(b1)) => {
+            let lo = a0.saturating_sub(2);
+            let hi = a1.saturating_add(2);
+            b0 <= hi && b1 >= lo
+        }
+        _ => true,
+    }
+}
+
+/// Compute a structured Before -> After mix diff between a pinned baseline
+/// snapshot and the current live multi-bus session.
+pub fn compute_mix_diff(
+    baseline: &MixBaselineSnapshot,
+    current: &MixSessionReport,
+    bar_window: Option<(u32, u32)>,
+) -> MixDiffReport {
+    let mut used_before = vec![false; baseline.session.buses.len()];
+    let mut buses = Vec::new();
+    let mut added_buses = Vec::new();
+
+    for cur in &current.buses {
+        let matched_idx = baseline
+            .session
+            .buses
+            .iter()
+            .enumerate()
+            .find(|(idx, prev)| !used_before[*idx] && prev.bus_id == cur.bus_id)
+            .or_else(|| {
+                baseline
+                    .session
+                    .buses
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, prev)| {
+                        !used_before[*idx]
+                            && prev.role == cur.role
+                            && prev.bus_name.eq_ignore_ascii_case(&cur.bus_name)
+                    })
+            })
+            .map(|(idx, _)| idx);
+
+        let Some(prev_idx) = matched_idx else {
+            added_buses.push(cur.bus_name.clone());
+            continue;
+        };
+        used_before[prev_idx] = true;
+        let prev = &baseline.session.buses[prev_idx];
+
+        let mut delta_bands_db = [0.0_f64; 10];
+        let mut available_bands = [false; 10];
+        for i in 0..10 {
+            available_bands[i] = prev.available_bands[i] && cur.available_bands[i];
+            if available_bands[i] {
+                delta_bands_db[i] = safe_db_delta(cur.avg_bands_db[i], prev.avg_bands_db[i]);
+            }
+        }
+
+        let prev_bars: BTreeMap<u32, &BarTelemetry> =
+            prev.bars.iter().map(|br| (br.bar, br)).collect();
+        let mut bar_diffs = Vec::new();
+        for cur_br in &cur.bars {
+            if let Some((lo, hi)) = bar_window {
+                if cur_br.bar < lo || cur_br.bar > hi {
+                    continue;
+                }
+            }
+            if let Some(&prev_br) = prev_bars.get(&cur_br.bar) {
+                let mut bar_band_deltas = [0.0_f64; 10];
+                for i in 0..10 {
+                    bar_band_deltas[i] = safe_db_delta(cur_br.bands_db[i], prev_br.bands_db[i]);
+                }
+                bar_diffs.push(BarMixDiff {
+                    bar: cur_br.bar,
+                    before_lufs: prev_br.lufs,
+                    after_lufs: cur_br.lufs,
+                    delta_lufs: safe_db_delta(cur_br.lufs, prev_br.lufs),
+                    before_true_peak_db: prev_br.true_peak_db,
+                    after_true_peak_db: cur_br.true_peak_db,
+                    delta_true_peak_db: safe_db_delta(cur_br.true_peak_db, prev_br.true_peak_db),
+                    before_correlation: prev_br.correlation,
+                    after_correlation: cur_br.correlation,
+                    delta_correlation: round3(cur_br.correlation - prev_br.correlation),
+                    before_mono_loss_db: prev_br.mono_loss_db,
+                    after_mono_loss_db: cur_br.mono_loss_db,
+                    delta_mono_loss_db: round2(cur_br.mono_loss_db - prev_br.mono_loss_db),
+                    delta_bands_db: bar_band_deltas,
+                });
+            }
+        }
+
+        buses.push(BusMixDiff {
+            bus_id: cur.bus_id.clone(),
+            bus_name: cur.bus_name.clone(),
+            role: cur.role,
+            before_lufs: prev.integrated_lufs,
+            after_lufs: cur.integrated_lufs,
+            delta_lufs: safe_db_delta(cur.integrated_lufs, prev.integrated_lufs),
+            before_true_peak_db: prev.true_peak_db,
+            after_true_peak_db: cur.true_peak_db,
+            delta_true_peak_db: safe_db_delta(cur.true_peak_db, prev.true_peak_db),
+            before_crest_db: prev.crest_db,
+            after_crest_db: cur.crest_db,
+            delta_crest_db: round2(cur.crest_db - prev.crest_db),
+            before_correlation: prev.correlation,
+            after_correlation: cur.correlation,
+            delta_correlation: round3(cur.correlation - prev.correlation),
+            before_mono_loss_db: prev.mono_loss_db,
+            after_mono_loss_db: cur.mono_loss_db,
+            delta_mono_loss_db: round2(cur.mono_loss_db - prev.mono_loss_db),
+            before_bands_db: prev.avg_bands_db,
+            after_bands_db: cur.avg_bands_db,
+            delta_bands_db,
+            available_bands,
+            bars: bar_diffs,
+        });
+    }
+
+    let mut removed_buses = Vec::new();
+    for (idx, prev) in baseline.session.buses.iter().enumerate() {
+        if !used_before[idx] {
+            removed_buses.push(prev.bus_name.clone());
+        }
+    }
+
+    let mut matched_prev_finding = vec![false; baseline.session.findings.len()];
+    let mut persistent_findings = Vec::new();
+    let mut new_findings = Vec::new();
+
+    for cur_f in &current.findings {
+        if let Some((idx, _)) = baseline
+            .session
+            .findings
+            .iter()
+            .enumerate()
+            .find(|(idx, prev_f)| !matched_prev_finding[*idx] && finding_matches(prev_f, cur_f))
+        {
+            matched_prev_finding[idx] = true;
+            persistent_findings.push(cur_f.clone());
+        } else {
+            new_findings.push(cur_f.clone());
+        }
+    }
+
+    let mut resolved_findings = Vec::new();
+    for (idx, prev_f) in baseline.session.findings.iter().enumerate() {
+        if !matched_prev_finding[idx] {
+            resolved_findings.push(prev_f.clone());
+        }
+    }
+
+    MixDiffReport {
+        schema: LISTEN_DIFF_SCHEMA.into(),
+        baseline_label: baseline.label.clone(),
+        baseline_epoch_ms: baseline.saved_epoch_ms,
+        current_epoch_ms: current.updated_epoch_ms,
+        buses,
+        added_buses,
+        removed_buses,
+        resolved_findings,
+        persistent_findings,
+        new_findings,
+    }
+}
+
+/// Format a Before -> After mix diff report as compact Markdown.
+pub fn format_mix_diff_markdown(diff: &MixDiffReport, bar_window: Option<(u32, u32)>) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# MaaC Listen — Mix Diff (Baseline: `{}`)\n\n",
+        diff.baseline_label
+    ));
+
+    if diff.buses.is_empty() {
+        out.push_str("No overlapping buses found between baseline and current session.\n");
+    } else {
+        out.push_str("## Bus Deltas (Before -> After)\n");
+        out.push_str("| Bus | Role | Int LUFS (Δ) | True Peak (Δ) | Crest (Δ) | Corr (Δ) | Mono Loss (Δ) |\n");
+        out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: |\n");
+        for b in &diff.buses {
+            out.push_str(&format!(
+                "| {} | {} | {:.1} ({:+.1} LU) | {:.2} ({:+.2} dB) | {:.1} ({:+.1} dB) | {:+.2} ({:+.2}) | {:.1} ({:+.1} dB) |\n",
+                b.bus_name,
+                b.role.label(),
+                b.after_lufs,
+                b.delta_lufs,
+                b.after_true_peak_db,
+                b.delta_true_peak_db,
+                b.after_crest_db,
+                b.delta_crest_db,
+                b.after_correlation,
+                b.delta_correlation,
+                b.after_mono_loss_db,
+                b.delta_mono_loss_db,
+            ));
+        }
+
+        if let Some(master) = diff
+            .buses
+            .iter()
+            .find(|b| b.role == BusRole::Master)
+            .or_else(|| diff.buses.first())
+        {
+            out.push_str(&format!(
+                "\n## 10-Octave Spectrum Delta ({})\n",
+                master.bus_name
+            ));
+            out.push_str("| Band (Hz) | ");
+            for lbl in BAND_LABELS {
+                out.push_str(&format!("{lbl} | "));
+            }
+            out.push_str("\n| --- | ");
+            for _ in BAND_LABELS {
+                out.push_str("---: | ");
+            }
+            out.push_str("\n| Before dBFS | ");
+            for i in 0..10 {
+                if master.available_bands[i] && master.before_bands_db[i] > FLOOR_DB + 1.0 {
+                    out.push_str(&format!("{:.1} | ", master.before_bands_db[i]));
+                } else {
+                    out.push_str("- | ");
+                }
+            }
+            out.push_str("\n| After dBFS | ");
+            for i in 0..10 {
+                if master.available_bands[i] && master.after_bands_db[i] > FLOOR_DB + 1.0 {
+                    out.push_str(&format!("{:.1} | ", master.after_bands_db[i]));
+                } else {
+                    out.push_str("- | ");
+                }
+            }
+            out.push_str("\n| Delta dB | ");
+            for i in 0..10 {
+                if master.available_bands[i]
+                    && master.before_bands_db[i] > FLOOR_DB + 1.0
+                    && master.after_bands_db[i] > FLOOR_DB + 1.0
+                {
+                    out.push_str(&format!("{:+.1} | ", master.delta_bands_db[i]));
+                } else {
+                    out.push_str("- | ");
+                }
+            }
+            out.push('\n');
+
+            let bars: Vec<&BarMixDiff> = master
+                .bars
+                .iter()
+                .filter(|br| {
+                    bar_window
+                        .map(|(lo, hi)| br.bar >= lo && br.bar <= hi)
+                        .unwrap_or(true)
+                })
+                .collect();
+            if !bars.is_empty() {
+                out.push_str("\n## Bar-by-Bar Delta\n");
+                out.push_str(
+                    "| Bar | Δ LUFS | Δ True Peak | Δ Corr | Δ Mono | Δ 63Hz | Δ 250Hz | Δ 1kHz | Δ 4kHz |\n",
+                );
+                out.push_str("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+                for br in bars.iter().take(48) {
+                    out.push_str(&format!(
+                        "| {} | {:+.1} | {:+.2} | {:+.2} | {:+.1} | {:+.1} | {:+.1} | {:+.1} | {:+.1} |\n",
+                        br.bar,
+                        br.delta_lufs,
+                        br.delta_true_peak_db,
+                        br.delta_correlation,
+                        br.delta_mono_loss_db,
+                        br.delta_bands_db[1],
+                        br.delta_bands_db[3],
+                        br.delta_bands_db[5],
+                        br.delta_bands_db[7],
+                    ));
+                }
+            }
+        }
+    }
+
+    if !diff.added_buses.is_empty() || !diff.removed_buses.is_empty() {
+        out.push_str("\n## Bus Membership Changes\n");
+        if !diff.added_buses.is_empty() {
+            out.push_str(&format!("- Added: {}\n", diff.added_buses.join(", ")));
+        }
+        if !diff.removed_buses.is_empty() {
+            out.push_str(&format!("- Removed: {}\n", diff.removed_buses.join(", ")));
+        }
+    }
+
+    out.push_str(&format!(
+        "\n## Findings Diff (Resolved: {}, New: {}, Persistent: {})\n",
+        diff.resolved_findings.len(),
+        diff.new_findings.len(),
+        diff.persistent_findings.len()
+    ));
+    if !diff.resolved_findings.is_empty() {
+        out.push_str("### Resolved\n");
+        for f in &diff.resolved_findings {
+            out.push_str(&format!(
+                "- **[RESOLVED · {}]** {}\n",
+                f.category.tag(),
+                f.summary
+            ));
+        }
+    }
+    if !diff.new_findings.is_empty() {
+        out.push_str("### New\n");
+        for f in &diff.new_findings {
+            out.push_str(&format!(
+                "- **[NEW · {} · {}]** {} — *{}*\n",
+                f.severity.label(),
+                f.category.tag(),
+                f.summary,
+                f.suggestion
+            ));
+        }
+    }
+    if !diff.persistent_findings.is_empty() {
+        out.push_str("### Persistent\n");
+        for f in &diff.persistent_findings {
+            out.push_str(&format!(
+                "- **[{} · {}]** {} — *{}*\n",
+                f.severity.label(),
+                f.category.tag(),
+                f.summary,
+                f.suggestion
+            ));
+        }
+    }
+    if diff.resolved_findings.is_empty()
+        && diff.new_findings.is_empty()
+        && diff.persistent_findings.is_empty()
+    {
+        out.push_str("- No technical mixing issues in either baseline or current mix.\n");
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Compact AI Mixing Report & Prompt Formatting
 // ---------------------------------------------------------------------------
 
@@ -1768,12 +2278,26 @@ pub fn format_mix_report_markdown(
 /// Build a focused mixing-engineer prompt combining live DAW telemetry and the
 /// user's question for local AI CLI agents (`claude`, `codex`, `gemini`, `agy`).
 pub fn build_mix_advisor_prompt(report: &MixSessionReport, user_prompt: &str) -> String {
+    build_mix_advisor_prompt_with_diff(report, None, user_prompt)
+}
+
+/// Same as [`build_mix_advisor_prompt`], optionally appending a Before -> After
+/// baseline mix diff when a pinned baseline snapshot is active.
+pub fn build_mix_advisor_prompt_with_diff(
+    report: &MixSessionReport,
+    diff: Option<&MixDiffReport>,
+    user_prompt: &str,
+) -> String {
     let md = format_mix_report_markdown(report, None);
+    let diff_block = match diff {
+        Some(d) => format!("\n\n{}", format_mix_diff_markdown(d, None)),
+        None => String::new(),
+    };
     format!(
         "You are an experienced mixing & mastering engineer reading live real-time DAW audio telemetry captured by `MaaC Listen`.\n\
          Give concise, actionable, bar-specific mixing advice with exact frequencies (Hz), gain changes (dB), Q/slope, compression/sidechain settings, or stereo adjustments.\n\
          Base every recommendation strictly on the measured data below — do not invent problems not supported by the numbers.\n\n\
-         {md}\n\n\
+         {md}{diff_block}\n\n\
          ## Producer's Question\n\
          {user_prompt}\n"
     )
@@ -2016,6 +2540,116 @@ mod tests {
         remove_bus_snapshot(&dir, "master");
         let after = load_live_session_from_dir(&dir, BUS_STALE_MS).unwrap();
         assert!(after.buses.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tracks_baseline_snapshots_and_computes_before_after_mix_diff() {
+        let dir = std::env::temp_dir().join("maac_listen_baseline_diff_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let rate = 44_100u32;
+        let n = rate as usize * 2;
+
+        // BEFORE: Kick + Bass both heavy at 63 Hz -> masking finding.
+        let kick_l = sine_block(63.0, 0.40, rate, n);
+        let bass_before = sine_block(65.0, 0.35, rate, n);
+        let mut m_kick = StreamingMixMeter::new(rate);
+        m_kick.push_block(&kick_l, &kick_l, true, 0.0, 120.0, 4, 4);
+        m_kick.flush_tail();
+        let snap_kick = m_kick.snapshot("kick", "Kick", BusRole::Bus, false, None);
+
+        let mut m_bass_before = StreamingMixMeter::new(rate);
+        m_bass_before.push_block(&bass_before, &bass_before, true, 0.0, 120.0, 4, 4);
+        m_bass_before.flush_tail();
+        let snap_bass_before = m_bass_before.snapshot("bass", "Bass", BusRole::Bus, false, None);
+
+        let before_session = compute_mix_session(vec![snap_kick.clone(), snap_bass_before]);
+        assert!(
+            before_session
+                .findings
+                .iter()
+                .any(|f| f.category == FindingCategory::Masking && f.band_index == Some(1)),
+            "expected baseline 63Hz masking clash"
+        );
+
+        let (saved_path, baseline) =
+            save_baseline_snapshot(&dir, None, &before_session).expect("save default baseline");
+        assert!(saved_path.ends_with("baseline.json"));
+        let loaded = load_baseline_snapshot(&dir, None)
+            .expect("load baseline")
+            .expect("baseline exists");
+        assert_eq!(loaded.label, "default");
+        assert_eq!(loaded.session.buses.len(), 2);
+
+        // Named snapshot validation rejects traversal.
+        assert!(baseline_snapshot_path(&dir, Some("../evil")).is_err());
+        let (named_path, _) = save_baseline_snapshot(&dir, Some("pre-eq"), &before_session)
+            .expect("save named baseline");
+        assert!(named_path.ends_with("snapshots/pre-eq.json"));
+
+        // AFTER: Bass carved at 63 Hz and moved up to 250 Hz, while a new inverted Pad causes mono clash.
+        let bass_after = sine_block(250.0, 0.25, rate, n);
+        let mut m_bass_after = StreamingMixMeter::new(rate);
+        m_bass_after.push_block(&bass_after, &bass_after, true, 0.0, 120.0, 4, 4);
+        m_bass_after.flush_tail();
+        let snap_bass_after = m_bass_after.snapshot("bass", "Bass", BusRole::Bus, false, None);
+
+        let pad_l = sine_block(500.0, 0.25, rate, n);
+        let pad_r: Vec<f32> = pad_l.iter().map(|v| -*v).collect();
+        let mut m_pad = StreamingMixMeter::new(rate);
+        m_pad.push_block(&pad_l, &pad_r, true, 0.0, 120.0, 4, 4);
+        m_pad.flush_tail();
+        let snap_pad = m_pad.snapshot("pad", "Pad", BusRole::Bus, false, None);
+
+        let after_session = compute_mix_session(vec![snap_kick, snap_bass_after, snap_pad]);
+        let diff = compute_mix_diff(&baseline, &after_session, None);
+
+        assert_eq!(diff.buses.len(), 2);
+        assert_eq!(diff.added_buses, vec!["Pad".to_string()]);
+        assert!(diff.removed_buses.is_empty());
+
+        // 63 Hz masking clash should be resolved, and Pad mono clash should appear as new.
+        assert!(
+            diff.resolved_findings
+                .iter()
+                .any(|f| f.category == FindingCategory::Masking && f.band_index == Some(1)),
+            "expected resolved 63Hz masking clash, got: {:?}",
+            diff.resolved_findings
+        );
+        assert!(
+            diff.new_findings
+                .iter()
+                .any(|f| f.category == FindingCategory::Mono),
+            "expected new Pad mono finding, got: {:?}",
+            diff.new_findings
+        );
+
+        let bass_diff = diff
+            .buses
+            .iter()
+            .find(|b| b.bus_name == "Bass")
+            .expect("bass diff");
+        assert!(
+            bass_diff.delta_bands_db[1] < -10.0,
+            "Bass 63Hz should drop dramatically: {}",
+            bass_diff.delta_bands_db[1]
+        );
+        assert!(
+            bass_diff.delta_bands_db[3] > 10.0,
+            "Bass 250Hz should rise: {}",
+            bass_diff.delta_bands_db[3]
+        );
+        assert_eq!(bass_diff.bars.len(), 1);
+
+        let md = format_mix_diff_markdown(&diff, None);
+        assert!(md.contains("Mix Diff (Baseline: `default`)"));
+        assert!(md.contains("RESOLVED · MASK"));
+        assert!(md.contains("NEW ·"));
+
+        assert!(remove_baseline_snapshot(&dir, None).unwrap());
+        assert!(!remove_baseline_snapshot(&dir, None).unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 }

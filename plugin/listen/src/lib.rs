@@ -322,6 +322,47 @@ mod tests {
         let saved = slot_bass.read_json();
         assert!(saved.contains("\"Bass\""));
 
+        // Pin Baseline A via coordinator command, then carve Bass out of 63 Hz and verify resolved diff.
+        coord_kick.send(ListenCmd::SaveBaseline);
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                let s = coord_kick.snapshot();
+                s.baseline.is_some() && s.diff.is_some()
+            }),
+            "expected SaveBaseline to populate baseline and diff"
+        );
+        assert!(dir.join("baseline.json").is_file());
+
+        coord_bass.send(ListenCmd::ResetMeters);
+        std::thread::sleep(Duration::from_millis(80));
+        push_sine(&coord_bass, 250.0, 0.25, 48_000, 1.2);
+
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                let s = coord_kick.snapshot();
+                s.diff.as_ref().is_some_and(|d| {
+                    d.resolved_findings
+                        .iter()
+                        .any(|f| f.category == FindingCategory::Masking && f.band_index == Some(1))
+                })
+            }),
+            "expected live diff to mark 63 Hz Kick/Bass clash as resolved: {:?}",
+            coord_kick.snapshot().diff
+        );
+        let diff_md = coord_kick
+            .format_diff_markdown()
+            .expect("diff markdown available");
+        assert!(diff_md.contains("RESOLVED · MASK"));
+
+        coord_kick.send(ListenCmd::ClearBaseline);
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                let s = coord_kick.snapshot();
+                s.baseline.is_none() && !dir.join("baseline.json").is_file()
+            }),
+            "expected ClearBaseline to remove baseline.json"
+        );
+
         drop(coord_kick);
         drop(coord_bass);
         let _ = std::fs::remove_dir_all(&dir);
