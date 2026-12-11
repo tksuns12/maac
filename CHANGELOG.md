@@ -5,6 +5,55 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-11
+
+Minor language-completeness release adding **per-piece parallel drum kit output
+ports** (`&drums:kick`, `&drums:snare`, … alongside `:out`), **`harmony_offset`**
+for mid-progression entry and chord anticipations/suspensions, opt-in
+**filter cutoff clamping** (`config.clamp = true`) across both the interpreter
+and Cranelift JIT, **instant tempo jumps after a linear ramp**, negative
+**`fx.limiter/1` input gain** (`-24..+24 dB`), and complete kit control
+unit/rate/port reporting in **`maac instruments`**. Existing `maac 1`
+compositions remain 100% backward-compatible with unchanged execution hashes and
+byte-identical offline WAV renders.
+
+### Added
+
+- **Drum Kit Per-Piece Parallel Output Ports (`F69`):** Every kit node
+  (`kit_instrument`) now exposes isolated per-piece audio output ports
+  (`&drums:<piece_id>`, e.g. `&drums:kick`, `&drums:snare`, `&drums:hat`) at
+  the kit's channel count alongside `:out`. `:out` always remains the
+  bit-identical sum of all pieces, while per-piece ports can feed reverb/delay
+  sends, `fx.compressor/1:sidechain`, separate buses, `project.output`, and
+  named delivery stems. Piece IDs `out` and `events` are reserved (`E_RANGE`).
+  Built-in kits (`std/studio/*`, `std/basic/1.1.0`) gain multi-out automatically
+  and `maac instruments` now reports each piece's `:port`.
+- **Harmony Phase Offsets & Chord Anticipations/Suspensions (`F36`, `F54`):**
+  Added optional `harmony_offset` (in `q` units, default `0q`) on `use`/`place`
+  alongside `harmony` (for mid-progression entry) and on `chord` leaves without
+  `pitches`/`voicing` (for anticipating the next harmony or suspending the
+  previous one). Zero offsets are omitted from normalized execution identity so
+  existing hashes are preserved.
+- **Opt-In Filter Cutoff Clamping (`F59`):** Added optional boolean
+  `config.clamp` (default `false`) to `synth.onepole/1`, `synth.highpass/1`,
+  and `synth.svf/1`. When `true`, finite effective cutoffs are clamped to
+  `[1 Hz, 0.495 * rate]` in both the interpreter and Cranelift JIT (bit-for-bit
+  identical), while nonfinite values still fail with `E_NONFINITE`. Default
+  `false` preserves existing strict range checking and execution hashes.
+- **Instant Tempo Jump After a Linear Ramp (`F64`):** `tempo.points` now allows
+  two adjacent points at the same score position `q` when ending a `linear`
+  ramp with `step` and immediately jumping to a different BPM (for example
+  `[(0q, 120bpm, linear), (8q, 90bpm, step), (8q, 140bpm, step)]`).
+
+### Changed
+
+- **Negative `fx.limiter/1` Input Gain (`F40`):** Expanded `fx.limiter/1`
+  `params.gain` bounds from `0..+24 dB` to `-24..+24 dB` so overly hot buses
+  can be attenuated directly before limiting.
+- **`maac instruments` Kit Output (`F55`):** `maac instruments <kit>` now prints
+  control units and parameter rates for kit controls (matching instrument
+  formatting) as well as each piece's parallel output port.
+
 ## [0.9.0] — 2026-12-11
 
 Minor release adding full **MIDI Expression Output & CC Chase** to **`MaaC Arranger`**
