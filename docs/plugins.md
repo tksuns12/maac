@@ -1,10 +1,10 @@
 # MaaC DAW Plugins (`MaaC Arranger` & `MaaC Listen`)
 
-Bring MaaC's text-based AI arrangement engine and objective BS.1770 / 10-octave mixing telemetry directly inside your existing DAW (**REAPER**, **Logic Pro**, **GarageBand**, **Ableton Live**, **FL Studio**, **Bitwig Studio**, **Cubase**).
+Bring MaaC's plain-text score engine and objective BS.1770 / 10-octave mixing telemetry directly inside your existing DAW (**REAPER**, **Logic Pro**, **GarageBand**, **Ableton Live**, **FL Studio**, **Bitwig Studio**, **Cubase**).
 
 | Plugin | Role | Formats | Latency |
 | --- | --- | --- | --- |
-| **`MaaC Arranger`** | AI Music-as-a-Code DAW Instrument + Multi-Channel MIDI Out + Native MIDI Clip Drag-and-Drop | **CLAP**, **VST3**, **AUv2** (macOS) | 0 samples (beat-locked) |
+| **`MaaC Arranger`** | Plain-Text Score DAW Instrument + Multi-Channel MIDI Out + Native MIDI Clip Drag-and-Drop | **CLAP**, **VST3**, **AUv2** (macOS) | 0 samples (beat-locked) |
 | **`MaaC Listen`** | Transparent Multi-Bus Mixing Analyzer FX + Cross-Bus Masking Hub + Reference Comparator + `maac listen` CLI Bridge | **CLAP**, **VST3**, **AUv2** (macOS) | **0 samples** (bit-identical pass-through) |
 
 Both plugins live in the standalone [`plugin/`](../plugin/Cargo.toml) workspace and share pure-Rust MIDI, diff, AI CLI agent, and telemetry logic via [`crates/maac-workbench/`](../crates/maac-workbench/Cargo.toml), keeping the core `maac` crate free of GUI and audio-device dependencies.
@@ -54,7 +54,7 @@ Insert **`MaaC Arranger`** on an instrument track in your DAW:
    - **Live multi-channel MIDI Out (`MON` OFF + per-track `CH 01–16` + `EXPR`):** route sample-accurate MIDI from `MaaC Arranger` into Kontakt, BBC Symphony Orchestra Discover, Serum, Dexed, or drum tracks. With **`EXPR`** enabled (default), `.maac` `pressure` curves map to `CC1` (Dynamics) and `CC11` (Expression), `gain` / track `level` automations map to `CC11`, `timbre` maps to `CC74` (Brightness), `pitch` / `slide` glides map to 14-bit Pitch Bend (±2 semitones), consecutive same-pitch notes leave a clean re-articulation gap, seeking mid-song chases the active CC state, and stopping resets pitch bend to center.
    - **Native MIDI clip drag-and-drop:** grab any track's miniature piano-roll clip (or **`DRAG ALL`**) and drop it directly onto a DAW track to commit standard Format 1 `.mid` clips (including tempo ramps and MIDI expression lanes when `EXPR` is enabled).
 4. **Capture your melody & guard it:** toggle **`CAPTURE MELODY`**, play MIDI into the track (at `1/16`, `1/8`, or `RAW` grid), and stop to write directly into the `.maac` `melody` track with **`GUARD`** enabled.
-5. **Zero-stop AI co-production & A/B review:** prompt a local AI CLI (`Claude`, `Codex`, `Gemini`, `AGY`) from the bottom console or edit `.maac` in any external terminal/IDE. The live watcher reloads without stopping DAW playback and opens the **`A BEFORE | B AFTER`** review bar with line diffs and Melody Guard warnings.
+5. **Zero-stop live reload & A/B review:** edit `.maac` in any external editor or terminal, or run an optional local CLI console (`Claude`, `Codex`, `Gemini`, `AGY`) from the bottom panel. The live watcher reloads without stopping DAW playback and opens the **`A BEFORE | B AFTER`** review bar with line diffs and Melody Guard warnings.
 6. **Project portability:** saving your DAW project stores both the linked `.maac` path and an embedded source snapshot backup inside the plugin state chunk, so reopening the project on another machine still plays.
 
 ---
@@ -64,17 +64,17 @@ Insert **`MaaC Arranger`** on an instrument track in your DAW:
 Insert **`MaaC Listen`** on your **Master** bus (role `MASTER`) and optionally on individual instrument buses such as **Kick**, **Bass**, **Drums**, **Lead**, or **Vocal** (role `BUS`):
 
 1. **Zero-latency pass-through:** audio passes through bit-identically with 0 samples latency.
-2. **Real-time & bar-indexed telemetry:** measures ITU-R BS.1770-5 Momentary / Short-Term / Integrated LUFS, LRA, 4× oversampled True Peak (dBTP), 10-octave spectrum (`31.5 Hz – 16 kHz`), crest factor, stereo phase correlation, L/R balance, and mono-sum loss — bucketed by exact DAW musical bar (`Bar 1..N`).
+2. **Real-time & bar-indexed telemetry:** measures ITU-R BS.1770-5 Momentary / Short-Term / Integrated LUFS, LRA, 4× oversampled True Peak (dBTP), 10-octave spectrum (`31.5 Hz – 16 kHz`), crest factor, stereo phase correlation, L/R balance, and mono-sum loss, bucketed by exact DAW musical bar (`Bar 1..N`).
 3. **Cross-bus masking & clash detection:** all active `MaaC Listen` instances automatically share live snapshots through `~/.maac/listen/mix-session.json` (overridable via `MAAC_LISTEN_DIR`). When two buses overlap in the same octave band on the same bar (e.g., `Kick` and `Bass` at `63–125 Hz`), **`FINDINGS`** and the red **`MASK`** spectrum markers pinpoint the exact bar range, frequency, and dB margin.
 4. **Reference track comparison:** pick a built-in genre target (`Pop / Rock`, `EDM / Club`, `Acoustic`, `Hip-Hop`) or drag/load any commercial reference `.wav` (`Ref .wav`) to overlay a loudness-matched target curve and inspect per-band dB deltas.
-5. **CLI & AI mixing bridge:**
-   - Click **`COPY REPORT`** or ask directly via the built-in **`ASK`** advisor console (`Claude` / `Codex` / `Gemini` / `AGY`).
-   - From any terminal or coding agent session, run:
+5. **CLI & automation bridge:**
+   - Click **`COPY REPORT`** or ask directly via the optional **`ASK`** advisor console (`Claude` / `Codex` / `Gemini` / `AGY`).
+   - From any terminal, script, or coding tool session, run:
 
 ```sh
 maac listen                  # Live multi-bus Markdown telemetry report
 maac listen --bars 5-12      # Filter bar-by-bar table to Bars 5–12
-maac --json listen           # Structured JSON payload for AI agents/tools
+maac --json listen           # Structured JSON payload for scripts and coding tools
 ```
 
 ---

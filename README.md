@@ -4,9 +4,9 @@
 
 # MaaC (Music as a Code)
 
-**Write music as plain text. Check mixes in numbers. Plug straight into your DAW.**<br>
-An offline Rust music language & deterministic synthesizer, plus native **CLAP / VST3 / macOS AUv2** plugins<br>
-so AI coding agents can arrange and inspect live mixes inside **REAPER, Logic Pro, Ableton Live, FL Studio, Bitwig, and Cubase**.
+**Write music as plain text. Inspect mixes in numbers. Plug straight into your DAW.**<br>
+An offline Rust score language and deterministic synthesizer, paired with native **CLAP / VST3 / macOS AUv2** plugins<br>
+for **REAPER, Logic Pro, Ableton Live, FL Studio, Bitwig, and Cubase**.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/tksuns12/maac/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white)](https://github.com/tksuns12/maac/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/tksuns12/maac?label=release&logo=github&color=orange)](https://github.com/tksuns12/maac/releases/latest)
@@ -15,7 +15,7 @@ so AI coding agents can arrange and inspect live mixes inside **REAPER, Logic Pr
 [![Status: experimental](https://img.shields.io/badge/status-experimental-orange)](CHANGELOG.md)
 
 [![DAW Plugins: CLAP, VST3 and AUv2](https://img.shields.io/badge/DAW%20Plugins-CLAP%20%7C%20VST3%20%7C%20AUv2-7c3aed)](docs/plugins.md)
-[![Core CLI: 100% Offline](https://img.shields.io/badge/Core%20CLI-100%25%20Offline-10b981)](#install)
+[![Core CLI: Offline](https://img.shields.io/badge/Core%20CLI-Offline-10b981)](#install)
 [![Engine: Deterministic + Cranelift JIT](https://img.shields.io/badge/Engine-Deterministic%20%2B%20Cranelift%20JIT-06b6d4)](docs/reference.md)
 [![Platforms: macOS, Linux and Windows](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-0969da)](#install)
 
@@ -23,19 +23,22 @@ so AI coding agents can arrange and inspect live mixes inside **REAPER, Logic Pr
 
 </div>
 
-MaaC is a score-first text language for music, an offline Rust compiler and
-synthesizer (`maac`), and two native DAW plugins ([**`MaaC Arranger`** and
+MaaC is a plain-text score language, an offline Rust compiler and synthesizer
+(`maac`), and two native DAW plugins ([**`MaaC Arranger`** and
 **`MaaC Listen`**](docs/plugins.md)). You write notes, chords, grooves,
-instruments, and mixing graphs as plain `.maac` source; `maac` validates it,
+instruments, and mixing graphs in `.maac` source; `maac` checks the score,
 compiles an inspectable performance plan, and renders deterministic WAV audio
-with zero sample downloads and zero network access.
+with no sample downloads and no network calls.
 
-It is built for humans and AI coding agents (`Claude`, `Codex`, `Gemini`, etc.)
-working together. LLMs edit text well, but they have no ears: **`maac analyze`**
-(offline) and **`MaaC Listen` + `maac listen`** (live inside your DAW) report
-what audio actually sounds like in objective numbers — bar-by-bar LUFS, true
-peak, 10-octave spectra, stereo phase, buried notes, and cross-bus frequency
-clashes — so a producer or AI model can verify and refine a mix without guessing.
+There is no AI model built into MaaC. Scores are plain text with exact rational
+timing, so you can track them in Git, edit them in any text editor, drive
+external DAW instruments over MIDI, and inspect mixes in objective numbers via
+**`maac analyze`** (offline) or **`MaaC Listen` + `maac listen`** (live inside
+your DAW: bar-by-bar LUFS, true peak, 10-octave spectra, stereo phase, buried
+notes, and cross-bus frequency clashes). Because both the score and the audio
+measurements are plain text and JSON, the same workflow also pairs cleanly with
+scripts or external coding assistants (`Claude`, `Codex`, `Gemini`, etc.) if you
+use them.
 
 **Status:** experimental, version 0.8.0. Tested on macOS, Linux, and Windows,
 with prebuilt CLI binaries and DAW plugins for all three. The
@@ -43,12 +46,12 @@ with prebuilt CLI binaries and DAW plugins for all three. The
 
 ## Use inside your DAW
 
-You do not have to leave your DAW or give up Kontakt, Serum, or your mix bus.
-MaaC ships two lightweight native plugins (**CLAP**, **VST3**, and Apple
-`auval`-validated macOS **AUv2**; full setup in
+You do not have to leave your DAW or give up Kontakt, BBC Symphony Orchestra,
+Serum, or your mix bus. MaaC ships two lightweight native plugins (**CLAP**,
+**VST3**, and Apple `auval`-validated macOS **AUv2**; full setup in
 [docs/plugins.md](docs/plugins.md)):
 
-### 1. `MaaC Listen` + `maac listen` — Live AI Mix Telemetry (works on *any* DAW project)
+### 1. `MaaC Listen` + `maac listen`: Live Mix Telemetry (works on *any* DAW project)
 
 Insert **`MaaC Listen`** on your **Master** bus and optionally on individual
 buses (**Kick**, **Bass**, **Drums**, **Vocal**). Audio passes through
@@ -57,7 +60,7 @@ loudness, 4× true peak, 10-octave spectra, stereo correlation/mono loss, and
 cross-bus masking clashes stream to `~/.maac/listen/mix-session.json` (no
 `.maac` score required).
 
-From any terminal or AI coding agent, run `maac listen` (or `maac --json listen`):
+From any terminal, script, or coding tool, run `maac listen` (or `maac --json listen`):
 
 ```text
 $ maac listen --bars 1-8
@@ -74,25 +77,30 @@ $ maac listen --bars 1-8
 - **[WARN · MASK]** Kick and Bass overlap heavily at 63 Hz (Bar 5-8, +1.8 dB margin) — *Carve 2-3 dB around 63 Hz on Bass or tighten Kick sidechain release.*
 ```
 
-### 2. `MaaC Arranger` — Code-Based AI Arrangement inside your DAW
+### 2. `MaaC Arranger`: Plain-Text Scores inside your DAW
 
 Insert **`MaaC Arranger`** on an instrument track to drive your existing DAW
-synths from a live `.maac` file:
+synths and sample libraries from a live `.maac` file:
 
-- **Host clock & tempo sync:** locks to your DAW transport and BPM across any
-  sample rate (44.1 / 48 / 88.2 / 96 / 192 kHz) without mutating your authored
-  score unless you click **`Sync`**.
-- **Keep your own instruments:** preview immediately with MaaC's built-in synths
-  (`MON`), route live multi-channel MIDI Out (`CH 01–16`) straight into your own
-  DAW instrument tracks, or drag-and-drop per-track miniature piano-roll clips
-  (`DRAG ALL` / Format 1 `.mid`) onto tracks.
-- **Melody Capture & Guard:** record your own melody into `.maac` (`CAPTURE MELODY`)
-  with **`GUARD`** enabled so AI arrangement edits never silently alter your notes.
-- **Zero-stop A/B review:** edit `.maac` from Claude/Codex/any editor — the
-  plugin hot-reloads without stopping playback and opens `A BEFORE | B AFTER`
-  with line diffs, `Accept`, and `Revert`.
+- **Host clock & tempo sync:** locks to your DAW transport and BPM across
+  44.1 / 48 / 88.2 / 96 / 192 kHz without rewriting your `.maac` file unless you
+  click **`Sync`**.
+- **Drive your own instruments:** audition immediately with MaaC's built-in
+  synths (`MON`), route live multi-channel MIDI Out (`CH 01–16`) straight into
+  your own DAW instrument tracks, or drag-and-drop per-track miniature
+  piano-roll clips (`DRAG ALL` / Format 1 `.mid`). On `main` (queued for the
+  next release), the **`EXPR`** toggle also emits `CC1` (Dynamics), `CC11`
+  (Expression), `CC74` (Brightness), and 14-bit Pitch Bend from `.maac`
+  expression curves and track level automations, with CC chase on seek and
+  pitch-bend reset on stop.
+- **Melody Capture & Guard:** record your own melody over MIDI into `.maac`
+  (`CAPTURE MELODY`) with **`GUARD`** enabled so external edits never silently
+  alter your recorded notes.
+- **Zero-stop A/B review:** edit `.maac` in any editor, terminal, or coding tool
+  and save. The plugin hot-reloads without stopping playback and opens
+  `A BEFORE | B AFTER` with line diffs, `Accept`, and `Revert`.
 
-![MaaC Arranger CLAP plugin running inside REAPER with live zero-stop A/B review, Melody Guard, per-track MIDI channel routing, drag-and-drop piano-roll clip previews, and AI prompt console](docs/assets/maac-arranger-reaper.png)
+![MaaC Arranger CLAP plugin running inside REAPER with live zero-stop A/B review, Melody Guard, per-track MIDI channel routing, drag-and-drop piano-roll clip previews, and optional CLI console](docs/assets/maac-arranger-reaper.png)
 
 ## What a score looks like
 
@@ -138,11 +146,27 @@ bit-identical; across platforms they match within floating-point rounding.
 
 ## Listen
 
-Five songs written entirely in MaaC source by an AI producer, rendered and
-mastered by `maac`, with no samples or recordings. Every instrument is built
-in, except "Homeward"'s brass, flute and percussion, "Afterlight"'s kick and
-synthesizers and "Lantern Street"'s acoustic guitar, which the songs build
-from MaaC's synthesis nodes:
+### Driving an external sample library from a `.maac` score
+
+The same `.maac` score can drive external DAW instruments over MIDI instead of
+MaaC's built-in synths. This 32-second excerpt (bars 23–33) of
+[`examples/homeward/homeward.maac`](examples/homeward/homeward.maac) routes the
+score's notes and MIDI expression curves (`CC1` Dynamics, `CC11` Expression,
+14-bit Pitch Bend) straight into the free **Spitfire BBC Symphony Orchestra
+Discover** library across 16 orchestral stems, with no hand-edited MIDI lanes:
+
+- **"Homeward" climax via BBC Symphony Orchestra Discover (0:32):**
+  [listen (external orchestra)](docs/assets/audio/homeward-bbcso-discover.m4a) ·
+  [compare built-in synth (full 2:08)](docs/assets/audio/homeward.m4a) ·
+  [source](examples/homeward/homeward.maac)
+
+### Built-in offline synthesizer demos (zero samples)
+
+Five full tracks written in `.maac` source and rendered offline by `maac` with
+no samples or recordings (authored during early AI-assisted production trials).
+Every instrument is built in, except "Homeward"'s brass, flute and percussion,
+"Afterlight"'s kick and synthesizers and "Lantern Street"'s acoustic guitar,
+which the songs build from MaaC's synthesis nodes:
 
 - **"Homeward"**, an orchestral film cue that turns from D minor to D
   major, with bowed strings, harp, horns, trumpets, flute and timpani
@@ -263,7 +287,7 @@ streamed from `MaaC Listen`:
 ```sh
 maac analyze examples/ferry/ferry.maac --profile song --section regions
 maac listen                  # live multi-bus Markdown telemetry from your DAW
-maac --json listen           # structured JSON for coding agents & scripts
+maac --json listen           # structured JSON for scripts and coding tools
 ```
 
 Browse built-in instruments and their controls:
@@ -326,7 +350,8 @@ frozen back into `.maac`.*
   grooves and named sections. See the [tutorial](docs/tutorial.md).
 - **Native DAW plugins (`plugin/`):**
   - **`MaaC Arranger`** (CLAP, VST3, macOS AUv2): beat-locked `.maac` playback,
-    multi-channel MIDI Out, drag-and-drop MIDI clips, live melody capture with
+    multi-channel MIDI Out (with `EXPR` `CC1`/`CC11`/`CC74` + 14-bit Pitch Bend
+    and CC chase on `main`), drag-and-drop MIDI clips, live melody capture with
     Melody Guard, and zero-stop A/B review.
   - **`MaaC Listen`** (CLAP, VST3, macOS AUv2) + **`maac listen`**: zero-latency
     bit-identical pass-through analyzer with multi-bus masking clash detection,
@@ -372,8 +397,8 @@ community, so if you need a mature sound engine, use it. MaaC aims at a
 different layer: a score-first language with chords, patterns, sections,
 tempo and time as exact fractions, built-in synthesized instruments,
 quantitative analysis (`maac analyze` offline and `MaaC Listen` / `maac listen`
-live inside a DAW) for a producer or AI model that cannot listen, and native
-DAW plugins so you can keep your existing synths and workflow. Csound can
+live inside a DAW) for checking mixes in numbers alongside listening by ear,
+and native DAW plugins so you can keep your existing synths and workflow. Csound can
 measure loudness too (its `lufs` opcode). We did not find a per-note report
 like `maac analyze` in Csound, but we have not compared the two systematically.
 
