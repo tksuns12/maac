@@ -40,7 +40,7 @@ measurements are plain text and JSON, the same workflow also pairs cleanly with
 scripts or external coding assistants (`Claude`, `Codex`, `Gemini`, etc.) if you
 use them.
 
-**Status:** experimental, version 0.8.0. Tested on macOS, Linux, and Windows,
+**Status:** experimental, version 0.9.0. Tested on macOS, Linux, and Windows,
 with prebuilt CLI binaries and DAW plugins for all three. The
 [changelog](CHANGELOG.md) records what has changed.
 
@@ -60,7 +60,11 @@ loudness, 4× true peak, 10-octave spectra, stereo correlation/mono loss, and
 cross-bus masking clashes stream to `~/.maac/listen/mix-session.json` (no
 `.maac` score required).
 
-From any terminal, script, or coding tool, run `maac listen` (or `maac --json listen`):
+From any terminal, script, or coding tool, run `maac listen` (or `maac --json listen`).
+Pin a baseline before tweaking EQ or dynamics with **`SNAP A`** in the plugin or
+`maac listen --save-baseline`, then run `maac listen --diff` (or switch to the
+**`DIFF`** tab) to verify resolved masking clashes and exact `Δ LUFS` / `Δ dB`
+changes:
 
 ```text
 $ maac listen --bars 1-8
@@ -88,11 +92,11 @@ synths and sample libraries from a live `.maac` file:
 - **Drive your own instruments:** audition immediately with MaaC's built-in
   synths (`MON`), route live multi-channel MIDI Out (`CH 01–16`) straight into
   your own DAW instrument tracks, or drag-and-drop per-track miniature
-  piano-roll clips (`DRAG ALL` / Format 1 `.mid`). On `main` (queued for the
-  next release), the **`EXPR`** toggle also emits `CC1` (Dynamics), `CC11`
-  (Expression), `CC74` (Brightness), and 14-bit Pitch Bend from `.maac`
-  expression curves and track level automations, with CC chase on seek and
-  pitch-bend reset on stop.
+  piano-roll clips (`DRAG ALL` / Format 1 `.mid`). With **`EXPR`** enabled
+  (default), `.maac` expression curves and track level automations emit live
+  `CC1` (Dynamics), `CC11` (Expression), `CC74` (Brightness), and 14-bit Pitch
+  Bend, with CC chase on seek and pitch-bend reset on stop. You can also export
+  the exact same Format 1 `.mid` files from the terminal via `maac export-midi`.
 - **Melody Capture & Guard:** record your own melody over MIDI into `.maac`
   (`CAPTURE MELODY`) with **`GUARD`** enabled so external edits never silently
   alter your recorded notes.
@@ -222,9 +226,9 @@ Download the plugin archive for your OS from the
 [latest release](https://github.com/tksuns12/maac/releases/latest) (each has a
 `.sha256` checksum and a one-click installer; see [docs/plugins.md](docs/plugins.md)):
 
-- **macOS Apple silicon (CLAP, VST3, AUv2):** `maac-plugins-v0.8.0-aarch64-apple-darwin.tar.gz` → unpack and run `Install-macOS.command`
-- **Windows x86_64 (CLAP, VST3):** `maac-plugins-v0.8.0-x86_64-pc-windows-msvc.zip` → unpack and run `.\install-windows.ps1`
-- **Linux x86_64 (CLAP, VST3):** `maac-plugins-v0.8.0-x86_64-unknown-linux-gnu.tar.gz` → unpack and run `bash install-linux.sh`
+- **macOS Apple silicon (CLAP, VST3, AUv2):** `maac-plugins-v0.9.0-aarch64-apple-darwin.tar.gz` → unpack and run `Install-macOS.command`
+- **Windows x86_64 (CLAP, VST3):** `maac-plugins-v0.9.0-x86_64-pc-windows-msvc.zip` → unpack and run `.\install-windows.ps1`
+- **Linux x86_64 (CLAP, VST3):** `maac-plugins-v0.9.0-x86_64-unknown-linux-gnu.tar.gz` → unpack and run `bash install-linux.sh`
 
 ### CLI (`maac`)
 
@@ -234,9 +238,9 @@ Apple silicon (`aarch64-apple-darwin`), Linux x86_64 / arm64 (glibc 2.35+), or
 Windows x86_64 (`.zip`). Each archive holds `maac` and the `examples` folder:
 
 ```sh
-curl -LO https://github.com/tksuns12/maac/releases/download/v0.8.0/maac-v0.8.0-aarch64-apple-darwin.tar.gz
-tar -xzf maac-v0.8.0-aarch64-apple-darwin.tar.gz
-cd maac-v0.8.0-aarch64-apple-darwin
+curl -LO https://github.com/tksuns12/maac/releases/download/v0.9.0/maac-v0.9.0-aarch64-apple-darwin.tar.gz
+tar -xzf maac-v0.9.0-aarch64-apple-darwin.tar.gz
+cd maac-v0.9.0-aarch64-apple-darwin
 ./maac --version
 ```
 
@@ -281,12 +285,22 @@ maac build examples/ferry/ferry.maac --profile song -o ferry.wav   # a rock ball
 maac build examples/lofi/lofi.maac --profile song -o lofi.wav      # a lo-fi track
 ```
 
-Inspect a render objectively section by section, or inspect a live DAW mix
-streamed from `MaaC Listen`:
+Export expressive Format 1 MIDI (with `CC1`/`CC11`/`CC74`, Pitch Bend, and tempo
+ramps) for external DAW instruments:
+
+```sh
+maac export-midi examples/homeward/homeward.maac --profile song -o homeward.mid
+maac export-midi examples/homeward/homeward.maac --profile song --split-tracks -o stems_midi/
+```
+
+Inspect a render objectively section by section, or inspect and diff a live DAW
+mix streamed from `MaaC Listen`:
 
 ```sh
 maac analyze examples/ferry/ferry.maac --profile song --section regions
 maac listen                  # live multi-bus Markdown telemetry from your DAW
+maac listen --save-baseline  # pin a Before snapshot (synced with SNAP A in plugin)
+maac listen --diff           # Before -> After deltas & resolved/new clashes
 maac --json listen           # structured JSON for scripts and coding tools
 ```
 
@@ -315,9 +329,9 @@ If you want to audition or edit `.maac` scores visually without opening a DAW,
 an optional standalone native Rust scratchpad ([**MaaC Studio**](studio/README.md))
 lives in the separate [`studio/`](studio/Cargo.toml) workspace (kept out of the
 core `maac` crate) with prebuilt release archives for macOS
-(`maac-studio-v0.8.0-aarch64-apple-darwin.tar.gz`), Linux
-(`maac-studio-v0.8.0-x86_64-unknown-linux-gnu.tar.gz`), and Windows
-(`maac-studio-v0.8.0-x86_64-pc-windows-msvc.zip`).
+(`maac-studio-v0.9.0-aarch64-apple-darwin.tar.gz`), Linux
+(`maac-studio-v0.9.0-x86_64-unknown-linux-gnu.tar.gz`), and Windows
+(`maac-studio-v0.9.0-x86_64-pc-windows-msvc.zip`).
 
 <details>
 <summary>MaaC Studio features, screenshots &amp; Freeze → .maac walkthrough</summary>
@@ -348,14 +362,17 @@ frozen back into `.maac`.*
 - **A language for scores:** notes, chords and drum hits with exact rational
   timing; reusable patterns with transposition and repeats; tempo ramps, meters,
   grooves and named sections. See the [tutorial](docs/tutorial.md).
-- **Native DAW plugins (`plugin/`):**
+- **Native DAW plugins (`plugin/`) & MIDI export:**
   - **`MaaC Arranger`** (CLAP, VST3, macOS AUv2): beat-locked `.maac` playback,
-    multi-channel MIDI Out (with `EXPR` `CC1`/`CC11`/`CC74` + 14-bit Pitch Bend
-    and CC chase on `main`), drag-and-drop MIDI clips, live melody capture with
-    Melody Guard, and zero-stop A/B review.
+    multi-channel MIDI Out with `EXPR` (`CC1`/`CC11`/`CC74` + 14-bit Pitch Bend
+    and CC chase), drag-and-drop MIDI clips, live melody capture with Melody
+    Guard, and zero-stop A/B review.
   - **`MaaC Listen`** (CLAP, VST3, macOS AUv2) + **`maac listen`**: zero-latency
     bit-identical pass-through analyzer with multi-bus masking clash detection,
-    reference track comparison, and live CLI telemetry ([DAW plugins guide](docs/plugins.md)).
+    reference track comparison, Before/After baseline diffing (`SNAP A` / `DIFF`),
+    and live CLI telemetry ([DAW plugins guide](docs/plugins.md)).
+  - **`maac export-midi`**: offline Format 1 `.mid` export with expression curves,
+    tempo ramps, `--track` filtering, and `--split-tracks` stem output.
 - **Built-in instruments,** all synthesized and needing no downloads:
   - [studio](docs/studio-instruments.md): electric and acoustic piano,
     electric guitar, bass, pad and drum kit, whose sound follows velocity;

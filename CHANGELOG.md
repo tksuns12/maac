@@ -5,6 +5,65 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-11
+
+Minor release adding full **MIDI Expression Output & CC Chase** to **`MaaC Arranger`**
+(real-time and Format 1 `.mid`), the offline **`maac export-midi`** CLI subcommand
+with track filtering and per-track stem splitting, and **Before/After Mix Diff**
+(`SNAP A` / `DIFF` in **`MaaC Listen`** and `--save-baseline` / `--diff` in
+**`maac listen`**). Core `maac` DSP rendering remains strictly offline, free of
+GUI and audio-device dependencies, and bit-identical to `0.8.0`.
+
+### Added
+
+- **Expressive MIDI Output & CC Chase (`MaaC Arranger` & `crates/maac-workbench`):**
+  - Promoted `MaaC Arranger`'s `MIDI_OUTPUT` to `MidiConfig::MidiCCs` (keeping
+    `MIDI_INPUT: MidiConfig::Basic` so VST3/AUv2 hosts see only the 3 real
+    global parameters).
+  - Maps `.maac` `pressure` curves to `CC1` (Dynamics) and `CC11` (Expression),
+    `gain` and track-level `level`/`gain` score automations to `CC11`, `timbre`
+    to `CC74` (Brightness), and `pitch`/`slide` glides to 14-bit Pitch Bend
+    (±2 semitones), with same-pitch re-articulation gaps, slur legato handoff,
+    and sampled tempo ramps in Format 1 `.mid` export.
+  - Zero-allocation 3-way live `MidiOutScheduler` (`NoteOff < Control < NoteOn`
+    at monotonic sample offsets) with active CC1/CC11/CC74 chase on seek/start
+    and Pitch Bend center reset on stop/loop, controlled by a persisted **`EXPR`**
+    LED toggle pad (default ON).
+- **`maac export-midi` CLI & `maac::midi_export` Module (`src/midi_export.rs`, `src/cli.rs`):**
+  - Pure-Rust, zero-dependency Format 1 SMF export (`maac export-midi [INPUT] -o OUTPUT`)
+    from `.maac` source bundles or retained plan JSON (`--plan`), matching
+    `MaaC Arranger`'s drag-out `.mid` bytes identically.
+  - Supports `--no-expression`, repeatable `--track <ID>` filtering,
+    `--split-tracks` (writing numbered per-track `.mid` files into an output
+    directory), `--force`, `--profile`, and `--json`.
+- **Read-Only Plan Accessors (`src/plan_artifact.rs`):**
+  - Added `PlanArtifact::tempo()`, `PlanArtifact::score_automations()`
+    (`PlanScoreAutomation`), and `PlanArtifact::note_joins()` with zero wire-format
+    or renderer changes.
+- **Before/After Mix Diff (`MaaC Listen`, `crates/maac-workbench/src/listen.rs`, `maac listen`):**
+  - Shared baseline snapshot persistence (`<session_dir>/baseline.json` and named
+    `snapshots/<name>.json`, schema `maac.listen-baseline/1`) and structured
+    Before -> After diff engine (`maac.listen-diff/1`) computing per-bus
+    `Δ LUFS`, `Δ True Peak`, `Δ Crest`, `Δ Correlation`, `Δ Mono Loss`,
+    10-octave spectral deltas, bar-by-bar deltas, and **Resolved / New / Persistent**
+    masking and mix findings.
+  - **`MaaC Listen` plugin UI:** added **`SNAP A`** top-bar keycap, toggleable
+    **`BASE A`** baseline curve overlay & per-band `±dB` tags on the 10-octave
+    spectrum, and a dedicated **`DIFF`** tab with `RE-SNAP A`, `COPY DIFF`, and
+    `CLEAR A` controls synced live with the CLI.
+  - **`maac listen` CLI:** added `--save-baseline [NAME]`, `--diff [NAME]`, and
+    `--clear-baseline [NAME]` (compatible with `--bars` and `--json`).
+
+### Changed
+
+- Rebalanced [README.md](README.md) and [docs/plugins.md](docs/plugins.md) around
+  MaaC's plain-text score language, deterministic offline synthesizer, objective
+  mix telemetry, and DAW plugins, and added a 32-second **Homeward × Spitfire BBC
+  Symphony Orchestra Discover** external-library comparison clip
+  (`docs/assets/audio/homeward-bbcso-discover.m4a`).
+- Locked `maac-workbench` CI checks against `plugin/Cargo.lock` and updated
+  `serde` from yanked `1.0.229` to `1.0.230` across workspace lockfiles.
+
 ## [0.8.0] — 2026-12-08
 
 Minor release introducing native **DAW plugins** (**`MaaC Arranger`** and

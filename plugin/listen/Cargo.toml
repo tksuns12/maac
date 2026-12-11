@@ -1,6 +1,6 @@
 [package]
 name = "maac-listen"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "MaaC Listen zero-latency DAW mixing analyzer FX plugin (VST3 & CLAP) with multi-bus masking hub and AI mix advisor"
 license = "Apache-2.0"

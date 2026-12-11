@@ -67,14 +67,18 @@ Insert **`MaaC Listen`** on your **Master** bus (role `MASTER`) and optionally o
 2. **Real-time & bar-indexed telemetry:** measures ITU-R BS.1770-5 Momentary / Short-Term / Integrated LUFS, LRA, 4× oversampled True Peak (dBTP), 10-octave spectrum (`31.5 Hz – 16 kHz`), crest factor, stereo phase correlation, L/R balance, and mono-sum loss, bucketed by exact DAW musical bar (`Bar 1..N`).
 3. **Cross-bus masking & clash detection:** all active `MaaC Listen` instances automatically share live snapshots through `~/.maac/listen/mix-session.json` (overridable via `MAAC_LISTEN_DIR`). When two buses overlap in the same octave band on the same bar (e.g., `Kick` and `Bass` at `63–125 Hz`), **`FINDINGS`** and the red **`MASK`** spectrum markers pinpoint the exact bar range, frequency, and dB margin.
 4. **Reference track comparison:** pick a built-in genre target (`Pop / Rock`, `EDM / Club`, `Acoustic`, `Hip-Hop`) or drag/load any commercial reference `.wav` (`Ref .wav`) to overlay a loudness-matched target curve and inspect per-band dB deltas.
-5. **CLI & automation bridge:**
-   - Click **`COPY REPORT`** or ask directly via the optional **`ASK`** advisor console (`Claude` / `Codex` / `Gemini` / `AGY`).
+5. **Before/After mix diff (`SNAP A` & `DIFF`):** click **`SNAP A`** before making an EQ, sidechain, or dynamics adjustment to pin the current multi-bus session into `<session_dir>/baseline.json` (synced live with `maac listen --save-baseline`). Toggle **`BASE A`** on the 10-octave spectrum to overlay the baseline curve and per-band `±dB` shifts, and open the **`DIFF`** tab to inspect per-bus `Δ LUFS` / `Δ True Peak` / `Δ Crest` / `Δ Corr` / `Δ Mono Loss` alongside **Resolved**, **New**, and **Persistent** masking findings (with **`COPY DIFF`** and **`CLEAR A`**).
+6. **CLI & automation bridge:**
+   - Click **`COPY REPORT`** (automatically includes the Before/After diff when Baseline A is pinned) or ask directly via the optional **`ASK`** advisor console (`Claude` / `Codex` / `Gemini` / `AGY`).
    - From any terminal, script, or coding tool session, run:
 
 ```sh
-maac listen                  # Live multi-bus Markdown telemetry report
-maac listen --bars 5-12      # Filter bar-by-bar table to Bars 5–12
-maac --json listen           # Structured JSON payload for scripts and coding tools
+maac listen                        # Live multi-bus Markdown telemetry report
+maac listen --bars 5-12            # Filter bar-by-bar table to Bars 5–12
+maac listen --save-baseline        # Pin current session to baseline.json (or pass a name)
+maac listen --diff                 # Compare live mix against baseline (or pass a name)
+maac listen --clear-baseline       # Remove saved baseline snapshot
+maac --json listen --diff          # Structured JSON diff payload for scripts and coding tools
 ```
 
 ---

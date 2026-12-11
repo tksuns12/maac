@@ -18,6 +18,8 @@ language.
 | `maac patch SOURCE PATCH.json -o OUTPUT [--project-root ROOT] [--force] [--check-compile [--profile default\|song]]` | Apply one Protocol 2 transaction with source-preserving projection; structured results include the new revision, inverse patch, impact, and diagnostics. With `--check-compile`, a patch that leaves a document which does not compile under the profile is refused with the compile's first error |
 | `maac materialize-instance INPUT PLACEMENT --pattern NEW_ID -o OUTPUT [--project-root ROOT] [--force]` | Give one placement private pattern occurrences; return the edit, inverse, and complete original-to-new event/source mapping |
 | `maac query-events INPUT --start-q Q --end-q Q [--plan] [--project-root ROOT] [--profile default\|song]` | Return complete resolved events intersecting an exact half-open score window; `--plan` treats input as retained JSON |
+| `maac export-midi [INPUT] -o OUTPUT [--split-tracks] [--track ID]... [--no-expression] [--plan] [--force] [--project-root ROOT] [--profile default\|song]` | Export a composition or retained plan to Format 1 `.mid` (with `CC1`/`CC11`/`CC74` expression, 14-bit Pitch Bend, and tempo ramps unless `--no-expression`); `--split-tracks` writes one numbered `.mid` per track into `OUTPUT` directory |
+| `maac listen [--session-dir DIR] [--bars FIRST-LAST] [--save-baseline [NAME] \| --diff [NAME] \| --clear-baseline [NAME]]` | Read live multi-bus DAW telemetry published by `MaaC Listen` FX plugins, or pin and compare Before/After mix baseline snapshots |
 | `maac hash FILE` | Print the `sha256:` pin for the file's exact bytes without writing a file |
 
 
