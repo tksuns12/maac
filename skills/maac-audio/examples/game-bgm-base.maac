@@ -1,188 +1,653 @@
 maac 1;
 
-// Starter 8-bar indie game / video BGM loop at 112 BPM (C major: C - G - Am - F).
-// Uses std/studio/1.2.0, shared harmony/voicings, syncopated chord anticipation
-// (harmony_offset), per-piece drum kit routing (&drums:snare reverb send and
-// &drums:kick sidechain), and a true-peak limiter on the master.
+// "Starlight Harbor" — 16-bar indie adventure / video BGM theme at 124 BPM (D major).
+// Form: A1 (bars 1-4) -> A2 (bars 5-8) -> B Chorus (bars 9-12) -> A' Climax (bars 13-16).
+// Uses std/studio/1.2.0, std/orchestra/1.0.0 (concert_harp, cellos, violins), and
+// std/acoustic/1.0.0 (nylon_guitar) over a single shared 16-bar harmony.
 
-project bgm_base {
-  score = [0q, 32q];
+project starlight_base {
+  score = [0q, 64q];
   rate = 48000Hz;
   tempo = &clock;
   meter = &metre;
   output = &master:out;
-  tail = 2s;
+  tail = 3s;
   requires = ["maac.production/1"];
 }
 
-tempo clock { points = [(0q, 112bpm, step)]; }
+tempo clock { points = [(0q, 124bpm, step)]; }
 meter metre { points = [(0q, 4, 4)]; }
 
 import studio { builtin = "std/studio/1.2.0"; }
+import orchestra { builtin = "std/orchestra/1.0.0"; }
+import acoustic { builtin = "std/acoustic/1.0.0"; }
 
-// Instruments (calibrated around std/studio/1.2.0 -20 LUFS defaults)
-node keys { instrument = &studio.piano; params = { level = 2.2; brightness = 2400Hz; }; }
-node lead { instrument = &studio.electric_piano; params = { level = 0.36; brightness = 1600Hz; pan = 1/10; }; }
-node bass_inst { instrument = &studio.bass; params = { level = 1.3; brightness = 180Hz; }; }
-node pad_inst { instrument = &studio.pad; params = { level = 0.30; brightness = 900Hz; }; }
+// Instruments (calibrated around -20 LUFS defaults)
+node keys {
+  instrument = &studio.piano;
+  params = { level = 1.85; brightness = 2500Hz; width = 0.65; };
+}
+node harp {
+  instrument = &orchestra.concert_harp;
+  config = { voices = 64; };
+  params = { level = 0.36; pan = 1/5; };
+}
+node lead {
+  instrument = &studio.electric_piano;
+  params = { level = 0.48; brightness = 2100Hz; bark = 0.14; pan = 0; };
+}
+node lead_vln {
+  instrument = &orchestra.violins;
+  config = { voices = 16; };
+  params = { level = 0.17; pan = -1/6; vibrato = 14; attack = 55ms; };
+}
+node counter {
+  instrument = &orchestra.cellos;
+  config = { voices = 16; };
+  params = { level = 0.085; pan = 1/4; vibrato = 10; attack = 70ms; };
+}
+node ostinato {
+  instrument = &acoustic.nylon_guitar;
+  config = { voices = 16; };
+  params = { level = 0.62; brightness = 3400Hz; pan = -1/4; release = 150ms; };
+}
+node pad_inst {
+  instrument = &studio.pad;
+  params = { level = 0.24; brightness = 1050Hz; attack = 320ms; release = 1400ms; };
+}
+node bass_inst {
+  instrument = &studio.bass;
+  params = { level = 3.9; brightness = 420Hz; growl = 0.24; };
+}
 node drums {
   instrument = &studio.drums;
   params = {
-    kick_level = 0.94;
-    snare_level = 1.45;
-    hat_level = 0.46;
-    hat_pan = -1/6;
+    kick_level = 0.92;
+    snare_level = 1.25;
+    hat_level = 0.42;
+    hat_pan = -1/5;
+    open_hat_level = 0.40;
+    open_hat_pan = -1/5;
+    low_tom_level = 0.78;
+    high_tom_level = 0.74;
+    crash_level = 0.42;
+    crash_pan = 1/4;
   };
 }
 
-// Mix routing: pad ducks gently on kick (&drums:kick); snare & keys feed a shared reverb
+// Mix routing: kick gently ducks pad; shared hall reverb on lead, harp, strings, snare
 node pad_duck {
   type = "fx.compressor/1";
   config = { channels = 2; detector = external; sidechain_channels = 2; };
-  params = { threshold = -26dB; ratio = 4; knee = 4dB; attack = 5ms; release = 140ms; makeup = 0dB; };
+  params = { threshold = -24dB; ratio = 3.5; knee = 4dB; attack = 6ms; release = 140ms; makeup = 0dB; };
 }
 node rev_bus { type = "core.sum/1"; config = { channels = 2; }; }
-node rev_snare_send { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.28; }; }
-node rev_lead_send { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.22; }; }
-node verb { type = "fx.reverb/1"; config = { channels = 2; }; params = { decay = 1.4s; mix = 1.0; }; }
-node verb_return { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.35; }; }
+node rev_snare { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.24; }; }
+node rev_lead { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.32; }; }
+node rev_harp { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.42; }; }
+node rev_vln { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.38; }; }
+node rev_cel { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.34; }; }
+node verb { type = "fx.reverb/1"; config = { channels = 2; }; params = { decay = 1.9s; mix = 1.0; }; }
+node verb_ret { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.48; }; }
 
 node mix_bus { type = "core.sum/1"; config = { channels = 2; }; }
+node mix_glue {
+  type = "fx.compressor/1";
+  config = { channels = 2; detector = internal; };
+  params = { threshold = -14dB; ratio = 2.0; knee = 6dB; attack = 20ms; release = 160ms; makeup = 1.0dB; };
+}
 node master {
   type = "fx.limiter/1";
   config = { channels = 2; };
-  params = { gain = 2dB; ceiling = -1.2dB; release = 120ms; };
+  params = { gain = 0dB; ceiling = -1.2dB; release = 120ms; };
 }
 
 connect c_pad_in { from = &pad_inst:out; to = &pad_duck:in; }
 connect c_kick_sc { from = &drums:kick; to = &pad_duck:sidechain; }
 
-connect c_snare_send { from = &drums:snare; to = &rev_snare_send:in; }
-connect c_snare_rev { from = &rev_snare_send:out; to = &rev_bus:in; }
-connect c_lead_send { from = &lead:out; to = &rev_lead_send:in; }
-connect c_lead_rev { from = &rev_lead_send:out; to = &rev_bus:in; }
+connect c_snare_s { from = &drums:snare; to = &rev_snare:in; }
+connect c_snare_r { from = &rev_snare:out; to = &rev_bus:in; }
+connect c_lead_s { from = &lead:out; to = &rev_lead:in; }
+connect c_lead_r { from = &rev_lead:out; to = &rev_bus:in; }
+connect c_harp_s { from = &harp:out; to = &rev_harp:in; }
+connect c_harp_r { from = &rev_harp:out; to = &rev_bus:in; }
+connect c_vln_s { from = &lead_vln:out; to = &rev_vln:in; }
+connect c_vln_r { from = &rev_vln:out; to = &rev_bus:in; }
+connect c_cel_s { from = &counter:out; to = &rev_cel:in; }
+connect c_cel_r { from = &rev_cel:out; to = &rev_bus:in; }
 connect c_rev_in { from = &rev_bus:out; to = &verb:in; }
-connect c_rev_ret { from = &verb:out; to = &verb_return:in; }
+connect c_rev_ret { from = &verb:out; to = &verb_ret:in; }
 
-connect c_keys_mix { from = &keys:out; to = &mix_bus:in; }
-connect c_lead_mix { from = &lead:out; to = &mix_bus:in; }
-connect c_bass_mix { from = &bass_inst:out; to = &mix_bus:in; }
-connect c_pad_mix { from = &pad_duck:out; to = &mix_bus:in; }
-connect c_drums_mix { from = &drums:out; to = &mix_bus:in; }
-connect c_verb_mix { from = &verb_return:out; to = &mix_bus:in; }
-connect c_master { from = &mix_bus:out; to = &master:in; }
+connect c_keys_m { from = &keys:out; to = &mix_bus:in; }
+connect c_harp_m { from = &harp:out; to = &mix_bus:in; }
+connect c_lead_m { from = &lead:out; to = &mix_bus:in; }
+connect c_vln_m { from = &lead_vln:out; to = &mix_bus:in; }
+connect c_cel_m { from = &counter:out; to = &mix_bus:in; }
+connect c_ost_m { from = &ostinato:out; to = &mix_bus:in; }
+connect c_pad_m { from = &pad_duck:out; to = &mix_bus:in; }
+connect c_bass_m { from = &bass_inst:out; to = &mix_bus:in; }
+connect c_drums_m { from = &drums:out; to = &mix_bus:in; }
+connect c_verb_m { from = &verb_ret:out; to = &mix_bus:in; }
+connect c_glue { from = &mix_bus:out; to = &mix_glue:in; }
+connect c_master { from = &mix_glue:out; to = &master:in; }
 
-// Shared 4-bar chord progression (repeats twice across 8 bars)
+// Shared 16-bar harmony (D major with Lydian A/G lift and modal-interchange Bbmaj7->Cadd9->D climax)
 harmony prog {
-  length = 16q;
-  chords = [(0q, "C"), (4q, "G"), (8q, "Am"), (12q, "F")];
+  length = 64q;
+  chords = [
+    (0q, "Dadd9"),
+    (4q, "A_Cs"),
+    (8q, "Bm7"),
+    (12q, "Gmaj7"), (14q, "A7sus4"),
+    (16q, "Gmaj9"),
+    (20q, "Fsm7"), (22q, "Bm7"),
+    (24q, "Em9"),
+    (28q, "A7sus4"), (30q, "A7"),
+    (32q, "Gmaj9"),
+    (36q, "A_G"),
+    (40q, "Fsm7"), (42q, "Bm7"),
+    (44q, "Em9"), (46q, "A7"),
+    (48q, "Dadd9"),
+    (52q, "A_Cs"), (54q, "Bm7"),
+    (56q, "Bbmaj7"), (58q, "Cadd9"),
+    (60q, "Dadd9")
+  ];
 }
 
-voicing v_c { pitches = [C3, E3, G3, B3]; }
-voicing v_g { pitches = [B2, D3, G3, A3]; }
-voicing v_am { pitches = [A2, C3, E3, G3]; }
-voicing v_f { pitches = [A2, C3, F3, G3]; }
-voicings key_voicings { chords = [("C", &v_c), ("G", &v_g), ("Am", &v_am), ("F", &v_f)]; }
+// Piano / Pad smooth voice-led chords
+voicing k_dadd9  { pitches = [D3, F#3, A3, E4]; }
+voicing k_acs    { pitches = [C#3, E3, A3, E4]; }
+voicing k_bm7    { pitches = [B2, D3, F#3, D4]; }
+voicing k_gmaj7  { pitches = [D3, G3, B3, F#4]; }
+voicing k_a7sus4 { pitches = [D3, G3, A3, E4]; }
+voicing k_gmaj9  { pitches = [B2, D3, F#3, A3]; }
+voicing k_fsm7   { pitches = [C#3, E3, F#3, A3]; }
+voicing k_em9    { pitches = [B2, D3, F#3, G3]; }
+voicing k_a7     { pitches = [C#3, G3, A3, E4]; }
+voicing k_ag     { pitches = [C#3, E3, A3, E4]; }
+voicing k_bbmaj7 { pitches = [D3, F3, A3, D4]; }
+voicing k_cadd9  { pitches = [E3, G3, C4, D4]; }
 
-voicing b_c { pitches = [C2, G2]; }
-voicing b_g { pitches = [G1, D2]; }
-voicing b_am { pitches = [A1, E2]; }
-voicing b_f { pitches = [F1, C2]; }
-voicings bass_voicings { chords = [("C", &b_c), ("G", &b_g), ("Am", &b_am), ("F", &b_f)]; }
+voicings key_voicings {
+  chords = [
+    ("Dadd9", &k_dadd9), ("A_Cs", &k_acs), ("Bm7", &k_bm7), ("Gmaj7", &k_gmaj7),
+    ("A7sus4", &k_a7sus4), ("Gmaj9", &k_gmaj9), ("Fsm7", &k_fsm7), ("Em9", &k_em9),
+    ("A7", &k_a7), ("A_G", &k_ag), ("Bbmaj7", &k_bbmaj7), ("Cadd9", &k_cadd9)
+  ];
+}
 
-// Humanization (velocity-only for bar-1 onset safety)
-vary soft_vel { seed = 17; velocity = 3/50; }
-vary groove_feel { seed = 23; velocity = 1/20; timing = 6ms; }
+// Concert Harp sparkling arpeggio voicings
+voicing h_dadd9  { pitches = [D4, F#4, A4, E5]; }
+voicing h_acs    { pitches = [E4, A4, C#5, E5]; }
+voicing h_bm7    { pitches = [D4, F#4, A4, D5]; }
+voicing h_gmaj7  { pitches = [D4, G4, B4, F#5]; }
+voicing h_a7sus4 { pitches = [D4, E4, A4, D5]; }
+voicing h_gmaj9  { pitches = [D4, F#4, A4, B4]; }
+voicing h_fsm7   { pitches = [C#4, F#4, A4, E5]; }
+voicing h_em9    { pitches = [E4, G4, B4, F#5]; }
+voicing h_a7     { pitches = [C#4, E4, A4, E5]; }
+voicing h_ag     { pitches = [E4, A4, C#5, E5]; }
+voicing h_bbmaj7 { pitches = [D4, F4, A4, D5]; }
+voicing h_cadd9  { pitches = [E4, G4, C5, D5]; }
 
-// Patterns
-pattern comp_bar {
+voicings harp_voicings {
+  chords = [
+    ("Dadd9", &h_dadd9), ("A_Cs", &h_acs), ("Bm7", &h_bm7), ("Gmaj7", &h_gmaj7),
+    ("A7sus4", &h_a7sus4), ("Gmaj9", &h_gmaj9), ("Fsm7", &h_fsm7), ("Em9", &h_em9),
+    ("A7", &h_a7), ("A_G", &h_ag), ("Bbmaj7", &h_bbmaj7), ("Cadd9", &h_cadd9)
+  ];
+}
+
+// Rhythmic ostinato voicings (nylon guitar in synth / spiccato strings in BBCSO)
+voicing o_dadd9  { pitches = [D4, F#4, A4]; }
+voicing o_acs    { pitches = [C#4, E4, A4]; }
+voicing o_bm7    { pitches = [D4, F#4, B4]; }
+voicing o_gmaj7  { pitches = [D4, G4, B4]; }
+voicing o_a7sus4 { pitches = [D4, E4, A4]; }
+voicing o_gmaj9  { pitches = [D4, G4, A4]; }
+voicing o_fsm7   { pitches = [C#4, F#4, A4]; }
+voicing o_em9    { pitches = [E4, G4, B4]; }
+voicing o_a7     { pitches = [C#4, E4, A4]; }
+voicing o_ag     { pitches = [C#4, E4, A4]; }
+voicing o_bbmaj7 { pitches = [D4, F4, A4]; }
+voicing o_cadd9  { pitches = [E4, G4, C5]; }
+
+voicings ost_voicings {
+  chords = [
+    ("Dadd9", &o_dadd9), ("A_Cs", &o_acs), ("Bm7", &o_bm7), ("Gmaj7", &o_gmaj7),
+    ("A7sus4", &o_a7sus4), ("Gmaj9", &o_gmaj9), ("Fsm7", &o_fsm7), ("Em9", &o_em9),
+    ("A7", &o_a7), ("A_G", &o_ag), ("Bbmaj7", &o_bbmaj7), ("Cadd9", &o_cadd9)
+  ];
+}
+
+// Bass voicings ([root, fifth])
+voicing b_dadd9  { pitches = [D2, A2]; }
+voicing b_acs    { pitches = [C#2, A2]; }
+voicing b_bm7    { pitches = [B1, F#2]; }
+voicing b_gmaj7  { pitches = [G1, D2]; }
+voicing b_a7sus4 { pitches = [A1, E2]; }
+voicing b_gmaj9  { pitches = [G1, D2]; }
+voicing b_fsm7   { pitches = [F#1, C#2]; }
+voicing b_em9    { pitches = [E1, B1]; }
+voicing b_a7     { pitches = [A1, E2]; }
+voicing b_ag     { pitches = [G1, D2]; }
+voicing b_bbmaj7 { pitches = [Bb1, F2]; }
+voicing b_cadd9  { pitches = [C2, G2]; }
+
+voicings bass_voicings {
+  chords = [
+    ("Dadd9", &b_dadd9), ("A_Cs", &b_acs), ("Bm7", &b_bm7), ("Gmaj7", &b_gmaj7),
+    ("A7sus4", &b_a7sus4), ("Gmaj9", &b_gmaj9), ("Fsm7", &b_fsm7), ("Em9", &b_em9),
+    ("A7", &b_a7), ("A_G", &b_ag), ("Bbmaj7", &b_bbmaj7), ("Cadd9", &b_cadd9)
+  ];
+}
+
+// Humanization
+vary soft_vel { seed = 17; velocity = 1/20; }
+vary human_feel { seed = 29; velocity = 3/50; timing = 7ms; }
+
+// Patterns: Flowing piano comping (A gentle, B/A' fuller with rhythmic push)
+pattern piano_a {
   length = 4q;
-  chord c1 { at = 0q; dur = 3/2q; velocity = 0.62; strum = down; }
-  chord c2 { at = 2q; dur = 1q; velocity = 0.54; }
-  // Syncopated 8th-note anticipation reading the next bar's harmony
-  chord c_push { at = 7/2q; dur = 1/2q; velocity = 0.58; harmony_offset = 1/2q; }
+  chord c1 { at = 0q; dur = 3/2q; velocity = 0.66; strum = down; }
+  chord a1 { at = 1q; dur = 1/2q; pick = 3; velocity = 0.46; }
+  chord a2 { at = 3/2q; dur = 1/2q; pick = 4; velocity = 0.52; }
+  chord c2 { at = 2q; dur = 3/2q; velocity = 0.58; }
+  chord a3 { at = 3q; dur = 1/2q; pick = 2; velocity = 0.44; }
+  chord push { at = 7/2q; dur = 1/2q; velocity = 0.56; harmony_offset = 1/2q; }
 }
 
-pattern pad_bar {
+pattern piano_b {
   length = 4q;
-  chord hold { at = 0q; dur = 4q; velocity = 0.52; }
+  chord c1 { at = 0q; dur = 1q; velocity = 0.74; strum = down; }
+  chord a1 { at = 1/2q; dur = 1/2q; pick = 4; velocity = 0.54; }
+  chord c2 { at = 1q; dur = 1q; velocity = 0.62; }
+  chord a2 { at = 3/2q; dur = 1/2q; pick = 3; velocity = 0.52; }
+  chord c3 { at = 2q; dur = 1q; velocity = 0.70; strum = down; }
+  chord a3 { at = 5/2q; dur = 1/2q; pick = 4; velocity = 0.56; }
+  chord c4 { at = 3q; dur = 1/2q; velocity = 0.60; }
+  chord push { at = 7/2q; dur = 1/2q; velocity = 0.64; harmony_offset = 1/2q; }
 }
 
-pattern bass_bar {
+pattern piano_final {
   length = 4q;
-  chord r1 { at = 0q; dur = 3/2q; pick = 1; velocity = 0.78; }
-  chord r2 { at = 2q; dur = 1q; pick = 2; velocity = 0.65; }
-  chord r3 { at = 3q; dur = 1q; pick = 1; velocity = 0.72; }
+  chord c1 { at = 0q; dur = 4q; velocity = 0.84; strum = down; }
 }
 
-pattern melody_8bar {
+// Concert Harp flowing broken arpeggios + glistening final Dadd9 flourish
+pattern harp_flow {
+  length = 4q;
+  chord h1 { at = 0q; dur = 3/2q; pick = 1; velocity = 0.66; }
+  chord h2 { at = 1/2q; dur = 3/2q; pick = 2; velocity = 0.54; }
+  chord h3 { at = 1q; dur = 3/2q; pick = 3; velocity = 0.60; }
+  chord h4 { at = 3/2q; dur = 3/2q; pick = 4; velocity = 0.64; }
+  chord h5 { at = 2q; dur = 3/2q; pick = 2; velocity = 0.60; }
+  chord h6 { at = 5/2q; dur = 3/2q; pick = 3; velocity = 0.52; }
+  chord h7 { at = 3q; dur = 1q; pick = 4; velocity = 0.64; }
+  chord h8 { at = 7/2q; dur = 1/2q; pick = 3; velocity = 0.50; }
+}
+
+pattern harp_finale {
+  length = 4q;
+  note f1 { at = 0q; dur = 4q; pitch = D4; velocity = 0.72; }
+  note f2 { at = 1/4q; dur = 15/4q; pitch = F#4; velocity = 0.68; }
+  note f3 { at = 1/2q; dur = 7/2q; pitch = A4; velocity = 0.74; }
+  note f4 { at = 3/4q; dur = 13/4q; pitch = D5; velocity = 0.78; }
+  note f5 { at = 1q; dur = 3q; pitch = E5; velocity = 0.80; }
+  note f6 { at = 5/4q; dur = 11/4q; pitch = F#5; velocity = 0.82; }
+  note f7 { at = 3/2q; dur = 5/2q; pitch = A5; velocity = 0.84; }
+  note f8 { at = 7/4q; dur = 9/4q; pitch = D6; velocity = 0.86; }
+  note f9 { at = 2q; dur = 2q; pitch = E6; velocity = 0.76; }
+  note f10 { at = 5/2q; dur = 3/2q; pitch = F#6; velocity = 0.72; }
+}
+
+// Driving rhythmic 8th-note ostinato (light guitar pluck -> BBCSO Spiccato Strings)
+pattern ost_bar {
+  length = 4q;
+  chord o1 { at = 0q; dur = 1/3q; pick = 1; velocity = 0.78; }
+  chord o2 { at = 1/2q; dur = 1/3q; pick = 2; velocity = 0.50; }
+  chord o3 { at = 1q; dur = 1/3q; pick = 3; velocity = 0.62; }
+  chord o4 { at = 3/2q; dur = 1/3q; pick = 2; velocity = 0.48; }
+  chord o5 { at = 2q; dur = 1/3q; pick = 1; velocity = 0.74; }
+  chord o6 { at = 5/2q; dur = 1/3q; pick = 3; velocity = 0.56; }
+  chord o7 { at = 3q; dur = 1/3q; pick = 2; velocity = 0.64; }
+  chord o8 { at = 7/2q; dur = 1/3q; pick = 3; velocity = 0.54; }
+}
+
+// Warm sustained harmonic bed (changes cleanly on every half-bar chord!)
+pattern pad_half {
+  length = 2q;
+  chord hold { at = 0q; dur = 2q; velocity = 0.56; }
+}
+
+pattern pad_final {
+  length = 4q;
+  chord hold { at = 0q; dur = 4q; velocity = 0.68; }
+}
+
+// Bouncy melodic bass (supports 2-beat chord changes automatically!)
+pattern bass_half {
+  length = 2q;
+  chord r1 { at = 0q; dur = 1q; pick = 1; velocity = 0.82; }
+  chord r2 { at = 1q; dur = 1/2q; pick = 2; velocity = 0.62; }
+  chord r3 { at = 3/2q; dur = 1/2q; pick = 1; velocity = 0.72; }
+}
+
+pattern bass_final {
+  length = 4q;
+  chord r1 { at = 0q; dur = 4q; pick = 1; velocity = 0.88; }
+}
+
+// Main 16-bar melody: soaring, lyrical, syncopated JRPG/Ghibli adventure theme
+pattern melody_16bar {
+  length = 64q;
+
+  // A1 (Bars 1-4): Sunny, catchy rising hook
+  note m1  { at = 0q;    dur = 1q;   pitch = F#5; velocity = 0.78; }
+  note m2  { at = 1q;    dur = 1/2q; pitch = A5;  velocity = 0.74; }
+  note m3  { at = 3/2q;  dur = 3/2q; pitch = D6;  velocity = 0.86; }
+  note m4  { at = 3q;    dur = 1/2q; pitch = C#6; velocity = 0.72; }
+  note m5  { at = 7/2q;  dur = 1/2q; pitch = B5;  velocity = 0.74; }
+
+  note m6  { at = 4q;    dur = 3/2q; pitch = A5;  velocity = 0.82; }
+  note m7  { at = 11/2q; dur = 1/2q; pitch = E5;  velocity = 0.70; }
+  note m8  { at = 6q;    dur = 1q;   pitch = F#5; velocity = 0.76; }
+  note m9  { at = 7q;    dur = 1/2q; pitch = G5;  velocity = 0.72; }
+  note m10 { at = 15/2q; dur = 1/2q; pitch = A5;  velocity = 0.76; }
+
+  note m11 { at = 8q;    dur = 3/2q; pitch = F#5; velocity = 0.80; }
+  note m12 { at = 19/2q; dur = 1/2q; pitch = D5;  velocity = 0.68; }
+  note m13 { at = 10q;   dur = 1q;   pitch = E5;  velocity = 0.74; }
+  note m14 { at = 11q;   dur = 1/2q; pitch = F#5; velocity = 0.76; }
+  note m15 { at = 23/2q; dur = 1/2q; pitch = A5;  velocity = 0.80; }
+
+  note m16 { at = 12q;   dur = 3/2q; pitch = B5;  velocity = 0.84; }
+  note m17 { at = 27/2q; dur = 1/2q; pitch = A5;  velocity = 0.74; }
+  note m18 { at = 14q;   dur = 1q;   pitch = E5;  velocity = 0.72; }
+  note m19 { at = 15q;   dur = 1/2q; pitch = F#5; velocity = 0.72; }
+  note m20 { at = 31/2q; dur = 1/2q; pitch = A5;  velocity = 0.78; }
+
+  // A2 (Bars 5-8): Luminous answer lifting to E6 + dominant launch
+  note m21 { at = 16q;   dur = 3/2q; pitch = B5;  velocity = 0.85; }
+  note m22 { at = 35/2q; dur = 1/2q; pitch = D6;  velocity = 0.80; }
+  note m23 { at = 18q;   dur = 1q;   pitch = E6;  velocity = 0.88; }
+  note m24 { at = 19q;   dur = 1/2q; pitch = D6;  velocity = 0.76; }
+  note m25 { at = 39/2q; dur = 1/2q; pitch = B5;  velocity = 0.74; }
+
+  note m26 { at = 20q;   dur = 3/2q; pitch = A5;  velocity = 0.82; }
+  note m27 { at = 43/2q; dur = 1/2q; pitch = F#5; velocity = 0.72; }
+  note m28 { at = 22q;   dur = 1q;   pitch = D6;  velocity = 0.84; }
+  note m29 { at = 23q;   dur = 1/2q; pitch = C#6; velocity = 0.76; }
+  note m30 { at = 47/2q; dur = 1/2q; pitch = B5;  velocity = 0.74; }
+
+  note m31 { at = 24q;   dur = 3/2q; pitch = G5;  velocity = 0.78; }
+  note m32 { at = 51/2q; dur = 1/2q; pitch = F#5; velocity = 0.74; }
+  note m33 { at = 26q;   dur = 1q;   pitch = G5;  velocity = 0.80; }
+  note m34 { at = 27q;   dur = 1/2q; pitch = A5;  velocity = 0.82; }
+  note m35 { at = 55/2q; dur = 1/2q; pitch = B5;  velocity = 0.85; }
+
+  note m36 { at = 28q;   dur = 3/2q; pitch = A5;  velocity = 0.82; }
+  note m37 { at = 59/2q; dur = 1/2q; pitch = B5;  velocity = 0.80; }
+  note m38 { at = 30q;   dur = 1q;   pitch = C#6; velocity = 0.86; }
+  note m39 { at = 31q;   dur = 1/2q; pitch = D6;  velocity = 0.84; }
+  note m40 { at = 63/2q; dur = 1/2q; pitch = E6;  velocity = 0.90; }
+
+  // B Chorus (Bars 9-12): Soaring F#6 peak + Lydian A/G shimmer
+  note m41 { at = 32q;   dur = 3/2q; pitch = F#6; velocity = 0.94; }
+  note m42 { at = 67/2q; dur = 1/2q; pitch = E6;  velocity = 0.84; }
+  note m43 { at = 34q;   dur = 1q;   pitch = D6;  velocity = 0.88; }
+  note m44 { at = 35q;   dur = 1/2q; pitch = B5;  velocity = 0.78; }
+  note m45 { at = 71/2q; dur = 1/2q; pitch = D6;  velocity = 0.84; }
+
+  note m46 { at = 36q;   dur = 3/2q; pitch = E6;  velocity = 0.92; }
+  note m47 { at = 75/2q; dur = 1/2q; pitch = C#6; velocity = 0.84; }
+  note m48 { at = 38q;   dur = 1q;   pitch = A5;  velocity = 0.82; }
+  note m49 { at = 39q;   dur = 1/2q; pitch = B5;  velocity = 0.80; }
+  note m50 { at = 79/2q; dur = 1/2q; pitch = C#6; velocity = 0.86; }
+
+  note m51 { at = 40q;   dur = 1q;   pitch = C#6; velocity = 0.88; }
+  note m52 { at = 41q;   dur = 1/2q; pitch = A5;  velocity = 0.80; }
+  note m53 { at = 83/2q; dur = 1/2q; pitch = B5;  velocity = 0.82; }
+  note m54 { at = 42q;   dur = 1q;   pitch = D6;  velocity = 0.90; }
+  note m55 { at = 43q;   dur = 1/2q; pitch = E6;  velocity = 0.86; }
+  note m56 { at = 87/2q; dur = 1/2q; pitch = F#6; velocity = 0.92; }
+
+  note m57 { at = 44q;   dur = 3/2q; pitch = E6;  velocity = 0.88; }
+  note m58 { at = 91/2q; dur = 1/2q; pitch = D6;  velocity = 0.82; }
+  note m59 { at = 46q;   dur = 1q;   pitch = C#6; velocity = 0.88; }
+  note m60 { at = 47q;   dur = 1/2q; pitch = B5;  velocity = 0.80; }
+  note m61 { at = 95/2q; dur = 1/2q; pitch = A5;  velocity = 0.84; }
+
+  // A' (Bars 13-16): Grand return of Main Hook -> Bbmaj7/Cadd9/Dadd9 heroic climax!
+  note m62 { at = 48q;   dur = 1q;   pitch = F#5; velocity = 0.88; }
+  note m63 { at = 49q;   dur = 1/2q; pitch = A5;  velocity = 0.86; }
+  note m64 { at = 99/2q; dur = 3/2q; pitch = D6;  velocity = 0.96; }
+  note m65 { at = 51q;   dur = 1/2q; pitch = C#6; velocity = 0.86; }
+  note m66 { at = 103/2q; dur = 1/2q; pitch = D6; velocity = 0.90; }
+
+  note m67 { at = 52q;   dur = 3/2q; pitch = E6;  velocity = 0.94; }
+  note m68 { at = 107/2q; dur = 1/2q; pitch = C#6; velocity = 0.86; }
+  note m69 { at = 54q;   dur = 1q;   pitch = D6;  velocity = 0.92; }
+  note m70 { at = 55q;   dur = 1/2q; pitch = E6;  velocity = 0.88; }
+  note m71 { at = 111/2q; dur = 1/2q; pitch = F#6; velocity = 0.95; }
+
+  note m72 { at = 56q;   dur = 3/2q; pitch = F6;  velocity = 0.96; }
+  note m73 { at = 115/2q; dur = 1/2q; pitch = D6; velocity = 0.88; }
+  note m74 { at = 58q;   dur = 1q;   pitch = G6;  velocity = 0.98; }
+  note m75 { at = 59q;   dur = 1/2q; pitch = E6;  velocity = 0.90; }
+  note m76 { at = 119/2q; dur = 1/2q; pitch = G6; velocity = 0.94; }
+
+  note m77 { at = 60q;   dur = 3q;   pitch = F#6; velocity = 0.96; }
+  note m78 { at = 63q;   dur = 1q;   pitch = D6;  velocity = 0.84; }
+}
+
+// Bowed violin doubling for the soaring B Chorus + A' Climax (bars 9-16)
+pattern violin_soar {
   length = 32q;
-  note m1 { at = 0q; dur = 1q; pitch = E5; velocity = 0.78; }
-  note m2 { at = 1q; dur = 1/2q; pitch = G5; velocity = 0.74; }
-  note m3 { at = 3/2q; dur = 3/2q; pitch = A5; velocity = 0.82; }
-  note m4 { at = 3q; dur = 1q; pitch = G5; velocity = 0.72; }
+  note v1  { at = 0q;    dur = 3/2q; pitch = F#6; velocity = 0.84; }
+  note v2  { at = 3/2q;  dur = 1/2q; pitch = E6;  velocity = 0.78; slur = true; }
+  note v3  { at = 2q;    dur = 1q;   pitch = D6;  velocity = 0.82; slur = true; }
+  note v4  { at = 3q;    dur = 1/2q; pitch = B5;  velocity = 0.74; }
+  note v5  { at = 7/2q;  dur = 1/2q; pitch = D6;  velocity = 0.80; slur = true; }
 
-  note m5 { at = 4q; dur = 3/2q; pitch = D5; velocity = 0.76; }
-  note m6 { at = 11/2q; dur = 1/2q; pitch = E5; velocity = 0.70; }
-  note m7 { at = 6q; dur = 2q; pitch = G5; velocity = 0.78; }
+  note v6  { at = 4q;    dur = 3/2q; pitch = E6;  velocity = 0.84; }
+  note v7  { at = 11/2q; dur = 1/2q; pitch = C#6; velocity = 0.78; slur = true; }
+  note v8  { at = 6q;    dur = 1q;   pitch = A5;  velocity = 0.76; }
+  note v9  { at = 7q;    dur = 1/2q; pitch = B5;  velocity = 0.76; slur = true; }
+  note v10 { at = 15/2q; dur = 1/2q; pitch = C#6; velocity = 0.82; slur = true; }
 
-  note m8 { at = 8q; dur = 1q; pitch = E5; velocity = 0.76; }
-  note m9 { at = 9q; dur = 1/2q; pitch = C5; velocity = 0.72; }
-  note m10 { at = 19/2q; dur = 3/2q; pitch = D5; velocity = 0.78; }
-  note m11 { at = 11q; dur = 1q; pitch = E5; velocity = 0.74; }
+  note v11 { at = 8q;    dur = 1q;   pitch = C#6; velocity = 0.82; }
+  note v12 { at = 9q;    dur = 1/2q; pitch = A5;  velocity = 0.76; }
+  note v13 { at = 19/2q; dur = 1/2q; pitch = B5;  velocity = 0.78; slur = true; }
+  note v14 { at = 10q;   dur = 1q;   pitch = D6;  velocity = 0.86; slur = true; }
+  note v15 { at = 11q;   dur = 1/2q; pitch = E6;  velocity = 0.84; slur = true; }
+  note v16 { at = 23/2q; dur = 1/2q; pitch = F#6; velocity = 0.88; slur = true; }
 
-  note m12 { at = 12q; dur = 2q; pitch = C5; velocity = 0.75; }
-  note m13 { at = 14q; dur = 2q; pitch = D5; velocity = 0.72; }
+  note v17 { at = 12q;   dur = 3/2q; pitch = E6;  velocity = 0.84; }
+  note v18 { at = 27/2q; dur = 1/2q; pitch = D6;  velocity = 0.78; slur = true; }
+  note v19 { at = 14q;   dur = 1q;   pitch = C#6; velocity = 0.82; }
+  note v20 { at = 15q;   dur = 1/2q; pitch = B5;  velocity = 0.76; slur = true; }
+  note v21 { at = 31/2q; dur = 1/2q; pitch = A5;  velocity = 0.80; slur = true; }
 
-  // Second half lifts slightly higher
-  note m14 { at = 16q; dur = 1q; pitch = G5; velocity = 0.82; }
-  note m15 { at = 17q; dur = 1/2q; pitch = A5; velocity = 0.78; }
-  note m16 { at = 35/2q; dur = 3/2q; pitch = C6; velocity = 0.86; }
-  note m17 { at = 19q; dur = 1q; pitch = B5; velocity = 0.76; }
+  note v22 { at = 16q;   dur = 1q;   pitch = F#5; velocity = 0.84; }
+  note v23 { at = 17q;   dur = 1/2q; pitch = A5;  velocity = 0.82; slur = true; }
+  note v24 { at = 35/2q; dur = 3/2q; pitch = D6;  velocity = 0.90; slur = true; }
+  note v25 { at = 19q;   dur = 1/2q; pitch = C#6; velocity = 0.82; }
+  note v26 { at = 39/2q; dur = 1/2q; pitch = D6;  velocity = 0.86; slur = true; }
 
-  note m18 { at = 20q; dur = 3/2q; pitch = A5; velocity = 0.80; }
-  note m19 { at = 43/2q; dur = 1/2q; pitch = G5; velocity = 0.74; }
-  note m20 { at = 22q; dur = 2q; pitch = D5; velocity = 0.76; }
+  note v27 { at = 20q;   dur = 3/2q; pitch = E6;  velocity = 0.90; }
+  note v28 { at = 43/2q; dur = 1/2q; pitch = C#6; velocity = 0.82; slur = true; }
+  note v29 { at = 22q;   dur = 1q;   pitch = D6;  velocity = 0.88; }
+  note v30 { at = 23q;   dur = 1/2q; pitch = E6;  velocity = 0.86; slur = true; }
+  note v31 { at = 47/2q; dur = 1/2q; pitch = F#6; velocity = 0.92; slur = true; }
 
-  note m21 { at = 24q; dur = 1q; pitch = E5; velocity = 0.78; }
-  note m22 { at = 25q; dur = 1/2q; pitch = G5; velocity = 0.74; }
-  note m23 { at = 51/2q; dur = 3/2q; pitch = A5; velocity = 0.82; }
-  note m24 { at = 27q; dur = 1q; pitch = G5; velocity = 0.74; }
+  note v32 { at = 24q;   dur = 3/2q; pitch = F6;  velocity = 0.94; }
+  note v33 { at = 51/2q; dur = 1/2q; pitch = D6;  velocity = 0.86; slur = true; }
+  note v34 { at = 26q;   dur = 1q;   pitch = G6;  velocity = 0.96; }
+  note v35 { at = 27q;   dur = 1/2q; pitch = E6;  velocity = 0.88; slur = true; }
+  note v36 { at = 55/2q; dur = 1/2q; pitch = G6;  velocity = 0.92; slur = true; }
 
-  note m25 { at = 28q; dur = 3/2q; pitch = F5; velocity = 0.76; }
-  note m26 { at = 59/2q; dur = 1/2q; pitch = E5; velocity = 0.72; }
-  note m27 { at = 30q; dur = 2q; pitch = C5; velocity = 0.74; }
+  note v37 { at = 28q;   dur = 4q;   pitch = F#6; velocity = 0.94; }
 }
 
-pattern drum_bar {
+// Singing noble counter-melody (Cellos in synth / French Horns a4 + Celli in BBCSO)
+pattern counter_line {
+  length = 56q; // enters cleanly at bar 3 (8q) through bar 16 (64q)
+
+  // Bars 3-4: warm understated entry
+  note c1  { at = 0q;   dur = 2q;   pitch = F#3; velocity = 0.64; }
+  note c2  { at = 2q;   dur = 2q;   pitch = A3;  velocity = 0.68; slur = true; }
+  note c3  { at = 4q;   dur = 2q;   pitch = G3;  velocity = 0.66; }
+  note c4  { at = 6q;   dur = 2q;   pitch = E3;  velocity = 0.64; slur = true; }
+
+  // Bars 5-8: rising expressive arc
+  note c5  { at = 8q;   dur = 2q;   pitch = G3;  velocity = 0.72; }
+  note c6  { at = 10q;  dur = 1q;   pitch = A3;  velocity = 0.74; slur = true; }
+  note c7  { at = 11q;  dur = 1q;   pitch = B3;  velocity = 0.76; slur = true; }
+  note c8  { at = 12q;  dur = 2q;   pitch = C#4; velocity = 0.76; }
+  note c9  { at = 14q;  dur = 2q;   pitch = B3;  velocity = 0.74; slur = true; }
+  note c10 { at = 16q;  dur = 2q;   pitch = G3;  velocity = 0.72; }
+  note c11 { at = 18q;  dur = 2q;   pitch = B3;  velocity = 0.78; slur = true; }
+  note c12 { at = 20q;  dur = 2q;   pitch = D4;  velocity = 0.80; }
+  note c13 { at = 22q;  dur = 2q;   pitch = C#4; velocity = 0.84; slur = true; }
+
+  // Bars 9-12: Heroic French Horn Chorus counter-melody
+  note c14 { at = 24q;  dur = 3/2q; pitch = B3;  velocity = 0.84; }
+  note c15 { at = 51/2q; dur = 1/2q; pitch = D4; velocity = 0.82; slur = true; }
+  note c16 { at = 26q;  dur = 2q;   pitch = F#4; velocity = 0.88; slur = true; }
+  note c17 { at = 28q;  dur = 3/2q; pitch = E4;  velocity = 0.86; }
+  note c18 { at = 59/2q; dur = 1/2q; pitch = C#4; velocity = 0.80; slur = true; }
+  note c19 { at = 30q;  dur = 1q;   pitch = A3;  velocity = 0.80; }
+  note c20 { at = 31q;  dur = 1q;   pitch = B3;  velocity = 0.82; slur = true; }
+
+  note c21 { at = 32q;  dur = 1q;   pitch = A3;  velocity = 0.82; }
+  note c22 { at = 33q;  dur = 1q;   pitch = C#4; velocity = 0.84; slur = true; }
+  note c23 { at = 34q;  dur = 1q;   pitch = B3;  velocity = 0.84; }
+  note c24 { at = 35q;  dur = 1q;   pitch = D4;  velocity = 0.88; slur = true; }
+  note c25 { at = 36q;  dur = 3/2q; pitch = E4;  velocity = 0.88; }
+  note c26 { at = 75/2q; dur = 1/2q; pitch = G4; velocity = 0.86; slur = true; }
+  note c27 { at = 38q;  dur = 2q;   pitch = E4;  velocity = 0.88; }
+
+  // Bars 13-16: Triumphant Horn Fanfare + Bbmaj7->Cadd9->Dadd9 Climax
+  note c28 { at = 40q;  dur = 1q;   pitch = D4;  velocity = 0.90; }
+  note c29 { at = 41q;  dur = 1q;   pitch = F#4; velocity = 0.92; slur = true; }
+  note c30 { at = 42q;  dur = 2q;   pitch = A4;  velocity = 0.95; slur = true; }
+  note c31 { at = 44q;  dur = 1q;   pitch = A4;  velocity = 0.90; }
+  note c32 { at = 45q;  dur = 1q;   pitch = E4;  velocity = 0.86; }
+  note c33 { at = 46q;  dur = 1q;   pitch = F#4; velocity = 0.90; }
+  note c34 { at = 47q;  dur = 1q;   pitch = D4;  velocity = 0.86; }
+
+  note c35 { at = 48q;  dur = 1q;   pitch = D4;  velocity = 0.92; }
+  note c36 { at = 49q;  dur = 1q;   pitch = F4;  velocity = 0.94; slur = true; }
+  note c37 { at = 50q;  dur = 1q;   pitch = G4;  velocity = 0.96; }
+  note c38 { at = 51q;  dur = 1q;   pitch = E4;  velocity = 0.92; slur = true; }
+
+  note c39 { at = 52q;  dur = 2q;   pitch = F#4; velocity = 0.94; }
+  note c40 { at = 54q;  dur = 2q;   pitch = A4;  velocity = 0.90; slur = true; }
+}
+
+// Dynamic percussion: light opening groove, energetic chorus groove, fills, and resolution crash
+pattern drum_light {
   length = 4q;
-  hit k1 { at = 0q; key = "kick"; velocity = 0.84; }
-  hit k2 { at = 5/2q; key = "kick"; velocity = 0.68; }
-  hit s1 { at = 1q; key = "snare"; velocity = 0.76; }
-  hit s2 { at = 3q; key = "snare"; velocity = 0.80; }
-  hit h1 { at = 0q; key = "hat"; velocity = 0.56; }
-  hit h2 { at = 1/2q; key = "hat"; velocity = 0.36; }
-  hit h3 { at = 1q; key = "hat"; velocity = 0.52; }
-  hit h4 { at = 3/2q; key = "hat"; velocity = 0.34; }
-  hit h5 { at = 2q; key = "hat"; velocity = 0.56; }
-  hit h6 { at = 5/2q; key = "hat"; velocity = 0.36; }
-  hit h7 { at = 3q; key = "hat"; velocity = 0.52; }
-  hit h8 { at = 7/2q; key = "hat"; velocity = 0.38; }
+  hit k1 { at = 0q;   key = "kick";  velocity = 0.72; }
+  hit k2 { at = 5/2q; key = "kick";  velocity = 0.54; }
+  hit s1 { at = 1q;   key = "snare"; velocity = 0.56; }
+  hit s2 { at = 3q;   key = "snare"; velocity = 0.62; }
+  hit h1 { at = 0q;   key = "hat";   velocity = 0.48; }
+  hit h2 { at = 1/2q; key = "hat";   velocity = 0.30; }
+  hit h3 { at = 1q;   key = "hat";   velocity = 0.44; }
+  hit h4 { at = 3/2q; key = "hat";   velocity = 0.28; }
+  hit h5 { at = 2q;   key = "hat";   velocity = 0.48; }
+  hit h6 { at = 5/2q; key = "hat";   velocity = 0.32; }
+  hit h7 { at = 3q;   key = "hat";   velocity = 0.44; }
+  hit h8 { at = 7/2q; key = "hat";   velocity = 0.34; }
+}
+
+pattern drum_fill {
+  length = 4q;
+  hit k1 { at = 0q;   key = "kick";     velocity = 0.78; }
+  hit s1 { at = 1q;   key = "snare";    velocity = 0.68; }
+  hit h1 { at = 0q;   key = "hat";      velocity = 0.50; }
+  hit h2 { at = 1q;   key = "hat";      velocity = 0.48; }
+  hit t1 { at = 2q;   key = "high_tom"; velocity = 0.68; }
+  hit t2 { at = 5/2q; key = "high_tom"; velocity = 0.60; }
+  hit t3 { at = 3q;   key = "low_tom";  velocity = 0.76; }
+  hit s2 { at = 7/2q; key = "snare";    velocity = 0.82; }
+  hit k2 { at = 7/2q; key = "kick";     velocity = 0.72; }
+}
+
+pattern drum_chorus {
+  length = 4q;
+  hit k1 { at = 0q;   key = "kick";     velocity = 0.88; }
+  hit k2 { at = 3/2q; key = "kick";     velocity = 0.62; }
+  hit k3 { at = 5/2q; key = "kick";     velocity = 0.74; }
+  hit s1 { at = 1q;   key = "snare";    velocity = 0.80; }
+  hit s2 { at = 3q;   key = "snare";    velocity = 0.84; }
+  hit h1 { at = 0q;   key = "hat";      velocity = 0.58; }
+  hit h2 { at = 1/2q; key = "hat";      velocity = 0.36; }
+  hit h3 { at = 1q;   key = "hat";      velocity = 0.54; }
+  hit h4 { at = 3/2q; key = "hat";      velocity = 0.34; }
+  hit h5 { at = 2q;   key = "hat";      velocity = 0.58; }
+  hit h6 { at = 5/2q; key = "hat";      velocity = 0.38; }
+  hit h7 { at = 3q;   key = "hat";      velocity = 0.54; }
+  hit h8 { at = 7/2q; key = "open_hat"; velocity = 0.46; }
+}
+
+pattern drum_crash {
+  length = 4q;
+  hit cr { at = 0q; key = "crash"; velocity = 0.76; }
+}
+
+pattern drum_climax_end {
+  length = 4q;
+  hit k1 { at = 0q; key = "kick";  velocity = 0.92; }
+  hit cr { at = 0q; key = "crash"; velocity = 0.86; }
 }
 
 // Tracks & Placements
-track t_keys { target = &keys:events; }
-track t_lead { target = &lead:events; }
-track t_bass { target = &bass_inst:events; }
-track t_pad { target = &pad_inst:events; }
-track t_drums { target = &drums:events; }
+track t_keys    { target = &keys:events; }
+track t_harp    { target = &harp:events; }
+track t_lead    { target = &lead:events; }
+track t_vln     { target = &lead_vln:events; }
+track t_counter { target = &counter:events; }
+track t_ost     { target = &ostinato:events; }
+track t_pad     { target = &pad_inst:events; }
+track t_bass    { target = &bass_inst:events; }
+track t_drums   { target = &drums:events; }
 
-place p_keys { pattern = &comp_bar; track = &t_keys; at = 0q; count = 8; harmony = &prog; voicings = &key_voicings; vary = &soft_vel; }
-place p_pad { pattern = &pad_bar; track = &t_pad; at = 0q; count = 8; harmony = &prog; voicings = &key_voicings; }
-place p_bass { pattern = &bass_bar; track = &t_bass; at = 0q; count = 8; harmony = &prog; voicings = &bass_voicings; vary = &soft_vel; }
-place p_lead { pattern = &melody_8bar; track = &t_lead; at = 0q; vary = &soft_vel; }
-place p_drums_bar1 { pattern = &drum_bar; track = &t_drums; at = 0q; count = 1; vary = &soft_vel; }
-place p_drums_rest { pattern = &drum_bar; track = &t_drums; at = 4q; count = 7; vary = &groove_feel; }
+place p_keys_a  { pattern = &piano_a;     track = &t_keys; at = 0q;  count = 8;  harmony = &prog; voicings = &key_voicings; vary = &soft_vel; }
+place p_keys_b  { pattern = &piano_b;     track = &t_keys; at = 32q; count = 7;  harmony = &prog; voicings = &key_voicings; harmony_offset = 32q; vary = &human_feel; }
+place p_keys_f  { pattern = &piano_final; track = &t_keys; at = 60q; count = 1;  harmony = &prog; voicings = &key_voicings; harmony_offset = 60q; }
 
-region theme_a { span = [0q, 16q]; }
-region theme_b { span = [16q, 32q]; }
+place p_harp_a  { pattern = &harp_flow;   track = &t_harp; at = 0q;  count = 15; harmony = &prog; voicings = &harp_voicings; vary = &soft_vel; }
+place p_harp_f  { pattern = &harp_finale; track = &t_harp; at = 60q; count = 1;  vary = &soft_vel; }
+
+place p_ost     { pattern = &ost_bar;     track = &t_ost;  at = 16q; count = 11; harmony = &prog; voicings = &ost_voicings; harmony_offset = 16q; vary = &human_feel; }
+
+place p_pad     { pattern = &pad_half;    track = &t_pad;  at = 0q;  count = 30; harmony = &prog; voicings = &key_voicings; }
+place p_pad_f   { pattern = &pad_final;   track = &t_pad;  at = 60q; count = 1;  harmony = &prog; voicings = &key_voicings; harmony_offset = 60q; }
+
+place p_bass    { pattern = &bass_half;   track = &t_bass; at = 0q;  count = 30; harmony = &prog; voicings = &bass_voicings; vary = &soft_vel; }
+place p_bass_f  { pattern = &bass_final;  track = &t_bass; at = 60q; count = 1;  harmony = &prog; voicings = &bass_voicings; harmony_offset = 60q; }
+
+place p_lead    { pattern = &melody_16bar; track = &t_lead;    at = 0q;  vary = &soft_vel; }
+place p_vln     { pattern = &violin_soar;  track = &t_vln;     at = 32q; vary = &soft_vel; }
+place p_counter { pattern = &counter_line; track = &t_counter; at = 8q;  vary = &soft_vel; }
+
+place p_dr_b1   { pattern = &drum_light;      track = &t_drums; at = 0q;  count = 1; vary = &soft_vel; }
+place p_dr_a1   { pattern = &drum_light;      track = &t_drums; at = 4q;  count = 2; vary = &human_feel; }
+place p_dr_f1   { pattern = &drum_fill;       track = &t_drums; at = 12q; count = 1; vary = &human_feel; }
+place p_dr_a2   { pattern = &drum_light;      track = &t_drums; at = 16q; count = 3; vary = &human_feel; }
+place p_dr_f2   { pattern = &drum_fill;       track = &t_drums; at = 28q; count = 1; vary = &human_feel; }
+place p_dr_cr1  { pattern = &drum_crash;      track = &t_drums; at = 32q; count = 1; }
+place p_dr_b    { pattern = &drum_chorus;     track = &t_drums; at = 32q; count = 3; vary = &human_feel; }
+place p_dr_f3   { pattern = &drum_fill;       track = &t_drums; at = 44q; count = 1; vary = &human_feel; }
+place p_dr_cr2  { pattern = &drum_crash;      track = &t_drums; at = 48q; count = 1; }
+place p_dr_ap   { pattern = &drum_chorus;     track = &t_drums; at = 48q; count = 2; vary = &human_feel; }
+place p_dr_f4   { pattern = &drum_fill;       track = &t_drums; at = 56q; count = 1; vary = &human_feel; }
+place p_dr_end  { pattern = &drum_climax_end; track = &t_drums; at = 60q; count = 1; }
+
+region section_a1 { span = [0q, 16q]; }
+region section_a2 { span = [16q, 32q]; }
+region section_b  { span = [32q, 48q]; }
+region section_ap { span = [48q, 64q]; }

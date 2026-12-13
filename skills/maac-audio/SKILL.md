@@ -53,7 +53,7 @@ maac instruments drums --library std/studio/1.2.0
 
 Prefer `std/studio/1.2.0` (`piano`, `electric_piano`, `electric_guitar`, `bass`,
 `pad`, `drums`) and `std/orchestra/1.0.0` (`violins`, `violas`, `cellos`,
-`basses`, `harp`) over `std/basic` because their timbres respond naturally to
+`basses`, `concert_harp`) over `std/basic` because their timbres respond naturally to
 velocity and start level-calibrated to `-20 LUFS`. See
 [syntax-and-instruments.md](./references/syntax-and-instruments.md) for exact
 default levels and syntax.
@@ -105,7 +105,7 @@ Check these numbers first:
 For fast iteration on one section, analyze only that region:
 
 ```sh
-maac analyze song.maac --window region:theme_b --preroll 4 --lead lead:out --profile song
+maac analyze song.maac --window region:section_b --preroll 4 --lead lead:out --profile song
 ```
 
 ### 4. Render final WAV, stems, or MIDI
@@ -121,8 +121,14 @@ maac analyze song.maac --window region:theme_b --preroll 4 --lead lead:out --pro
   maac deliver song.maac --delivery layers --output-dir out/ --profile song
   ```
   Confirm the manifest reports `artifacts: complete, checks: pass`.
-- **Upgrade timbres with external DAW/SoundFont instruments:** export exact
-  multi-track Format 1 MIDI (with CC1/CC11/CC74, Pitch Bend, and tempo ramps):
+- **Upgrade timbres with real external instrument plugins (no MIDI export
+  needed):** load the **`MaaC Arranger`** DAW plugin (CLAP / VST3 / macOS AUv2,
+  available in the GitHub Releases plugin archive) in REAPER, Logic Pro, Ableton
+  Live, FL Studio, Bitwig, or Cubase, point it at `song.maac`, and route its
+  live 16-channel MIDI + CC1/CC11/CC74/Pitch Bend output straight into BBC
+  Symphony Orchestra Discover, Kontakt, Serum, Vital, or any installed synth.
+  Every text edit hot-reloads on the next loop without stopping playback.
+- **Offline MIDI export (optional, when working without the DAW plugin):**
   ```sh
   maac export-midi song.maac --profile song --force -o song.mid
   maac export-midi song.maac --split-tracks --profile song --force -o midi_tracks/

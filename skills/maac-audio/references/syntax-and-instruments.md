@@ -64,7 +64,7 @@ separate nodes.
 
 - **`std/orchestra/1.0.0`:** `violins`, `violas`, `cellos`, `basses` (support
   connected notes with `slur = true;` / `slide = 120ms;` when notes touch on a
-  track), `harp`. Calibrated to `-20 LUFS`.
+  track), `concert_harp`. Calibrated to `-20 LUFS`.
 - **`std/acoustic/1.0.0`:** `steel_guitar`, `nylon_guitar`, `muted_guitar`.
 - **`std/basic/1.1.0`:** 24 lightweight synth sounds (`bell`, `flute`, `organ`,
   `synth_lead`, `synth_bass`, `sub_bass`, `warm_pad`, `bright_piano`, etc.) plus
