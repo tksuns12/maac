@@ -524,6 +524,8 @@ struct UseDef {
     supply: Option<Supply>,
     /// Optional linear velocity multiplier `(from, to)` across the use's occupied span (F39).
     velocity_ramp: Option<(Rational, Rational)>,
+    /// Optional built-in / external articulation name over the use's occupied span (F41).
+    articulation: Option<(String, Span)>,
 }
 
 #[derive(Clone, Debug)]
@@ -642,6 +644,7 @@ struct PlaceDef {
     cut: bool,
     supply: Option<Supply>,
     velocity_ramp: Option<(Rational, Rational)>,
+    articulation: Option<(String, Span)>,
     overrides: Vec<OverrideDef>,
     inserts: Vec<InsertDef>,
     automations: Vec<PlaceAutomationDef>,
@@ -657,6 +660,7 @@ struct ExpandedEvent {
     velocity: Rational,
     onset_offset_seconds: Rational,
     order: i32,
+    articulation: Option<String>,
     kind: ExpandedKind,
 }
 #[derive(Clone, Debug)]
@@ -859,6 +863,16 @@ impl VibratoDef {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ArticulationSpan {
+    node_id: String,
+    articulation: String,
+    start_q: Rational,
+    end_q: Rational,
+    path: Vec<String>,
+    span: Span,
+}
+
 struct ExpansionState<'a> {
     origin: Rational,
     scale: Rational,
@@ -870,6 +884,8 @@ struct ExpansionState<'a> {
     /// expand through such a placement.
     target: Option<&'a EventTarget>,
     depth: usize,
+    articulation: Option<&'a str>,
+    articulation_spans: &'a mut Vec<(usize, ArticulationSpan)>,
 }
 
 /// A plan event that may join the note before it: both event shapes.
@@ -949,6 +965,8 @@ struct Compiler<'a> {
     instrument_instances: BTreeMap<String, ResolvedInstance>,
     instrument_descriptors: BTreeMap<String, InstrumentNodeDescriptor>,
     instrument_resources: Option<InstrumentResources>,
+    node_articulations: BTreeMap<String, crate::library::ArticulationPresets>,
+    articulation_spans: Vec<ArticulationSpan>,
     execution_identity: PendingIdentity,
 }
 
@@ -1011,6 +1029,8 @@ impl<'a> Compiler<'a> {
             instrument_instances: BTreeMap::new(),
             instrument_descriptors: BTreeMap::new(),
             instrument_resources: None,
+            node_articulations: BTreeMap::new(),
+            articulation_spans: Vec::new(),
             execution_identity: None,
         }
     }
@@ -1288,6 +1308,7 @@ impl<'a> Compiler<'a> {
                     "voicings",
                     "harmony_offset",
                     "velocity_ramp",
+                    "articulation",
                 ][..],
                 "curve" => &["clock", "points"][..],
                 "automation" => &["target", "curve", "at"][..],
@@ -1914,6 +1935,10 @@ impl<'a> Compiler<'a> {
                 };
                 let mut node = Node::new(object.id.clone(), processor).map_err(plan_error)?;
                 node.params = instance.params;
+                if !instance.articulations.is_empty() {
+                    self.node_articulations
+                        .insert(object.id.clone(), instance.articulations);
+                }
                 self.nodes.push(node);
                 continue;
             }
@@ -2267,6 +2292,44 @@ impl<'a> Compiler<'a> {
                         }
                     };
                     node.params.insert(name.clone(), value);
+                }
+            }
+            if matches!(node.processor, Processor::Sine { .. }) && !object.children.is_empty() {
+                let mut artics = crate::library::ArticulationPresets::new();
+                for child in object.children.values() {
+                    if child.kind != "articulation" {
+                        return Err(path_diagnostic(
+                            DiagnosticCode::UnknownKind,
+                            format!("unexpected node child `{}`", child.kind),
+                            child,
+                            None,
+                        ));
+                    }
+                    let mut ap = BTreeMap::new();
+                    if let Some(params_value) = self.optional(child, "params") {
+                        let params = self.record(params_value, child, child.field("params"))?;
+                        for (name, field) in params {
+                            let value = match name.as_str() {
+                                "attack" | "release" => {
+                                    self.seconds_value(&field.value, child, Some(field))?
+                                }
+                                "level" => self.rational_value(&field.value, child, Some(field))?,
+                                _ => {
+                                    return Err(path_diagnostic(
+                                        DiagnosticCode::UnknownField,
+                                        format!("unknown sine parameter `{name}`"),
+                                        child,
+                                        Some(field),
+                                    ))
+                                }
+                            };
+                            ap.insert(name.clone(), value);
+                        }
+                    }
+                    artics.insert(child.id.clone(), ap);
+                }
+                if !artics.is_empty() {
+                    self.node_articulations.insert(object.id.clone(), artics);
                 }
             }
             self.nodes.push(node);
@@ -3075,6 +3138,7 @@ impl<'a> Compiler<'a> {
                 "voicings",
                 "harmony_offset",
                 "velocity_ramp",
+                "articulation",
             ],
         )?;
         let pattern = self.one_reference(
@@ -3134,6 +3198,7 @@ impl<'a> Compiler<'a> {
             ));
         }
         let velocity_ramp = self.parse_velocity_ramp(object)?;
+        let articulation = self.parse_articulation(object)?;
         Ok(UseDef {
             id: object.id.clone(),
             span: object.span,
@@ -3145,7 +3210,31 @@ impl<'a> Compiler<'a> {
             cut: boundary == "cut",
             supply: self.supply_of(&[parent.to_owned(), object.id.clone()], object)?,
             velocity_ramp,
+            articulation,
         })
+    }
+
+    fn parse_articulation(&self, object: &Object) -> CResult<Option<(String, Span)>> {
+        let Some(field) = object.field("articulation") else {
+            return Ok(None);
+        };
+        let ValueKind::String(name) = &field.value.kind else {
+            return Err(path_diagnostic(
+                DiagnosticCode::Unit,
+                "articulation must be a string",
+                object,
+                Some(field),
+            ));
+        };
+        if name.trim().is_empty() {
+            return Err(path_diagnostic(
+                DiagnosticCode::Range,
+                "articulation must be a non-empty string",
+                object,
+                Some(field),
+            ));
+        }
+        Ok(Some((name.clone(), field.value.span)))
     }
 
     fn parse_velocity_ramp(&self, object: &Object) -> CResult<Option<(Rational, Rational)>> {
@@ -3653,6 +3742,7 @@ impl<'a> Compiler<'a> {
                 .map(|field| self.vary_reference(object, field))
                 .transpose()?;
             let velocity_ramp = self.parse_velocity_ramp(object)?;
+            let articulation = self.parse_articulation(object)?;
             self.places.push(PlaceDef {
                 id: object.id.clone(),
                 span: object.span,
@@ -3667,6 +3757,7 @@ impl<'a> Compiler<'a> {
                 cut: boundary == "cut",
                 supply: self.supply_of(std::slice::from_ref(&object.id), object)?,
                 velocity_ramp,
+                articulation,
                 overrides,
                 inserts,
                 automations,
@@ -4230,6 +4321,22 @@ impl<'a> Compiler<'a> {
                 ));
             }
             let first = self.events.len();
+            let mut place_artic_spans: Vec<(usize, ArticulationSpan)> = Vec::new();
+            if let (Some((ref artic_name, artic_span)), Some(target_ref)) =
+                (&place.articulation, target.as_ref())
+            {
+                place_artic_spans.push((
+                    0,
+                    ArticulationSpan {
+                        node_id: target_ref.node.clone(),
+                        articulation: artic_name.clone(),
+                        start_q: place.at.clone(),
+                        end_q: place_end.clone(),
+                        path: vec![place.id.clone()],
+                        span: *artic_span,
+                    },
+                ));
+            }
             for repetition in 0..place.count {
                 let repetition_offset = checked_mul(
                     &checked_mul(&place.stretch, &pattern_length, Some(place.span))?,
@@ -4261,8 +4368,14 @@ impl<'a> Compiler<'a> {
                     inherited_cut_end: cut_end,
                     target: target.as_ref(),
                     depth: 0,
+                    articulation: place.articulation.as_ref().map(|(name, _)| name.as_str()),
+                    articulation_spans: &mut place_artic_spans,
                 };
                 self.expand_pattern(&place.pattern, &mut state)?;
+            }
+            if !place_artic_spans.is_empty() {
+                self.articulation_spans
+                    .extend(flatten_place_articulation_spans(place_artic_spans));
             }
             if let Some(ramp) = &place.velocity_ramp {
                 self.apply_velocity_ramp(first, &place.at, &occupied, ramp, place.span)?;
@@ -4282,6 +4395,7 @@ impl<'a> Compiler<'a> {
             self.apply_place_edits(place, target.as_ref())?;
             self.lower_place_automations(place)?;
         }
+        self.synthesize_articulation_automations()?;
         self.collect_pattern_clips()
     }
 
@@ -4629,6 +4743,7 @@ impl<'a> Compiler<'a> {
             velocity: leaf.velocity.clone(),
             onset_offset_seconds: leaf.onset_offset.clone(),
             order: leaf.order,
+            articulation: state.articulation.map(str::to_owned),
             kind,
         })
     }
@@ -4722,6 +4837,35 @@ impl<'a> Compiler<'a> {
                         Some(use_def.span),
                     )?;
                     let child_span = checked_mul(&child_scale, &source.length, Some(use_def.span))?;
+                    let total_use_span = checked_mul(
+                        &child_span,
+                        &Rational::from_integer(BigInt::from(use_def.count)),
+                        Some(use_def.span),
+                    )?;
+                    let child_articulation = use_def
+                        .articulation
+                        .as_ref()
+                        .map(|(name, _)| name.as_str())
+                        .or(state.articulation);
+                    if let (Some((ref artic_name, artic_span)), Some(target_ref)) =
+                        (&use_def.articulation, state.target)
+                    {
+                        let use_end =
+                            checked_add(&use_origin, &total_use_span, Some(use_def.span))?;
+                        let mut span_path = vec![state.address[0].clone()];
+                        span_path.push(use_def.id.clone());
+                        state.articulation_spans.push((
+                            state.depth + 1,
+                            ArticulationSpan {
+                                node_id: target_ref.node.clone(),
+                                articulation: artic_name.clone(),
+                                start_q: use_origin.clone(),
+                                end_q: use_end,
+                                path: span_path,
+                                span: *artic_span,
+                            },
+                        ));
+                    }
                     // The nearest use or placement naming a voicing or a
                     // harmony supplies it.
                     let child_voicing = match &use_def.supply {
@@ -4768,17 +4912,14 @@ impl<'a> Compiler<'a> {
                             inherited_cut_end: cut_end,
                             target: state.target,
                             depth: state.depth + 1,
+                            articulation: child_articulation,
+                            articulation_spans: &mut *state.articulation_spans,
                         };
                         self.expand_pattern(&use_def.pattern, &mut child_state)?;
                         state.address.pop();
                         state.address.pop();
                     }
                     if let Some(ramp) = &use_def.velocity_ramp {
-                        let total_use_span = checked_mul(
-                            &child_span,
-                            &Rational::from_integer(BigInt::from(use_def.count)),
-                            Some(use_def.span),
-                        )?;
                         self.apply_velocity_ramp(
                             use_first,
                             &use_origin,
@@ -4822,6 +4963,253 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Lower active named articulation spans into deterministic step parameter
+    /// automations on each target node (F41).
+    fn synthesize_articulation_automations(&mut self) -> CResult<()> {
+        if self.articulation_spans.is_empty() {
+            return Ok(());
+        }
+        let mut by_node: BTreeMap<String, Vec<ArticulationSpan>> = BTreeMap::new();
+        for span in std::mem::take(&mut self.articulation_spans) {
+            by_node.entry(span.node_id.clone()).or_default().push(span);
+        }
+        let mut used_ids: BTreeSet<String> =
+            self.automations.iter().map(|a| a.id.clone()).collect();
+
+        for (node_id, raw_spans) in by_node {
+            let empty_presets = crate::library::ArticulationPresets::new();
+            let presets = self
+                .node_articulations
+                .get(&node_id)
+                .unwrap_or(&empty_presets);
+            let mut clamped = Vec::with_capacity(raw_spans.len());
+            for mut span in raw_spans {
+                if !presets.contains_key(&span.articulation) {
+                    let mut diags = Diagnostics::new();
+                    diags.push(
+                        Diagnostic::error(
+                            DiagnosticCode::Reference,
+                            format!(
+                                "unknown articulation `{}` on node `{node_id}`; declare `articulation {} {{ ... }}` on the node or its instrument",
+                                span.articulation, span.articulation
+                            ),
+                            Some(span.span),
+                        )
+                        .object_path(span.path)
+                        .field_path(["articulation"]),
+                    );
+                    return Err(diags);
+                }
+                if span.start_q < self.score_start {
+                    span.start_q = self.score_start.clone();
+                }
+                if span.end_q > self.score_end {
+                    span.end_q = self.score_end.clone();
+                }
+                if span.start_q < span.end_q {
+                    clamped.push(span);
+                }
+            }
+            if clamped.is_empty() {
+                continue;
+            }
+            clamped.sort_by(|a, b| a.start_q.cmp(&b.start_q).then(a.end_q.cmp(&b.end_q)));
+
+            let mut merged: Vec<ArticulationSpan> = Vec::with_capacity(clamped.len());
+            for span in clamped {
+                if let Some(prev) = merged.last_mut() {
+                    if prev.end_q > span.start_q {
+                        if prev.articulation == span.articulation {
+                            if span.end_q > prev.end_q {
+                                prev.end_q = span.end_q;
+                            }
+                            continue;
+                        }
+                        let mut diags = Diagnostics::new();
+                        diags.push(
+                            Diagnostic::error(
+                                DiagnosticCode::AutomationWriter,
+                                format!(
+                                    "overlapping articulations `{}` and `{}` on node `{node_id}`",
+                                    prev.articulation, span.articulation
+                                ),
+                                Some(span.span),
+                            )
+                            .object_path(span.path)
+                            .field_path(["articulation"]),
+                        );
+                        return Err(diags);
+                    }
+                    if prev.end_q == span.start_q && prev.articulation == span.articulation {
+                        prev.end_q = span.end_q;
+                        continue;
+                    }
+                }
+                merged.push(span);
+            }
+
+            // Ensure no unarticulated event on the same node starts inside a
+            // span whose articulation mutates built-in node controls.
+            for event in &self.events {
+                if event.target.node != node_id
+                    || event.articulation.is_some()
+                    || !matches!(event.kind, ExpandedKind::Note(_) | ExpandedKind::Hit { .. })
+                {
+                    continue;
+                }
+                for span in &merged {
+                    if presets[&span.articulation].is_empty() {
+                        continue;
+                    }
+                    if span.start_q <= event.score_on_q && event.score_on_q < span.end_q {
+                        return Err(event_diagnostic(
+                            DiagnosticCode::AutomationWriter,
+                            format!(
+                                "unarticulated event on node `{node_id}` overlaps active articulation `{}`",
+                                span.articulation
+                            ),
+                            event,
+                            &[],
+                        ));
+                    }
+                }
+            }
+
+            let mut touched_params = BTreeSet::new();
+            for span in &merged {
+                for param_name in presets[&span.articulation].keys() {
+                    touched_params.insert(param_name.clone());
+                }
+            }
+            if touched_params.is_empty() {
+                continue;
+            }
+            let Some(base_params) = self
+                .nodes
+                .iter()
+                .find(|node| node.id == node_id)
+                .map(|node| node.params.clone())
+            else {
+                continue;
+            };
+            let first_span = &merged[0];
+
+            for param_name in touched_params {
+                let Some(base_val) = base_params.get(&param_name) else {
+                    continue;
+                };
+                let mut transitions: Vec<(Rational, Rational)> = Vec::new();
+                let mut current = base_val.clone();
+                for (idx, span) in merged.iter().enumerate() {
+                    let desired = presets[&span.articulation]
+                        .get(&param_name)
+                        .unwrap_or(base_val);
+                    if desired != &current {
+                        transitions.push((span.start_q.clone(), desired.clone()));
+                        current = desired.clone();
+                    }
+                    let contiguous_next = merged
+                        .get(idx + 1)
+                        .is_some_and(|next| next.start_q == span.end_q);
+                    if !contiguous_next && span.end_q < self.score_end && &current != base_val {
+                        transitions.push((span.end_q.clone(), base_val.clone()));
+                        current = base_val.clone();
+                    }
+                }
+                if transitions.is_empty() {
+                    continue;
+                }
+                let first_q = transitions[0].0.clone();
+                let mut points = Vec::with_capacity(transitions.len());
+                for (t_q, val) in transitions {
+                    points.push(AutomationPoint {
+                        position: checked_sub(&t_q, &first_q, Some(first_span.span))?,
+                        value: val,
+                        shape: Interpolation::Step,
+                    });
+                }
+                let base_id = format!("__artic_{node_id}__{param_name}");
+                let base_id = if base_id.len() <= 112 {
+                    base_id
+                } else {
+                    format!("__artic_{:016x}", fnv1a_64(base_id.as_bytes()))
+                };
+                let mut lane_id = base_id.clone();
+                let mut suffix = 2usize;
+                while !used_ids.insert(lane_id.clone()) {
+                    lane_id = format!("{base_id}_{suffix}");
+                    suffix += 1;
+                }
+                let target = PortRef::new(node_id.clone(), param_name).map_err(plan_error)?;
+                self.automation_sources.insert(
+                    lane_id.clone(),
+                    AutomationSource {
+                        path: first_span.path.clone(),
+                        span: first_span.span,
+                        anchor_field: "articulation",
+                        anchor_span: first_span.span,
+                    },
+                );
+                self.automations.push(AutomationV3 {
+                    id: lane_id,
+                    target,
+                    clock: AutomationClock::Score,
+                    at: AutomationAnchor::Score { q: first_q },
+                    points,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolve nested `place` -> `use` articulation spans inside one placement by
+/// letting deeper `use` spans carve out their exact intervals from outer spans.
+fn flatten_place_articulation_spans(
+    mut spans: Vec<(usize, ArticulationSpan)>,
+) -> Vec<ArticulationSpan> {
+    spans.sort_by_key(|(depth, _)| *depth);
+    let mut active: Vec<(usize, ArticulationSpan)> = Vec::new();
+    for (inner_depth, inner) in spans {
+        if inner.start_q >= inner.end_q {
+            continue;
+        }
+        let mut next = Vec::with_capacity(active.len() + 2);
+        for (existing_depth, existing) in active {
+            if existing_depth >= inner_depth
+                || existing.end_q <= inner.start_q
+                || existing.start_q >= inner.end_q
+            {
+                next.push((existing_depth, existing));
+                continue;
+            }
+            if existing.start_q < inner.start_q {
+                let mut left = existing.clone();
+                left.end_q = inner.start_q.clone();
+                next.push((existing_depth, left));
+            }
+            if existing.end_q > inner.end_q {
+                let mut right = existing;
+                right.start_q = inner.end_q.clone();
+                next.push((existing_depth, right));
+            }
+        }
+        next.push((inner_depth, inner));
+        active = next;
+    }
+    active.into_iter().map(|(_, span)| span).collect()
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+impl<'a> Compiler<'a> {
     /// Shape the events this pattern occurrence expanded, from `first`, by its
     /// phrases (§9.3). Phrases of nested patterns have already applied, so an
     /// expression already present takes precedence; among this pattern's
@@ -4968,6 +5356,7 @@ impl<'a> Compiler<'a> {
         for insert in &place.inserts {
             let leaf = &insert.leaf;
             let mut address = vec![place.id.clone(), insert.id.clone(), leaf.id.clone()];
+            let mut unused_artic_spans = Vec::new();
             let state = ExpansionState {
                 origin: place.at.clone(),
                 scale: Rational::one(),
@@ -4977,6 +5366,8 @@ impl<'a> Compiler<'a> {
                 inherited_cut_end: None,
                 target,
                 depth: 0,
+                articulation: place.articulation.as_ref().map(|(name, _)| name.as_str()),
+                articulation_spans: &mut unused_artic_spans,
             };
             let event = Self::expand_leaf(
                 leaf,
@@ -5740,6 +6131,7 @@ impl<'a> Compiler<'a> {
                 {
                     notes[ending[0]]
                         .as_ref()
+                        .filter(|from| from.note.articulation == line.note.articulation)
                         .map(|from| from.note.address.clone())
                 }
                 _ => None,
@@ -6573,6 +6965,7 @@ fn instance_descriptor(
         controls,
         receives: libraries.instance_receives(instance),
         output_ports: libraries.instance_output_ports(instance),
+        articulations: instance.articulations.keys().cloned().collect(),
     })
 }
 

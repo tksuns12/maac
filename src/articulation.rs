@@ -684,13 +684,20 @@ pub fn all_articulation_maps(custom_maps: &[ArticulationMap]) -> Vec<Articulatio
     out
 }
 
-/// Optional authored `label = "..."` strings indexed from a `.maac` source document
-/// so composers/AI can annotate notes, chords, patterns, placements, or nodes
-/// (e.g. `label = "pizz"` or `label = "art:spiccato"`) with zero DSP impact.
+/// Optional authored `label = "..."` and `articulation = "..."` strings indexed
+/// from a `.maac` source document so composers/AI can annotate notes, chords,
+/// patterns, placements, or `use` blocks (e.g. `articulation = "spiccato"` or
+/// `label = "pizz"`) to drive both built-in articulations and external keyswitches.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceLabelIndex {
     /// Object path (e.g. `["vln_pat", "n1"]` or `["vln_pat"]` or `["place_pizz"]`) -> label.
     labels: BTreeMap<Vec<String>, String>,
+    /// Object path (`[place_id]` or `[pattern_id, use_id]`) -> authored `articulation = "..."`.
+    articulations: BTreeMap<Vec<String>, String>,
+    /// `place_id -> pattern_id` for walking nested `use` chains in note addresses.
+    place_patterns: BTreeMap<String, String>,
+    /// `(pattern_id, use_id) -> child_pattern_id` for nested `use` articulation inheritance.
+    use_patterns: BTreeMap<(String, String), String>,
 }
 
 impl SourceLabelIndex {
@@ -702,7 +709,7 @@ impl SourceLabelIndex {
         let mut path = Vec::new();
         for (id, obj) in &doc.objects {
             path.push(id.clone());
-            collect_object_labels(obj, &mut path, &mut index.labels);
+            collect_source_annotations(obj, &mut path, &mut index);
             path.pop();
         }
         index
@@ -716,26 +723,84 @@ impl SourceLabelIndex {
         self.labels.get(&vec![id.to_owned()]).map(String::as_str)
     }
 
+    /// Resolve the innermost authored `articulation = "..."` active on a note
+    /// address (`place_id/rep[/use_id/rep]*/leaf_id`).
+    pub fn resolve_articulation(&self, address: &str) -> Option<&str> {
+        if self.articulations.is_empty() {
+            return None;
+        }
+        let segs: Vec<&str> = address.split('/').collect();
+        let place_id = *segs.first()?;
+        let mut resolved = self
+            .articulations
+            .get(&vec![place_id.to_owned()])
+            .map(String::as_str);
+        let mut cur_pat = self.place_patterns.get(place_id).map(String::as_str);
+        let mut idx = 2;
+        while idx + 2 < segs.len() {
+            let use_id = segs[idx];
+            if let Some(pat) = cur_pat {
+                if let Some(art) = self
+                    .articulations
+                    .get(&vec![pat.to_owned(), use_id.to_owned()])
+                {
+                    resolved = Some(art.as_str());
+                }
+                cur_pat = self
+                    .use_patterns
+                    .get(&(pat.to_owned(), use_id.to_owned()))
+                    .map(String::as_str);
+            } else {
+                break;
+            }
+            idx += 2;
+        }
+        resolved
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.labels.is_empty()
+        self.labels.is_empty() && self.articulations.is_empty()
     }
 }
 
-fn collect_object_labels(
-    obj: &Object,
-    path: &mut Vec<String>,
-    out: &mut BTreeMap<Vec<String>, String>,
-) {
+fn ref_single_id(obj: &Object, field_name: &str) -> Option<String> {
+    let field = obj.field(field_name)?;
+    if let ValueKind::Reference(r) = &field.value.kind {
+        if r.path.len() == 1 && r.port.is_none() {
+            return Some(r.path[0].clone());
+        }
+    }
+    None
+}
+
+fn collect_source_annotations(obj: &Object, path: &mut Vec<String>, out: &mut SourceLabelIndex) {
     if let Some(field) = obj.field("label") {
         if let ValueKind::String(label) = &field.value.kind {
             if !label.trim().is_empty() {
-                out.insert(path.clone(), label.clone());
+                out.labels.insert(path.clone(), label.clone());
+            }
+        }
+    }
+    if matches!(obj.kind.as_str(), "place" | "use") {
+        if let Some(field) = obj.field("articulation") {
+            if let ValueKind::String(art) = &field.value.kind {
+                if !art.trim().is_empty() {
+                    out.articulations.insert(path.clone(), art.clone());
+                }
+            }
+        }
+        if let Some(pat_id) = ref_single_id(obj, "pattern") {
+            if obj.kind == "place" && path.len() == 1 {
+                out.place_patterns.insert(obj.id.clone(), pat_id);
+            } else if obj.kind == "use" && path.len() >= 2 {
+                out.use_patterns
+                    .insert((path[path.len() - 2].clone(), obj.id.clone()), pat_id);
             }
         }
     }
     for (child_id, child) in &obj.children {
         path.push(child_id.clone());
-        collect_object_labels(child, path, out);
+        collect_source_annotations(child, path, out);
         path.pop();
     }
 }
@@ -779,7 +844,14 @@ pub fn resolve_note_articulation<'a>(
         }
     }
 
-    // 2. Explicit authored `label = "..."` on note/chord -> enclosing pattern(s) -> placement.
+    // 2. Explicit authored `articulation = "..."` on `place` / nested `use`.
+    if let Some(art) = labels.resolve_articulation(note.address) {
+        if let Some(entry) = map.find_entry(art).or_else(|| map.match_text(art)) {
+            return Some(entry);
+        }
+    }
+
+    // 3. Explicit authored `label = "..."` on note/chord -> enclosing pattern(s) -> placement.
     if !labels.is_empty() {
         // Walk from most-specific leaf path up to the root pattern object.
         if !note.source_path.is_empty() {

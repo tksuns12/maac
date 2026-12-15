@@ -329,6 +329,8 @@ pub(crate) struct InstrumentNodeDescriptor {
     /// Additional per-piece audio output port names (e.g. kit piece IDs)
     /// exposed alongside the standard `out` port.
     pub output_ports: Vec<String>,
+    /// Named built-in articulation presets declared on the instrument or node (F41).
+    pub articulations: BTreeSet<String>,
 }
 
 /// Normalized processor metadata retained for compiler consumers.
@@ -850,6 +852,7 @@ struct Validator<'a> {
     validated_gain_curves: BTreeSet<String>,
     validated_timbre_curves: BTreeSet<String>,
     validated_pressure_curves: BTreeSet<String>,
+    core_node_articulations: BTreeMap<String, BTreeSet<String>>,
     instrument_nodes: &'a BTreeMap<String, InstrumentNodeDescriptor>,
 }
 
@@ -887,6 +890,7 @@ impl<'a> Validator<'a> {
             validated_gain_curves: BTreeSet::new(),
             validated_timbre_curves: BTreeSet::new(),
             validated_pressure_curves: BTreeSet::new(),
+            core_node_articulations: BTreeMap::new(),
             instrument_nodes,
         }
     }
@@ -2184,6 +2188,7 @@ impl<'a> Validator<'a> {
                 "voicings",
                 "harmony_offset",
                 "velocity_ramp",
+                "articulation",
                 "label",
             ],
             &[],
@@ -2193,6 +2198,7 @@ impl<'a> Validator<'a> {
         }
         self.validate_supply(object, path);
         self.validate_velocity_ramp(object, path);
+        self.validate_articulation_field(object, path, None);
         let mut at = None;
         if let Some(field) = object.field("at") {
             if let Some(value) = self.quantity(field, &[Unit::Q], path, "at") {
@@ -2237,6 +2243,7 @@ impl<'a> Validator<'a> {
                 "voicings",
                 "harmony_offset",
                 "velocity_ramp",
+                "articulation",
                 "label",
             ],
             &[],
@@ -2255,6 +2262,8 @@ impl<'a> Validator<'a> {
         }
         self.validate_supply(object, path);
         self.validate_velocity_ramp(object, path);
+        let target_node = self.place_target_node_id(object);
+        self.validate_articulation_field(object, path, target_node.as_deref());
         let mut at = None;
         if let Some(field) = object.field("at") {
             if let Some(value) = self.position_q_value(&field.value, path, "at") {
@@ -2339,6 +2348,74 @@ impl<'a> Validator<'a> {
                     vec!["velocity_ramp".into()],
                 );
                 return;
+            }
+        }
+    }
+
+    fn place_target_node_id(&self, place: &Object) -> Option<String> {
+        let track_id = match &place.field("track")?.value.kind {
+            ValueKind::Reference(reference)
+                if reference.path.len() == 1 && reference.port.is_none() =>
+            {
+                &reference.path[0]
+            }
+            _ => return None,
+        };
+        let track = self.document.object(track_id)?;
+        if track.kind != "track" {
+            return None;
+        }
+        match &track.field("target")?.value.kind {
+            ValueKind::Reference(reference) if reference.path.len() == 1 => {
+                Some(reference.path[0].clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn validate_articulation_field(
+        &mut self,
+        object: &Object,
+        path: &[String],
+        target_node: Option<&str>,
+    ) {
+        let Some(field) = object.field("articulation") else {
+            return;
+        };
+        let Some(name) = self.expect_string(field, path, "articulation") else {
+            return;
+        };
+        if name.trim().is_empty() {
+            self.push(
+                DiagnosticCode::Range,
+                "articulation must be a non-empty string",
+                Some(field.value.span),
+                path.to_vec(),
+                vec!["articulation".into()],
+            );
+            return;
+        }
+        if let Some(node_id) = target_node {
+            let declared = if let Some(inst) = self.instrument_nodes.get(node_id) {
+                inst.articulations.contains(&name)
+            } else if let Some(artics) = self.core_node_articulations.get(node_id) {
+                artics.contains(&name)
+            } else if self.nodes.contains_key(node_id) {
+                false
+            } else {
+                // Unknown target node is already diagnosed by track validation.
+                true
+            };
+            if !declared {
+                self.push(
+                    DiagnosticCode::Reference,
+                    format!(
+                        "unknown articulation `{name}` on node `{node_id}`; declare `articulation {name} {{ ... }}` on the node or its instrument"
+                    ),
+                    Some(field.value.span),
+                    path.to_vec(),
+                    vec!["articulation".into()],
+                );
             }
         }
     }
@@ -2869,6 +2946,7 @@ impl<'a> Validator<'a> {
                     &["effect", "preset", "params", "label"],
                     &[],
                 );
+                self.reject_children(object, path);
             } else {
                 self.check_schema(
                     object,
@@ -2877,8 +2955,17 @@ impl<'a> Validator<'a> {
                     &["instrument", "preset", "config", "params", "label"],
                     &[],
                 );
+                for child in object.children.values() {
+                    if child.kind == "articulation" {
+                        let cp = child_path(path, &child.id);
+                        self.check_schema(child, &cp, &[], &["params", "label"], &[]);
+                        self.reject_children(child, &cp);
+                        let _ = self.record_field(child, "params", &cp);
+                    } else {
+                        self.validate_misplaced_child(child, path);
+                    }
+                }
             }
-            self.reject_children(object, path);
             let mut config = BTreeMap::new();
             config.insert(
                 "channels".into(),
@@ -2931,15 +3018,17 @@ impl<'a> Validator<'a> {
             ],
             &[],
         );
-        self.reject_children(object, path);
         let Some(type_field) = object.field("type") else {
+            self.reject_children(object, path);
             return;
         };
         let Some(processor_name) = type_field.value.as_string() else {
+            self.reject_children(object, path);
             self.push_type(type_field, path, "type", "a processor identifier string");
             return;
         };
         if self.allow_kits && processor_name == "core.kit/1" {
+            self.reject_children(object, path);
             self.validate_kit_node(object, path);
             return;
         }
@@ -2947,6 +3036,7 @@ impl<'a> Validator<'a> {
             processor_name,
             "fx.eq/1" | "fx.compressor/1" | "fx.reverb/1" | "fx.limiter/1"
         ) {
+            self.reject_children(object, path);
             let required = self.project_id.as_ref().and_then(|id| self.document.object(id)).and_then(|project| project.field("requires")).is_some_and(|field| matches!(&field.value.kind, ValueKind::List(items) if items.iter().any(|item| item.as_string() == Some("maac.production/1"))));
             if !required {
                 self.push(
@@ -3002,6 +3092,7 @@ impl<'a> Validator<'a> {
             return;
         }
         let Some(processor) = ProcessorKind::parse(processor_name) else {
+            self.reject_children(object, path);
             self.validate_generic_node_records(object, path);
             self.push(
                 DiagnosticCode::Capability,
@@ -3073,6 +3164,28 @@ impl<'a> Validator<'a> {
             .as_ref()
             .map(|record| self.validate_processor_params(processor, record, path))
             .unwrap_or_default();
+        if processor == ProcessorKind::Sine {
+            let mut artics = BTreeSet::new();
+            for child in object.children.values() {
+                if child.kind == "articulation" {
+                    let cp = child_path(path, &child.id);
+                    self.check_schema(child, &cp, &[], &["params", "label"], &[]);
+                    self.reject_children(child, &cp);
+                    if let Some(record) = self.record_field(child, "params", &cp).cloned() {
+                        self.validate_processor_params(processor, &record, &cp);
+                    }
+                    artics.insert(child.id.clone());
+                } else {
+                    self.validate_misplaced_child(child, path);
+                }
+            }
+            if !artics.is_empty() {
+                self.core_node_articulations
+                    .insert(object.id.clone(), artics);
+            }
+        } else {
+            self.reject_children(object, path);
+        }
         self.nodes.insert(
             object.id.clone(),
             NodeDescriptor {

@@ -131,6 +131,12 @@ listen before you call a track finished.
   `--pitch C2` for bass instruments or `--json` for multipliers).
 - Audition one section quickly as WAV with
   `maac build song.maac -o chorus.wav --window region:chorus --preroll 4 --profile song`.
+- Switch built-in and external articulations on a single node/track without
+  splitting instruments: declare `articulation spiccato { params = { attack = 10ms; release = 180ms; vibrato = 0; }; }`
+  inside the `node` (or `instrument`) and put `articulation = "spiccato";` on
+  `place` or `use`. Connected bow joins break automatically at articulation
+  boundaries, and `MaaC Arranger` / `maac export-midi` read the same field for
+  keyswitches and UACC `CC32`.
 - Let the bass follow the harmony too. Give it a voicing per chord of the
   root and its octave, such as `voicing bs_a { pitches = [A1, A2]; }`, and
   write its rhythm as chords with `bottom = 1` for the root and `top = 1`

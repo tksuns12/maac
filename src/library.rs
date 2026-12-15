@@ -12,8 +12,8 @@ use crate::exact::Rational;
 use crate::graph::{
     parameter_descriptor_for_stage, Control, ControlTarget, EffectProgram, GraphNode,
     GraphProcessor, GraphProgram, GraphStage, GraphUnit, InstrumentProgram, Modulation,
-    ParameterSpec, ParameterTarget, ProgramSource, MAX_EMBEDDED_SAMPLES, MAX_GRAPH_PROGRAMS,
-    MAX_TOTAL_GRAPH_EDGES, MAX_TOTAL_GRAPH_NODES,
+    ParameterRate, ParameterSpec, ParameterTarget, ProgramSource, MAX_EMBEDDED_SAMPLES,
+    MAX_GRAPH_PROGRAMS, MAX_TOTAL_GRAPH_EDGES, MAX_TOTAL_GRAPH_NODES,
 };
 use crate::kit_instrument::{
     KitControl, KitPiece, KitProgram, DEFAULT_PIECE_VOICES, MAX_PIECE_VOICES,
@@ -34,6 +34,7 @@ pub const DEFAULT_INSTANCE_VOICES: u32 = 64;
 pub const MAX_INSTANCE_VOICES: u32 = 4_096;
 
 type ExportKey = (String, String);
+pub(crate) type ArticulationPresets = BTreeMap<String, BTreeMap<String, Rational>>;
 
 /// Resource declarations a graph node's config may reference, by export key.
 struct ResourceExports {
@@ -71,6 +72,9 @@ pub struct ResolvedInstance {
     pub channels: u8,
     pub voices: u32,
     pub params: BTreeMap<String, Rational>,
+    /// Named built-in articulation control snapshots declared on the instrument
+    /// or overridden on the node (F41).
+    pub articulations: ArticulationPresets,
     /// Whether `program_id` names a kit, which receives hits.
     pub kit: bool,
     /// For an effect, the width of its `in`; `program_id` then names an
@@ -94,6 +98,7 @@ pub struct LibrarySet {
     resolved_document: Document,
     pattern_source_paths: BTreeMap<String, Vec<String>>,
     program_exports: BTreeMap<ExportKey, usize>,
+    program_articulations: BTreeMap<ExportKey, ArticulationPresets>,
     kit_exports: BTreeMap<ExportKey, usize>,
     effect_exports: BTreeMap<ExportKey, usize>,
     presets: BTreeMap<ExportKey, Preset>,
@@ -208,14 +213,19 @@ impl LibrarySet {
         }
 
         let mut programs = Vec::with_capacity(instrument_keys.len());
+        let mut program_articulations = BTreeMap::new();
         for (index, (file, object_id)) in instrument_keys.iter().enumerate() {
-            programs.push(lower_instrument(
+            let (program, artics) = lower_instrument(
                 bundle,
                 file,
                 &bundle.documents[file].objects[object_id],
                 format!("program_{index}"),
                 &exports,
-            )?);
+            )?;
+            if !artics.is_empty() {
+                program_articulations.insert((file.clone(), object_id.clone()), artics);
+            }
+            programs.push(program);
         }
 
         let mut kits = Vec::with_capacity(kit_keys.len());
@@ -283,6 +293,7 @@ impl LibrarySet {
             resolved_document: documents.musical,
             pattern_source_paths: documents.pattern_source_paths,
             program_exports,
+            program_articulations,
             kit_exports,
             effect_exports,
             presets,
@@ -305,7 +316,6 @@ impl LibrarySet {
             &["instrument"],
             file,
         )?;
-        no_children(node, file)?;
         let instrument_key = resolve_export_key_from_maps(
             file,
             reference_field(node, "instrument", file)?,
@@ -364,11 +374,20 @@ impl LibrarySet {
             Some(field) => lower_instance_config(field, file, node)?,
             None => DEFAULT_INSTANCE_VOICES,
         };
+        let mut articulations = self
+            .program_articulations
+            .get(&instrument_key)
+            .cloned()
+            .unwrap_or_default();
+        let node_artics =
+            lower_articulation_children(file, node, &|name| program.control_spec(name))?;
+        articulations.extend(node_artics);
         Ok(ResolvedInstance {
             program_id: program.id.clone(),
             channels: program.channels(),
             voices,
             params,
+            articulations,
             kit: false,
             effect_input: None,
         })
@@ -428,11 +447,15 @@ impl LibrarySet {
                 kit.control_spec(&self.programs, name)
             })?);
         }
+        let articulations = lower_articulation_children(file, node, &|name| {
+            kit.control_spec(&self.programs, name)
+        })?;
         Ok(ResolvedInstance {
             program_id: kit.id.clone(),
             channels: kit.channels,
             voices: kit.voices(),
             params,
+            articulations,
             kit: true,
             effect_input: None,
         })
@@ -502,6 +525,7 @@ impl LibrarySet {
             channels: effect.channels(),
             voices: 0,
             params,
+            articulations: BTreeMap::new(),
             kit: false,
             effect_input: Some(effect.input_channels),
         })
@@ -1733,7 +1757,7 @@ fn lower_instrument(
     object: &Object,
     id: String,
     exports: &ResourceExports,
-) -> Result<InstrumentProgram, Diagnostics> {
+) -> Result<(InstrumentProgram, ArticulationPresets), Diagnostics> {
     exact_fields(object, &["channels"], &["channels"], file)?;
     let declared_channels = integer_field(object, "channels", file, 1, 2)? as u8;
     let voices = object
@@ -1755,7 +1779,10 @@ fn lower_instrument(
         ));
     }
     for child in object.children.values() {
-        if !matches!(child.kind.as_str(), "voice" | "shared" | "control") {
+        if !matches!(
+            child.kind.as_str(),
+            "voice" | "shared" | "control" | "articulation"
+        ) {
             return Err(object_error(
                 DiagnosticCode::UnknownKind,
                 file,
@@ -1809,7 +1836,78 @@ fn lower_instrument(
     program
         .validate()
         .map_err(|error| plan_diagnostics(error, file, object))?;
-    Ok(program)
+    let mut articulations = ArticulationPresets::new();
+    for child in object
+        .children
+        .values()
+        .filter(|child| child.kind == "articulation")
+    {
+        let params = lower_articulation_object(file, child, &|name| program.control_spec(name))?;
+        articulations.insert(child.id.clone(), params);
+    }
+    Ok((program, articulations))
+}
+
+fn lower_articulation_children(
+    file: &str,
+    parent: &Object,
+    control_spec: &dyn Fn(&str) -> Option<ParameterSpec>,
+) -> Result<ArticulationPresets, Diagnostics> {
+    let mut out = ArticulationPresets::new();
+    for child in parent.children.values() {
+        if child.kind != "articulation" {
+            return Err(object_error(
+                DiagnosticCode::UnknownKind,
+                file,
+                child,
+                format!("unexpected {} child `{}`", parent.kind, child.kind),
+            ));
+        }
+        let params = lower_articulation_object(file, child, control_spec)?;
+        out.insert(child.id.clone(), params);
+    }
+    Ok(out)
+}
+
+fn lower_articulation_object(
+    file: &str,
+    child: &Object,
+    control_spec: &dyn Fn(&str) -> Option<ParameterSpec>,
+) -> Result<BTreeMap<String, Rational>, Diagnostics> {
+    exact_fields(child, &["params"], &[], file)?;
+    no_children(child, file)?;
+    let Some(field) = child.field("params") else {
+        return Ok(BTreeMap::new());
+    };
+    let mut result = BTreeMap::new();
+    for (name, value_field) in expect_record(field, file, child)? {
+        let spec = control_spec(name).ok_or_else(|| {
+            field_error(
+                DiagnosticCode::UnknownField,
+                file,
+                child,
+                value_field,
+                format!("instrument has no public control `{name}`"),
+            )
+        })?;
+        if spec.rate == ParameterRate::Reset {
+            return Err(field_error(
+                DiagnosticCode::Capability,
+                file,
+                child,
+                value_field,
+                format!(
+                    "reset-rate instrument control `{name}` cannot be switched by an articulation"
+                ),
+            ));
+        }
+        let value = source_number(&value_field.value, spec.unit).map_err(|message| {
+            field_error(DiagnosticCode::Unit, file, child, value_field, message)
+        })?;
+        validate_against_spec(&value, &spec, file, child, value_field)?;
+        result.insert(name.clone(), value);
+    }
+    Ok(result)
 }
 
 /// Lower an effect declaration: one `shared` graph that processes the audio
