@@ -18,8 +18,10 @@ expressive Format 1 MIDI.
 
 ## Prerequisites
 
-Verify `maac` is installed (version `0.10.0+` recommended for per-piece drum kit
-outputs, `harmony_offset`, filter `config.clamp`, and tempo jumps):
+Verify `maac` is installed (version `0.11.0+` recommended for `velocity_ramp`,
+`maac build --window/--preroll`, `maac calibrate`, keyswitch/UACC articulation
+maps, per-piece drum kit outputs, `harmony_offset`, filter `config.clamp`, and
+tempo jumps):
 
 ```sh
 maac --version
@@ -76,6 +78,18 @@ Common non-destructive tweak patterns:
     kick/snare placements while keeping the exact same `harmony` and melody.
   - *Mid-progression entry or syncopated chord push:* use `harmony_offset = 8q`
     on `place`/`use` or `harmony_offset = 1/2q` on a `chord` leaf.
+- **Rolls, risers, and crescendos without splitting tracks:** use
+  `velocity_ramp = (1/4, 1)` on `place` or `use` for exact rational linear
+  velocity scaling across repetitions.
+- **Switching articulations on one node/track (`long`, `spiccato`, `pizz`):**
+  declare `articulation spiccato { params = { attack = 10ms; release = 180ms; vibrato = 0; }; }`
+  inside the `node` (or `instrument`) and tag placements/uses with
+  `articulation = "spiccato";`. The same authored field switches built-in
+  synth controls (breaking connected bow joins cleanly) **and** drives external
+  DAW keyswitches / UACC `CC32` in `MaaC Arranger` and `maac export-midi`.
+- **Calibrate custom instruments before mixing:** run `maac calibrate song.maac`
+  (add `--pitch C2` for bass patches) to get the exact `-20 LUFS` gain
+  multiplier and `control level` default automatically.
 - **Per-piece drum processing without splitting the kit:** tap `&drums:snare`
   straight into a reverb send or `&drums:kick` straight into an
   `fx.compressor/1` `:sidechain` while keeping `&drums:out` as the full kit mix.
@@ -102,10 +116,11 @@ Check these numbers first:
 3. **Lead clarity:** aim for `lead` median margin around `+1` to `+4 dB` over
    the rest of the mix bus.
 
-For fast iteration on one section, analyze only that region:
+For fast iteration on one section, analyze or audition only that region:
 
 ```sh
 maac analyze song.maac --window region:section_b --preroll 4 --lead lead:out --profile song
+maac build song.maac --window region:section_b --preroll 4 --profile song --force -o section_b.wav
 ```
 
 ### 4. Render final WAV, stems, or MIDI
@@ -125,12 +140,15 @@ maac analyze song.maac --window region:section_b --preroll 4 --lead lead:out --p
   needed):** load the **`MaaC Arranger`** DAW plugin (CLAP / VST3 / macOS AUv2,
   available in the GitHub Releases plugin archive) in REAPER, Logic Pro, Ableton
   Live, FL Studio, Bitwig, or Cubase, point it at `song.maac`, and route its
-  live 16-channel MIDI + CC1/CC11/CC74/Pitch Bend output straight into BBC
-  Symphony Orchestra Discover, Kontakt, Serum, Vital, or any installed synth.
-  Every text edit hot-reloads on the next loop without stopping playback.
+  live 16-channel MIDI + `CC1`/`CC11`/`CC74`/Pitch Bend + keyswitch/UACC `CC32`
+  output (`ARTIC / KS` deck selector with built-in **BBCSO Strings/Winds**,
+  **UACC**, and **General Strings** presets, or custom `<song>.maac-artic.json`)
+  straight into BBC Symphony Orchestra Discover, Kontakt, Serum, Vital, or any
+  installed synth. Every text edit hot-reloads on the next loop without stopping
+  playback.
 - **Offline MIDI export (optional, when working without the DAW plugin):**
   ```sh
-  maac export-midi song.maac --profile song --force -o song.mid
+  maac export-midi song.maac --articulation violins=bbcso_strings --profile song --force -o song.mid
   maac export-midi song.maac --split-tracks --profile song --force -o midi_tracks/
   ```
 

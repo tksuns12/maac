@@ -1,6 +1,6 @@
 # MaaC 1 Syntax, Built-In Libraries & Analysis Reference
 
-Compact reference for `maac 0.10.0+`. For full language rules, run
+Compact reference for `maac 0.11.0+`. For full language rules, run
 `maac instruments <name> --library <id>` or consult `MaaC-1-Specification.md`.
 
 ## Minimal Project Skeleton
@@ -123,6 +123,33 @@ node filt {
 Supported on `synth.onepole/1`, `synth.highpass/1`, and `synth.svf/1`. Finite
 effective cutoffs clamp to `[1 Hz, 0.495 * rate]`; nonfinite values still fail
 with `E_NONFINITE`.
+
+## Velocity Ramps, Built-In Articulations & Calibration (`v0.11.0+`)
+
+- **Linear velocity ramp across a span (`place` / `use`):**
+  ```maac
+  use snare_roll { pattern = &hit_1q; at = 16q; count = 16; stretch = 1/4; velocity_ramp = (1/4, 1); }
+  ```
+- **Unified built-in + external DAW articulations on one node/track:**
+  ```maac
+  node vln {
+    instrument = &orch.violins;
+    params = { level = 0.25; attack = 80ms; release = 1500ms; vibrato = 12; };
+    articulation spiccato { params = { attack = 10ms; release = 180ms; vibrato = 0; }; }
+    articulation pizz {} // external keyswitch marker only
+  }
+  place intro { pattern = &theme; track = &t_vln; at = 0q; }
+  place chase { pattern = &ostinato; track = &t_vln; at = 16q; articulation = "spiccato"; }
+  ```
+  Controls switch via deterministic step automation and connected bow joins break
+  cleanly at articulation boundaries; `MaaC Arranger` and `maac export-midi`
+  resolve the same `articulation = "..."` (and `label = "pizz"`) into keyswitches
+  or UACC `CC32`.
+- **Custom instrument calibration & windowed WAV builds:**
+  ```sh
+  maac calibrate song.maac --target -20 --pitch C4 --profile song
+  maac build song.maac --window bars:9-16 --preroll 4 --profile song --force -o excerpt.wav
+  ```
 
 ## `maac analyze` Findings Triage
 
