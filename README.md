@@ -40,7 +40,7 @@ measurements are plain text and JSON, the same workflow also pairs cleanly with
 scripts or external coding assistants (`Claude`, `Codex`, `Gemini`, etc.) if you
 use them.
 
-**Status:** experimental, version 0.10.0. Tested on macOS, Linux, and Windows,
+**Status:** experimental, version 0.11.0. Tested on macOS, Linux, and Windows,
 with prebuilt CLI binaries and DAW plugins for all three. The
 [changelog](CHANGELOG.md) records what has changed.
 
@@ -150,19 +150,26 @@ bit-identical; across platforms they match within floating-point rounding.
 
 ## Listen
 
-### Driving an external sample library from a `.maac` score
+### Driving an external sample library (and surgical `git diff` edits)
 
-The same `.maac` score can drive external DAW instruments over MIDI instead of
-MaaC's built-in synths. This 32-second excerpt (bars 23–33) of
-[`examples/homeward/homeward.maac`](examples/homeward/homeward.maac) routes the
-score's notes and MIDI expression curves (`CC1` Dynamics, `CC11` Expression,
-14-bit Pitch Bend) straight into the free **Spitfire BBC Symphony Orchestra
-Discover** library across 16 orchestral stems, with no hand-edited MIDI lanes:
+The same `.maac` score can be sketched offline with MaaC's built-in synths,
+tweaked non-destructively in Git, and routed live into external DAW sample
+libraries via `MaaC Arranger` (or `maac export-midi`) with no hand-edited MIDI
+lanes:
 
+- **"Starlight Harbor" — 3-stage continuous demo (0:34):**
+  [listen (3-stage comparison)](docs/assets/audio/starlight-harbor-comparison.m4a) ·
+  [listen (full 16-bar BBCSO Discover)](docs/assets/audio/starlight-harbor-bbcso-discover.m4a) ·
+  [base score](skills/maac-audio/examples/game-bgm-base.maac) ·
+  [Christmas diff](skills/maac-audio/examples/game-bgm-christmas.maac)
+  - `0:00–0:08` (bars 1–4): built-in offline Rust synths (`maac build`, zero samples)
+  - `0:08–0:15` (bars 5–8): additive `git diff` layering celesta, chimes, and sleigh bells onto the shared `harmony` timeline (all 873 original notes untouched)
+  - `0:15–0:34` (bars 9–16): exact same `.maac` score driving Spitfire's free **BBC Symphony Orchestra Discover** across 20 orchestral stems via `MaaC Arranger`
 - **"Homeward" climax via BBC Symphony Orchestra Discover (0:32):**
   [listen (external orchestra)](docs/assets/audio/homeward-bbcso-discover.m4a) ·
   [compare built-in synth (full 2:08)](docs/assets/audio/homeward.m4a) ·
   [source](examples/homeward/homeward.maac)
+  — bars 23–33 routing notes and MIDI expression curves (`CC1` Dynamics, `CC11` Expression, 14-bit Pitch Bend) across 16 orchestral stems.
 
 ### Built-in offline synthesizer demos (zero samples)
 
@@ -226,9 +233,9 @@ Download the plugin archive for your OS from the
 [latest release](https://github.com/tksuns12/maac/releases/latest) (each has a
 `.sha256` checksum and a one-click installer; see [docs/plugins.md](docs/plugins.md)):
 
-- **macOS Apple silicon (CLAP, VST3, AUv2):** `maac-plugins-v0.10.0-aarch64-apple-darwin.tar.gz` → unpack and run `Install-macOS.command`
-- **Windows x86_64 (CLAP, VST3):** `maac-plugins-v0.10.0-x86_64-pc-windows-msvc.zip` → unpack and run `.\install-windows.ps1`
-- **Linux x86_64 (CLAP, VST3):** `maac-plugins-v0.10.0-x86_64-unknown-linux-gnu.tar.gz` → unpack and run `bash install-linux.sh`
+- **macOS Apple silicon (CLAP, VST3, AUv2):** `maac-plugins-v0.11.0-aarch64-apple-darwin.tar.gz` → unpack and run `Install-macOS.command`
+- **Windows x86_64 (CLAP, VST3):** `maac-plugins-v0.11.0-x86_64-pc-windows-msvc.zip` → unpack and run `.\install-windows.ps1`
+- **Linux x86_64 (CLAP, VST3):** `maac-plugins-v0.11.0-x86_64-unknown-linux-gnu.tar.gz` → unpack and run `bash install-linux.sh`
 
 ### CLI (`maac`)
 
@@ -238,9 +245,9 @@ Apple silicon (`aarch64-apple-darwin`), Linux x86_64 / arm64 (glibc 2.35+), or
 Windows x86_64 (`.zip`). Each archive holds `maac` and the `examples` folder:
 
 ```sh
-curl -LO https://github.com/tksuns12/maac/releases/download/v0.10.0/maac-v0.10.0-aarch64-apple-darwin.tar.gz
-tar -xzf maac-v0.10.0-aarch64-apple-darwin.tar.gz
-cd maac-v0.10.0-aarch64-apple-darwin
+curl -LO https://github.com/tksuns12/maac/releases/download/v0.11.0/maac-v0.11.0-aarch64-apple-darwin.tar.gz
+tar -xzf maac-v0.11.0-aarch64-apple-darwin.tar.gz
+cd maac-v0.11.0-aarch64-apple-darwin
 ./maac --version
 ```
 
@@ -340,9 +347,9 @@ If you want to audition or edit `.maac` scores visually without opening a DAW,
 an optional standalone native Rust scratchpad ([**MaaC Studio**](studio/README.md))
 lives in the separate [`studio/`](studio/Cargo.toml) workspace (kept out of the
 core `maac` crate) with prebuilt release archives for macOS
-(`maac-studio-v0.10.0-aarch64-apple-darwin.tar.gz`), Linux
-(`maac-studio-v0.10.0-x86_64-unknown-linux-gnu.tar.gz`), and Windows
-(`maac-studio-v0.10.0-x86_64-pc-windows-msvc.zip`).
+(`maac-studio-v0.11.0-aarch64-apple-darwin.tar.gz`), Linux
+(`maac-studio-v0.11.0-x86_64-unknown-linux-gnu.tar.gz`), and Windows
+(`maac-studio-v0.11.0-x86_64-pc-windows-msvc.zip`).
 
 <details>
 <summary>MaaC Studio features, screenshots &amp; Freeze → .maac walkthrough</summary>

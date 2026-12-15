@@ -5,6 +5,71 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-15
+
+Minor workflow & DAW-interchange release adding **keyswitch and UACC `CC32`
+articulation maps** across **`MaaC Arranger`** (live MIDI Out with
+zero-allocation seek chase, `ARTIC / KS` track deck selector, and drag-out
+`.mid`) and **`maac export-midi`**, **score-window WAV builds**
+(`maac build --window region:ID|bars:FIRST-LAST [--preroll SECONDS]`),
+**`velocity_ramp = (from, to)`** on `place` and `use` for exact rational
+crescendos/decrescendos, and **`maac calibrate`** for automated custom
+instrument loudness calibration. Existing `maac 1` scores remain 100%
+backward-compatible with unchanged execution hashes and byte-identical offline
+WAV renders.
+
+### Added
+
+- **Keyswitch & UACC `CC32` Articulation Maps (`src/articulation.rs`, `MaaC Arranger`, `maac export-midi`):**
+  - Built-in verified orchestral library presets: **`bbcso_strings`** (Spitfire
+    BBC Symphony Orchestra Discover `MIDI 0–3`: Long / Spiccato / Pizzicato /
+    Tremolo), **`bbcso_winds`** (`MIDI 0–1`: Long / Staccatissimo),
+    **`uacc_strings`** / **`uacc_winds`** (standard `CC32` UACC), and
+    **`general_strings`** (`MIDI 24–28`, `C1–E1`).
+  - Custom JSON articulation maps (`maac.articulation-map/1`) loaded via
+    `maac export-midi --articulation-map <PATH>`, dropped/loaded in
+    `MaaC Arranger`, or auto-discovered from `<song>.maac-artic.json`, plus
+    repeatable `--articulation TRACK=MAP[:TECHNIQUE]` overrides on the CLI.
+  - Automatic articulation resolution reads authored `.maac` `label = "pizz"` /
+    `label = "art:tremolo"`, whole-token pattern/placement/track names, slurs,
+    and short-note durations (`<= 0.5q`), with per-channel deduplication (so
+    routing `violins_long` and `violins_spicc` onto one MIDI channel switches a
+    single external instrument instance cleanly).
+  - Strict sample/tick ordering (`NoteOff < CC/CC32 < Keyswitch NoteOn < Musical
+    NoteOn`) and zero-allocation seek/loop chase for both keyswitches and
+    `CC32` in **`MaaC Arranger`**, with a new **`ARTIC / KS`** track column
+    persisted in the DAW project chunk.
+- **Score-Window & Preview WAV Builds (`F57`, `maac build --window` / `--preroll`):**
+  - `maac build` (both standard and `--disk-media`) now accepts
+    `--window region:ID` / `--window bars:FIRST-LAST` to render exact excerpts
+    bit-identical to full renders, and `--preroll SECONDS` for fast reset-state
+    previews.
+- **Exact Rational `velocity_ramp` on `place` and `use` (`F39`):**
+  - Added optional `velocity_ramp = (from, to)` (dimensionless rationals in
+    `[0, 4]`, final velocity clamped to `[0, 1]`) on `place` and `use` to ramp
+    note/hit velocities linearly across repetitions and spans without separate
+    nodes or level curves. `(1, 1)` is omitted from the execution hash (§20.2),
+    and `materialize-instance` splits sub-ramps cleanly across materialized
+    repetitions.
+- **Automated Custom Instrument Calibration (`F42`, `maac calibrate`):**
+  - Added `maac calibrate [INPUT] [--instrument ID] [--target-lufs -20.0]
+    [--velocity 0.7] [--pitch C4] [--json]` to render custom `instrument`
+    declarations on a 4-bar reference phrase, measure ITU-R BS.1770-5
+    integrated loudness and 4× true peak, and report the exact gain multiplier
+    and recommended `level` control default.
+- **`maac-audio` Agent Skill & Starlight Harbor Demo (`skills/maac-audio/`):**
+  - Added the installable `maac-audio` skill (`npx skills add tksuns12/maac`)
+    with *Starlight Harbor* starter scores (base + additive Christmas `git diff`),
+    zero-bleed vertical game stems, and custom synth SFX recipes, plus 3-stage
+    and standalone BBCSO Discover audio demos in `README.md`.
+
+### Changed
+
+- Updated `README.md`, `docs/plugins.md`, `docs/ai-producer-guide.md` (adding
+  `synth.sine/1` `phase = 0.5` reinforcement for `synth.saw/1`, `F63`),
+  `MaaC-1-Specification.md`, and AI production trial reports (`T5`–`T9`) to
+  reflect completed `v0.10.0` and `v0.11.0` capabilities.
+
 ## [0.10.0] — 2026-12-11
 
 Minor language-completeness release adding **per-piece parallel drum kit output
