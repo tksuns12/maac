@@ -868,6 +868,49 @@ fn quarter_notes(
     Ok(beats)
 }
 
+/// Resolve a score window (`region:ID` or `bars:FIRST-LAST`) into its exact
+/// `[start_frame, end_frame)` engine-frame interval for a compiled artifact.
+pub fn resolve_window_frames(
+    plan: &PlanArtifact,
+    meter: Option<&MeterMap>,
+    window: &Window,
+    limits: &PlanLimits,
+) -> Result<(u64, u64), AnalyzeError> {
+    resolve_view_window_frames(&plan.view(), meter, window, limits)
+}
+
+pub(crate) fn resolve_disk_media_window_frames(
+    plan: &crate::disk_media::DiskMediaPlan,
+    meter: Option<&MeterMap>,
+    window: &Window,
+    limits: &PlanLimits,
+) -> Result<(u64, u64), AnalyzeError> {
+    resolve_view_window_frames(&plan.view(), meter, window, limits)
+}
+
+fn resolve_view_window_frames(
+    view: &PlanView<'_>,
+    meter: Option<&MeterMap>,
+    window: &Window,
+    limits: &PlanLimits,
+) -> Result<(u64, u64), AnalyzeError> {
+    let rate = view.output.sample_rate_hz;
+    let frames = view.output.total_frames;
+    let timing = TimingContext::new_with_limits(view.tempo, view.output, limits)
+        .map_err(AnalyzeError::plan)?;
+    let frame_at = |q: &Rational| -> Result<u64, AnalyzeError> {
+        let frame = timing
+            .frame_at_score(q, &Rational::zero(), u64::from(rate))
+            .map_err(AnalyzeError::plan)?;
+        Ok(frame.to_u64().unwrap_or(0).min(frames))
+    };
+    let (_, _, start, end) = resolve_window(view, meter, window, &frame_at)?;
+    if start >= end {
+        return Err(AnalyzeError::new("E_RANGE", "the window is empty"));
+    }
+    Ok((start, end))
+}
+
 /// The window's score bounds and frames, within the score.
 fn resolve_window(
     view: &PlanView<'_>,

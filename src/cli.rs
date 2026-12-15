@@ -91,6 +91,13 @@ pub enum Command {
         output: PathBuf,
         #[arg(long, value_enum, default_value_t = FormatArg::Float32)]
         format: FormatArg,
+        /// Render only a score window: `region:ID` or `bars:FIRST-LAST`.
+        #[arg(long)]
+        window: Option<String>,
+        /// With `--window`: start rendering this many seconds before the window
+        /// from reset state (faster preview, approximate effect tails).
+        #[arg(long, value_name = "SECONDS", requires = "window")]
+        preroll: Option<f64>,
         #[arg(long)]
         force: bool,
         /// Root used to resolve project-relative imports and assets.
@@ -307,6 +314,12 @@ pub enum Command {
         /// Omit MIDI expression lanes (CC1 Dynamics, CC11 Expression, CC74 Brightness, Pitch Bend).
         #[arg(long)]
         no_expression: bool,
+        /// Optional `maac.articulation-map/1` JSON file with custom maps and track bindings.
+        #[arg(long)]
+        articulation_map: Option<PathBuf>,
+        /// Bind one track to an articulation map (`TRACK=MAP[:TECHNIQUE]`, e.g. `violins=bbcso_strings` or `basses=bbcso_strings:pizzicato`); repeat for multiple tracks.
+        #[arg(long = "articulation", value_name = "TRACK=MAP[:TECHNIQUE]")]
+        articulations: Vec<String>,
         /// Interpret INPUT as a retained performance-plan JSON file.
         #[arg(long, conflicts_with = "project_root")]
         plan: bool,
@@ -318,6 +331,29 @@ pub enum Command {
         project_root: Option<PathBuf>,
         /// Finite execution-work allowance; other resource limits stay unchanged.
         #[arg(long, value_enum, default_value_t = ProfileArg::Default)]
+        profile: ProfileArg,
+    },
+    /// Measure loudness of custom `instrument` declarations and recommend calibrated `level` values (F42).
+    Calibrate {
+        /// Source file or project directory (defaults to main.maac in cwd).
+        input: Option<PathBuf>,
+        /// Calibrate only the named custom instrument(s); repeat to select several (default: all).
+        #[arg(long = "instrument")]
+        instruments: Vec<String>,
+        /// Target integrated loudness in LUFS (default `-20.0`, matching `std/studio`).
+        #[arg(long, default_value_t = crate::calibrate::DEFAULT_TARGET_LUFS, allow_hyphen_values = true)]
+        target_lufs: f64,
+        /// Note velocity in `(0, 1]` for the reference phrase (default `0.7`).
+        #[arg(long, default_value_t = crate::calibrate::DEFAULT_VELOCITY)]
+        velocity: f64,
+        /// Root pitch for the 4-bar reference phrase (default `C4`; use e.g. `C2` for bass).
+        #[arg(long, default_value = "C4")]
+        pitch: String,
+        /// Root used to resolve project-relative imports and assets.
+        #[arg(long)]
+        project_root: Option<PathBuf>,
+        /// Finite execution-work allowance; other resource limits stay unchanged.
+        #[arg(long, value_enum, default_value_t = ProfileArg::Song)]
         profile: ProfileArg,
     },
 }
@@ -599,6 +635,8 @@ pub struct ArtifactCommandResult {
     archive_graph_patch: Option<ArchiveGraphPatchReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     midi_export: Option<MidiExportCliReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calibration: Option<crate::calibrate::CalibrationReport>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -609,12 +647,18 @@ struct MidiExportFileReport {
     tempo_changes: usize,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct MidiExportCliReport {
     track_count: usize,
     note_count: usize,
     hit_count: usize,
     control_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    keyswitch_count: usize,
     tempo_changes: usize,
     include_expression: bool,
     split_tracks: bool,
@@ -1071,6 +1115,7 @@ fn selected_profile(command: &Command) -> Option<ProfileArg> {
         | Command::Deliver { profile, .. }
         | Command::QueryEvents { profile, .. }
         | Command::ExportMidi { profile, .. }
+        | Command::Calibrate { profile, .. }
         | Command::Archive {
             command: ArchiveCommand::Create { profile, .. },
         } => Some(*profile),
@@ -1143,14 +1188,17 @@ pub fn execute_artifact_with_range(
     if counts.hits > 0 || counts.audio_clips > 0 {
         base.notes = Some(counts.notes);
     }
+    let effective_range = range.or(counts.build_range);
     Ok(ArtifactCommandResult {
         base,
         hits: counts.hits,
         audio_clips: counts.audio_clips,
-        start_frame: range.map(|range| range.start_frame),
-        end_frame: range.map(|range| range.end_frame),
-        approximate: range.filter(|range| range.preroll_frames > 0).map(|_| true),
-        render_start_frame: range
+        start_frame: effective_range.map(|range| range.start_frame),
+        end_frame: effective_range.map(|range| range.end_frame),
+        approximate: effective_range
+            .filter(|range| range.preroll_frames > 0)
+            .map(|_| true),
+        render_start_frame: effective_range
             .filter(|range| range.preroll_frames > 0)
             .map(|range| range.start_frame.saturating_sub(range.preroll_frames)),
         edit: counts.edit,
@@ -1162,6 +1210,7 @@ pub fn execute_artifact_with_range(
         archive_group_patch: counts.archive_group_patch,
         archive_graph_patch: counts.archive_graph_patch,
         midi_export: counts.midi_export,
+        calibration: counts.calibration,
     })
 }
 
@@ -1191,6 +1240,7 @@ fn execute_disk_media(
             archive_group_patch: None,
             archive_graph_patch: None,
             midi_export: None,
+            calibration: None,
         });
     }
     let (input, project_root, profile) = match command {
@@ -1279,6 +1329,7 @@ fn execute_disk_media(
             archive_group_patch: None,
             archive_graph_patch: None,
             midi_export: None,
+            calibration: None,
         });
     }
     let limits = profile.limits();
@@ -1287,17 +1338,50 @@ fn execute_disk_media(
         .map_err(|error| CliError::from_diagnostics(&error))?;
     let (notes, hits, audio_clips) = plan.stats();
     let mut analysis = None;
+    let mut build_range: Option<FrameRange> = None;
     let mut base = match command {
         Command::Check { .. } => CommandResult::check(&entry, notes, plan.output().total_frames),
         Command::Build {
             output,
             format,
+            window,
+            preroll,
             force,
             ..
         } => {
             let wav_format = (*format).into();
-            let stats = export::render_wav_to_path_disk_media(&plan, output, wav_format, *force)
-                .map_err(CliError::from_export)?;
+            let stats = if let Some(window_spec) = window {
+                let parsed = crate::analyze::Window::parse(window_spec).map_err(analyze_error)?;
+                let meter = entry_meter(project.bundle());
+                let (start_frame, end_frame) = crate::analyze::resolve_disk_media_window_frames(
+                    &plan,
+                    meter.as_ref(),
+                    &parsed,
+                    &limits,
+                )
+                .map_err(analyze_error)?;
+                let frame_range = build_frame_range(
+                    start_frame,
+                    end_frame,
+                    *preroll,
+                    plan.output().sample_rate_hz,
+                )?;
+                build_range = Some(frame_range);
+                export::render_wav_to_path_disk_media_range(
+                    &plan,
+                    output,
+                    wav_format,
+                    *force,
+                    frame_range,
+                )
+                .map_err(CliError::from_export)?
+            } else {
+                if preroll.is_some() {
+                    return Err(CliError::new("E_USAGE", "--preroll needs --window"));
+                }
+                export::render_wav_to_path_disk_media(&plan, output, wav_format, *force)
+                    .map_err(CliError::from_export)?
+            };
             CommandResult::render("build", &entry, output, wav_format, stats)
         }
         Command::Analyze {
@@ -1342,10 +1426,12 @@ fn execute_disk_media(
         base,
         hits,
         audio_clips,
-        start_frame: None,
-        end_frame: None,
-        approximate: None,
-        render_start_frame: None,
+        start_frame: build_range.map(|r| r.start_frame),
+        end_frame: build_range.map(|r| r.end_frame),
+        approximate: build_range.filter(|r| r.preroll_frames > 0).map(|_| true),
+        render_start_frame: build_range
+            .filter(|r| r.preroll_frames > 0)
+            .map(|r| r.start_frame.saturating_sub(r.preroll_frames)),
         edit: None,
         materialization: None,
         windowed_query: None,
@@ -1355,6 +1441,7 @@ fn execute_disk_media(
         archive_group_patch: None,
         archive_graph_patch: None,
         midi_export: None,
+        calibration: None,
     })
 }
 
@@ -1476,6 +1563,27 @@ fn format_analysis(input: &str, report: &crate::analyze::AnalysisReport) -> Stri
     text
 }
 
+fn build_frame_range(
+    start_frame: u64,
+    end_frame: u64,
+    preroll_seconds: Option<f64>,
+    sample_rate_hz: u32,
+) -> Result<FrameRange, CliError> {
+    let base = FrameRange::new(start_frame, end_frame);
+    match preroll_seconds {
+        None => Ok(base),
+        Some(seconds) if seconds.is_finite() && seconds > 0.0 => {
+            let frames = ((seconds * f64::from(sample_rate_hz)).round() as u64).max(1);
+            Ok(base.with_preroll(frames))
+        }
+        Some(0.0) => Ok(base),
+        Some(_) => Err(CliError::new(
+            "E_USAGE",
+            "--preroll must be a nonnegative number of seconds",
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze_options(
     section: &str,
@@ -1592,6 +1700,7 @@ struct EventCounts {
     notes: usize,
     hits: usize,
     audio_clips: usize,
+    build_range: Option<FrameRange>,
     edit: Option<crate::editing::AppliedTransaction>,
     materialization: Option<MaterializationReport>,
     windowed_query: Option<WindowedQueryReport>,
@@ -1601,6 +1710,7 @@ struct EventCounts {
     archive_group_patch: Option<ArchiveGroupPatchReport>,
     archive_graph_patch: Option<ArchiveGraphPatchReport>,
     midi_export: Option<MidiExportCliReport>,
+    calibration: Option<crate::calibrate::CalibrationReport>,
 }
 impl EventCounts {
     fn record(&mut self, plan: &PlanArtifact) {
@@ -1747,6 +1857,8 @@ fn execute_impl(
             input,
             output,
             format,
+            window,
+            preroll,
             force,
             project_root,
             profile,
@@ -1757,10 +1869,37 @@ fn execute_impl(
             let plan = capability.compile(&bundle, &limits)?;
             counts.record(&plan);
             let wav_format = (*format).into();
-            let stats = export::render_wav_to_path_artifact_with_limits(
-                &plan, output, wav_format, *force, &limits,
-            )
-            .map_err(CliError::from_export)?;
+            let stats = if let Some(window_spec) = window {
+                let parsed = crate::analyze::Window::parse(window_spec).map_err(analyze_error)?;
+                let meter = entry_meter(&bundle);
+                let (start_frame, end_frame) =
+                    crate::analyze::resolve_window_frames(&plan, meter.as_ref(), &parsed, &limits)
+                        .map_err(analyze_error)?;
+                let frame_range = build_frame_range(
+                    start_frame,
+                    end_frame,
+                    *preroll,
+                    plan.output().sample_rate_hz,
+                )?;
+                counts.build_range = Some(frame_range);
+                export::render_wav_to_path_artifact_range_with_limits(
+                    &plan,
+                    output,
+                    wav_format,
+                    *force,
+                    frame_range,
+                    &limits,
+                )
+                .map_err(CliError::from_export)?
+            } else {
+                if preroll.is_some() {
+                    return Err(CliError::new("E_USAGE", "--preroll needs --window"));
+                }
+                export::render_wav_to_path_artifact_with_limits(
+                    &plan, output, wav_format, *force, &limits,
+                )
+                .map_err(CliError::from_export)?
+            };
             Ok(CommandResult::render(
                 "build", &input, output, wav_format, stats,
             ))
@@ -2208,13 +2347,15 @@ fn execute_impl(
             split_tracks,
             tracks,
             no_expression,
+            articulation_map,
+            articulations,
             plan: is_plan,
             force,
             project_root,
             profile,
         } => {
             let limits = profile.limits();
-            let (resolved_input, artifact, meter_num, meter_den) = if *is_plan {
+            let (resolved_input, artifact, meter_num, meter_den, source_labels) = if *is_plan {
                 let Some(plan_path) = input.as_deref() else {
                     return Err(CliError::new(
                         "E_USAGE",
@@ -2224,20 +2365,89 @@ fn execute_impl(
                 let artifact =
                     PlanArtifact::from_json_with_limits(&read_bounded(plan_path)?, &limits)
                         .map_err(CliError::from_plan)?;
-                (plan_path.to_path_buf(), artifact, 4u32, 4u32)
+                (
+                    plan_path.to_path_buf(),
+                    artifact,
+                    4u32,
+                    4u32,
+                    crate::articulation::SourceLabelIndex::default(),
+                )
             } else {
                 let (resolved, root) =
                     resolve_source_input(input.as_deref(), project_root.as_deref());
                 let bundle = load_source_bundle(&resolved, root.as_deref())?;
-                let (m_num, m_den) = bundle
-                    .sources
-                    .get(&bundle.entry)
+                let entry_src = bundle.sources.get(&bundle.entry);
+                let (m_num, m_den) = entry_src
                     .and_then(|src| crate::midi_export::read_initial_meter_from_source(src))
                     .unwrap_or((4, 4));
+                let labels = entry_src
+                    .map(|src| crate::articulation::SourceLabelIndex::from_source(src))
+                    .unwrap_or_default();
                 let artifact = capability.compile(&bundle, &limits)?;
-                (resolved, artifact, m_num, m_den)
+                (resolved, artifact, m_num, m_den, labels)
             };
             counts.record(&artifact);
+
+            let mut custom_articulation_maps = Vec::new();
+            let mut articulation_bindings = std::collections::BTreeMap::new();
+            if let Some(map_path) = articulation_map.as_deref() {
+                let map_file = crate::articulation::ArticulationMapFile::load_from_path(map_path)
+                    .map_err(|msg| CliError::new("E_USAGE", msg))?;
+                articulation_bindings.extend(map_file.track_bindings());
+                custom_articulation_maps.extend(map_file.maps);
+            }
+            for raw_spec in articulations {
+                let Some((track_name, spec)) = raw_spec.split_once('=') else {
+                    return Err(CliError::new(
+                        "E_USAGE",
+                        format!(
+                            "invalid --articulation `{raw_spec}`: expected `TRACK=MAP` or `TRACK=MAP:TECHNIQUE`"
+                        ),
+                    ));
+                };
+                let track_name = track_name.trim();
+                if track_name.is_empty() {
+                    return Err(CliError::new(
+                        "E_USAGE",
+                        format!("invalid --articulation `{raw_spec}`: missing track name"),
+                    ));
+                }
+                let binding = crate::articulation::TrackArticulationBinding::parse_spec(spec)
+                    .map_err(|msg| CliError::new("E_USAGE", msg))?;
+                let Some(map) = crate::articulation::find_articulation_map(
+                    &binding.map_id,
+                    &custom_articulation_maps,
+                ) else {
+                    let known: Vec<String> =
+                        crate::articulation::all_articulation_maps(&custom_articulation_maps)
+                            .into_iter()
+                            .map(|m| m.id)
+                            .collect();
+                    return Err(CliError::new(
+                        "E_USAGE",
+                        format!(
+                            "unknown articulation map `{}` (available: {})",
+                            binding.map_id,
+                            known.join(", ")
+                        ),
+                    ));
+                };
+                if let Some(fixed) = &binding.fixed_articulation {
+                    if map.find_entry(fixed).is_none() {
+                        let techs: Vec<&str> =
+                            map.articulations.iter().map(|a| a.name.as_str()).collect();
+                        return Err(CliError::new(
+                            "E_USAGE",
+                            format!(
+                                "unknown articulation `{fixed}` in map `{}` (available: {})",
+                                map.id,
+                                techs.join(", ")
+                            ),
+                        ));
+                    }
+                }
+                articulation_bindings.insert(track_name.to_owned(), binding);
+            }
 
             let title = resolved_input
                 .file_stem()
@@ -2255,6 +2465,9 @@ fn execute_impl(
                     Some(tracks.clone())
                 },
                 channel_overrides: std::collections::BTreeMap::new(),
+                articulation_bindings,
+                custom_articulation_maps,
+                source_labels,
             };
 
             if *split_tracks {
@@ -2283,6 +2496,7 @@ fn execute_impl(
                 let mut total_notes = 0usize;
                 let mut total_hits = 0usize;
                 let mut total_controls = 0usize;
+                let mut total_keyswitches = 0usize;
                 let mut tempo_changes = 0usize;
                 for item in split_results {
                     let dest = output.join(&item.filename);
@@ -2291,6 +2505,7 @@ fn execute_impl(
                     total_notes += item.track.note_count;
                     total_hits += item.track.hit_count;
                     total_controls += item.track.control_count;
+                    total_keyswitches += item.track.keyswitch_count;
                     tempo_changes = tempo_changes.max(item.tempo_changes);
                     track_summaries.push(item.track.clone());
                     files.push(MidiExportFileReport {
@@ -2306,6 +2521,7 @@ fn execute_impl(
                     note_count: total_notes,
                     hit_count: total_hits,
                     control_count: total_controls,
+                    keyswitch_count: total_keyswitches,
                     tempo_changes,
                     include_expression: !*no_expression,
                     split_tracks: true,
@@ -2344,6 +2560,7 @@ fn execute_impl(
                     note_count: res.note_count,
                     hit_count: res.hit_count,
                     control_count: res.control_count,
+                    keyswitch_count: res.keyswitch_count,
                     tempo_changes: res.tempo_changes,
                     include_expression: res.include_expression,
                     split_tracks: false,
@@ -2371,6 +2588,47 @@ fn execute_impl(
                     freeze: None,
                 })
             }
+        }
+        Command::Calibrate {
+            input,
+            instruments,
+            target_lufs,
+            velocity,
+            pitch,
+            project_root,
+            profile,
+        } => {
+            let root_midi = crate::calibrate::parse_pitch_name(pitch)
+                .map_err(|e| CliError::new(e.code, e.message))?;
+            let (resolved, root) = resolve_source_input(input.as_deref(), project_root.as_deref());
+            let bundle = load_source_bundle(&resolved, root.as_deref())?;
+            let opts = crate::calibrate::CalibrateOptions {
+                target_lufs: *target_lufs,
+                velocity: *velocity,
+                root_midi,
+                instruments: instruments.clone(),
+            };
+            let report = crate::calibrate::calibrate_bundle(&bundle, &opts, &profile.limits())
+                .map_err(|e| CliError::new(e.code, e.message))?;
+            counts.calibration = Some(report);
+            Ok(CommandResult {
+                ok: true,
+                command: "calibrate".into(),
+                input: resolved.display().to_string(),
+                output: None,
+                format: None,
+                notes: None,
+                frames: None,
+                digest: None,
+                exports: None,
+                catalog: None,
+                instrument: None,
+                kit: None,
+                library: None,
+                libraries: None,
+                delivery: None,
+                freeze: None,
+            })
         }
     }
 }
@@ -3428,6 +3686,7 @@ fn execute_checked_patch(
         archive_group_patch: None,
         archive_graph_patch: None,
         midi_export: None,
+        calibration: None,
     })
 }
 
@@ -3925,6 +4184,44 @@ pub fn format_human(result: &CommandResult) -> String {
 pub fn format_human_artifact(result: &ArtifactCommandResult) -> String {
     if let Some(report) = &result.analysis {
         return format_analysis(&result.base().input, report);
+    }
+    if let Some(cal) = &result.calibration {
+        let mut out = format!(
+            "calibrate {} (target {:.1} LUFS, vel {:.2}, root {}, {})\n",
+            result.base().input,
+            cal.target_lufs,
+            cal.velocity,
+            cal.root_pitch,
+            cal.analyzer
+        );
+        for inst in &cal.instruments {
+            let meas = inst
+                .measured_lufs
+                .map(|v| format!("{v:.2} LUFS"))
+                .unwrap_or_else(|| "silent".into());
+            let delta = inst
+                .delta_db
+                .map(|v| format!("{v:+.2} dB"))
+                .unwrap_or_else(|| "-".into());
+            let mult = inst
+                .gain_multiplier
+                .map(|v| format!("x{v:.4}"))
+                .unwrap_or_else(|| "-".into());
+            let level_hint = match (inst.current_level, inst.recommended_level) {
+                (Some(cur), Some(rec)) => format!(" | level {cur} -> {rec}"),
+                _ => String::new(),
+            };
+            out.push_str(&format!(
+                "  {}: {} ({}, {}{}){}\n",
+                inst.instrument,
+                meas,
+                delta,
+                mult,
+                level_hint,
+                if inst.within_1lu { " [OK]" } else { "" }
+            ));
+        }
+        return out.trim_end().to_owned();
     }
     if let Some(midi) = &result.midi_export {
         let dest = result.base().output.as_deref().unwrap_or("-");
@@ -5958,6 +6255,8 @@ mod export_error_display_tests {
             split_tracks: false,
             tracks: Vec::new(),
             no_expression: false,
+            articulation_map: None,
+            articulations: Vec::new(),
             plan: false,
             force: false,
             project_root: None,
@@ -5995,6 +6294,8 @@ mod export_error_display_tests {
             split_tracks: false,
             tracks: vec!["piano".into()],
             no_expression: true,
+            articulation_map: None,
+            articulations: Vec::new(),
             plan: true,
             force: true,
             project_root: None,
@@ -6014,6 +6315,8 @@ mod export_error_display_tests {
             split_tracks: true,
             tracks: Vec::new(),
             no_expression: false,
+            articulation_map: None,
+            articulations: Vec::new(),
             plan: false,
             force: false,
             project_root: None,
@@ -6031,7 +6334,7 @@ mod export_error_display_tests {
             "E_OUTPUT_EXISTS"
         );
 
-        // End-to-end CLI entrypoint with --json flag.
+        // End-to-end CLI entrypoint with --json flag and --articulation preset.
         let json_out = tmp.path().join("hello_cli.mid");
         assert_eq!(
             run_from_args([
@@ -6041,11 +6344,36 @@ mod export_error_display_tests {
                 root.join("examples/hello.maac").to_str().unwrap(),
                 "-o",
                 json_out.to_str().unwrap(),
+                "--articulation",
+                "piano=bbcso_strings:pizzicato",
                 "--force",
             ]),
             0
         );
         assert!(json_out.is_file());
+        let ks_bytes = fs::read(&json_out).unwrap();
+        assert!(
+            ks_bytes.windows(3).any(|w| w == [0x90, 2, 64]),
+            "expected BBCSO pizzicato keyswitch (MIDI 2) in exported SMF"
+        );
+
+        // Unknown articulation map fails cleanly with E_USAGE.
+        let bad_cmd = Command::ExportMidi {
+            input: Some(root.join("examples/hello.maac")),
+            output: json_out,
+            split_tracks: false,
+            tracks: Vec::new(),
+            no_expression: false,
+            articulation_map: None,
+            articulations: vec!["piano=no_such_map".into()],
+            plan: false,
+            force: true,
+            project_root: None,
+            profile: ProfileArg::Default,
+        };
+        let bad_err = execute_artifact(&bad_cmd).unwrap_err();
+        assert_eq!(bad_err.code, "E_USAGE");
+        assert!(bad_err.message.contains("bbcso_strings"));
     }
 
     #[test]
@@ -6065,5 +6393,27 @@ mod export_error_display_tests {
             text.contains("hat_brightness: default 14000 hertz; range (0, 24000); rate sample"),
             "unexpected kit text:\n{text}"
         );
+    }
+
+    #[test]
+    fn calibrate_cli_measures_custom_instruments() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lantern = root.join("examples/lantern/lantern.maac");
+        let cmd = Command::Calibrate {
+            input: Some(lantern),
+            instruments: Vec::new(),
+            target_lufs: -20.0,
+            velocity: 0.7,
+            pitch: "C4".into(),
+            project_root: None,
+            profile: ProfileArg::Song,
+        };
+        let res = execute_artifact(&cmd).expect("calibrate lantern custom guitar");
+        let cal = res.calibration.as_ref().expect("calibration report");
+        assert!(!cal.instruments.is_empty());
+        assert!(cal.instruments[0].measured_lufs.is_some());
+        let human = format_human_artifact(&res);
+        assert!(human.contains("calibrate"));
+        assert!(human.contains("LUFS"));
     }
 }

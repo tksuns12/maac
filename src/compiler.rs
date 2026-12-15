@@ -522,6 +522,8 @@ struct UseDef {
     cut: bool,
     /// What this use supplies to chords without pitches (§8.2).
     supply: Option<Supply>,
+    /// Optional linear velocity multiplier `(from, to)` across the use's occupied span (F39).
+    velocity_ramp: Option<(Rational, Rational)>,
 }
 
 #[derive(Clone, Debug)]
@@ -639,6 +641,7 @@ struct PlaceDef {
     transpose_cents: Rational,
     cut: bool,
     supply: Option<Supply>,
+    velocity_ramp: Option<(Rational, Rational)>,
     overrides: Vec<OverrideDef>,
     inserts: Vec<InsertDef>,
     automations: Vec<PlaceAutomationDef>,
@@ -1284,6 +1287,7 @@ impl<'a> Compiler<'a> {
                     "harmony",
                     "voicings",
                     "harmony_offset",
+                    "velocity_ramp",
                 ][..],
                 "curve" => &["clock", "points"][..],
                 "automation" => &["target", "curve", "at"][..],
@@ -3070,6 +3074,7 @@ impl<'a> Compiler<'a> {
                 "harmony",
                 "voicings",
                 "harmony_offset",
+                "velocity_ramp",
             ],
         )?;
         let pattern = self.one_reference(
@@ -3128,6 +3133,7 @@ impl<'a> Compiler<'a> {
                 None,
             ));
         }
+        let velocity_ramp = self.parse_velocity_ramp(object)?;
         Ok(UseDef {
             id: object.id.clone(),
             span: object.span,
@@ -3138,7 +3144,42 @@ impl<'a> Compiler<'a> {
             transpose_cents: transpose,
             cut: boundary == "cut",
             supply: self.supply_of(&[parent.to_owned(), object.id.clone()], object)?,
+            velocity_ramp,
         })
+    }
+
+    fn parse_velocity_ramp(&self, object: &Object) -> CResult<Option<(Rational, Rational)>> {
+        let Some(field) = object.field("velocity_ramp") else {
+            return Ok(None);
+        };
+        let ValueKind::Tuple(items) = &field.value.kind else {
+            return Err(path_diagnostic(
+                DiagnosticCode::Unit,
+                "velocity_ramp must be a two-number tuple `(from, to)`",
+                object,
+                Some(field),
+            ));
+        };
+        if items.len() != 2 {
+            return Err(path_diagnostic(
+                DiagnosticCode::Unit,
+                "velocity_ramp must have exactly two dimensionless endpoints `(from, to)`",
+                object,
+                Some(field),
+            ));
+        }
+        let from = self.rational_value(&items[0], object, Some(field))?;
+        let to = self.rational_value(&items[1], object, Some(field))?;
+        let max_scale = Rational::from_integer(4.into());
+        if from.is_negative() || from > max_scale || to.is_negative() || to > max_scale {
+            return Err(path_diagnostic(
+                DiagnosticCode::Range,
+                "velocity_ramp endpoints must be from 0 to 4",
+                object,
+                Some(field),
+            ));
+        }
+        Ok(Some((from, to)))
     }
 
     /// What semantic analysis read that `object`, the use or placement at
@@ -3611,6 +3652,7 @@ impl<'a> Compiler<'a> {
                 .field("vary")
                 .map(|field| self.vary_reference(object, field))
                 .transpose()?;
+            let velocity_ramp = self.parse_velocity_ramp(object)?;
             self.places.push(PlaceDef {
                 id: object.id.clone(),
                 span: object.span,
@@ -3624,6 +3666,7 @@ impl<'a> Compiler<'a> {
                 transpose_cents: transpose,
                 cut: boundary == "cut",
                 supply: self.supply_of(std::slice::from_ref(&object.id), object)?,
+                velocity_ramp,
                 overrides,
                 inserts,
                 automations,
@@ -4221,7 +4264,10 @@ impl<'a> Compiler<'a> {
                 };
                 self.expand_pattern(&place.pattern, &mut state)?;
             }
-            // Phrases multiply velocities; the product is clamped once (§9.3).
+            if let Some(ramp) = &place.velocity_ramp {
+                self.apply_velocity_ramp(first, &place.at, &occupied, ramp, place.span)?;
+            }
+            // Phrases and velocity_ramp multiply velocities; the product is clamped once (§9.3).
             for event in &mut self.events[first..] {
                 if event.velocity > Rational::one() {
                     event.velocity = Rational::one();
@@ -4687,6 +4733,7 @@ impl<'a> Compiler<'a> {
                         }),
                         None => state.voicing.clone(),
                     };
+                    let use_first = self.events.len();
                     for repetition in 0..use_def.count {
                         self.expansion_work = self.expansion_work.saturating_add(1);
                         if self.expansion_work > MAX_EXPANSION_WORK {
@@ -4726,10 +4773,53 @@ impl<'a> Compiler<'a> {
                         state.address.pop();
                         state.address.pop();
                     }
+                    if let Some(ramp) = &use_def.velocity_ramp {
+                        let total_use_span = checked_mul(
+                            &child_span,
+                            &Rational::from_integer(BigInt::from(use_def.count)),
+                            Some(use_def.span),
+                        )?;
+                        self.apply_velocity_ramp(
+                            use_first,
+                            &use_origin,
+                            &total_use_span,
+                            ramp,
+                            use_def.span,
+                        )?;
+                    }
                 }
             }
         }
         self.apply_phrases(phrases, first, state)
+    }
+
+    /// Linearly ramp note and hit velocities across `[span_start, span_start + span_len)` (F39).
+    fn apply_velocity_ramp(
+        &mut self,
+        first: usize,
+        span_start: &Rational,
+        span_len: &Rational,
+        (from, to): &(Rational, Rational),
+        span: Span,
+    ) -> CResult<()> {
+        let delta = checked_sub(to, from, Some(span))?;
+        for event in &mut self.events[first..] {
+            if matches!(
+                event.kind,
+                ExpandedKind::Message { .. } | ExpandedKind::Audio(_)
+            ) {
+                continue;
+            }
+            let u = if span_len > &Rational::zero() {
+                let offset = checked_sub(&event.score_on_q, span_start, Some(span))?;
+                checked_div(&offset, span_len, Some(span))?.clamp(Rational::zero(), Rational::one())
+            } else {
+                Rational::zero()
+            };
+            let factor = checked_add(from, &checked_mul(&delta, &u, Some(span))?, Some(span))?;
+            event.velocity = checked_mul(&event.velocity, &factor, Some(span))?;
+        }
+        Ok(())
     }
 
     /// Shape the events this pattern occurrence expanded, from `first`, by its

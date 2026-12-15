@@ -322,6 +322,13 @@ impl DiskMediaPlan {
         .render(callback)
     }
 
+    pub(crate) fn render_span<F>(&self, span: dsp::RenderSpan, callback: F) -> dsp::Result<()>
+    where
+        F: FnMut(&[f64]) -> dsp::Result<()>,
+    {
+        self.engine()?.render_span(span, callback)
+    }
+
     fn engine(&self) -> dsp::Result<DspEngine<'_>> {
         DspEngine::new_artifact_with_limits_and_storage_mode(
             &self.artifact,

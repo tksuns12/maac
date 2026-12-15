@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use maac::articulation::{all_articulation_maps, ArticulationMap, TrackArticulationBinding};
 use maac_workbench::code_view::DiffLineKind;
 use nih_plug::prelude::*;
 use nih_plug_egui::egui::{
@@ -127,8 +128,13 @@ pub fn create_editor(
                         coordinator.send(CoordinatorCmd::ImportMidiFile(path));
                         ui_state.local_notice = None;
                     }
+                    Some("json") => {
+                        coordinator.send(CoordinatorCmd::LoadArticulationMapFile(path));
+                        ui_state.local_notice = None;
+                    }
                     _ => {
-                        ui_state.local_notice = Some("Drop a .maac or .mid file.".into());
+                        ui_state.local_notice =
+                            Some("Drop a .maac, .mid, or .maac-artic.json file.".into());
                     }
                 }
             }
@@ -738,10 +744,10 @@ fn render_track_deck(
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(10.0);
         ui.allocate_ui_with_layout(
-            vec2(126.0, 14.0),
+            vec2(114.0, 14.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.set_min_width(126.0);
+                ui.set_min_width(114.0);
                 ui.label(RichText::new("TRACK").size(9.5).color(TEXT_LO));
             },
         );
@@ -754,11 +760,19 @@ fn render_track_deck(
             },
         );
         ui.allocate_ui_with_layout(
-            vec2(66.0, 14.0),
+            vec2(64.0, 14.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.set_min_width(66.0);
+                ui.set_min_width(64.0);
                 ui.label(RichText::new("MIDI OUT").size(9.5).color(TEXT_LO));
+            },
+        );
+        ui.allocate_ui_with_layout(
+            vec2(106.0, 14.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(106.0);
+                ui.label(RichText::new("ARTIC / KS").size(9.5).color(TEXT_LO));
             },
         );
         ui.label(
@@ -875,10 +889,10 @@ fn render_track_deck(
 
                         // 1. Track identity column (name + note count stacked tightly)
                         child.allocate_ui_with_layout(
-                            vec2(124.0, row_h - 6.0),
+                            vec2(114.0, row_h - 6.0),
                             Layout::top_down(Align::LEFT),
                             |ui| {
-                                ui.set_min_width(124.0);
+                                ui.set_min_width(114.0);
                                 ui.add_space(((row_h - 32.0) * 0.5).max(1.0));
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -923,7 +937,7 @@ fn render_track_deck(
                             None => "OFF".into(),
                         };
                         egui::ComboBox::from_id_salt(("midi_ch", &tr.name))
-                            .width(64.0)
+                            .width(62.0)
                             .selected_text(
                                 RichText::new(ch_label)
                                     .monospace()
@@ -957,6 +971,92 @@ fn render_track_deck(
                                     }
                                 }
                             });
+
+                        // 3b. Articulation / Keyswitch map selector (melodic tracks)
+                        let available_maps =
+                            all_articulation_maps(&snap.session.custom_articulation_maps);
+                        let current_artic = snap.session.track_articulations.get(&tr.name);
+                        let artic_label = format_artic_badge(current_artic, &available_maps);
+                        let artic_resp = egui::ComboBox::from_id_salt(("midi_artic", &tr.name))
+                            .width(104.0)
+                            .selected_text(
+                                RichText::new(artic_label)
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(if current_artic.is_some() { AMBER } else { TEXT_LO }),
+                            )
+                            .show_ui(&mut child, |ui| {
+                                if ui
+                                    .selectable_label(current_artic.is_none(), "Off (No Keyswitch)")
+                                    .clicked()
+                                {
+                                    coord.send(CoordinatorCmd::SetTrackArticulation(
+                                        tr.name.clone(),
+                                        None,
+                                    ));
+                                }
+                                ui.separator();
+                                for map in &available_maps {
+                                    let is_auto_sel = current_artic.is_some_and(|b| {
+                                        b.map_id.eq_ignore_ascii_case(&map.id)
+                                            && b.fixed_articulation.is_none()
+                                    });
+                                    if ui
+                                        .selectable_label(
+                                            is_auto_sel,
+                                            format!("{}  (Auto)", map.label),
+                                        )
+                                        .clicked()
+                                    {
+                                        coord.send(CoordinatorCmd::SetTrackArticulation(
+                                            tr.name.clone(),
+                                            Some(TrackArticulationBinding::auto(&map.id)),
+                                        ));
+                                    }
+                                    for entry in &map.articulations {
+                                        let is_fixed_sel = current_artic.is_some_and(|b| {
+                                            b.map_id.eq_ignore_ascii_case(&map.id)
+                                                && b.fixed_articulation
+                                                    .as_deref()
+                                                    .is_some_and(|f| {
+                                                        f.eq_ignore_ascii_case(&entry.name)
+                                                    })
+                                        });
+                                        if ui
+                                            .selectable_label(
+                                                is_fixed_sel,
+                                                format!("    {}", entry.name),
+                                            )
+                                            .clicked()
+                                        {
+                                            coord.send(CoordinatorCmd::SetTrackArticulation(
+                                                tr.name.clone(),
+                                                Some(TrackArticulationBinding::fixed(
+                                                    &map.id,
+                                                    &entry.name,
+                                                )),
+                                            ));
+                                        }
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("Load .maac-artic.json...").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("Articulation Map", &["json"])
+                                        .pick_file()
+                                    {
+                                        coord.send(CoordinatorCmd::LoadArticulationMapFile(path));
+                                    }
+                                }
+                                if !snap.session.custom_articulation_maps.is_empty()
+                                    && ui.button("Clear custom maps").clicked()
+                                {
+                                    coord.send(CoordinatorCmd::ClearCustomArticulationMaps);
+                                }
+                            });
+                        artic_resp.response.on_hover_text(
+                            "Keyswitch / UACC CC32 articulation map (Auto reads `.maac` labels, pattern/track tokens, slurs, and short notes; or pin one technique)",
+                        );
 
                         // 4. Wide live-painted miniature MIDI piano-roll clip (DRAGGABLE TO DAW!)
                         let clip_w = (child.available_width() - 32.0).max(120.0);
@@ -1833,5 +1933,40 @@ fn install_studio_fonts(ctx: &egui::Context) {
 
     if modified {
         ctx.set_fonts(fonts);
+    }
+}
+
+fn format_artic_badge(
+    binding: Option<&TrackArticulationBinding>,
+    maps: &[ArticulationMap],
+) -> String {
+    let Some(b) = binding else {
+        return "Off".into();
+    };
+    let short_map = match b.map_id.as_str() {
+        "bbcso_strings" => "BBCSO Str".to_owned(),
+        "bbcso_winds" => "BBCSO Wnd".to_owned(),
+        "uacc_strings" => "UACC Str".to_owned(),
+        "uacc_winds" => "UACC Wnd".to_owned(),
+        "general_strings" => "Gen Str".to_owned(),
+        other => maps
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(other))
+            .map(|m| m.label.chars().take(10).collect())
+            .unwrap_or_else(|| other.chars().take(10).collect()),
+    };
+    match &b.fixed_articulation {
+        Some(art) => {
+            let short_art: String = art.chars().take(4).collect();
+            let prefix: String = short_map
+                .split_whitespace()
+                .next()
+                .unwrap_or(&short_map)
+                .chars()
+                .take(5)
+                .collect();
+            format!("{prefix}:{short_art}")
+        }
+        None => short_map,
     }
 }

@@ -394,6 +394,8 @@ fn range_helper_rejects_non_render_commands_before_publication() {
         input: Some(PathBuf::from("examples/core-delay.maac")),
         output: output.clone(),
         format: FormatArg::Float32,
+        window: None,
+        preroll: None,
         force: false,
         project_root: None,
         profile: ProfileArg::Default,
@@ -577,4 +579,92 @@ fn a_preroll_needs_a_start_frame() {
         Path::new("100"),
     ]);
     assert!(!result.status.success());
+}
+
+#[test]
+fn build_window_exports_exact_region_and_bars_excerpts_plus_preroll_preview() {
+    let directory = tempdir().unwrap();
+    let src = r#"maac 1;
+project p {
+  score = [0q, 16q]; rate = 48000Hz; tail = 0s;
+  tempo = &clock; meter = &metre; output = &s:out;
+}
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+node s { type = "core.sine/1"; params = { attack = 1ms; release = 10ms; level = 0.25; }; }
+region sec_b { span = [4q, 8q]; label = "Bar 2"; }
+pattern pat {
+  length = 4q;
+  note n1 { at = 0q; dur = 2q; pitch = A4; velocity = 0.8; }
+}
+track t { target = &s:events; }
+place pl { pattern = &pat; track = &t; at = 0q; count = 4; }
+"#;
+    let source = directory.path().join("song.maac");
+    fs::write(&source, src).unwrap();
+
+    let full_wav = directory.path().join("full.wav");
+    let win_region = directory.path().join("sec_b.wav");
+    let win_bars = directory.path().join("bar2.wav");
+    let win_preroll = directory.path().join("bar2_pre.wav");
+
+    assert!(run(&[
+        Path::new("build"),
+        source.as_path(),
+        Path::new("-o"),
+        full_wav.as_path(),
+    ])
+    .status
+    .success());
+
+    let reg_out = run(&[
+        Path::new("--json"),
+        Path::new("build"),
+        source.as_path(),
+        Path::new("-o"),
+        win_region.as_path(),
+        Path::new("--window"),
+        Path::new("region:sec_b"),
+    ]);
+    assert!(reg_out.status.success(), "region build failed: {reg_out:?}");
+    let reg_json: Value = serde_json::from_slice(&reg_out.stdout).unwrap();
+    assert_eq!(reg_json["start_frame"], 96_000);
+    assert_eq!(reg_json["end_frame"], 192_000);
+    assert!(reg_json.get("approximate").is_none());
+
+    let bars_out = run(&[
+        Path::new("--json"),
+        Path::new("build"),
+        source.as_path(),
+        Path::new("-o"),
+        win_bars.as_path(),
+        Path::new("--window"),
+        Path::new("bars:2-2"),
+    ]);
+    assert!(bars_out.status.success(), "bars build failed: {bars_out:?}");
+
+    let pre_out = run(&[
+        Path::new("--json"),
+        Path::new("build"),
+        source.as_path(),
+        Path::new("-o"),
+        win_preroll.as_path(),
+        Path::new("--window"),
+        Path::new("bars:2-2"),
+        Path::new("--preroll"),
+        Path::new("0.5"),
+    ]);
+    assert!(
+        pre_out.status.success(),
+        "preroll build failed: {pre_out:?}"
+    );
+    let pre_json: Value = serde_json::from_slice(&pre_out.stdout).unwrap();
+    assert_eq!(pre_json["approximate"], true);
+    assert_eq!(pre_json["render_start_frame"], 72_000);
+
+    let full_samples = float_samples(&full_wav);
+    let reg_samples = float_samples(&win_region);
+    let bars_samples = float_samples(&win_bars);
+    assert_eq!(reg_samples, full_samples[96_000..192_000]);
+    assert_eq!(bars_samples, reg_samples);
 }

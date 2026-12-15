@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use maac::analyze::{analyze_artifact, meter_of, AnalyzeOptions};
+use maac::articulation::{
+    resolve_articulation_switches, ArticulationMap, ArticulationNoteInput, ArticulationTrigger,
+    SourceLabelIndex, TrackArticulationBinding,
+};
 use maac::bundle::SourceBundle;
 use maac::bundle_fs::load_bundle;
 use maac::compiler::compile_bundle_artifact_with_limits;
@@ -38,6 +42,10 @@ pub struct ScoreMidiEvent {
     pub track_idx: usize,
     pub track_name: String,
     pub source_pattern: Option<String>,
+    pub address: String,
+    pub source_object: String,
+    pub source_path: Vec<String>,
+    pub is_slurred: bool,
     pub start_q: f64,
     pub end_q: f64,
     pub on_frame: u64,
@@ -82,6 +90,8 @@ pub struct CompiledScore {
     pub events: Vec<ScoreMidiEvent>,
     /// Resolved CC1 (Dynamics), CC11 (Expression), CC74 (Timbre), and 14-bit Pitch Bend curves.
     pub controls: Vec<ScoreMidiControlEvent>,
+    /// Optional authored `label = "..."` strings indexed from the entry `.maac` source.
+    pub source_labels: SourceLabelIndex,
 }
 
 impl CompiledScore {
@@ -234,6 +244,7 @@ pub fn compile_score_from_bundle(
         .filter(|b| b.is_finite() && (20.0..=360.0).contains(b))
         .unwrap_or(authored_bpm);
 
+    let source_labels = SourceLabelIndex::from_source(authored_src);
     let (tracks, events, controls, tempo_points) = extract_score_midi_data(&plan, &limits)?;
 
     Ok(CompiledScore {
@@ -256,6 +267,7 @@ pub fn compile_score_from_bundle(
         tracks,
         events,
         controls,
+        source_labels,
     })
 }
 
@@ -599,6 +611,10 @@ pub fn extract_score_midi_data(
                     track_idx,
                     track_name: name,
                     source_pattern,
+                    address: ev.address.clone(),
+                    source_object: ev.source.object.clone(),
+                    source_path: ev.source.path.clone(),
+                    is_slurred: false,
                     start_q,
                     end_q,
                     on_frame: ev.on_frame,
@@ -670,6 +686,10 @@ pub fn extract_score_midi_data(
                     track_idx,
                     track_name: name,
                     source_pattern,
+                    address: ev.address,
+                    source_object: ev.source.object,
+                    source_path: ev.source.path,
+                    is_slurred: false,
                     start_q,
                     end_q,
                     on_frame: ev.on_frame,
@@ -684,11 +704,15 @@ pub fn extract_score_midi_data(
         }
     }
 
-    // Apply slur legato handoff (different pitch) and same-pitch re-articulation gap.
+    // Apply slur legato handoff (different pitch) and tag slurred notes for articulation maps.
     for meta in &note_meta {
         if let Some(join) = joins.get(&meta.address) {
             if join.slur {
+                if let Some(&(_, _, cur_ev_idx)) = addr_to_pitch.get(&meta.address) {
+                    events[cur_ev_idx].is_slurred = true;
+                }
                 if let Some(&(prev_tr, prev_midi, prev_ev_idx)) = addr_to_pitch.get(&join.from) {
+                    events[prev_ev_idx].is_slurred = true;
                     if prev_tr == meta.track_idx && prev_midi != meta.midi_note {
                         let prev = &mut events[prev_ev_idx];
                         if (meta.start_q - prev.end_q).abs() < 0.025 {
@@ -1018,12 +1042,71 @@ pub fn export_score_to_midi_with_options(
     channel_overrides: Option<&BTreeMap<String, u8>>,
     include_expression: bool,
 ) -> Result<MidiExportSummary, String> {
+    export_score_to_midi_full(
+        score,
+        track_filter,
+        channel_overrides,
+        include_expression,
+        None,
+        &[],
+    )
+}
+
+/// Full Format 1 `.mid` export supporting expression curves AND per-track
+/// articulation / keyswitch maps (shared by `MaaC Arranger` drag-out and `Export .mid`).
+pub fn export_score_to_midi_full(
+    score: &CompiledScore,
+    track_filter: Option<&str>,
+    channel_overrides: Option<&BTreeMap<String, u8>>,
+    include_expression: bool,
+    articulation_bindings: Option<&BTreeMap<String, TrackArticulationBinding>>,
+    custom_articulation_maps: &[ArticulationMap],
+) -> Result<MidiExportSummary, String> {
     let interchange_losses = if track_filter.is_none() {
         export_midi1_smf(&score.plan, &AdapterPolicy::default())
             .map(|ex| ex.loss_report.losses.len())
             .unwrap_or(0)
     } else {
         0
+    };
+
+    let artic_switches = if let Some(bindings) = articulation_bindings {
+        if bindings.is_empty() {
+            Vec::new()
+        } else {
+            let note_inputs: Vec<ArticulationNoteInput<'_>> = score
+                .events
+                .iter()
+                .filter(|ev| !ev.is_hit)
+                .filter(|ev| track_filter.is_none_or(|wanted| ev.track_name == wanted))
+                .filter_map(|ev| {
+                    let tr = score.tracks.get(ev.track_idx)?;
+                    let ch = channel_overrides
+                        .and_then(|m| m.get(&tr.name).copied())
+                        .unwrap_or(tr.default_channel)
+                        .min(15);
+                    Some(ArticulationNoteInput {
+                        track_idx: ev.track_idx,
+                        track_name: tr.name.as_str(),
+                        channel: ch,
+                        start_q: ev.start_q,
+                        end_q: ev.end_q,
+                        address: ev.address.as_str(),
+                        source_object: ev.source_object.as_str(),
+                        source_path: &ev.source_path,
+                        is_slurred: ev.is_slurred,
+                    })
+                })
+                .collect();
+            resolve_articulation_switches(
+                &note_inputs,
+                bindings,
+                custom_articulation_maps,
+                &score.source_labels,
+            )
+        }
+    } else {
+        Vec::new()
     };
 
     let mut tracks = Vec::new();
@@ -1054,7 +1137,7 @@ pub fn export_score_to_midi_with_options(
         if notes.is_empty() && hits.is_empty() {
             continue;
         }
-        let controls = if include_expression {
+        let mut controls = if include_expression {
             score
                 .controls
                 .iter()
@@ -1067,6 +1150,28 @@ pub fn export_score_to_midi_with_options(
         } else {
             Vec::new()
         };
+        let mut keyswitches = Vec::new();
+        for sw in artic_switches.iter().filter(|s| s.track_idx == idx) {
+            match sw.trigger {
+                ArticulationTrigger::Keyswitch { note, velocity } => {
+                    keyswitches.push(MidiExportNote {
+                        start_q: sw.at_q,
+                        end_q: sw.end_q,
+                        midi_pitch: note,
+                        velocity: f32::from(velocity) / 127.0,
+                    });
+                }
+                ArticulationTrigger::Cc { cc, value } => {
+                    controls.push(MidiExportControl {
+                        at_q: sw.at_q,
+                        kind: MidiExportControlKind::Cc {
+                            cc,
+                            value: f32::from(value) / 127.0,
+                        },
+                    });
+                }
+            }
+        }
         let ch = channel_overrides
             .and_then(|m| m.get(&tr.name).copied())
             .or(Some(tr.default_channel));
@@ -1074,6 +1179,7 @@ pub fn export_score_to_midi_with_options(
             name: tr.name.clone(),
             channel: ch,
             notes,
+            keyswitches,
             hits,
             controls,
         });
@@ -2009,6 +2115,7 @@ mod tests {
                 include_expression: true,
                 tracks: None,
                 channel_overrides: BTreeMap::new(),
+                ..Default::default()
             },
         )
         .expect("core export with expr");
@@ -2023,6 +2130,7 @@ mod tests {
                 include_expression: false,
                 tracks: None,
                 channel_overrides: BTreeMap::new(),
+                ..Default::default()
             },
         )
         .expect("core export no expr");

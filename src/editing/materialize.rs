@@ -445,6 +445,29 @@ impl Builder<'_> {
                             checked(step.clone() * BigRational::from_integer(repetition.into()))?;
                         invocation["fields"]["at"] =
                             tagged(&checked(at.clone() + offset)?, Some("q"));
+                        if let Some(ramp) = child["fields"].get("velocity_ramp") {
+                            if repetitions > 1 {
+                                if let Some(items) = ramp["items"].as_array() {
+                                    if items.len() == 2 {
+                                        let from = rational(&items[0])?;
+                                        let to = rational(&items[1])?;
+                                        let delta = checked(to - from.clone())?;
+                                        let reps = BigRational::from_integer(repetitions.into());
+                                        let r0 = BigRational::from_integer(repetition.into());
+                                        let r1 = BigRational::from_integer((repetition + 1).into());
+                                        let sub_from = checked(
+                                            from.clone()
+                                                + checked(delta.clone() * r0 / reps.clone())?,
+                                        )?;
+                                        let sub_to = checked(from + checked(delta * r1 / reps)?)?;
+                                        invocation["fields"]["velocity_ramp"] = json!({
+                                            "t": "tuple",
+                                            "items": [tagged(&sub_from, None), tagged(&sub_to, None)]
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         children.insert(use_id, invocation);
                     }
                 }

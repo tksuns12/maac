@@ -89,6 +89,8 @@ pub struct MidiExportTrack {
     /// (channel 9 for drum tracks, sequential non-9 channels for melodic tracks).
     pub channel: Option<u8>,
     pub notes: Vec<MidiExportNote>,
+    /// Optional momentary keyswitch notes emitted strictly before musical NoteOn at equal ticks.
+    pub keyswitches: Vec<MidiExportNote>,
     pub hits: Vec<MidiExportHit>,
     /// Optional time-ordered MIDI CC / Pitch Bend expression events for this track.
     pub controls: Vec<MidiExportControl>,
@@ -113,6 +115,7 @@ pub struct MidiExportSummary {
     pub note_count: usize,
     pub hit_count: usize,
     pub control_count: usize,
+    pub keyswitch_count: usize,
     pub interchange_losses: usize,
 }
 
@@ -264,6 +267,7 @@ pub fn export_smf_format1(req: &MidiExportRequest) -> Result<MidiExportSummary, 
     let mut exported_notes = 0usize;
     let mut exported_hits = 0usize;
     let mut exported_controls = 0usize;
+    let mut exported_keyswitches = 0usize;
 
     for track in &req.tracks {
         if track.notes.is_empty() && track.hits.is_empty() {
@@ -299,8 +303,9 @@ pub fn export_smf_format1(req: &MidiExportRequest) -> Result<MidiExportSummary, 
         //   0 = Track name meta
         //   1 = Program change
         //   2 = Note Off (release previous note before new CC/NoteOn)
-        //   3 = Control Change / Pitch Bend (expression arrives right before NoteOn)
-        //   4 = Note On
+        //   3 = Control Change / Pitch Bend (expression & UACC CC32 arrive right before Keyswitch/NoteOn)
+        //   4 = Keyswitch Note On (arrives strictly before musical Note On at equal ticks)
+        //   5 = Musical Note On / Drum Hit Note On
         for ctrl in &track.controls {
             let tick = (ctrl.at_q.max(0.0) * EXPORT_TPQ as f64).round() as u64;
             let bytes = match ctrl.kind {
@@ -319,6 +324,18 @@ pub fn export_smf_format1(req: &MidiExportRequest) -> Result<MidiExportSummary, 
             exported_controls += 1;
         }
 
+        for ks in &track.keyswitches {
+            let on_q = ks.start_q.max(0.0);
+            let off_q = ks.end_q.max(on_q + 0.02);
+            let on_tick = (on_q * EXPORT_TPQ as f64).round() as u64;
+            let off_tick = ((off_q * EXPORT_TPQ as f64).round() as u64).max(on_tick + 1);
+            let key = ks.midi_pitch.min(127);
+            let vel = ((ks.velocity.clamp(0.01, 1.0) * 127.0).round() as u8).clamp(1, 127);
+            events.push((on_tick, 4, vec![0x90 | (ch & 0x0F), key, vel]));
+            events.push((off_tick, 2, vec![0x80 | (ch & 0x0F), key, 0]));
+            exported_keyswitches += 1;
+        }
+
         for note in &track.notes {
             let on_q = note.start_q.max(0.0);
             let off_q = note.end_q.max(on_q + 0.02);
@@ -326,7 +343,7 @@ pub fn export_smf_format1(req: &MidiExportRequest) -> Result<MidiExportSummary, 
             let off_tick = ((off_q * EXPORT_TPQ as f64).round() as u64).max(on_tick + 1);
             let key = note.midi_pitch.min(127);
             let vel = ((note.velocity.clamp(0.01, 1.0) * 127.0).round() as u8).clamp(1, 127);
-            events.push((on_tick, 4, vec![0x90 | (ch & 0x0F), key, vel]));
+            events.push((on_tick, 5, vec![0x90 | (ch & 0x0F), key, vel]));
             events.push((off_tick, 2, vec![0x80 | (ch & 0x0F), key, 0]));
             exported_notes += 1;
         }
@@ -338,7 +355,7 @@ pub fn export_smf_format1(req: &MidiExportRequest) -> Result<MidiExportSummary, 
             let key = studio_drum_key_to_gm_note(&hit.key);
             let vel = ((hit.velocity.clamp(0.01, 1.0) * 127.0).round() as u8).clamp(1, 127);
             let drum_ch = track.channel.unwrap_or(9).min(15);
-            events.push((on_tick, 4, vec![0x90 | drum_ch, key, vel]));
+            events.push((on_tick, 5, vec![0x90 | drum_ch, key, vel]));
             events.push((off_tick, 2, vec![0x80 | drum_ch, key, 0]));
             exported_hits += 1;
         }
@@ -365,6 +382,7 @@ pub fn export_smf_format1(req: &MidiExportRequest) -> Result<MidiExportSummary, 
         note_count: exported_notes,
         hit_count: exported_hits,
         control_count: exported_controls,
+        keyswitch_count: exported_keyswitches,
         interchange_losses: req.interchange_losses,
     })
 }

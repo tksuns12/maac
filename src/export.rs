@@ -587,6 +587,33 @@ pub(crate) fn render_wav_to_path_disk_media(
     })
 }
 
+pub(crate) fn render_wav_to_path_disk_media_range(
+    plan: &DiskMediaPlan,
+    path: impl AsRef<Path>,
+    format: WavFormat,
+    force: bool,
+    range: FrameRange,
+) -> Result<WavStats, ExportError> {
+    publish_wav_with(path.as_ref(), force, |file| {
+        let output = plan.output();
+        let range = validate_frame_range(range, output.total_frames)?;
+        let span = dsp::RenderSpan {
+            start: range.render_start(),
+            end: if range.preroll_frames == 0 {
+                output.total_frames
+            } else {
+                range.end_frame
+            },
+        };
+        write_wav_with_renderer(file, output, format, range, span.start, |callback| {
+            if span.start >= span.end {
+                return Ok(());
+            }
+            plan.render_span(span, callback)
+        })
+    })
+}
+
 /// Publish a final float32 WAV rendered through a caller-owned graph path.
 /// Hash the completed temporary file before the atomic no-clobber publication.
 pub(crate) fn render_wav_callback_to_path(

@@ -119,12 +119,18 @@ listen before you call a track finished.
   a note without `slur` is tongued without a gap, and a slurred note only
   changes pitch. `slide = 60ms` glides into a note. Lay a phrase's notes end
   to end with `after`, and a rest breaks the line.
-- Write rolls and risers with `count` and `stretch`.
-  `use sixteenths { pattern = &snare_once; at = 16q; count = 32; stretch = 1/4; }`
-  plays a one-beat snare pattern 32 times, a sixteenth apart. Ramp the
-  snare's level with an automation: thirty-second notes pile up, and T5's
-  first build was 5.6 LU louder than its drop. One riser note under a
-  `normalized` gain curve can be stretched to every build.
+- Write rolls and risers with `count`, `stretch`, and `velocity_ramp`.
+  `use sixteenths { pattern = &snare_once; at = 16q; count = 32; stretch = 1/4; velocity_ramp = (1/4, 1); }`
+  plays a one-beat snare pattern 32 times, a sixteenth apart, ramping velocity
+  linearly in exact rationals across the span (and you can also automate level
+  on a bus: thirty-second notes pile up, and T5's first build was 5.6 LU louder
+  than its drop). One riser note under a `normalized` gain curve can be
+  stretched to every build.
+- Calibrate custom instruments in one step with `maac calibrate song.maac`
+  (default target `-20.0 LUFS` at velocity `0.7`, matching `std/studio`; pass
+  `--pitch C2` for bass instruments or `--json` for multipliers).
+- Audition one section quickly as WAV with
+  `maac build song.maac -o chorus.wav --window region:chorus --preroll 4 --profile song`.
 - Let the bass follow the harmony too. Give it a voicing per chord of the
   root and its octave, such as `voicing bs_a { pitches = [A1, A2]; }`, and
   write its rhythm as chords with `bottom = 1` for the root and `top = 1`
@@ -386,4 +392,5 @@ copy does not prove that the song plays the same notes.
 | "The glide doesn't slide" | The glide is too short: 80 ms at 126 bpm | Not measured. Give it about a sixteenth |
 | True peak over the limit after a sound change | Plucked attacks through compressors standing in for a limiter | `true_peak_over`; master through `fx.limiter/1` with its ceiling under the limit |
 | "Too uniform", "it gets louder and softer in a pattern" | Velocities set by rule, one envelope on every note, repeats played verbatim | Not measured. Accent by hand, shape each `phrase`, and give the part a `vary` |
+| Fundamental drops when layering `synth.sine/1` onto `synth.saw/1` | `synth.saw/1`'s harmonics are `-2/(pi*k)` while `synth.sine/1` is `+1`, so at `phase = 0` they oppose | Set `phase = 0.5` on `synth.sine/1` to reinforce the saw's fundamental (T7 F63) |
 | b wins every blind pair | The second clip heard is favoured: in T7 b won 11 of 13, and later both pairs of the same two versions with the letters swapped | Send each comparison as two excerpts with the letters swapped, and ask the listener to play each pair both ways round |

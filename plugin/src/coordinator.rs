@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
+use maac::articulation::{
+    sidecar_articulation_path, ArticulationMapFile, TrackArticulationBinding,
+};
 use maac::bundle::SourceBundle;
 use maac::dsp::{BackgroundSession, PlaybackConfig, SessionPolicy};
 use maac::plan::PlanLimits;
@@ -24,9 +27,9 @@ use maac_workbench::code_view::{compute_line_diff, DiffSummary};
 use maac_workbench::midi::midi_bytes_to_maac_source;
 use maac_workbench::score::{
     build_plugin_agent_prompt, check_melody_guard, compile_score_from_bundle,
-    create_starter_project_source, export_score_to_midi_with_options,
-    insert_captured_melody_into_source, load_and_compile_score, summarize_analysis_for_prompt,
-    sync_bpm_to_source, CompiledScore, MelodyGuardStatus, ScoreTrackInfo,
+    create_starter_project_source, export_score_to_midi_full, insert_captured_melody_into_source,
+    load_and_compile_score, summarize_analysis_for_prompt, sync_bpm_to_source, CompiledScore,
+    MelodyGuardStatus, ScoreTrackInfo,
 };
 use maac_workbench::watcher::ProjectWatcher;
 
@@ -128,7 +131,7 @@ impl Default for UiSnapshot {
 }
 
 pub enum CoordinatorCmd {
-    RestoreState(PluginSessionState),
+    RestoreState(Box<PluginSessionState>),
     OpenFile(PathBuf),
     NewStarterFile(PathBuf),
     ImportMidiFile(PathBuf),
@@ -137,6 +140,9 @@ pub enum CoordinatorCmd {
     ToggleMute(String),
     ToggleSolo(String),
     SetTrackChannel(String, Option<u8>),
+    SetTrackArticulation(String, Option<TrackArticulationBinding>),
+    LoadArticulationMapFile(PathBuf),
+    ClearCustomArticulationMaps,
     StartCapture,
     StopCaptureAndSave,
     SetCaptureGrid(i64),
@@ -328,11 +334,13 @@ impl PluginCoordinator {
                 overrides.insert(tr.name.clone(), ch);
             }
         }
-        let summary = export_score_to_midi_with_options(
+        let summary = export_score_to_midi_full(
             &score,
             track_filter,
             Some(&overrides),
             snap.session.emit_midi_expression,
+            Some(&snap.session.track_articulations),
+            &snap.session.custom_articulation_maps,
         )?;
         let dir = std::env::temp_dir().join("maac-arranger-drag");
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create drag temp dir: {e}"))?;
@@ -489,7 +497,7 @@ impl WorkerState {
                 self.last_host_load_gen = host_gen;
                 let raw = self.persist_slot.read_json();
                 let restored = PluginSessionState::from_json(&raw);
-                self.handle_cmd(CoordinatorCmd::RestoreState(restored));
+                self.handle_cmd(CoordinatorCmd::RestoreState(Box::new(restored)));
             }
 
             // Drain live captured MIDI notes while armed.
@@ -627,6 +635,7 @@ impl WorkerState {
     fn handle_cmd(&mut self, cmd: CoordinatorCmd) {
         match cmd {
             CoordinatorCmd::RestoreState(st) => {
+                let st = *st;
                 self.session_state = st.clone();
                 if let Some(path) = st.entry_path.clone() {
                     if path.is_file() {
@@ -707,6 +716,64 @@ impl WorkerState {
             CoordinatorCmd::SetTrackChannel(name, ch) => {
                 self.session_state.track_channels.insert(name, ch);
                 self.refresh_routing_and_persist();
+            }
+            CoordinatorCmd::SetTrackArticulation(name, binding) => {
+                match binding {
+                    Some(b) => {
+                        let desc = match &b.fixed_articulation {
+                            Some(art) => format!("{}:{art}", b.map_id),
+                            None => format!("{} (auto)", b.map_id),
+                        };
+                        self.session_state
+                            .track_articulations
+                            .insert(name.clone(), b);
+                        self.status_message = format!("Articulation for '{name}' -> {desc}");
+                    }
+                    None => {
+                        self.session_state.track_articulations.remove(&name);
+                        self.status_message = format!("Articulation for '{name}' -> Off");
+                    }
+                }
+                self.refresh_routing_and_persist();
+            }
+            CoordinatorCmd::LoadArticulationMapFile(path) => {
+                match ArticulationMapFile::load_from_path(&path) {
+                    Ok(file) => {
+                        let map_count = file.maps.len();
+                        let track_bindings = file.track_bindings();
+                        let bind_count = track_bindings.len();
+                        for custom in file.maps {
+                            if let Some(existing) = self
+                                .session_state
+                                .custom_articulation_maps
+                                .iter_mut()
+                                .find(|m| m.id.eq_ignore_ascii_case(&custom.id))
+                            {
+                                *existing = custom;
+                            } else {
+                                self.session_state.custom_articulation_maps.push(custom);
+                            }
+                        }
+                        for (tr, b) in track_bindings {
+                            self.session_state.track_articulations.insert(tr, b);
+                        }
+                        self.refresh_routing_and_persist();
+                        self.status_message = format!(
+                            "Loaded articulation map {} ({map_count} custom maps, {bind_count} track bindings).",
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string()),
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = err;
+                    }
+                }
+            }
+            CoordinatorCmd::ClearCustomArticulationMaps => {
+                self.session_state.custom_articulation_maps.clear();
+                self.refresh_routing_and_persist();
+                self.status_message = "Cleared custom articulation maps.".into();
             }
             CoordinatorCmd::StartCapture => {
                 self.capture_assembler.reset();
@@ -828,6 +895,37 @@ impl WorkerState {
                 self.compile_error = None;
                 self.session_state.entry_path = Some(score.entry_path.clone());
                 self.session_state.source_title = Some(score.title.clone());
+                let mut sidecar_note: Option<String> = None;
+                if let Some(sidecar_path) = sidecar_articulation_path(&score.entry_path) {
+                    if let Ok(file) = ArticulationMapFile::load_from_path(&sidecar_path) {
+                        let track_bindings = file.track_bindings();
+                        for custom in file.maps {
+                            if let Some(existing) = self
+                                .session_state
+                                .custom_articulation_maps
+                                .iter_mut()
+                                .find(|m| m.id.eq_ignore_ascii_case(&custom.id))
+                            {
+                                *existing = custom;
+                            } else {
+                                self.session_state.custom_articulation_maps.push(custom);
+                            }
+                        }
+                        let mut applied = 0usize;
+                        for (tr, b) in track_bindings {
+                            self.session_state
+                                .track_articulations
+                                .entry(tr)
+                                .or_insert_with(|| {
+                                    applied += 1;
+                                    b
+                                });
+                        }
+                        if applied > 0 {
+                            sidecar_note = Some(format!(" + {applied} artic maps"));
+                        }
+                    }
+                }
                 self.last_compiled_follow = bpm_override.is_some();
                 self.last_compiled_host_bpm = self.metrics.host_bpm();
                 self.last_file_stamp = file_stamp(&score.entry_path);
@@ -839,10 +937,11 @@ impl WorkerState {
                     "EXACT".into()
                 };
                 self.status_message = format!(
-                    "Loaded {} ({} tracks, {} bars)",
+                    "Loaded {} ({} tracks, {} bars{})",
                     self.active_score.as_ref().map_or("", |s| s.title.as_str()),
                     self.active_score.as_ref().map_or(0, |s| s.tracks.len()),
                     self.active_score.as_ref().map_or(0, |s| s.total_bars()),
+                    sidecar_note.as_deref().unwrap_or(""),
                 );
             }
             Err(err) => {

@@ -83,6 +83,7 @@ pub fn export_project_to_midi(project: &ProjectData) -> Result<MidiExportSummary
             name: track.name.clone(),
             channel: None,
             notes,
+            keyswitches: Vec::new(),
             hits,
             controls: Vec::new(),
         });

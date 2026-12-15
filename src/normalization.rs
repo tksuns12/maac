@@ -243,7 +243,14 @@ fn leave_out_late_defaults(kind: &str, fields: &mut Map<String, Value>) {
             }
         }
         "voice" => remove_at(fields, "connected", &boolean(false)),
-        "place" | "use" => remove_at(fields, "harmony_offset", &quantity(0, 1, Unit::Q)),
+        "place" | "use" => {
+            remove_at(fields, "harmony_offset", &quantity(0, 1, Unit::Q));
+            remove_at(
+                fields,
+                "velocity_ramp",
+                &json!({"t": "tuple", "items": [number(1), number(1)]}),
+            );
+        }
         "node" => {
             let Some(keys) = fields
                 .get("type")

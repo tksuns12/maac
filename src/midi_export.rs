@@ -11,6 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use num_traits::ToPrimitive;
 use serde::Serialize;
 
+use crate::articulation::{
+    resolve_articulation_switches, ArticulationMap, ArticulationNoteInput, ArticulationTrigger,
+    SourceLabelIndex, TrackArticulationBinding,
+};
 use crate::interchange::{export_midi1_smf, AdapterPolicy};
 use crate::plan::{EventKind, ExpressionClock, Interpolation, PlanLimits};
 use crate::plan_artifact::PlanArtifact;
@@ -45,6 +49,12 @@ pub struct MidiExportOptions {
     pub tracks: Option<Vec<String>>,
     /// Optional 0-based MIDI channel overrides (`0..=15`) keyed by track name.
     pub channel_overrides: BTreeMap<String, u8>,
+    /// Optional per-track articulation / keyswitch bindings keyed by track name.
+    pub articulation_bindings: BTreeMap<String, TrackArticulationBinding>,
+    /// Optional custom articulation maps referenced by `articulation_bindings`.
+    pub custom_articulation_maps: Vec<ArticulationMap>,
+    /// Optional source `label = "..."` index extracted from the entry `.maac` source.
+    pub source_labels: SourceLabelIndex,
 }
 
 impl Default for MidiExportOptions {
@@ -56,8 +66,15 @@ impl Default for MidiExportOptions {
             include_expression: true,
             tracks: None,
             channel_overrides: BTreeMap::new(),
+            articulation_bindings: BTreeMap::new(),
+            custom_articulation_maps: Vec::new(),
+            source_labels: SourceLabelIndex::default(),
         }
     }
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -69,6 +86,8 @@ pub struct MidiTrackSummary {
     pub note_count: usize,
     pub hit_count: usize,
     pub control_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub keyswitch_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +97,7 @@ pub struct MidiExportResult {
     pub note_count: usize,
     pub hit_count: usize,
     pub control_count: usize,
+    pub keyswitch_count: usize,
     pub tempo_changes: usize,
     pub include_expression: bool,
     pub interchange_losses: usize,
@@ -110,6 +130,10 @@ struct ExtractedEvent {
     velocity: f32,
     is_hit: bool,
     hit_key: Option<String>,
+    address: String,
+    source_object: String,
+    source_path: Vec<String>,
+    is_slurred: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -171,6 +195,43 @@ pub fn export_plan_to_midi(
         0
     };
 
+    let selected_set: BTreeSet<usize> = selected_indices.iter().copied().collect();
+    let artic_inputs: Vec<ArticulationNoteInput<'_>> = if options.articulation_bindings.is_empty() {
+        Vec::new()
+    } else {
+        extracted
+            .events
+            .iter()
+            .filter(|ev| !ev.is_hit && selected_set.contains(&ev.track_idx))
+            .map(|ev| {
+                let tr = &extracted.tracks[ev.track_idx];
+                let ch0 = options
+                    .channel_overrides
+                    .get(&tr.name)
+                    .copied()
+                    .unwrap_or(tr.default_channel)
+                    .min(15);
+                ArticulationNoteInput {
+                    track_idx: ev.track_idx,
+                    track_name: tr.name.as_str(),
+                    channel: ch0,
+                    start_q: ev.start_q,
+                    end_q: ev.end_q,
+                    address: ev.address.as_str(),
+                    source_object: ev.source_object.as_str(),
+                    source_path: &ev.source_path,
+                    is_slurred: ev.is_slurred,
+                }
+            })
+            .collect()
+    };
+    let artic_switches = resolve_articulation_switches(
+        &artic_inputs,
+        &options.articulation_bindings,
+        &options.custom_articulation_maps,
+        &options.source_labels,
+    );
+
     let mut req_tracks = Vec::new();
     let mut track_summaries = Vec::new();
     for &idx in &selected_indices {
@@ -196,7 +257,7 @@ pub fn export_plan_to_midi(
         if notes.is_empty() && hits.is_empty() {
             continue;
         }
-        let controls: Vec<SmfControl> = if options.include_expression {
+        let mut controls: Vec<SmfControl> = if options.include_expression {
             extracted
                 .controls
                 .iter()
@@ -209,6 +270,28 @@ pub fn export_plan_to_midi(
         } else {
             Vec::new()
         };
+        let mut keyswitches: Vec<SmfNote> = Vec::new();
+        for sw in artic_switches.iter().filter(|s| s.track_idx == idx) {
+            match sw.trigger {
+                ArticulationTrigger::Keyswitch { note, velocity } => {
+                    keyswitches.push(SmfNote {
+                        start_q: sw.at_q,
+                        end_q: sw.end_q,
+                        midi_pitch: note,
+                        velocity: f32::from(velocity) / 127.0,
+                    });
+                }
+                ArticulationTrigger::Cc { cc, value } => {
+                    controls.push(SmfControl {
+                        at_q: sw.at_q,
+                        kind: MidiControlKind::Cc {
+                            cc,
+                            value: f32::from(value) / 127.0,
+                        },
+                    });
+                }
+            }
+        }
         let ch0 = options
             .channel_overrides
             .get(&tr.name)
@@ -222,11 +305,13 @@ pub fn export_plan_to_midi(
             note_count: notes.len(),
             hit_count: hits.len(),
             control_count: controls.len(),
+            keyswitch_count: keyswitches.len(),
         });
         req_tracks.push(SmfTrack {
             name: tr.name.clone(),
             channel: Some(ch0),
             notes,
+            keyswitches,
             hits,
             controls,
         });
@@ -256,6 +341,7 @@ pub fn export_plan_to_midi(
         note_count: smf.note_count,
         hit_count: smf.hit_count,
         control_count: smf.control_count,
+        keyswitch_count: smf.keyswitch_count,
         tempo_changes: smf.tempo_changes,
         include_expression: options.include_expression,
         interchange_losses,
@@ -272,6 +358,43 @@ pub fn export_plan_to_split_midi(
 ) -> Result<Vec<SplitMidiTrackResult>, String> {
     let extracted = extract_plan_midi(plan, limits)?;
     let selected_indices = select_track_indices(&extracted.tracks, options.tracks.as_deref())?;
+
+    let selected_set: BTreeSet<usize> = selected_indices.iter().copied().collect();
+    let artic_inputs: Vec<ArticulationNoteInput<'_>> = if options.articulation_bindings.is_empty() {
+        Vec::new()
+    } else {
+        extracted
+            .events
+            .iter()
+            .filter(|ev| !ev.is_hit && selected_set.contains(&ev.track_idx))
+            .map(|ev| {
+                let tr = &extracted.tracks[ev.track_idx];
+                let ch0 = options
+                    .channel_overrides
+                    .get(&tr.name)
+                    .copied()
+                    .unwrap_or(tr.default_channel)
+                    .min(15);
+                ArticulationNoteInput {
+                    track_idx: ev.track_idx,
+                    track_name: tr.name.as_str(),
+                    channel: ch0,
+                    start_q: ev.start_q,
+                    end_q: ev.end_q,
+                    address: ev.address.as_str(),
+                    source_object: ev.source_object.as_str(),
+                    source_path: &ev.source_path,
+                    is_slurred: ev.is_slurred,
+                }
+            })
+            .collect()
+    };
+    let artic_switches = resolve_articulation_switches(
+        &artic_inputs,
+        &options.articulation_bindings,
+        &options.custom_articulation_maps,
+        &options.source_labels,
+    );
 
     let mut results = Vec::new();
     let mut file_index = 0usize;
@@ -298,7 +421,7 @@ pub fn export_plan_to_split_midi(
         if notes.is_empty() && hits.is_empty() {
             continue;
         }
-        let controls: Vec<SmfControl> = if options.include_expression {
+        let mut controls: Vec<SmfControl> = if options.include_expression {
             extracted
                 .controls
                 .iter()
@@ -311,6 +434,28 @@ pub fn export_plan_to_split_midi(
         } else {
             Vec::new()
         };
+        let mut keyswitches: Vec<SmfNote> = Vec::new();
+        for sw in artic_switches.iter().filter(|s| s.track_idx == idx) {
+            match sw.trigger {
+                ArticulationTrigger::Keyswitch { note, velocity } => {
+                    keyswitches.push(SmfNote {
+                        start_q: sw.at_q,
+                        end_q: sw.end_q,
+                        midi_pitch: note,
+                        velocity: f32::from(velocity) / 127.0,
+                    });
+                }
+                ArticulationTrigger::Cc { cc, value } => {
+                    controls.push(SmfControl {
+                        at_q: sw.at_q,
+                        kind: MidiControlKind::Cc {
+                            cc,
+                            value: f32::from(value) / 127.0,
+                        },
+                    });
+                }
+            }
+        }
         let ch0 = options
             .channel_overrides
             .get(&tr.name)
@@ -325,6 +470,7 @@ pub fn export_plan_to_split_midi(
             note_count: notes.len(),
             hit_count: hits.len(),
             control_count: controls.len(),
+            keyswitch_count: keyswitches.len(),
         };
 
         let smf = encode_smf_format1(&SmfRequest {
@@ -337,6 +483,7 @@ pub fn export_plan_to_split_midi(
                 name: tr.name.clone(),
                 channel: Some(ch0),
                 notes,
+                keyswitches,
                 hits,
                 controls,
             }],
@@ -624,6 +771,10 @@ fn extract_plan_midi(
                     velocity: vel,
                     is_hit: false,
                     hit_key: None,
+                    address: ev.address.clone(),
+                    source_object: ev.source.object.clone(),
+                    source_path: ev.source.path.clone(),
+                    is_slurred: false,
                 });
                 addr_to_pitch.insert(ev.address.clone(), (track_idx, midi, event_idx));
 
@@ -686,17 +837,25 @@ fn extract_plan_midi(
                     velocity: vel,
                     is_hit: true,
                     hit_key: Some(key),
+                    address: ev.address,
+                    source_object: ev.source.object,
+                    source_path: ev.source.path,
+                    is_slurred: false,
                 });
             }
             EventKind::Message { .. } => {}
         }
     }
 
-    // Slur legato handoff (different pitch).
+    // Slur legato handoff (different pitch) and slur articulation tagging.
     for meta in &note_meta {
         if let Some(join) = joins.get(&meta.address) {
             if join.slur {
+                if let Some(&(_, _, cur_ev_idx)) = addr_to_pitch.get(&meta.address) {
+                    events[cur_ev_idx].is_slurred = true;
+                }
                 if let Some(&(prev_tr, prev_midi, prev_ev_idx)) = addr_to_pitch.get(&join.from) {
+                    events[prev_ev_idx].is_slurred = true;
                     if prev_tr == meta.track_idx && prev_midi != meta.midi_note {
                         let prev = &mut events[prev_ev_idx];
                         if (meta.start_q - prev.end_q).abs() < 0.025 {
@@ -1022,6 +1181,7 @@ struct SmfTrack {
     name: String,
     channel: Option<u8>,
     notes: Vec<SmfNote>,
+    keyswitches: Vec<SmfNote>,
     hits: Vec<SmfHit>,
     controls: Vec<SmfControl>,
 }
@@ -1041,6 +1201,7 @@ struct SmfEncoded {
     note_count: usize,
     hit_count: usize,
     control_count: usize,
+    keyswitch_count: usize,
     tempo_changes: usize,
 }
 
@@ -1116,6 +1277,7 @@ fn encode_smf_format1(req: &SmfRequest) -> Result<SmfEncoded, String> {
     let mut exported_notes = 0usize;
     let mut exported_hits = 0usize;
     let mut exported_controls = 0usize;
+    let mut exported_keyswitches = 0usize;
 
     for track in &req.tracks {
         if track.notes.is_empty() && track.hits.is_empty() {
@@ -1165,6 +1327,25 @@ fn encode_smf_format1(req: &SmfRequest) -> Result<SmfEncoded, String> {
             exported_controls += 1;
         }
 
+        // Priority order at identical ticks:
+        //   0 = Track name meta
+        //   1 = Program change
+        //   2 = Note Off
+        //   3 = Control Change / Pitch Bend (expression & UACC CC32)
+        //   4 = Keyswitch Note On (strictly before musical Note On at equal ticks)
+        //   5 = Musical Note On / Drum Hit Note On
+        for ks in &track.keyswitches {
+            let on_q = ks.start_q.max(0.0);
+            let off_q = ks.end_q.max(on_q + 0.02);
+            let on_tick = (on_q * f64::from(SMF_TPQ)).round() as u64;
+            let off_tick = ((off_q * f64::from(SMF_TPQ)).round() as u64).max(on_tick + 1);
+            let key = ks.midi_pitch.min(127);
+            let vel = ((ks.velocity.clamp(0.01, 1.0) * 127.0).round() as u8).clamp(1, 127);
+            events.push((on_tick, 4, vec![0x90 | (ch & 0x0F), key, vel]));
+            events.push((off_tick, 2, vec![0x80 | (ch & 0x0F), key, 0]));
+            exported_keyswitches += 1;
+        }
+
         for note in &track.notes {
             let on_q = note.start_q.max(0.0);
             let off_q = note.end_q.max(on_q + 0.02);
@@ -1172,7 +1353,7 @@ fn encode_smf_format1(req: &SmfRequest) -> Result<SmfEncoded, String> {
             let off_tick = ((off_q * f64::from(SMF_TPQ)).round() as u64).max(on_tick + 1);
             let key = note.midi_pitch.min(127);
             let vel = ((note.velocity.clamp(0.01, 1.0) * 127.0).round() as u8).clamp(1, 127);
-            events.push((on_tick, 4, vec![0x90 | (ch & 0x0F), key, vel]));
+            events.push((on_tick, 5, vec![0x90 | (ch & 0x0F), key, vel]));
             events.push((off_tick, 2, vec![0x80 | (ch & 0x0F), key, 0]));
             exported_notes += 1;
         }
@@ -1184,7 +1365,7 @@ fn encode_smf_format1(req: &SmfRequest) -> Result<SmfEncoded, String> {
             let key = studio_drum_key_to_gm_note(&hit.key);
             let vel = ((hit.velocity.clamp(0.01, 1.0) * 127.0).round() as u8).clamp(1, 127);
             let drum_ch = track.channel.unwrap_or(9).min(15);
-            events.push((on_tick, 4, vec![0x90 | drum_ch, key, vel]));
+            events.push((on_tick, 5, vec![0x90 | drum_ch, key, vel]));
             events.push((off_tick, 2, vec![0x80 | drum_ch, key, 0]));
             exported_hits += 1;
         }
@@ -1211,6 +1392,7 @@ fn encode_smf_format1(req: &SmfRequest) -> Result<SmfEncoded, String> {
         note_count: exported_notes,
         hit_count: exported_hits,
         control_count: exported_controls,
+        keyswitch_count: exported_keyswitches,
         tempo_changes,
     })
 }
@@ -1320,6 +1502,7 @@ mod tests {
                 include_expression: true,
                 tracks: None,
                 channel_overrides: BTreeMap::new(),
+                ..Default::default()
             },
         )
         .expect("export homeward midi");
@@ -1328,6 +1511,7 @@ mod tests {
         assert!(full.track_count >= 6);
         assert!(full.note_count > 100);
         assert!(full.control_count > 100);
+        assert_eq!(full.keyswitch_count, 0);
         assert!(full.tempo_changes > 1);
         assert!(full
             .bytes
@@ -1349,6 +1533,7 @@ mod tests {
                 include_expression: false,
                 tracks: None,
                 channel_overrides: BTreeMap::new(),
+                ..Default::default()
             },
         )
         .expect("export without expression");
@@ -1366,6 +1551,7 @@ mod tests {
                 include_expression: true,
                 tracks: Some(vec![first_track.clone()]),
                 channel_overrides: BTreeMap::new(),
+                ..Default::default()
             },
         )
         .expect("filtered track export");
@@ -1395,6 +1581,7 @@ mod tests {
                 include_expression: true,
                 tracks: None,
                 channel_overrides: BTreeMap::new(),
+                ..Default::default()
             },
         )
         .expect("split track export");
@@ -1402,5 +1589,99 @@ mod tests {
         assert!(splits[0].filename.starts_with("01-"));
         assert!(splits[0].filename.ends_with(".mid"));
         assert!(splits[0].bytes.starts_with(b"MThd"));
+    }
+
+    #[test]
+    fn exports_keyswitch_and_uacc_articulation_maps_in_smf() {
+        let src = r#"
+maac 1;
+project ks_demo {
+  score = [0q, 8q]; rate = 48000Hz; tail = 1s;
+  tempo = &clock; meter = &metre; output = &mix:out;
+}
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+import orch { builtin = "std/orchestra/1.0.0"; }
+node violins { instrument = &orch.violins; }
+node mix { type = "core.sum/1"; config = { channels = 2; }; }
+connect c1 { from = &violins:out; to = &mix:in; }
+pattern phrase {
+  length = 8q;
+  note n1 { at = 0q; dur = 2q; pitch = D5; velocity = 0.8; }
+  note n2 { at = 2q; dur = 1/2q; pitch = E5; velocity = 0.75; }
+  note n3 { at = 4q; dur = 2q; pitch = F#5; velocity = 0.8; label = "pizz"; }
+}
+track vln { target = &violins:events; }
+place p1 { pattern = &phrase; track = &vln; at = 0q; count = 1; }
+"#;
+        let limits = PlanLimits::song();
+        let plan = crate::compile_bundle_artifact_with_limits(
+            &crate::SourceBundle::new("ks_demo.maac", src),
+            &limits,
+        )
+        .expect("compile ks_demo");
+        let labels = SourceLabelIndex::from_source(src);
+
+        // 1. BBCSO Strings keyswitches (notes 0, 1, 2)
+        let mut bindings = BTreeMap::new();
+        bindings.insert(
+            "violins".into(),
+            TrackArticulationBinding::auto("bbcso_strings"),
+        );
+        let ks_res = export_plan_to_midi(
+            &plan,
+            &limits,
+            &MidiExportOptions {
+                title: "ks_demo".into(),
+                include_expression: false,
+                articulation_bindings: bindings,
+                source_labels: labels.clone(),
+                ..Default::default()
+            },
+        )
+        .expect("export BBCSO keyswitch MIDI");
+        assert_eq!(ks_res.note_count, 3);
+        assert_eq!(ks_res.keyswitch_count, 3);
+        // Keyswitch NoteOn for MIDI 0 (`0x90, 0x00, 0x40`) must appear BEFORE D5 (`0x90, 74, ...`).
+        let ks0_pos = ks_res
+            .bytes
+            .windows(3)
+            .position(|w| w == [0x90, 0, 64])
+            .expect("BBCSO Long keyswitch note 0");
+        let d5_pos = ks_res
+            .bytes
+            .windows(2)
+            .position(|w| w == [0x90, 74])
+            .expect("D5 musical note");
+        assert!(
+            ks0_pos < d5_pos,
+            "keyswitch must precede musical note at tick 0"
+        );
+        assert!(ks_res.bytes.windows(3).any(|w| w == [0x90, 1, 64])); // Spiccato
+        assert!(ks_res.bytes.windows(3).any(|w| w == [0x90, 2, 64])); // Pizzicato
+
+        // 2. UACC Strings CC32 switches (CC32 = 1, 42, 56)
+        let mut uacc_bindings = BTreeMap::new();
+        uacc_bindings.insert(
+            "violins".into(),
+            TrackArticulationBinding::auto("uacc_strings"),
+        );
+        let uacc_res = export_plan_to_midi(
+            &plan,
+            &limits,
+            &MidiExportOptions {
+                title: "ks_demo".into(),
+                include_expression: false,
+                articulation_bindings: uacc_bindings,
+                source_labels: labels,
+                ..Default::default()
+            },
+        )
+        .expect("export UACC MIDI");
+        assert_eq!(uacc_res.keyswitch_count, 0);
+        assert_eq!(uacc_res.control_count, 3);
+        assert!(uacc_res.bytes.windows(3).any(|w| w == [0xB0, 32, 1])); // Long
+        assert!(uacc_res.bytes.windows(3).any(|w| w == [0xB0, 32, 42])); // Spiccato
+        assert!(uacc_res.bytes.windows(3).any(|w| w == [0xB0, 32, 56])); // Pizzicato
     }
 }

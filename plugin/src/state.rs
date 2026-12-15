@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use maac::articulation::{ArticulationMap, TrackArticulationBinding};
 use maac_workbench::score::ScoreTrackInfo;
 use nih_plug::params::persist::PersistentField;
 use serde::{Deserialize, Serialize};
@@ -128,6 +129,13 @@ pub struct PluginSessionState {
     /// and 14-bit Pitch Bend) to live MIDI Out and exported `.mid` clips.
     #[serde(default = "default_true")]
     pub emit_midi_expression: bool,
+    /// Per-track articulation / keyswitch map bindings keyed by MaaC node name.
+    #[serde(default)]
+    pub track_articulations: BTreeMap<String, TrackArticulationBinding>,
+    /// Optional custom articulation maps loaded from `.maac-artic.json` and persisted
+    /// inside the DAW project chunk for cross-machine portability.
+    #[serde(default)]
+    pub custom_articulation_maps: Vec<ArticulationMap>,
 }
 
 impl Default for PluginSessionState {
@@ -145,6 +153,8 @@ impl Default for PluginSessionState {
             selected_agent_bin: None,
             protect_melody_on_ai: true,
             emit_midi_expression: true,
+            track_articulations: BTreeMap::new(),
+            custom_articulation_maps: Vec::new(),
         }
     }
 }

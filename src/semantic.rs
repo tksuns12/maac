@@ -2183,6 +2183,7 @@ impl<'a> Validator<'a> {
                 "harmony",
                 "voicings",
                 "harmony_offset",
+                "velocity_ramp",
                 "label",
             ],
             &[],
@@ -2191,6 +2192,7 @@ impl<'a> Validator<'a> {
             self.expect_object_ref(field, "pattern", &["pattern"], path);
         }
         self.validate_supply(object, path);
+        self.validate_velocity_ramp(object, path);
         let mut at = None;
         if let Some(field) = object.field("at") {
             if let Some(value) = self.quantity(field, &[Unit::Q], path, "at") {
@@ -2234,6 +2236,7 @@ impl<'a> Validator<'a> {
                 "harmony",
                 "voicings",
                 "harmony_offset",
+                "velocity_ramp",
                 "label",
             ],
             &[],
@@ -2251,6 +2254,7 @@ impl<'a> Validator<'a> {
             self.expect_object_ref(field, "vary", &["vary"], path);
         }
         self.validate_supply(object, path);
+        self.validate_velocity_ramp(object, path);
         let mut at = None;
         if let Some(field) = object.field("at") {
             if let Some(value) = self.position_q_value(&field.value, path, "at") {
@@ -2286,6 +2290,55 @@ impl<'a> Validator<'a> {
                 "insert" => self.validate_insert(child, &child_path),
                 "automation" => self.validate_place_automation(child, &child_path),
                 _ => self.validate_misplaced_child(child, path),
+            }
+        }
+    }
+
+    fn validate_velocity_ramp(&mut self, object: &Object, path: &[String]) {
+        let Some(field) = object.field("velocity_ramp") else {
+            return;
+        };
+        let ValueKind::Tuple(items) = &field.value.kind else {
+            self.push(
+                DiagnosticCode::Unit,
+                "velocity_ramp must be a two-number tuple `(from, to)`",
+                Some(field.value.span),
+                path.to_vec(),
+                vec!["velocity_ramp".into()],
+            );
+            return;
+        };
+        if items.len() != 2 {
+            self.push(
+                DiagnosticCode::Unit,
+                "velocity_ramp must have exactly two dimensionless endpoints `(from, to)`",
+                Some(field.value.span),
+                path.to_vec(),
+                vec!["velocity_ramp".into()],
+            );
+            return;
+        }
+        let max_scale = BigRational::from_integer(4.into());
+        for item in items {
+            let ValueKind::Number(value) = &item.kind else {
+                self.push(
+                    DiagnosticCode::Unit,
+                    "velocity_ramp endpoints must be dimensionless numbers",
+                    Some(item.span),
+                    path.to_vec(),
+                    vec!["velocity_ramp".into()],
+                );
+                return;
+            };
+            if value < &BigRational::zero() || value > &max_scale {
+                self.push(
+                    DiagnosticCode::Range,
+                    "velocity_ramp endpoints must be from 0 to 4",
+                    Some(item.span),
+                    path.to_vec(),
+                    vec!["velocity_ramp".into()],
+                );
+                return;
             }
         }
     }
