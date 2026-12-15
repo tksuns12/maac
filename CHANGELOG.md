@@ -5,6 +5,55 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.11.1] — 2026-12-15
+
+Patch release unifying **built-in synth articulations (`F41`)** with external
+DAW keyswitch / UACC `CC32` articulation maps on a single node and track,
+hardening the `MaaC Studio` VST3 smoke test for asynchronous sample libraries,
+and syncing the `maac-audio` skill and CLI reference docs. Existing `maac 1`
+scores remain 100% backward-compatible with unchanged execution hashes and
+byte-identical offline WAV renders.
+
+### Added
+
+- **Built-In Articulation Presets Unified with External Keyswitches (`F41`, `src/library.rs`, `src/semantic.rs`, `src/compiler.rs`, `src/articulation.rs`, `tests/builtin_articulation.rs`):**
+  - `instrument`, instrument/kit `node`, and `core.sine/1` `node` declarations
+    now accept named `articulation <name> { params = { ... }; }` child presets
+    (or empty `articulation <name> {}` markers for external-keyswitch-only
+    switches), validating control names, units, ranges, and rejecting
+    reset-rate controls (`E_CAPABILITY`).
+  - `place` and nested `use` now accept optional `articulation = "<name>"`,
+    automatically lowering non-reset control overrides into deterministic
+    score-clock `step` parameter transitions, restoring node baseline values
+    afterward, breaking connected-bow (`synth.bow/1`) joins cleanly across
+    articulation boundaries, and diagnosing unknown names (`E_REFERENCE`) or
+    overlapping conflicting articulations / manual automations
+    (`E_AUTOMATION_WRITER`).
+  - `MaaC Arranger` and `maac export-midi` read the exact same authored
+    `articulation = "<name>"` field (including nested `use` inheritance) right
+    after explicit fixed track pins, so one score drives both built-in offline
+    synth previews and external VST3/AU/CLAP sample libraries.
+
+### Fixed
+
+- **Studio VST3 Smoke Test (`studio/src/plugins/vst3.rs`):**
+  `vst3_real_plugin_smoke_if_installed` now verifies lifecycle/state roundtrip
+  on asynchronous sample libraries (such as Spitfire BBCSO Discover) that output
+  silence on an immediate cold-start offline block, then continues scanning
+  remaining installed VST3 instruments for audible output and `Freeze -> .maac`
+  verification.
+
+### Documentation
+
+- Synced [`skills/maac-audio/SKILL.md`](skills/maac-audio/SKILL.md),
+  [`skills/maac-audio/references/syntax-and-instruments.md`](skills/maac-audio/references/syntax-and-instruments.md),
+  [`docs/reference.md`](docs/reference.md),
+  [`docs/ai-producer-guide.md`](docs/ai-producer-guide.md),
+  [`docs/plugins.md`](docs/plugins.md),
+  [`MaaC-1-Specification.md`](MaaC-1-Specification.md), and
+  [`docs/reports/ai-production-trial-t6.md`](docs/reports/ai-production-trial-t6.md)
+  (`F37`, `F41`, `F45`).
+
 ## [0.11.0] — 2026-12-15
 
 Minor workflow & DAW-interchange release adding **keyswitch and UACC `CC32`

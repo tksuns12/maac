@@ -1,6 +1,6 @@
 # MaaC 1 Syntax, Built-In Libraries & Analysis Reference
 
-Compact reference for `maac 0.11.0+`. For full language rules, run
+Compact reference for `maac 0.11.1+`. For full language rules, run
 `maac instruments <name> --library <id>` or consult `MaaC-1-Specification.md`.
 
 ## Minimal Project Skeleton

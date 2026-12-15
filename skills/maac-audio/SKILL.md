@@ -18,10 +18,10 @@ expressive Format 1 MIDI.
 
 ## Prerequisites
 
-Verify `maac` is installed (version `0.11.0+` recommended for `velocity_ramp`,
-`maac build --window/--preroll`, `maac calibrate`, keyswitch/UACC articulation
-maps, per-piece drum kit outputs, `harmony_offset`, filter `config.clamp`, and
-tempo jumps):
+Verify `maac` is installed (version `0.11.1+` recommended for built-in/external
+unified `articulation` presets, `velocity_ramp`, `maac build --window/--preroll`,
+`maac calibrate`, keyswitch/UACC articulation maps, per-piece drum kit outputs,
+`harmony_offset`, filter `config.clamp`, and tempo jumps):
 
 ```sh
 maac --version

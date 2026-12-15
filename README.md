@@ -40,7 +40,7 @@ measurements are plain text and JSON, the same workflow also pairs cleanly with
 scripts or external coding assistants (`Claude`, `Codex`, `Gemini`, etc.) if you
 use them.
 
-**Status:** experimental, version 0.11.0. Tested on macOS, Linux, and Windows,
+**Status:** experimental, version 0.11.1. Tested on macOS, Linux, and Windows,
 with prebuilt CLI binaries and DAW plugins for all three. The
 [changelog](CHANGELOG.md) records what has changed.
 
@@ -233,9 +233,9 @@ Download the plugin archive for your OS from the
 [latest release](https://github.com/tksuns12/maac/releases/latest) (each has a
 `.sha256` checksum and a one-click installer; see [docs/plugins.md](docs/plugins.md)):
 
-- **macOS Apple silicon (CLAP, VST3, AUv2):** `maac-plugins-v0.11.0-aarch64-apple-darwin.tar.gz` → unpack and run `Install-macOS.command`
-- **Windows x86_64 (CLAP, VST3):** `maac-plugins-v0.11.0-x86_64-pc-windows-msvc.zip` → unpack and run `.\install-windows.ps1`
-- **Linux x86_64 (CLAP, VST3):** `maac-plugins-v0.11.0-x86_64-unknown-linux-gnu.tar.gz` → unpack and run `bash install-linux.sh`
+- **macOS Apple silicon (CLAP, VST3, AUv2):** `maac-plugins-v0.11.1-aarch64-apple-darwin.tar.gz` → unpack and run `Install-macOS.command`
+- **Windows x86_64 (CLAP, VST3):** `maac-plugins-v0.11.1-x86_64-pc-windows-msvc.zip` → unpack and run `.\install-windows.ps1`
+- **Linux x86_64 (CLAP, VST3):** `maac-plugins-v0.11.1-x86_64-unknown-linux-gnu.tar.gz` → unpack and run `bash install-linux.sh`
 
 ### CLI (`maac`)
 
@@ -245,9 +245,9 @@ Apple silicon (`aarch64-apple-darwin`), Linux x86_64 / arm64 (glibc 2.35+), or
 Windows x86_64 (`.zip`). Each archive holds `maac` and the `examples` folder:
 
 ```sh
-curl -LO https://github.com/tksuns12/maac/releases/download/v0.11.0/maac-v0.11.0-aarch64-apple-darwin.tar.gz
-tar -xzf maac-v0.11.0-aarch64-apple-darwin.tar.gz
-cd maac-v0.11.0-aarch64-apple-darwin
+curl -LO https://github.com/tksuns12/maac/releases/download/v0.11.1/maac-v0.11.1-aarch64-apple-darwin.tar.gz
+tar -xzf maac-v0.11.1-aarch64-apple-darwin.tar.gz
+cd maac-v0.11.1-aarch64-apple-darwin
 ./maac --version
 ```
 
@@ -347,9 +347,9 @@ If you want to audition or edit `.maac` scores visually without opening a DAW,
 an optional standalone native Rust scratchpad ([**MaaC Studio**](studio/README.md))
 lives in the separate [`studio/`](studio/Cargo.toml) workspace (kept out of the
 core `maac` crate) with prebuilt release archives for macOS
-(`maac-studio-v0.11.0-aarch64-apple-darwin.tar.gz`), Linux
-(`maac-studio-v0.11.0-x86_64-unknown-linux-gnu.tar.gz`), and Windows
-(`maac-studio-v0.11.0-x86_64-pc-windows-msvc.zip`).
+(`maac-studio-v0.11.1-aarch64-apple-darwin.tar.gz`), Linux
+(`maac-studio-v0.11.1-x86_64-unknown-linux-gnu.tar.gz`), and Windows
+(`maac-studio-v0.11.1-x86_64-pc-windows-msvc.zip`).
 
 <details>
 <summary>MaaC Studio features, screenshots &amp; Freeze → .maac walkthrough</summary>
