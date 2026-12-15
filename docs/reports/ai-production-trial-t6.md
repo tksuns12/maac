@@ -128,13 +128,13 @@ Friction numbers continue from T5.
 
 | ID | Problem | Status |
 | --- | --- | --- |
-| F36 | A part that enters halfway through a harmony reads the harmony from its own start. The trombones, placed at bar 17 with the harmony that begins at bar 13, failed with `E_REFERENCE`. The workaround is `late_pad`, a 32-beat pattern that rests for 16 beats, placed at bar 13 | Open; a convenience |
+| F36 | A part that enters halfway through a harmony reads the harmony from its own start. The trombones, placed at bar 17 with the harmony that begins at bar 13, failed with `E_REFERENCE`. The workaround is `late_pad`, a 32-beat pattern that rests for 16 beats, placed at bar 13 | Fixed in `v0.10.0`: `use` and `place` accept optional `harmony_offset` (in `q` units, default `0q`) alongside `harmony` for mid-progression entry |
 | F37 | Nodes and instruments share one namespace, so a node `flute` and an instrument `flute` are `E_DUPLICATE_ID`. All seven instruments were renamed | Open; a convenience |
 | F38 | The theme pattern carries a pressure swell for the horns. Reused on the flute, it failed with `E_CAPABILITY` until the flute gained a `synth.pressure/1` node | Open; works as specified |
-| F39 | A crescendo across a roll's `count` repetitions cannot ramp velocity. The rolls moved to a node of their own, shaped by level automation | Open; a convenience |
-| F40 | A limiter's `gain` cannot be negative (`E_RANGE`), so lowering the master's input needed a separate trim | Open; minor |
-| F41 | Articulations need separate nodes. Short strings were their own nodes, with an attack of 8–12 ms, so one section was split across nodes and tracks | Open; the [bowed strings proposal](../design/bowed-strings-proposal.md#4-the-instruments-stdorchestra100) keeps it |
-| F42 | Instruments built in a song need calibrating by hand. Seven one-instrument files, measured one by one, read from −30.7 to −14.2 LUFS for the same phrase | Open |
+| F39 | A crescendo across a roll's `count` repetitions cannot ramp velocity. The rolls moved to a node of their own, shaped by level automation | Fixed: `place` and `use` accept optional `velocity_ramp = (from, to)` for exact rational velocity ramps across repetitions and spans |
+| F40 | A limiter's `gain` cannot be negative (`E_RANGE`), so lowering the master's input needed a separate trim | Fixed in `v0.10.0`: `fx.limiter/1` `params.gain` now accepts `-24..+24 dB` |
+| F41 | Articulations need separate nodes. Short strings were their own nodes, with an attack of 8–12 ms, so one section was split across nodes and tracks | Open in built-in synths; external DAW sample libraries now support per-track keyswitch / UACC `CC32` articulation maps in `MaaC Arranger` and `maac export-midi` |
+| F42 | Instruments built in a song need calibrating by hand. Seven one-instrument files, measured one by one, read from −30.7 to −14.2 LUFS for the same phrase | Fixed: `maac calibrate` automatically renders each custom `instrument` on the reference phrase, measures BS.1770-5 integrated LUFS, and recommends the exact gain multiplier and `level` default |
 | F43 | `maac analyze` took 200 s for 128 s of music with 17 sources, and `maac deliver` 189 s. Every mix iteration waits for both | Open |
 | F44 | `synth.pluck/1` is a guitar string. A harp from it reads as a guitar | Fixed in the song with `synth.modal/1`. The harp joins a library in the [bowed strings proposal](../design/bowed-strings-proposal.md#4-the-instruments-stdorchestra100) |
 | F45 | `synth.modal/1`'s `stretch` turns a harp into a bell. At 1/5000, a D3's 24th mode sat 94 cents sharp, which the owner heard as "metallic" | Open; the guide should say that a harp needs `stretch = 0` |
