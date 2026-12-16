@@ -40,7 +40,7 @@ measurements are plain text and JSON, the same workflow also pairs cleanly with
 scripts or external coding assistants (`Claude`, `Codex`, `Gemini`, etc.) if you
 use them.
 
-**Status:** experimental, version 0.12.0. Tested on macOS, Linux, and Windows,
+**Status:** experimental, version 0.13.0. Tested on macOS, Linux, and Windows,
 with prebuilt CLI binaries and DAW plugins for all three. The
 [changelog](CHANGELOG.md) records what has changed.
 
@@ -233,9 +233,9 @@ Download the plugin archive for your OS from the
 [latest release](https://github.com/tksuns12/maac/releases/latest) (each has a
 `.sha256` checksum and a one-click installer; see [docs/plugins.md](docs/plugins.md)):
 
-- **macOS Apple silicon (CLAP, VST3, AUv2):** `maac-plugins-v0.12.0-aarch64-apple-darwin.tar.gz` → unpack and run `Install-macOS.command`
-- **Windows x86_64 (CLAP, VST3):** `maac-plugins-v0.12.0-x86_64-pc-windows-msvc.zip` → unpack and run `.\install-windows.ps1`
-- **Linux x86_64 (CLAP, VST3):** `maac-plugins-v0.12.0-x86_64-unknown-linux-gnu.tar.gz` → unpack and run `bash install-linux.sh`
+- **macOS Apple silicon (CLAP, VST3, AUv2):** `maac-plugins-v0.13.0-aarch64-apple-darwin.tar.gz` → unpack and run `Install-macOS.command`
+- **Windows x86_64 (CLAP, VST3):** `maac-plugins-v0.13.0-x86_64-pc-windows-msvc.zip` → unpack and run `.\install-windows.ps1`
+- **Linux x86_64 (CLAP, VST3):** `maac-plugins-v0.13.0-x86_64-unknown-linux-gnu.tar.gz` → unpack and run `bash install-linux.sh`
 
 ### CLI (`maac`)
 
@@ -253,9 +253,9 @@ curl -fsSL https://raw.githubusercontent.com/tksuns12/maac/main/install.sh | sh
 Each archive holds `maac` and the `examples` folder:
 
 ```sh
-curl -LO https://github.com/tksuns12/maac/releases/download/v0.12.0/maac-v0.12.0-aarch64-apple-darwin.tar.gz
-tar -xzf maac-v0.12.0-aarch64-apple-darwin.tar.gz
-cd maac-v0.12.0-aarch64-apple-darwin
+curl -LO https://github.com/tksuns12/maac/releases/download/v0.13.0/maac-v0.13.0-aarch64-apple-darwin.tar.gz
+tar -xzf maac-v0.13.0-aarch64-apple-darwin.tar.gz
+cd maac-v0.13.0-aarch64-apple-darwin
 ./maac --version
 ```
 
@@ -269,8 +269,8 @@ quarantines a binary downloaded with a web browser; run
 cargo install maac --locked
 ```
 
-This installs only `maac`. To follow the quick start you need the `examples`
-folder, which is in the repository and in each release archive.
+This installs `maac` with built-in starter templates — run `maac init my-bgm --template game-bgm`
+to scaffold a runnable score anywhere without cloning the repository.
 
 **From source,** on any platform with a current stable
 [Rust toolchain](https://rustup.rs); with rustup, the build uses the version in
@@ -297,24 +297,29 @@ npx skills add tksuns12/maac
 
 ## Quick start
 
-From the repository root, or the unpacked archive, render `examples/hello.maac`
-and listen to `hello.wav` in any audio player:
+Scaffold a starter project anywhere (no repo clone needed) or render an example
+from the repository:
 
 ```sh
-maac build examples/hello.maac -o hello.wav
+maac init --list
+maac init my-bgm --template game-bgm
+maac build my-bgm/main.maac --loop-wrap --format ogg --profile song -o bgm.ogg
 ```
 
-Render complete built-in songs:
+Watch a score and auto-rebuild audio (or batch SFX) with live LUFS/True Peak
+telemetry on every save — ideal when Godot/Unity hot-reloads `assets/audio/`:
 
 ```sh
-maac build examples/ferry/ferry.maac --profile song -o ferry.wav   # a rock ballad
-maac build examples/lofi/lofi.maac --profile song -o lofi.wav      # a lo-fi track
+maac watch my-bgm/main.maac -o assets/audio/bgm.ogg --loop-wrap --analyze
+maac watch sfx.maac --sfx-dir assets/audio/sfx/ --format ogg --trim-silence --variations 3
 ```
 
-Export expressive Format 1 MIDI (with `CC1`/`CC11`/`CC74`, Pitch Bend, and tempo
-ramps) for external DAW instruments:
+Import an existing `.mid` file into editable `.maac` source, or export
+expressive Format 1 MIDI (with `CC1`/`CC11`/`CC74`, Pitch Bend, and tempo ramps)
+for external DAW instruments:
 
 ```sh
+maac import-midi melody.mid -o song.maac
 maac export-midi examples/homeward/homeward.maac --profile song -o homeward.mid
 maac export-midi examples/homeward/homeward.maac --profile song --split-tracks -o stems_midi/
 ```
@@ -332,13 +337,23 @@ maac listen --diff           # Before -> After deltas & resolved/new clashes
 maac --json listen           # structured JSON for scripts and coding tools
 ```
 
-Export seamless looping game BGM or sample-locked vertical-remixing stems
-(folds release/reverb tails back onto bar 1 and embeds a standard RIFF `smpl`
-loop chunk recognized by Godot, Unity, Unreal, FMOD, and Wwise):
+Export seamless looping game BGM (WAV with RIFF `smpl` loop chunk or compressed
+pure-Rust Ogg Vorbis with `LOOPSTART`/`LOOPLENGTH` Vorbis Comments),
+sample-locked vertical-remixing stems, or batch-sliced game SFX variations:
 
 ```sh
-maac build skills/maac-audio/examples/game-bgm-stems.maac --loop-wrap --format pcm16 --profile song -o bgm_loop.wav
+maac build skills/maac-audio/examples/game-bgm-stems.maac --loop-wrap --format ogg --profile song -o bgm_loop.ogg
 maac deliver skills/maac-audio/examples/game-bgm-stems.maac --delivery layers --loop-wrap --profile song --output-dir out/
+maac export-sfx skills/maac-audio/examples/game-sfx-pack.maac -o out/sfx/ --format ogg --trim-silence --variations 3 --pitch-jitter-cents 35 --manifest --profile song
+```
+
+Import local `.sf2` / `.sfz` SoundFonts directly from the CLI into SHA-256
+pinned MaaC libraries (inline WAV by default, or full-resolution uncompressed
+samples via `--disk-media`):
+
+```sh
+maac import-soundfont GeneralUser.sf2 --list-presets
+maac import-soundfont GeneralUser.sf2 --bank 0 --program 0 --disk-media -o my_project/
 ```
 
 Browse built-in instruments and their controls:
@@ -356,9 +371,11 @@ maac compile examples/hello.maac -o hello.performance.json
 maac render hello.performance.json -o hello.wav --force
 ```
 
-Renders are 48 kHz float WAV by default; `--format pcm16` writes 16-bit.
-Existing files are kept unless you pass `--force`. Long songs need
-`--profile song`, which raises the render-work allowance.
+Renders are 48 kHz float WAV by default; `--format pcm16` writes 16-bit WAV and
+`--format ogg` writes pure-Rust Ogg Vorbis (with `LOOPSTART`/`LOOPLENGTH` tags
+when paired with `--loop-wrap`). Existing files are kept unless you pass
+`--force`. Long songs need `--profile song`, which raises the render-work
+allowance.
 
 ## Optional companion: MaaC Studio
 
@@ -366,9 +383,9 @@ If you want to audition or edit `.maac` scores visually without opening a DAW,
 an optional standalone native Rust scratchpad ([**MaaC Studio**](studio/README.md))
 lives in the separate [`studio/`](studio/Cargo.toml) workspace (kept out of the
 core `maac` crate) with prebuilt release archives for macOS
-(`maac-studio-v0.12.0-aarch64-apple-darwin.tar.gz`), Linux
-(`maac-studio-v0.12.0-x86_64-unknown-linux-gnu.tar.gz`), and Windows
-(`maac-studio-v0.12.0-x86_64-pc-windows-msvc.zip`).
+(`maac-studio-v0.13.0-aarch64-apple-darwin.tar.gz`), Linux
+(`maac-studio-v0.13.0-x86_64-unknown-linux-gnu.tar.gz`), and Windows
+(`maac-studio-v0.13.0-x86_64-pc-windows-msvc.zip`).
 
 <details>
 <summary>MaaC Studio features, screenshots &amp; Freeze → .maac walkthrough</summary>

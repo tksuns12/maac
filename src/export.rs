@@ -1134,6 +1134,269 @@ pub(crate) fn render_wav_to_path_disk_media_loop_wrapped(
     })
 }
 
+/// Atomically publish an interleaved `f64` buffer as a pure-Rust Ogg Vorbis
+/// (`.ogg`) file, optionally embedding `LOOPSTART=0` and `LOOPLENGTH=<frames>`
+/// Vorbis Comments when `loop_tags` is true.
+pub(crate) fn write_f64_buffer_to_ogg_path(
+    path: &Path,
+    sample_rate_hz: u32,
+    channels: u8,
+    force: bool,
+    samples: &[f64],
+    loop_tags: bool,
+) -> Result<u64, ExportError> {
+    publish_wav_with(path, force, |file| {
+        crate::ogg_vorbis::write_f64_buffer_to_ogg(
+            file,
+            sample_rate_hz,
+            channels,
+            samples,
+            loop_tags,
+            crate::ogg_vorbis::DEFAULT_VORBIS_QUALITY,
+        )
+    })
+}
+
+fn collect_f64_frames_with_renderer<R>(
+    channels: u8,
+    total_frames: u64,
+    loop_frames: Option<u64>,
+    range: Option<FrameRange>,
+    render_start: u64,
+    render: R,
+) -> Result<Vec<f64>, ExportError>
+where
+    R: FnOnce(&mut dyn FnMut(&[f64]) -> dsp::Result<()>) -> dsp::Result<()>,
+{
+    let ch = usize::from(channels);
+    if let Some(loop_len) = loop_frames {
+        let loop_usize = usize::try_from(loop_len).map_err(|_| ExportError::Wav {
+            message: "loop-wrap frame count exceeds memory addressing".into(),
+        })?;
+        let total_samples = loop_usize.checked_mul(ch).ok_or_else(|| ExportError::Wav {
+            message: "loop-wrap buffer size overflowed".into(),
+        })?;
+        let mut folded = vec![0.0_f64; total_samples];
+        let mut frame_idx = 0u64;
+        let mut cb_err: Option<ExportError> = None;
+        let res = render(&mut |frame| {
+            if frame.len() != ch {
+                cb_err = Some(ExportError::FrameShape {
+                    expected: ch,
+                    actual: frame.len(),
+                });
+                return Err(RenderError::Callback(
+                    "audio frame channel count mismatch".into(),
+                ));
+            }
+            let target = (frame_idx % loop_len) as usize;
+            let base = target * ch;
+            for (c, &s) in frame.iter().enumerate() {
+                if !s.is_finite() {
+                    cb_err = Some(ExportError::Nonfinite {
+                        frame: frame_idx,
+                        channel: c,
+                    });
+                    return Err(RenderError::Callback("nonfinite audio sample".into()));
+                }
+                folded[base + c] += s;
+            }
+            frame_idx += 1;
+            Ok(())
+        });
+        if let Some(err) = cb_err {
+            return Err(err);
+        }
+        res.map_err(ExportError::Render)?;
+        return Ok(folded);
+    }
+
+    let (start_frame, end_frame) = match range {
+        Some(r) => (r.start_frame, r.end_frame),
+        None => (0, total_frames),
+    };
+    let out_frames = end_frame.saturating_sub(start_frame);
+    let out_usize = usize::try_from(out_frames).map_err(|_| ExportError::Wav {
+        message: "output frame count exceeds memory addressing".into(),
+    })?;
+    let cap = out_usize.checked_mul(ch).ok_or_else(|| ExportError::Wav {
+        message: "output buffer size overflowed".into(),
+    })?;
+    let mut buf = Vec::with_capacity(cap);
+    let mut frame_idx = render_start;
+    let mut cb_err: Option<ExportError> = None;
+    let res = render(&mut |frame| {
+        if frame.len() != ch {
+            cb_err = Some(ExportError::FrameShape {
+                expected: ch,
+                actual: frame.len(),
+            });
+            return Err(RenderError::Callback(
+                "audio frame channel count mismatch".into(),
+            ));
+        }
+        if frame_idx >= start_frame && frame_idx < end_frame {
+            for (c, &s) in frame.iter().enumerate() {
+                if !s.is_finite() {
+                    cb_err = Some(ExportError::Nonfinite {
+                        frame: frame_idx,
+                        channel: c,
+                    });
+                    return Err(RenderError::Callback("nonfinite audio sample".into()));
+                }
+                buf.push(s);
+            }
+        }
+        frame_idx += 1;
+        Ok(())
+    });
+    if let Some(err) = cb_err {
+        return Err(err);
+    }
+    res.map_err(ExportError::Render)?;
+    Ok(buf)
+}
+
+/// Render a compiled performance plan artifact directly to a pure-Rust Ogg
+/// Vorbis (`.ogg`) file, supporting optional `--loop-wrap` (with `LOOPSTART` /
+/// `LOOPLENGTH` Vorbis Comments) or `--window` / frame-range excerpts.
+pub fn render_ogg_to_path_artifact_with_limits(
+    plan: &PlanArtifact,
+    path: impl AsRef<Path>,
+    force: bool,
+    loop_wrap: bool,
+    range: Option<FrameRange>,
+    limits: &PlanLimits,
+) -> Result<u64, ExportError> {
+    let view = plan.view();
+    let output = view.output;
+    let loop_frames = if loop_wrap {
+        Some(score_loop_frames(view, limits)?)
+    } else {
+        None
+    };
+    let validated_range = match range {
+        Some(r) => Some(validate_frame_range(r, output.total_frames)?),
+        None => None,
+    };
+    let path = path.as_ref();
+    if !force && path_exists(path)? {
+        return Err(ExportError::OutputExists {
+            path: path.to_owned(),
+        });
+    }
+    let mut engine = dsp::DspEngine::new_for_view(view, limits).map_err(ExportError::Render)?;
+    let (render_start, samples) = if let Some(r) = validated_range {
+        let span = dsp::RenderSpan {
+            start: r.render_start(),
+            end: if r.preroll_frames == 0 {
+                output.total_frames
+            } else {
+                r.end_frame
+            },
+        };
+        let buf = collect_f64_frames_with_renderer(
+            output.channels,
+            output.total_frames,
+            None,
+            Some(r),
+            span.start,
+            |cb| {
+                if span.start >= span.end {
+                    return Ok(());
+                }
+                engine.render_span(span, cb)
+            },
+        )?;
+        (span.start, buf)
+    } else {
+        let buf = collect_f64_frames_with_renderer(
+            output.channels,
+            output.total_frames,
+            loop_frames,
+            None,
+            0,
+            |cb| engine.render(cb),
+        )?;
+        (0, buf)
+    };
+    let _ = render_start;
+    write_f64_buffer_to_ogg_path(
+        path,
+        output.sample_rate_hz,
+        output.channels,
+        force,
+        &samples,
+        loop_wrap,
+    )
+}
+
+pub(crate) fn render_ogg_to_path_disk_media(
+    plan: &DiskMediaPlan,
+    path: impl AsRef<Path>,
+    force: bool,
+    loop_wrap: bool,
+    range: Option<FrameRange>,
+    limits: &PlanLimits,
+) -> Result<u64, ExportError> {
+    let output = plan.output();
+    let loop_frames = if loop_wrap {
+        Some(score_loop_frames(plan.view(), limits)?)
+    } else {
+        None
+    };
+    let validated_range = match range {
+        Some(r) => Some(validate_frame_range(r, output.total_frames)?),
+        None => None,
+    };
+    let path = path.as_ref();
+    if !force && path_exists(path)? {
+        return Err(ExportError::OutputExists {
+            path: path.to_owned(),
+        });
+    }
+    let samples = if let Some(r) = validated_range {
+        let span = dsp::RenderSpan {
+            start: r.render_start(),
+            end: if r.preroll_frames == 0 {
+                output.total_frames
+            } else {
+                r.end_frame
+            },
+        };
+        collect_f64_frames_with_renderer(
+            output.channels,
+            output.total_frames,
+            None,
+            Some(r),
+            span.start,
+            |cb| {
+                if span.start >= span.end {
+                    return Ok(());
+                }
+                plan.render_span(span, cb)
+            },
+        )?
+    } else {
+        collect_f64_frames_with_renderer(
+            output.channels,
+            output.total_frames,
+            loop_frames,
+            None,
+            0,
+            |cb| plan.render(cb),
+        )?
+    };
+    write_f64_buffer_to_ogg_path(
+        path,
+        output.sample_rate_hz,
+        output.channels,
+        force,
+        &samples,
+        loop_wrap,
+    )
+}
+
 fn render_wav_for_view(
     plan: PlanView<'_>,
     path: &Path,

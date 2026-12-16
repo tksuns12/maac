@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "maac"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "cap-std",
  "clap",
@@ -2556,6 +2556,7 @@ dependencies = [
  "num-integer",
  "num-rational",
  "num-traits",
+ "oxideav-vorbis",
  "serde",
  "serde_json",
  "sha2",
@@ -2564,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "maac-studio"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "cpal",
  "hound",
@@ -2584,7 +2585,7 @@ dependencies = [
 
 [[package]]
 name = "maac-workbench"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "maac",
  "notify",
@@ -3346,6 +3347,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
 dependencies = [
  "ttf-parser",
+]
+
+[[package]]
+name = "oxideav-core"
+version = "0.1.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7b2a6947a75b82bf8acc0e04caf64d3a7d97a77475bc79f7ea58e810e4c10da"
+dependencies = [
+ "bytemuck",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "oxideav-ogg"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbc58c92abfc18cbaad7c7416a9410e288cdcbce47bf99eccd45dea6d3291432"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
+name = "oxideav-vorbis"
+version = "0.0.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d35f45857cc041c2c4944c1c1ba51a9ff82306d396b52e3aa44624ef3a80eb1"
+dependencies = [
+ "oxideav-core",
+ "oxideav-ogg",
 ]
 
 [[package]]

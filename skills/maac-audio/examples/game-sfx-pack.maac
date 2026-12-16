@@ -2,7 +2,10 @@ maac 1;
 
 // Starter custom-synthesized game SFX showcase:
 // 0q: UI click | 2q: Coin pickup (2-note chime) | 4q: Jump sweep | 6q: Hit thud
-// Copy any `instrument` block into its own short `.maac` file to export individual SFX WAVs.
+// Export all 4 clips individually (with silence trimming & seed variations):
+//   maac export-sfx game-sfx-pack.maac -o out/sfx/ --format pcm16 --trim-silence --variations 3 --profile song
+// Or export compressed Ogg Vorbis directly for Godot / Unity / web games:
+//   maac export-sfx game-sfx-pack.maac -o out/sfx/ --format ogg --trim-silence --variations 3 --profile song
 
 project sfx_pack {
   score = [0q, 8q];
@@ -181,3 +184,9 @@ place pl_click { pattern = &p_click_pat; track = &t_click; at = 0q; }
 place pl_coin { pattern = &p_coin_pat; track = &t_coin; at = 2q; }
 place pl_jump { pattern = &p_jump_pat; track = &t_jump; at = 4q; }
 place pl_hit { pattern = &p_hit_pat; track = &t_hit; at = 6q; }
+
+// Named regions let `maac export-sfx` slice each sound effect automatically.
+region click { span = [0q, 2q]; label = "UI Click"; }
+region coin { span = [2q, 4q]; label = "Coin Pickup"; }
+region jump { span = [4q, 6q]; label = "Jump Sweep"; }
+region hit { span = [6q, 8q]; label = "Impact Thud"; }

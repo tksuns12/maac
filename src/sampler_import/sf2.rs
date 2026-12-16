@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::{sanitize_maac_ident, ImportedInstrument, ImportedSample, ImportedZone};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Sf2PresetInfo {
     pub bank: u16,
     pub program: u16,

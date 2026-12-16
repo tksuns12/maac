@@ -70,15 +70,17 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = ProfileArg::Default)]
         profile: ProfileArg,
     },
-    /// Validate an imported performance plan and stream it to WAV.
+    /// Validate an imported performance plan and stream it to WAV or Ogg Vorbis.
     Render {
         input: PathBuf,
         #[arg(short = 'o', long)]
         output: PathBuf,
+        /// Output audio encoding (`float32`, `pcm16`, or `ogg`).
         #[arg(long, value_enum, default_value_t = FormatArg::Float32)]
         format: FormatArg,
         /// Fold the release/reverb tail back onto bar 1 for a seamless loop and
-        /// embed a RIFF `smpl` loop chunk.
+        /// embed a RIFF `smpl` loop chunk (WAV) or `LOOPSTART`/`LOOPLENGTH`
+        /// Vorbis Comments (OGG).
         #[arg(long)]
         loop_wrap: bool,
         #[arg(long)]
@@ -87,12 +89,13 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = ProfileArg::Default)]
         profile: ProfileArg,
     },
-    /// Resolve and compile a composition bundle directly to WAV.
+    /// Resolve and compile a composition bundle directly to WAV or Ogg Vorbis.
     Build {
         /// Source file or project directory (defaults to main.maac in cwd).
         input: Option<PathBuf>,
         #[arg(short = 'o', long)]
         output: PathBuf,
+        /// Output audio encoding (`float32`, `pcm16`, or `ogg`).
         #[arg(long, value_enum, default_value_t = FormatArg::Float32)]
         format: FormatArg,
         /// Render only a score window: `region:ID` or `bars:FIRST-LAST`.
@@ -103,7 +106,8 @@ pub enum Command {
         #[arg(long, value_name = "SECONDS", requires = "window")]
         preroll: Option<f64>,
         /// Fold the release/reverb tail back onto bar 1 for a seamless loop and
-        /// embed a RIFF `smpl` loop chunk.
+        /// embed a RIFF `smpl` loop chunk (WAV) or `LOOPSTART`/`LOOPLENGTH`
+        /// Vorbis Comments (OGG).
         #[arg(long, conflicts_with = "window")]
         loop_wrap: bool,
         #[arg(long)]
@@ -138,14 +142,16 @@ pub enum Command {
         /// Write spectrogram and piano-roll PNG files to this directory.
         #[arg(long)]
         images: Option<PathBuf>,
-        /// Also write the project output WAV during the same single render pass.
-        #[arg(long, value_name = "WAV")]
+        /// Also write the project output WAV (or OGG with `--format ogg`)
+        /// during the same single render pass.
+        #[arg(long, value_name = "AUDIO")]
         write_wav: Option<PathBuf>,
-        /// With --write-wav: WAV sample encoding (`float32` or `pcm16`).
+        /// With --write-wav: output audio encoding (`float32`, `pcm16`, or `ogg`).
         #[arg(long, value_enum, default_value_t = FormatArg::Float32, requires = "write_wav")]
         format: FormatArg,
         /// With --write-wav: fold the release/reverb tail back onto bar 1 for a
-        /// seamless loop and embed a RIFF `smpl` loop chunk.
+        /// seamless loop and embed a RIFF `smpl` loop chunk (WAV) or
+        /// `LOOPSTART`/`LOOPLENGTH` Vorbis Comments (OGG).
         #[arg(long, requires = "write_wav", conflicts_with = "window")]
         loop_wrap: bool,
         /// Replace existing image or `--write-wav` files.
@@ -378,6 +384,186 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = ProfileArg::Song)]
         profile: ProfileArg,
     },
+    /// Import a SoundFont (`.sf2`) or SFZ (`.sfz`) sample instrument into a MaaC library.
+    ImportSoundfont {
+        /// Path to a local `.sf2` or `.sfz` instrument file.
+        input: PathBuf,
+        /// List available `(bank, program, name)` presets in an `.sf2` file without writing files.
+        #[arg(long)]
+        list_presets: bool,
+        /// Target MaaC project root where `imported/<slug>/` will be written (default: `.`).
+        #[arg(short = 'o', long, default_value = ".")]
+        output_dir: PathBuf,
+        /// SoundFont bank number to import (`.sf2` only, default `0`).
+        #[arg(long, default_value_t = 0)]
+        bank: u16,
+        /// SoundFont program number to import (`.sf2` only, default `0`).
+        #[arg(long, default_value_t = 0)]
+        program: u16,
+        /// Explicit MaaC identifier for the emitted folder and instrument slug.
+        #[arg(long)]
+        name: Option<String>,
+        /// Emit full-resolution `pcm_f32le_interleaved/1` samples without decimation
+        /// (use with `maac build --disk-media`).
+        #[arg(long)]
+        disk_media: bool,
+        /// Overwrite an existing `imported/<slug>/<slug>.maac`.
+        #[arg(long)]
+        force: bool,
+        /// Finite execution-work allowance used to validate the emitted library.
+        #[arg(long, value_enum, default_value_t = ProfileArg::Song)]
+        profile: ProfileArg,
+    },
+    /// Batch-export named `region`s (or whole score) as game-ready SFX clips
+    /// with optional silence trimming and deterministic seed/pitch variations.
+    ExportSfx {
+        /// Source file or project directory (defaults to main.maac in cwd).
+        input: Option<PathBuf>,
+        /// Output directory for exported SFX files (created if missing).
+        #[arg(short = 'o', long)]
+        output_dir: PathBuf,
+        /// Output audio encoding (`float32`, `pcm16`, or `ogg`).
+        #[arg(long, value_enum, default_value_t = FormatArg::Float32)]
+        format: FormatArg,
+        /// Export only the named `region` ID(s); repeat to select several (default: all regions, or whole score).
+        #[arg(long = "region")]
+        regions: Vec<String>,
+        /// Number of deterministic variations to generate per clip (`1..=64`).
+        #[arg(long, default_value_t = 1)]
+        variations: u32,
+        /// Integer offset added to every `seed = N` field per variation step (default `1`).
+        #[arg(long, default_value_t = 1)]
+        seed_stride: u32,
+        /// Deterministic micro-pitch jitter (`±cents`, `0..=200`) applied to variations `2..=N`.
+        #[arg(long, default_value_t = 0.0)]
+        pitch_jitter_cents: f64,
+        /// Trim leading and trailing dead silence for zero-latency game playback.
+        #[arg(long)]
+        trim_silence: bool,
+        /// Silence gate threshold in dBFS used with `--trim-silence` (default `-60.0`).
+        #[arg(long, default_value_t = -60.0, allow_hyphen_values = true)]
+        silence_threshold_db: f64,
+        /// Trailing decay pad in milliseconds kept after trimming (default `10.0`).
+        #[arg(long, default_value_t = 10.0)]
+        pad_ms: f64,
+        /// Also write `sfx-manifest.json` inside `--output-dir`.
+        #[arg(long)]
+        manifest: bool,
+        /// Replace existing output files.
+        #[arg(long)]
+        force: bool,
+        /// Root used to resolve project-relative imports and assets.
+        #[arg(long)]
+        project_root: Option<PathBuf>,
+        /// Finite execution-work allowance; other resource limits stay unchanged.
+        #[arg(long, value_enum, default_value_t = ProfileArg::Song)]
+        profile: ProfileArg,
+    },
+    /// Import a Standard MIDI File (`.mid`) into a ready-to-compile `.maac` score.
+    ImportMidi {
+        /// Path to a local `.mid` or `.midi` file.
+        input: PathBuf,
+        /// Output `.maac` source file path.
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+        /// Explicit MaaC project identifier (defaults to input filename stem).
+        #[arg(long)]
+        name: Option<String>,
+        /// Quantization subdivisions per quarter note (`48` = 16ths + triplets [default], `1..=192`).
+        #[arg(long, default_value_t = crate::midi_import::DEFAULT_IMPORT_SUBDIV_PER_Q)]
+        subdiv: u16,
+        /// Skip compiling the generated `.maac` score before publishing.
+        #[arg(long)]
+        no_verify: bool,
+        /// Replace an existing output `.maac` file.
+        #[arg(long)]
+        force: bool,
+        /// Finite execution-work allowance used to validate the generated score.
+        #[arg(long, value_enum, default_value_t = ProfileArg::Song)]
+        profile: ProfileArg,
+    },
+    /// Scaffold a ready-to-build MaaC starter project from a built-in template.
+    Init {
+        /// Destination `.maac` file or project directory (writes `<DIR>/main.maac`; defaults to `main.maac`).
+        output: Option<PathBuf>,
+        /// Starter template (`game-bgm`, `game-stems`, `sfx-pack`, `hello`, `christmas`).
+        #[arg(short = 't', long, value_enum, default_value_t = TemplateArg::GameBgm)]
+        template: TemplateArg,
+        /// List available built-in templates without writing files.
+        #[arg(long)]
+        list: bool,
+        /// Replace an existing output file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Watch a `.maac` project and auto-rebuild audio / SFX clips (with optional mix analysis) on every save.
+    Watch {
+        /// Source file or project directory (defaults to main.maac in cwd).
+        input: Option<PathBuf>,
+        /// Output WAV or OGG audio file to rebuild on every save (format inferred from `.ogg` if `--format` is omitted).
+        #[arg(short = 'o', long, conflicts_with = "sfx_dir")]
+        output: Option<PathBuf>,
+        /// Output directory for continuous `export-sfx` batch slicing on every save.
+        #[arg(long, conflicts_with = "output")]
+        sfx_dir: Option<PathBuf>,
+        /// Output encoding (`float32`, `pcm16`, or `ogg`; defaults to `ogg` for `.ogg` output paths, else `float32`).
+        #[arg(long, value_enum)]
+        format: Option<FormatArg>,
+        /// With `-o`: fold release/reverb tail onto bar 1 and embed loop metadata (`smpl` or `LOOPSTART`/`LOOPLENGTH`).
+        #[arg(long, conflicts_with_all = ["sfx_dir", "window"])]
+        loop_wrap: bool,
+        /// With `-o`: rebuild only a score window (`region:ID` or `bars:FIRST-LAST`).
+        #[arg(long, conflicts_with = "sfx_dir")]
+        window: Option<String>,
+        /// With `--window`: approximate preroll seconds before the window.
+        #[arg(long, value_name = "SECONDS", requires = "window")]
+        preroll: Option<f64>,
+        /// Measure and report integrated LUFS, true peak, and mix findings on each rebuild (single-pass with `-o`).
+        #[arg(long, conflicts_with = "sfx_dir")]
+        analyze: bool,
+        /// With `--analyze`: lead `node:port` to measure against its mix point; repeat for multiple.
+        #[arg(long = "lead")]
+        leads: Vec<String>,
+        /// With `--sfx-dir`: export only named `region` ID(s).
+        #[arg(long = "region")]
+        regions: Vec<String>,
+        /// With `--sfx-dir`: number of deterministic variations per clip (`1..=64`).
+        #[arg(long, default_value_t = 1)]
+        variations: u32,
+        /// With `--sfx-dir`: integer offset added to `seed = N` fields per variation step.
+        #[arg(long, default_value_t = 1)]
+        seed_stride: u32,
+        /// With `--sfx-dir`: deterministic micro-pitch jitter (`±cents`, `0..=200`) for variations `2..=N`.
+        #[arg(long, default_value_t = 0.0)]
+        pitch_jitter_cents: f64,
+        /// With `--sfx-dir`: trim leading and trailing dead silence.
+        #[arg(long)]
+        trim_silence: bool,
+        /// With `--sfx-dir` + `--trim-silence`: silence gate threshold in dBFS (default `-60.0`).
+        #[arg(long, default_value_t = -60.0, allow_hyphen_values = true)]
+        silence_threshold_db: f64,
+        /// With `--sfx-dir` + `--trim-silence`: trailing decay pad in ms (default `10.0`).
+        #[arg(long, default_value_t = 10.0)]
+        pad_ms: f64,
+        /// With `--sfx-dir`: write `sfx-manifest.json` on each rebuild.
+        #[arg(long)]
+        manifest: bool,
+        /// Poll interval in milliseconds (`50..=10000`, default `300`).
+        #[arg(long, default_value_t = 300)]
+        interval_ms: u64,
+        /// Run one check/rebuild pass and exit immediately.
+        #[arg(long)]
+        once: bool,
+        /// Stop cleanly after this many rebuild cycles (useful for scripted workflows).
+        #[arg(long)]
+        max_rebuilds: Option<u64>,
+        /// Root used to resolve project-relative imports and assets.
+        #[arg(long)]
+        project_root: Option<PathBuf>,
+        /// Finite execution-work allowance; other resource limits stay unchanged.
+        #[arg(long, value_enum, default_value_t = ProfileArg::Song)]
+        profile: ProfileArg,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -545,13 +731,54 @@ impl ProfileArg {
 pub enum FormatArg {
     Float32,
     Pcm16,
+    Ogg,
 }
 
-impl From<FormatArg> for WavFormat {
+impl FormatArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Float32 => "float32",
+            Self::Pcm16 => "pcm16",
+            Self::Ogg => "ogg",
+        }
+    }
+
+    pub const fn wav_format(self) -> Option<WavFormat> {
+        match self {
+            Self::Float32 => Some(WavFormat::Float32),
+            Self::Pcm16 => Some(WavFormat::Pcm16),
+            Self::Ogg => None,
+        }
+    }
+}
+
+impl From<FormatArg> for crate::sfx_export::SfxFormat {
     fn from(value: FormatArg) -> Self {
         match value {
-            FormatArg::Float32 => WavFormat::Float32,
-            FormatArg::Pcm16 => WavFormat::Pcm16,
+            FormatArg::Float32 => Self::Float32,
+            FormatArg::Pcm16 => Self::Pcm16,
+            FormatArg::Ogg => Self::Ogg,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum TemplateArg {
+    GameBgm,
+    GameStems,
+    SfxPack,
+    Hello,
+    Christmas,
+}
+
+impl From<TemplateArg> for crate::templates::TemplateKind {
+    fn from(value: TemplateArg) -> Self {
+        match value {
+            TemplateArg::GameBgm => Self::GameBgm,
+            TemplateArg::GameStems => Self::GameStems,
+            TemplateArg::SfxPack => Self::SfxPack,
+            TemplateArg::Hello => Self::Hello,
+            TemplateArg::Christmas => Self::Christmas,
         }
     }
 }
@@ -659,6 +886,44 @@ pub struct ArtifactCommandResult {
     midi_export: Option<MidiExportCliReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     calibration: Option<crate::calibrate::CalibrationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    soundfont_import: Option<SoundfontImportCliReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sfx_export: Option<crate::sfx_export::SfxExportReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    midi_import: Option<MidiImportCliReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    init: Option<InitCliReport>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct MidiImportCliReport {
+    track_count: usize,
+    note_count: usize,
+    bpm: f64,
+    meter: (u32, u32),
+    subdiv_per_q: u16,
+    verified: bool,
+    bytes: usize,
+    tracks: Vec<crate::midi_import::ImportedMidiTrackSummary>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct InitCliReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    template: Option<crate::templates::TemplateInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    templates: Option<Vec<crate::templates::TemplateInfo>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct SoundfontImportCliReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presets: Option<Vec<crate::sampler_import::sf2::Sf2PresetInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<crate::sampler_import::ImportSummary>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -883,6 +1148,27 @@ impl CommandResult {
             format: Some(format.as_str().into()),
             notes: None,
             frames: Some(stats.frames),
+            digest: None,
+            exports: None,
+            catalog: None,
+            instrument: None,
+            kit: None,
+            library: None,
+            libraries: None,
+            delivery: None,
+            freeze: None,
+        }
+    }
+
+    fn render_ogg(command: &'static str, input: &Path, output: &Path, frames: u64) -> Self {
+        Self {
+            ok: true,
+            command: command.into(),
+            input: input.display().to_string(),
+            output: Some(output.display().to_string()),
+            format: Some("ogg".into()),
+            notes: None,
+            frames: Some(frames),
             digest: None,
             exports: None,
             catalog: None,
@@ -1138,6 +1424,10 @@ fn selected_profile(command: &Command) -> Option<ProfileArg> {
         | Command::QueryEvents { profile, .. }
         | Command::ExportMidi { profile, .. }
         | Command::Calibrate { profile, .. }
+        | Command::ImportSoundfont { profile, .. }
+        | Command::ExportSfx { profile, .. }
+        | Command::ImportMidi { profile, .. }
+        | Command::Watch { profile, .. }
         | Command::Archive {
             command: ArchiveCommand::Create { profile, .. },
         } => Some(*profile),
@@ -1233,6 +1523,10 @@ pub fn execute_artifact_with_range(
         archive_graph_patch: counts.archive_graph_patch,
         midi_export: counts.midi_export,
         calibration: counts.calibration,
+        soundfont_import: counts.soundfont_import,
+        sfx_export: counts.sfx_export,
+        midi_import: counts.midi_import,
+        init: counts.init,
     })
 }
 
@@ -1263,6 +1557,10 @@ fn execute_disk_media(
             archive_graph_patch: None,
             midi_export: None,
             calibration: None,
+            soundfont_import: None,
+            sfx_export: None,
+            midi_import: None,
+            init: None,
         });
     }
     let (input, project_root, profile) = match command {
@@ -1352,6 +1650,10 @@ fn execute_disk_media(
             archive_graph_patch: None,
             midi_export: None,
             calibration: None,
+            soundfont_import: None,
+            sfx_export: None,
+            midi_import: None,
+            init: None,
         });
     }
     let limits = profile.limits();
@@ -1372,8 +1674,7 @@ fn execute_disk_media(
             force,
             ..
         } => {
-            let wav_format = (*format).into();
-            let stats = if let Some(window_spec) = window {
+            let resolved_range = if let Some(window_spec) = window {
                 if *loop_wrap {
                     return Err(CliError::new(
                         "E_USAGE",
@@ -1396,19 +1697,24 @@ fn execute_disk_media(
                     plan.output().sample_rate_hz,
                 )?;
                 build_range = Some(frame_range);
-                export::render_wav_to_path_disk_media_range(
-                    &plan,
-                    output,
-                    wav_format,
-                    *force,
-                    frame_range,
-                )
-                .map_err(CliError::from_export)?
+                Some(frame_range)
             } else {
                 if preroll.is_some() {
                     return Err(CliError::new("E_USAGE", "--preroll needs --window"));
                 }
-                if *loop_wrap {
+                None
+            };
+            if let Some(wav_format) = format.wav_format() {
+                let stats = if let Some(frame_range) = resolved_range {
+                    export::render_wav_to_path_disk_media_range(
+                        &plan,
+                        output,
+                        wav_format,
+                        *force,
+                        frame_range,
+                    )
+                    .map_err(CliError::from_export)?
+                } else if *loop_wrap {
                     export::render_wav_to_path_disk_media_loop_wrapped(
                         &plan, output, wav_format, *force, &limits,
                     )
@@ -1416,9 +1722,20 @@ fn execute_disk_media(
                 } else {
                     export::render_wav_to_path_disk_media(&plan, output, wav_format, *force)
                         .map_err(CliError::from_export)?
-                }
-            };
-            CommandResult::render("build", &entry, output, wav_format, stats)
+                };
+                CommandResult::render("build", &entry, output, wav_format, stats)
+            } else {
+                let frames = export::render_ogg_to_path_disk_media(
+                    &plan,
+                    output,
+                    *force,
+                    *loop_wrap,
+                    resolved_range,
+                    &limits,
+                )
+                .map_err(CliError::from_export)?;
+                CommandResult::render_ogg("build", &entry, output, frames)
+            }
         }
         Command::Analyze {
             section,
@@ -1445,22 +1762,34 @@ fn execute_disk_media(
                 *list_notes,
             )?;
             let meter = entry_meter(project.bundle());
-            let wav_format: WavFormat = (*format).into();
-            let report = if let Some(wav_path) = write_wav {
-                let wav = crate::analyze::AnalyzeWavExport {
-                    path: wav_path.clone(),
-                    format: wav_format,
-                    force: *force,
-                    loop_wrap: *loop_wrap,
-                };
-                crate::analyze::analyze_disk_media_with_wav(
-                    &plan,
-                    meter.as_ref(),
-                    &options,
-                    &wav,
-                    &limits,
-                )
-                .map_err(analyze_error)?
+            let report = if let Some(out_path) = write_wav {
+                if let Some(wav_format) = format.wav_format() {
+                    let wav = crate::analyze::AnalyzeWavExport {
+                        path: out_path.clone(),
+                        format: wav_format,
+                        force: *force,
+                        loop_wrap: *loop_wrap,
+                    };
+                    crate::analyze::analyze_disk_media_with_wav(
+                        &plan,
+                        meter.as_ref(),
+                        &options,
+                        &wav,
+                        &limits,
+                    )
+                    .map_err(analyze_error)?
+                } else {
+                    crate::analyze::analyze_disk_media_with_ogg(
+                        &plan,
+                        meter.as_ref(),
+                        &options,
+                        out_path,
+                        *force,
+                        *loop_wrap,
+                        &limits,
+                    )
+                    .map_err(analyze_error)?
+                }
             } else {
                 if *loop_wrap {
                     return Err(CliError::new("E_USAGE", "--loop-wrap requires --write-wav"));
@@ -1474,7 +1803,7 @@ fn execute_disk_media(
                 .as_ref()
                 .or(images.as_ref())
                 .map(|path| path.display().to_string());
-            result.format = write_wav.as_ref().map(|_| wav_format.as_str().into());
+            result.format = write_wav.as_ref().map(|_| format.as_str().into());
             analysis = Some(Box::new(report));
             result
         }
@@ -1503,6 +1832,10 @@ fn execute_disk_media(
         archive_graph_patch: None,
         midi_export: None,
         calibration: None,
+        soundfont_import: None,
+        sfx_export: None,
+        midi_import: None,
+        init: None,
     })
 }
 
@@ -1783,6 +2116,10 @@ struct EventCounts {
     archive_graph_patch: Option<ArchiveGraphPatchReport>,
     midi_export: Option<MidiExportCliReport>,
     calibration: Option<crate::calibrate::CalibrationReport>,
+    soundfont_import: Option<SoundfontImportCliReport>,
+    sfx_export: Option<crate::sfx_export::SfxExportReport>,
+    midi_import: Option<MidiImportCliReport>,
+    init: Option<InitCliReport>,
 }
 impl EventCounts {
     fn record(&mut self, plan: &PlanArtifact) {
@@ -1918,22 +2255,31 @@ fn execute_impl(
             let limits = profile.limits();
             let plan = capability.decode(&read_bounded(input)?, &limits)?;
             counts.record(&plan);
-            let wav_format = (*format).into();
-            let stats = match range {
-                Some(range) => export::render_wav_to_path_artifact_range_with_limits(
-                    &plan, output, wav_format, *force, range, &limits,
-                ),
-                None if *loop_wrap => export::render_wav_to_path_artifact_loop_wrapped_with_limits(
-                    &plan, output, wav_format, *force, &limits,
-                ),
-                None => export::render_wav_to_path_artifact_with_limits(
-                    &plan, output, wav_format, *force, &limits,
-                ),
+            if let Some(wav_format) = format.wav_format() {
+                let stats = match range {
+                    Some(range) => export::render_wav_to_path_artifact_range_with_limits(
+                        &plan, output, wav_format, *force, range, &limits,
+                    ),
+                    None if *loop_wrap => {
+                        export::render_wav_to_path_artifact_loop_wrapped_with_limits(
+                            &plan, output, wav_format, *force, &limits,
+                        )
+                    }
+                    None => export::render_wav_to_path_artifact_with_limits(
+                        &plan, output, wav_format, *force, &limits,
+                    ),
+                }
+                .map_err(CliError::from_export)?;
+                Ok(CommandResult::render(
+                    "render", input, output, wav_format, stats,
+                ))
+            } else {
+                let frames = export::render_ogg_to_path_artifact_with_limits(
+                    &plan, output, *force, *loop_wrap, range, &limits,
+                )
+                .map_err(CliError::from_export)?;
+                Ok(CommandResult::render_ogg("render", input, output, frames))
             }
-            .map_err(CliError::from_export)?;
-            Ok(CommandResult::render(
-                "render", input, output, wav_format, stats,
-            ))
         }
         Command::Build {
             input,
@@ -1951,8 +2297,7 @@ fn execute_impl(
             let bundle = load_source_bundle(&input, root.as_deref())?;
             let plan = capability.compile(&bundle, &limits)?;
             counts.record(&plan);
-            let wav_format = (*format).into();
-            let stats = if let Some(window_spec) = window {
+            let resolved_range = if let Some(window_spec) = window {
                 if *loop_wrap {
                     return Err(CliError::new(
                         "E_USAGE",
@@ -1971,20 +2316,25 @@ fn execute_impl(
                     plan.output().sample_rate_hz,
                 )?;
                 counts.build_range = Some(frame_range);
-                export::render_wav_to_path_artifact_range_with_limits(
-                    &plan,
-                    output,
-                    wav_format,
-                    *force,
-                    frame_range,
-                    &limits,
-                )
-                .map_err(CliError::from_export)?
+                Some(frame_range)
             } else {
                 if preroll.is_some() {
                     return Err(CliError::new("E_USAGE", "--preroll needs --window"));
                 }
-                if *loop_wrap {
+                None
+            };
+            if let Some(wav_format) = format.wav_format() {
+                let stats = if let Some(frame_range) = resolved_range {
+                    export::render_wav_to_path_artifact_range_with_limits(
+                        &plan,
+                        output,
+                        wav_format,
+                        *force,
+                        frame_range,
+                        &limits,
+                    )
+                    .map_err(CliError::from_export)?
+                } else if *loop_wrap {
                     export::render_wav_to_path_artifact_loop_wrapped_with_limits(
                         &plan, output, wav_format, *force, &limits,
                     )
@@ -1994,11 +2344,22 @@ fn execute_impl(
                         &plan, output, wav_format, *force, &limits,
                     )
                     .map_err(CliError::from_export)?
-                }
-            };
-            Ok(CommandResult::render(
-                "build", &input, output, wav_format, stats,
-            ))
+                };
+                Ok(CommandResult::render(
+                    "build", &input, output, wav_format, stats,
+                ))
+            } else {
+                let frames = export::render_ogg_to_path_artifact_with_limits(
+                    &plan,
+                    output,
+                    *force,
+                    *loop_wrap,
+                    resolved_range,
+                    &limits,
+                )
+                .map_err(CliError::from_export)?;
+                Ok(CommandResult::render_ogg("build", &input, output, frames))
+            }
         }
         Command::Analyze {
             input,
@@ -2041,22 +2402,34 @@ fn execute_impl(
                 (capability.compile(&bundle, &limits)?, entry_meter(&bundle))
             };
             counts.record(&plan);
-            let wav_format: WavFormat = (*format).into();
-            let report = if let Some(wav_path) = write_wav {
-                let wav = crate::analyze::AnalyzeWavExport {
-                    path: wav_path.clone(),
-                    format: wav_format,
-                    force: *force,
-                    loop_wrap: *loop_wrap,
-                };
-                crate::analyze::analyze_artifact_with_wav(
-                    &plan,
-                    meter.as_ref(),
-                    &options,
-                    &wav,
-                    &limits,
-                )
-                .map_err(analyze_error)?
+            let report = if let Some(out_path) = write_wav {
+                if let Some(wav_format) = format.wav_format() {
+                    let wav = crate::analyze::AnalyzeWavExport {
+                        path: out_path.clone(),
+                        format: wav_format,
+                        force: *force,
+                        loop_wrap: *loop_wrap,
+                    };
+                    crate::analyze::analyze_artifact_with_wav(
+                        &plan,
+                        meter.as_ref(),
+                        &options,
+                        &wav,
+                        &limits,
+                    )
+                    .map_err(analyze_error)?
+                } else {
+                    crate::analyze::analyze_artifact_with_ogg(
+                        &plan,
+                        meter.as_ref(),
+                        &options,
+                        out_path,
+                        *force,
+                        *loop_wrap,
+                        &limits,
+                    )
+                    .map_err(analyze_error)?
+                }
             } else {
                 if *loop_wrap {
                     return Err(CliError::new("E_USAGE", "--loop-wrap requires --write-wav"));
@@ -2071,7 +2444,7 @@ fn execute_impl(
                 .as_ref()
                 .or(images.as_ref())
                 .map(|path| path.display().to_string());
-            result.format = write_wav.as_ref().map(|_| wav_format.as_str().into());
+            result.format = write_wav.as_ref().map(|_| format.as_str().into());
             counts.analysis = Some(Box::new(report));
             Ok(result)
         }
@@ -2757,6 +3130,329 @@ fn execute_impl(
                 freeze: None,
             })
         }
+        Command::ImportSoundfont {
+            input,
+            list_presets,
+            output_dir,
+            bank,
+            program,
+            name,
+            disk_media,
+            force,
+            profile,
+        } => {
+            let ext = input
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if *list_presets {
+                if ext != "sf2" {
+                    return Err(CliError::new(
+                        "E_USAGE",
+                        "--list-presets is supported only for .sf2 SoundFont files",
+                    ));
+                }
+                let presets = crate::sampler_import::sf2::list_sf2_presets(input)
+                    .map_err(|msg| CliError::new("E_IMPORT", msg))?;
+                counts.soundfont_import = Some(SoundfontImportCliReport {
+                    presets: Some(presets),
+                    summary: None,
+                });
+                return Ok(CommandResult {
+                    ok: true,
+                    command: "import-soundfont".into(),
+                    input: input.display().to_string(),
+                    output: None,
+                    format: Some("sf2".into()),
+                    notes: None,
+                    frames: None,
+                    digest: None,
+                    exports: None,
+                    catalog: None,
+                    instrument: None,
+                    kit: None,
+                    library: None,
+                    libraries: None,
+                    delivery: None,
+                    freeze: None,
+                });
+            }
+            let imported = match ext.as_str() {
+                "sf2" => crate::sampler_import::sf2::parse_sf2_preset(input, *bank, *program)
+                    .map_err(|msg| CliError::new("E_IMPORT", msg))?,
+                "sfz" => crate::sampler_import::sfz::parse_sfz(input)
+                    .map_err(|msg| CliError::new("E_IMPORT", msg))?,
+                _ => {
+                    return Err(CliError::new(
+                        "E_USAGE",
+                        format!(
+                            "unsupported soundfont extension for {} (expected .sf2 or .sfz)",
+                            input.display()
+                        ),
+                    ))
+                }
+            };
+            let emit_opts = crate::sampler_import::emit_maac::EmitOptions {
+                mode: if *disk_media {
+                    crate::sampler_import::emit_maac::EmitMode::DiskMedia
+                } else {
+                    crate::sampler_import::emit_maac::EmitMode::InlineWav
+                },
+                force: *force,
+                slug_override: name.clone(),
+            };
+            let (summary, _source, _assets) =
+                crate::sampler_import::emit_maac::emit_maac_library_with_options(
+                    imported,
+                    output_dir,
+                    &profile.limits(),
+                    &emit_opts,
+                )
+                .map_err(|msg| {
+                    if let Some(rest) = msg.strip_prefix("E_OUTPUT_EXISTS: ") {
+                        CliError::new("E_OUTPUT_EXISTS", rest)
+                    } else {
+                        CliError::new("E_IMPORT", msg)
+                    }
+                })?;
+            let out_lib = output_dir.join(&summary.library_rel_path);
+            let digest = summary.library_hash.clone();
+            let fmt = if summary.disk_media {
+                "pcm_f32le_interleaved/1"
+            } else {
+                "wav/float32"
+            };
+            counts.soundfont_import = Some(SoundfontImportCliReport {
+                presets: None,
+                summary: Some(summary),
+            });
+            Ok(CommandResult {
+                ok: true,
+                command: "import-soundfont".into(),
+                input: input.display().to_string(),
+                output: Some(out_lib.display().to_string()),
+                format: Some(fmt.into()),
+                notes: None,
+                frames: None,
+                digest: Some(digest),
+                exports: Some(1),
+                catalog: None,
+                instrument: None,
+                kit: None,
+                library: None,
+                libraries: None,
+                delivery: None,
+                freeze: None,
+            })
+        }
+        Command::ExportSfx {
+            input,
+            output_dir,
+            format,
+            regions,
+            variations,
+            seed_stride,
+            pitch_jitter_cents,
+            trim_silence,
+            silence_threshold_db,
+            pad_ms,
+            manifest,
+            force,
+            project_root,
+            profile,
+        } => {
+            let (resolved, root) = resolve_source_input(input.as_deref(), project_root.as_deref());
+            let bundle = load_source_bundle(&resolved, root.as_deref())?;
+            let fallback_stem = resolved
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sfx")
+                .to_owned();
+            let opts = crate::sfx_export::SfxExportOptions {
+                output_dir: output_dir.clone(),
+                format: (*format).into(),
+                regions: regions.clone(),
+                variations: *variations,
+                seed_stride: *seed_stride,
+                pitch_jitter_cents: *pitch_jitter_cents,
+                trim_silence: *trim_silence,
+                silence_threshold_db: *silence_threshold_db,
+                pad_ms: *pad_ms,
+                manifest: *manifest,
+                force: *force,
+                fallback_stem,
+            };
+            let report = crate::sfx_export::export_sfx_bundle(&bundle, &opts, &profile.limits())
+                .map_err(|e| CliError::new(e.code, e.message))?;
+            let total_frames: u64 = report.clips.iter().map(|c| c.frames).sum();
+            let clip_count = report.clips.len();
+            counts.sfx_export = Some(report);
+            Ok(CommandResult {
+                ok: true,
+                command: "export-sfx".into(),
+                input: resolved.display().to_string(),
+                output: Some(output_dir.display().to_string()),
+                format: Some(format.as_str().into()),
+                notes: None,
+                frames: Some(total_frames),
+                digest: None,
+                exports: Some(clip_count),
+                catalog: None,
+                instrument: None,
+                kit: None,
+                library: None,
+                libraries: None,
+                delivery: None,
+                freeze: None,
+            })
+        }
+        Command::ImportMidi {
+            input,
+            output,
+            name,
+            subdiv,
+            no_verify,
+            force,
+            profile,
+        } => {
+            if !*force && export::path_exists(output).map_err(CliError::from_export)? {
+                return Err(CliError::from_export(ExportError::OutputExists {
+                    path: output.clone(),
+                }));
+            }
+            let bytes = read_bounded(input)?;
+            let proj_name = name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    input
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("midi_song")
+                        .to_owned()
+                });
+            let opts = crate::midi_import::MidiImportOptions {
+                subdiv_per_q: *subdiv,
+            };
+            let imported = crate::midi_import::midi_bytes_to_maac_source_with_options(
+                &bytes, &proj_name, &opts,
+            )
+            .map_err(|msg| CliError::new("E_IMPORT", msg))?;
+            if !*no_verify {
+                let mut sources = std::collections::BTreeMap::new();
+                sources.insert("main.maac".into(), imported.source.clone());
+                let bundle = SourceBundle {
+                    entry: "main.maac".into(),
+                    sources,
+                    assets: std::collections::BTreeMap::new(),
+                };
+                capability.compile(&bundle, &profile.limits())?;
+            }
+            if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|err| {
+                    CliError::new("E_IO", format!("cannot create {}: {err}", parent.display()))
+                })?;
+            }
+            let byte_len = imported.source.len();
+            let digest = sha256_digest(imported.source.as_bytes());
+            export::atomic_write(output, imported.source.as_bytes(), *force)
+                .map_err(CliError::from_export)?;
+            let note_count = imported.note_count;
+            counts.midi_import = Some(MidiImportCliReport {
+                track_count: imported.track_count,
+                note_count,
+                bpm: (imported.bpm * 100.0).round() / 100.0,
+                meter: imported.meter,
+                subdiv_per_q: imported.subdiv_per_q,
+                verified: !*no_verify,
+                bytes: byte_len,
+                tracks: imported.tracks,
+            });
+            Ok(CommandResult {
+                ok: true,
+                command: "import-midi".into(),
+                input: input.display().to_string(),
+                output: Some(output.display().to_string()),
+                format: Some("maac/1".into()),
+                notes: Some(note_count),
+                frames: None,
+                digest: Some(digest),
+                exports: None,
+                catalog: None,
+                instrument: None,
+                kit: None,
+                library: None,
+                libraries: None,
+                delivery: None,
+                freeze: None,
+            })
+        }
+        Command::Init {
+            output,
+            template,
+            list,
+            force,
+        } => {
+            if *list {
+                counts.init = Some(InitCliReport {
+                    template: None,
+                    bytes: None,
+                    templates: Some(crate::templates::all_templates()),
+                });
+                return Ok(CommandResult {
+                    ok: true,
+                    command: "init".into(),
+                    input: "@templates".into(),
+                    output: None,
+                    format: Some("maac/1".into()),
+                    notes: None,
+                    frames: None,
+                    digest: None,
+                    exports: Some(crate::templates::ALL_TEMPLATE_KINDS.len()),
+                    catalog: None,
+                    instrument: None,
+                    kit: None,
+                    library: None,
+                    libraries: None,
+                    delivery: None,
+                    freeze: None,
+                });
+            }
+            let kind: crate::templates::TemplateKind = (*template).into();
+            let (dest, info, bytes) =
+                crate::templates::scaffold_template(kind, output.as_deref(), *force)
+                    .map_err(CliError::from_export)?;
+            let digest = sha256_digest(kind.source().as_bytes());
+            counts.init = Some(InitCliReport {
+                template: Some(info),
+                bytes: Some(bytes),
+                templates: None,
+            });
+            Ok(CommandResult {
+                ok: true,
+                command: "init".into(),
+                input: kind.id().into(),
+                output: Some(dest.display().to_string()),
+                format: Some("maac/1".into()),
+                notes: None,
+                frames: None,
+                digest: Some(digest),
+                exports: Some(1),
+                catalog: None,
+                instrument: None,
+                kit: None,
+                library: None,
+                libraries: None,
+                delivery: None,
+                freeze: None,
+            })
+        }
+        Command::Watch { .. } => Err(CliError::new(
+            "E_USAGE",
+            "watch runs interactively via the maac CLI binary",
+        )),
     }
 }
 
@@ -3814,6 +4510,10 @@ fn execute_checked_patch(
         archive_graph_patch: None,
         midi_export: None,
         calibration: None,
+        soundfont_import: None,
+        sfx_export: None,
+        midi_import: None,
+        init: None,
     })
 }
 
@@ -4312,6 +5012,146 @@ pub fn format_human_artifact(result: &ArtifactCommandResult) -> String {
     if let Some(report) = &result.analysis {
         return format_analysis(&result.base().input, report);
     }
+    if let Some(mi) = &result.midi_import {
+        let dest = result.base().output.as_deref().unwrap_or("-");
+        let mut out = format!(
+            "import-midi {} -> {} ({} track{}, {} notes/hits, {:.0} bpm, {}/{}, 1/{}q grid, {} bytes)",
+            result.base().input,
+            dest,
+            mi.track_count,
+            if mi.track_count == 1 { "" } else { "s" },
+            mi.note_count,
+            mi.bpm,
+            mi.meter.0,
+            mi.meter.1,
+            mi.subdiv_per_q,
+            mi.bytes
+        );
+        for t in &mi.tracks {
+            let prog = t.gm_program.map(|p| format!("GM {p}")).unwrap_or_else(|| {
+                if t.is_drums {
+                    "Ch 10 Drums".into()
+                } else {
+                    "default".into()
+                }
+            });
+            out.push_str(&format!(
+                "\n  {} | ch {} ({}) -> {}:{} | {} events",
+                t.node_id, t.channel, prog, t.library, t.instrument, t.events
+            ));
+        }
+        out.push_str(&format!(
+            "\n\nNext:\n  maac build {dest} --profile song -o out.wav"
+        ));
+        return out;
+    }
+    if let Some(init) = &result.init {
+        if let Some(templates) = &init.templates {
+            let mut out = format!("Built-in MaaC templates ({}):", templates.len());
+            for t in templates {
+                out.push_str(&format!("\n  {:12}  {} — {}", t.id, t.title, t.description));
+            }
+            out.push_str("\n\nUsage:\n  maac init my-project --template game-bgm");
+            return out;
+        }
+        if let Some(t) = &init.template {
+            let dest = result.base().output.as_deref().unwrap_or("main.maac");
+            let next = t.next_command_hint.replace("<FILE>", dest);
+            return format!(
+                "init {} ({}) -> {} ({} bytes)\n\nNext:\n  {next}",
+                t.id,
+                t.title,
+                dest,
+                init.bytes.unwrap_or(0)
+            );
+        }
+    }
+    if let Some(sf) = &result.soundfont_import {
+        if let Some(presets) = &sf.presets {
+            let mut out = format!(
+                "import-soundfont {} ({} preset{})",
+                result.base().input,
+                presets.len(),
+                if presets.len() == 1 { "" } else { "s" }
+            );
+            for p in presets {
+                out.push_str(&format!(
+                    "\n  bank {:>3}  program {:>3}  {}",
+                    p.bank, p.program, p.name
+                ));
+            }
+            return out;
+        }
+        if let Some(s) = &sf.summary {
+            let mode = if s.disk_media {
+                "disk-media (build with --disk-media)"
+            } else {
+                "inline WAV"
+            };
+            let mut out = format!(
+                "import-soundfont {} -> {} ({} samples, {} zones, {}, {})\n\nUse in your .maac score:\n  import {}_lib {{ path = \"{}\"; hash = \"{}\"; }}\n  node {} {{ instrument = &{}_lib.{}; }}",
+                result.base().input,
+                s.library_rel_path,
+                s.emitted_samples,
+                s.emitted_zones,
+                s.total_values,
+                mode,
+                s.alias,
+                s.library_rel_path,
+                s.library_hash,
+                s.alias,
+                s.alias,
+                s.instrument_name
+            );
+            for w in &s.warnings {
+                out.push_str(&format!("\nwarning: {w}"));
+            }
+            return out;
+        }
+    }
+    if let Some(sfx) = &result.sfx_export {
+        let mut out = format!(
+            "export-sfx {} -> {}/ ({} clip{}, format {}, {} region{}, {} variation{})",
+            result.base().input,
+            sfx.output_dir.trim_end_matches('/'),
+            sfx.clips.len(),
+            if sfx.clips.len() == 1 { "" } else { "s" },
+            sfx.format,
+            sfx.regions,
+            if sfx.regions == 1 { "" } else { "s" },
+            sfx.variations,
+            if sfx.variations == 1 { "" } else { "s" }
+        );
+        for c in &sfx.clips {
+            let peak = c
+                .peak_dbfs
+                .map(|db| format!("{db:.1} dBFS"))
+                .unwrap_or_else(|| "silent".into());
+            let mut extras = Vec::new();
+            if c.trimmed_leading_frames > 0 || c.trimmed_trailing_frames > 0 {
+                extras.push(format!(
+                    "trimmed -{}/-{}f",
+                    c.trimmed_leading_frames, c.trimmed_trailing_frames
+                ));
+            }
+            if c.pitch_shift_cents.abs() > 0.001 {
+                extras.push(format!("{:+.1} cents", c.pitch_shift_cents));
+            }
+            let extra_str = if extras.is_empty() {
+                String::new()
+            } else {
+                format!(" | {}", extras.join(", "))
+            };
+            out.push_str(&format!(
+                "\n  {} | {:.3}s ({}f) | {}{}",
+                c.file, c.seconds, c.frames, peak, extra_str
+            ));
+        }
+        if let Some(manifest) = &sfx.manifest_file {
+            out.push_str(&format!("\n  manifest: {manifest}"));
+        }
+        return out;
+    }
     if let Some(cal) = &result.calibration {
         let mut out = format!(
             "calibrate {} (target {:.1} LUFS, vel {:.2}, root {}, {})\n",
@@ -4808,6 +5648,105 @@ where
         }
     };
     let json = cli.json;
+    if let Command::Watch {
+        input,
+        output,
+        sfx_dir,
+        format,
+        loop_wrap,
+        window,
+        preroll,
+        analyze,
+        leads,
+        regions,
+        variations,
+        seed_stride,
+        pitch_jitter_cents,
+        trim_silence,
+        silence_threshold_db,
+        pad_ms,
+        manifest,
+        interval_ms,
+        once,
+        max_rebuilds,
+        project_root,
+        profile,
+    } = &cli.command
+    {
+        let (entry, root) = resolve_source_input(input.as_deref(), project_root.as_deref());
+        let parsed_leads: Result<Vec<PortRef>, CliError> = leads
+            .iter()
+            .map(|text| {
+                let text = text.strip_prefix('&').unwrap_or(text);
+                let (node, port) = text.split_once(':').ok_or_else(|| {
+                    CliError::new("E_USAGE", format!("--lead `{text}` must be node:port"))
+                })?;
+                PortRef::new(node, port).map_err(CliError::from_plan)
+            })
+            .collect();
+        let parsed_leads = match parsed_leads {
+            Ok(v) => v,
+            Err(err) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&err).expect("CLI error is serializable")
+                    );
+                } else {
+                    eprintln!("{err}");
+                }
+                return 1;
+            }
+        };
+        let target = if let Some(dir) = sfx_dir {
+            let sfx_fmt: crate::sfx_export::SfxFormat = format.unwrap_or(FormatArg::Float32).into();
+            crate::watch::WatchTarget::Sfx {
+                output_dir: dir.clone(),
+                format: sfx_fmt,
+                regions: regions.clone(),
+                variations: *variations,
+                seed_stride: *seed_stride,
+                pitch_jitter_cents: *pitch_jitter_cents,
+                trim_silence: *trim_silence,
+                silence_threshold_db: *silence_threshold_db,
+                pad_ms: *pad_ms,
+                manifest: *manifest,
+            }
+        } else if let Some(out) = output {
+            let inferred = format.unwrap_or_else(|| {
+                if out
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ogg"))
+                {
+                    FormatArg::Ogg
+                } else {
+                    FormatArg::Float32
+                }
+            });
+            crate::watch::WatchTarget::Audio {
+                output: out.clone(),
+                format: inferred.into(),
+                loop_wrap: *loop_wrap,
+                window: window.clone(),
+                preroll: *preroll,
+            }
+        } else {
+            crate::watch::WatchTarget::CheckOnly
+        };
+        let watch_opts = crate::watch::WatchOptions {
+            entry,
+            project_root: root,
+            target,
+            analyze: *analyze,
+            leads: parsed_leads,
+            interval_ms: *interval_ms,
+            once: *once,
+            max_rebuilds: *max_rebuilds,
+            json,
+        };
+        return crate::watch::run_watch_loop(&watch_opts, &profile.limits());
+    }
     if let Command::Listen {
         session_dir,
         bars,

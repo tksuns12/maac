@@ -18,7 +18,11 @@ expressive Format 1 MIDI.
 
 ## Prerequisites
 
-Verify `maac` is installed (latest release recommended for `--loop-wrap`
+Verify `maac` is installed (latest release recommended for `maac init`
+embedded starter templates, `maac watch` live auto-rebuild & telemetry,
+`maac import-midi` `.mid` -> `.maac` import, `maac import-soundfont`
+`.sf2`/`.sfz` CLI import, `maac export-sfx` batch region slicing/trimming/variations,
+pure-Rust `--format ogg` with `LOOPSTART`/`LOOPLENGTH` loop tags, `--loop-wrap`
 seamless game-loop export with RIFF `smpl` metadata, single-pass
 `maac analyze --write-wav`, built-in/external unified `articulation` presets,
 `velocity_ramp`, `maac build --window/--preroll`, `maac calibrate`,
@@ -42,6 +46,13 @@ archive from `https://github.com/tksuns12/maac/releases/latest`.
 
 ### 1. Choose a starting point
 
+- **Scaffold directly from the binary (works anywhere, no repo clone needed):**
+  `maac init my-bgm --template game-bgm` (templates: `game-bgm`, `game-stems`,
+  `sfx-pack`, `hello`, `christmas`; see `maac init --list`).
+- **Import an existing MIDI melody/sketch:**
+  `maac import-midi melody.mid -o song.maac` (converts Format 0/1 `.mid` into
+  exact rational `.maac` with GM -> `std/studio` / `std/orchestra` /
+  `std/acoustic` mapping and Channel 10 drums).
 - **New game/video BGM:** copy [game-bgm-base.maac](./examples/game-bgm-base.maac).
 - **Vertical-remixing game stems (explore / combat / lead / kick):** copy
   [game-bgm-stems.maac](./examples/game-bgm-stems.maac).
@@ -95,6 +106,17 @@ Common non-destructive tweak patterns:
   `articulation = "spiccato";`. The same authored field switches built-in
   synth controls (breaking connected bow joins cleanly) **and** drives external
   DAW keyswitches / UACC `CC32` in `MaaC Arranger` and `maac export-midi`.
+- **Use real acoustic sample instruments offline from CLI (`.sf2` / `.sfz`):**
+  when a track needs realistic acoustic piano, strings, woodwinds, or drums
+  without opening a DAW, import any local CC0/public SoundFont (`.sf2`) or
+  `.sfz` library straight into a SHA-256 pinned MaaC library:
+  ```sh
+  maac import-soundfont library.sf2 --list-presets
+  maac import-soundfont library.sf2 --bank 0 --program 0 -o .                # inline WAV (plain `maac build`)
+  maac import-soundfont library.sf2 --bank 0 --program 0 --disk-media -o .   # full uncompressed PCM (`maac build --disk-media`)
+  maac import-soundfont piano.sfz --disk-media -o .
+  ```
+  The CLI prints the exact copy-paste `import` and `node` declarations.
 - **Calibrate custom instruments before mixing:** run `maac calibrate song.maac`
   (add `--pitch C2` for bass patches) to get the exact `-20 LUFS` gain
   multiplier and `control level` default automatically.
@@ -136,19 +158,31 @@ For fast iteration on one section, analyze and export only that region in one pa
 maac analyze song.maac --window region:section_b --preroll 4 --lead lead:out --write-wav section_b.wav --force --profile song
 ```
 
-### 4. Render final WAV, seamless game loops, stems, or MIDI
+### 4. Render final WAV / OGG, seamless game loops, batch SFX, stems, or MIDI
 
-- **Single stereo WAV (48 kHz float32, or `--format pcm16` for smaller game assets):**
+- **Single stereo WAV or Ogg Vorbis (`--format float32` default, `--format pcm16`, or `--format ogg`):**
   ```sh
   maac build song.maac --profile song --force -o song.wav
+  maac build song.maac --format ogg --profile song --force -o song.ogg
   ```
 - **Seamless looping game BGM (`--loop-wrap`):** folds the `tail` (reverb and
   instrument release tails after `score_end`) additively back onto bar 1 so the
   seam never cuts off, trims the file to exact score length, and embeds a
-  standard RIFF `smpl` forward-loop chunk recognized by Godot, Unity, Unreal,
-  FMOD, and Wwise:
+  standard RIFF `smpl` forward-loop chunk (WAV) or `LOOPSTART=0` /
+  `LOOPLENGTH=<frames>` Vorbis Comments (OGG) recognized by Godot, Unity,
+  Unreal, FMOD, RPG Maker, and Wwise:
   ```sh
   maac build song.maac --loop-wrap --format pcm16 --profile song --force -o bgm_loop.wav
+  maac build song.maac --loop-wrap --format ogg --profile song --force -o bgm_loop.ogg
+  ```
+- **Batch game SFX slicing, zero-latency silence trimming & deterministic variations (`maac export-sfx`):**
+  declare one `region` per sound effect (see
+  [game-sfx-pack.maac](./examples/game-sfx-pack.maac)) and export individual
+  WAV or OGG clips with trimmed dead air, deterministic `seed` rewrites,
+  optional micro-pitch jitter (`--pitch-jitter-cents`), and `sfx-manifest.json`:
+  ```sh
+  maac export-sfx game-sfx-pack.maac -o out/sfx/ --format ogg --trim-silence --variations 3 --pitch-jitter-cents 35 --manifest --profile song
+  maac export-sfx game-sfx-pack.maac -o out/sfx/ --region hit --format pcm16 --trim-silence --profile song
   ```
 - **Synchronized zero-bleed game/video stems in one render:** define an
   `extension deliveries` block (see

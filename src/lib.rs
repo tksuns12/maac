@@ -36,10 +36,12 @@ pub mod library;
 mod located;
 pub mod media_import;
 pub mod midi_export;
+pub mod midi_import;
 mod module_artifact;
 pub mod music;
 pub(crate) mod node_freeze;
 pub mod normalization;
+pub mod ogg_vorbis;
 pub use module_artifact::{
     ModuleArtifact, ModuleArtifactLimits, ModuleExport, MAX_MODULE_ARTIFACT_JSON_BYTES,
     MODULE_ARTIFACT_FORMAT, MODULE_ARTIFACT_VERSION,
@@ -72,15 +74,19 @@ pub mod production_identity;
 mod production_limiter;
 mod production_reverb;
 pub mod sample_instrument;
+pub mod sampler_import;
 mod seeded;
 pub mod semantic;
+pub mod sfx_export;
 pub mod stdlib;
 mod succession;
 pub mod syntax;
 pub mod synth;
 pub mod takes;
+pub mod templates;
 pub mod tempo;
 pub mod voice;
+pub mod watch;
 pub mod wavetable;
 
 pub use bundle::SourceBundle;

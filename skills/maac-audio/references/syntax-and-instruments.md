@@ -150,8 +150,15 @@ with `E_NONFINITE`.
   maac calibrate song.maac --target -20 --pitch C4 --profile song
   maac build song.maac --window bars:9-16 --preroll 4 --profile song --force -o excerpt.wav
   maac build song.maac --loop-wrap --format pcm16 --profile song --force -o bgm_loop.wav
+  maac build song.maac --loop-wrap --format ogg --profile song --force -o bgm_loop.ogg
   maac deliver song.maac --delivery layers --loop-wrap --output-dir out/ --profile song
-  maac analyze song.maac --lead lead:out --write-wav bgm_loop.wav --loop-wrap --format pcm16 --force --profile song
+  maac analyze song.maac --lead lead:out --write-wav bgm_loop.ogg --loop-wrap --format ogg --force --profile song
+  maac export-sfx game-sfx-pack.maac -o out/sfx/ --format ogg --trim-silence --variations 3 --pitch-jitter-cents 35 --manifest --profile song
+  maac init my-bgm --template game-bgm
+  maac import-midi melody.mid -o song.maac
+  maac watch song.maac -o assets/audio/bgm.ogg --loop-wrap --analyze --profile song
+  maac import-soundfont library.sf2 --list-presets
+  maac import-soundfont library.sf2 --bank 0 --program 0 --disk-media -o .
   ```
 
 ## `maac analyze` Findings Triage

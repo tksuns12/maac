@@ -5,6 +5,96 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-16
+
+Minor release completing the end-to-end offline game-audio and creator CLI
+workflow: **CLI SoundFont (`.sf2` / `.sfz`) importing (`maac import-soundfont`)**,
+**CLI Standard MIDI File importing (`maac import-midi`)**, **built-in project
+template scaffolding (`maac init`)**, **live auto-rebuild and mix telemetry
+watching (`maac watch`)**, **pure-Rust Ogg Vorbis output (`--format ogg` with
+`LOOPSTART`/`LOOPLENGTH` loop comments)**, and a **batch game SFX exporter
+(`maac export-sfx`)** with automatic `region` slicing, zero-latency silence
+trimming, deterministic AST `seed` variations, and micro-pitch jitter. Existing
+`maac 1` scores remain 100% backward-compatible with unchanged execution hashes
+and byte-identical WAV renders.
+
+### Added
+
+- **CLI `.sf2` / `.sfz` SoundFont Importer (`src/sampler_import/`, `src/cli.rs`, `tests/import_soundfont.rs`):**
+  - Promoted the pure-Rust SoundFont 2 (`.sf2`) and SFZ (`.sfz`) parser and
+    MaaC `synth.sample/1` library emitter from `studio/` into core `maac`
+    (`maac::sampler_import`), exposing `maac import-soundfont <FILE>` directly
+    from the CLI.
+  - Supports `--list-presets` (enumerate `(bank, program, name)` presets in an
+    `.sf2` file), `--bank` / `--program` / `--name` selection, default inline
+    WAV emission (compacted to MaaC's `262,144`-value budget for plain
+    `maac build`), and `--disk-media` emission (full-resolution uncompressed
+    `pcm_f32le_interleaved/1` samples without decimation or mono downmix for
+    `maac build --disk-media`).
+  - Validates every emitted library before publication, refuses overwriting
+    existing destinations without `--force` (`E_OUTPUT_EXISTS`), and prints
+    copy-pasteable `import` and `node` declarations alongside structured
+    `--json` summaries.
+- **CLI Standard MIDI File Importer (`src/midi_import.rs`, `src/cli.rs`, `tests/workflow_cli.rs`):**
+  - Promoted the pure-Rust SMF Format 0/1 parser (PPQ & SMPTE divisions, exact
+    rational quantization grid defaulting to `1/48q` preserving 16ths and
+    8th/16th triplets, GM program -> `std/studio` / `std/orchestra` /
+    `std/acoustic` mapping, and Channel 10 drums) from `maac-workbench` into
+    core `maac::midi_import`.
+  - Exposed `maac import-midi <MID> -o <MAAC> [--name ID] [--subdiv N] [--no-verify] [--force]`
+    compiling and validating the generated `.maac` before atomic publication.
+- **Built-In Project Template Scaffolder (`src/templates.rs`, `src/cli.rs`, `tests/workflow_cli.rs`):**
+  - Embedded five verified, self-contained starter scores (`game-bgm`,
+    `game-stems`, `sfx-pack`, `hello`, `christmas`) directly inside the `maac`
+    binary so `cargo install maac` and `install.sh` users can start immediately
+    without cloning the repository.
+  - Added `maac init [OUTPUT] [-t/--template ...] [--list] [--force]` with
+    automatic `<DIR>/main.maac` vs explicit `.maac` path handling and
+    template-specific next-step commands.
+- **Live Auto-Rebuild & Mix Telemetry Watcher (`src/watch.rs`, `src/cli.rs`, `tests/workflow_cli.rs`):**
+  - Added zero-dependency `maac watch [INPUT]` tracking the entry score and its
+    entire local import/asset dependency closure via content digests (reliable
+    even on sub-second saves).
+  - Supports single-file WAV/OGG rebuilds (`-o AUDIO`, auto-inferring OGG from
+    `.ogg` extension, with `--loop-wrap`, `--window`, and single-pass
+    `--analyze` LUFS / True Peak / Findings output), continuous batch SFX export
+    (`--sfx-dir DIR`), check/analyze-only mode, `--once`, `--max-rebuilds`, and
+    NDJSON `--json` output while preserving the last valid audio output across
+    mid-edit syntax errors.
+- **Pure-Rust Ogg Vorbis Export & Loop Tags (`src/ogg_vorbis.rs`, `src/export.rs`, `src/analyze/mod.rs`, `src/cli.rs`, `tests/sfx_and_ogg.rs`):**
+  - Added `--format ogg` across `maac build`, `maac render`,
+    `maac analyze --write-wav`, `maac export-sfx`, and `maac watch` (including
+    `--disk-media` projects), encoded via pure-Rust `oxideav-vorbis` (MIT, zero
+    C/FFI) with deterministic stream serialization (`OGG_SERIAL_MAAC`) and exact
+    frame counts.
+  - Pairing `--format ogg` with `--loop-wrap` folds release/reverb tails onto
+    bar 1 and embeds standard `LOOPSTART=0` and `LOOPLENGTH=<frames>` Vorbis
+    Comments recognized by Godot, Unity, Unreal, FMOD, RPG Maker, and Wwise.
+- **Batch Game SFX Slicer, Trimmer & Variation Exporter (`src/sfx_export.rs`, `src/cli.rs`, `skills/maac-audio/examples/game-sfx-pack.maac`, `tests/sfx_and_ogg.rs`):**
+  - `maac export-sfx [INPUT] -o DIR` automatically slices declared `region`s
+    (filterable via repeatable `--region ID`, or exports the whole score when no
+    regions exist) into individual WAV (`float32` / `pcm16`) or OGG (`ogg`)
+    clips in one render per variation.
+  - Supports `--trim-silence` (`--silence-threshold-db`, `--pad-ms`, plus a
+    click-free 2 ms fade-out when truncated mid-tail), deterministic AST-exact
+    `seed = N` rewriting (`--variations 1..=64`, `--seed-stride`),
+    deterministic micro-pitch jitter (`--pitch-jitter-cents` via Catmull-Rom
+    resampling on variations `2..=N`), `--manifest` (`sfx-manifest.json`), and
+    preflight overwrite protection (`E_OUTPUT_EXISTS` unless `--force`).
+  - Added named `region`s (`click`, `coin`, `jump`, `hit`) to
+    `skills/maac-audio/examples/game-sfx-pack.maac` so `maac export-sfx` slices
+    the starter pack out of the box.
+
+### Changed
+
+- Deduplicated `studio/src/sampler_import/` and `crates/maac-workbench/src/midi.rs`
+  by lifting the shared pure-Rust SoundFont/SFZ and SMF importers into core
+  `maac` (`maac::sampler_import` and `maac::midi_import`) and re-exporting them.
+- Synced `README.md`, `docs/reference.md`, and `skills/maac-audio/` (`SKILL.md`,
+  `references/syntax-and-instruments.md`, `examples/game-sfx-pack.maac`) with
+  `maac init`, `maac watch`, `maac import-midi`, `maac import-soundfont`,
+  `maac export-sfx`, and `--format ogg`.
+
 ## [0.12.0] — 2026-12-16
 
 Minor release adding **seamless game-audio loop export (`--loop-wrap` + RIFF
