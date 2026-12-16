@@ -113,18 +113,23 @@ fn fingerprint_files(paths: &[PathBuf]) -> Vec<FileStamp> {
         .map(|path| match fs::metadata(path) {
             Ok(meta) => {
                 let len = meta.len();
-                let modified = meta.modified().ok();
-                let digest = if len <= MAX_HASH_WATCH_BYTES {
-                    fs::read(path).ok().map(|bytes| sha256_digest(&bytes))
+                if len <= MAX_HASH_WATCH_BYTES {
+                    let digest = fs::read(path).ok().map(|bytes| sha256_digest(&bytes));
+                    FileStamp {
+                        path: path.clone(),
+                        exists: true,
+                        len,
+                        modified: None,
+                        digest,
+                    }
                 } else {
-                    None
-                };
-                FileStamp {
-                    path: path.clone(),
-                    exists: true,
-                    len,
-                    modified,
-                    digest,
+                    FileStamp {
+                        path: path.clone(),
+                        exists: true,
+                        len,
+                        modified: meta.modified().ok(),
+                        digest: None,
+                    }
                 }
             }
             Err(_) => FileStamp {
@@ -134,6 +139,47 @@ fn fingerprint_files(paths: &[PathBuf]) -> Vec<FileStamp> {
                 modified: None,
                 digest: None,
             },
+        })
+        .collect()
+}
+
+/// Build the exact `FileStamp` vector corresponding to the bytes `load_bundle`
+/// actually read into memory, so edits saved mid-render or immediately after
+/// `emit_event` are never swallowed.
+fn fingerprint_from_bundle(
+    watched_paths: &[PathBuf],
+    root: &Path,
+    bundle: &SourceBundle,
+) -> Vec<FileStamp> {
+    let mut loaded: std::collections::BTreeMap<PathBuf, (u64, String)> =
+        std::collections::BTreeMap::new();
+    for (rel, text) in &bundle.sources {
+        let p = root.join(rel);
+        let key = fs::canonicalize(&p).unwrap_or(p);
+        loaded.insert(key, (text.len() as u64, sha256_digest(text.as_bytes())));
+    }
+    for (rel, bytes) in &bundle.assets {
+        let p = root.join(rel);
+        let key = fs::canonicalize(&p).unwrap_or(p);
+        loaded.insert(key, (bytes.len() as u64, sha256_digest(bytes)));
+    }
+    watched_paths
+        .iter()
+        .map(|path| {
+            if let Some((len, digest)) = loaded.get(path) {
+                FileStamp {
+                    path: path.clone(),
+                    exists: true,
+                    len: *len,
+                    modified: None,
+                    digest: Some(digest.clone()),
+                }
+            } else {
+                fingerprint_files(std::slice::from_ref(path))
+                    .into_iter()
+                    .next()
+                    .unwrap()
+            }
         })
         .collect()
 }
@@ -190,9 +236,10 @@ fn run_single_cycle(
     options: &WatchOptions,
     limits: &PlanLimits,
     watched_paths: &mut Vec<PathBuf>,
-) -> WatchCycleEvent {
+) -> (WatchCycleEvent, Vec<FileStamp>) {
     let started = Instant::now();
     let input_str = options.entry.display().to_string();
+    let pre_stamp = fingerprint_files(watched_paths);
 
     let make_err = |code: String, message: String, watched_files: usize| WatchCycleEvent {
         cycle,
@@ -215,10 +262,13 @@ fn run_single_cycle(
     let canonical_entry = match fs::canonicalize(&options.entry) {
         Ok(p) => p,
         Err(err) => {
-            return make_err(
-                "E_IO".into(),
-                format!("cannot resolve {}: {err}", options.entry.display()),
-                watched_paths.len(),
+            return (
+                make_err(
+                    "E_IO".into(),
+                    format!("cannot resolve {}: {err}", options.entry.display()),
+                    watched_paths.len(),
+                ),
+                pre_stamp,
             );
         }
     };
@@ -229,10 +279,13 @@ fn run_single_cycle(
     {
         Some(r) => r,
         None => {
-            return make_err(
-                "E_REFERENCE".into(),
-                "entry source has no parent directory".into(),
-                watched_paths.len(),
+            return (
+                make_err(
+                    "E_REFERENCE".into(),
+                    "entry source has no parent directory".into(),
+                    watched_paths.len(),
+                ),
+                pre_stamp,
             );
         }
     };
@@ -243,7 +296,7 @@ fn run_single_cycle(
                 .first()
                 .map(|d| (d.code.as_str().to_owned(), d.message.clone()))
                 .unwrap_or_else(|| ("E_SYNTAX".into(), "failed to load bundle".into()));
-            return make_err(code, msg, watched_paths.len());
+            return (make_err(code, msg, watched_paths.len()), pre_stamp);
         }
     };
 
@@ -252,7 +305,46 @@ fn run_single_cycle(
         options.project_root.as_deref(),
         Some(&bundle),
     );
+    let built_stamp = fingerprint_from_bundle(watched_paths, &root, &bundle);
     let watched_files = watched_paths.len();
+    let ev = run_watch_target(
+        cycle,
+        started,
+        input_str,
+        watched_files,
+        &bundle,
+        options,
+        limits,
+    );
+    (ev, built_stamp)
+}
+
+fn run_watch_target(
+    cycle: u64,
+    started: Instant,
+    input_str: String,
+    watched_files: usize,
+    bundle: &SourceBundle,
+    options: &WatchOptions,
+    limits: &PlanLimits,
+) -> WatchCycleEvent {
+    let make_err = |code: String, message: String, wf: usize| WatchCycleEvent {
+        cycle,
+        ok: false,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        watched_files: wf,
+        input: input_str.clone(),
+        output: None,
+        format: None,
+        frames: None,
+        clips: None,
+        integrated_lufs: None,
+        true_peak_dbtp: None,
+        findings_count: None,
+        findings: Vec::new(),
+        error_code: Some(code),
+        error_message: Some(message),
+    };
 
     match &options.target {
         WatchTarget::Sfx {
@@ -287,7 +379,7 @@ fn run_single_cycle(
                 force: true,
                 fallback_stem,
             };
-            match export_sfx_bundle(&bundle, &sfx_opts, limits) {
+            match export_sfx_bundle(bundle, &sfx_opts, limits) {
                 Ok(report) => {
                     let frames: u64 = report.clips.iter().map(|c| c.frames).sum();
                     WatchCycleEvent {
@@ -318,7 +410,7 @@ fn run_single_cycle(
             window,
             preroll,
         } => {
-            let plan = match compiler::compile_bundle_artifact_with_limits(&bundle, limits) {
+            let plan = match compiler::compile_bundle_artifact_with_limits(bundle, limits) {
                 Ok(p) => p,
                 Err(diags) => {
                     let (code, msg) = diags
@@ -352,7 +444,7 @@ fn run_single_cycle(
                     notes: false,
                     leads: options.leads.clone(),
                 };
-                let meter = entry_meter(&bundle);
+                let meter = entry_meter(bundle);
                 let report_res = match format {
                     SfxFormat::Float32 => analyze::analyze_artifact_with_wav(
                         &plan,
@@ -429,7 +521,7 @@ fn run_single_cycle(
                         Ok(w) => w,
                         Err(e) => return make_err(e.code, e.message, watched_files),
                     };
-                    let meter = entry_meter(&bundle);
+                    let meter = entry_meter(bundle);
                     let (start, end) = match analyze::resolve_window_frames(
                         &plan,
                         meter.as_ref(),
@@ -514,7 +606,7 @@ fn run_single_cycle(
             }
         }
         WatchTarget::CheckOnly => {
-            let plan = match compiler::compile_bundle_artifact_with_limits(&bundle, limits) {
+            let plan = match compiler::compile_bundle_artifact_with_limits(bundle, limits) {
                 Ok(p) => p,
                 Err(diags) => {
                     let (code, msg) = diags
@@ -535,7 +627,7 @@ fn run_single_cycle(
                     notes: false,
                     leads: options.leads.clone(),
                 };
-                let meter = entry_meter(&bundle);
+                let meter = entry_meter(bundle);
                 match analyze::analyze_artifact(&plan, meter.as_ref(), &analyze_opts, limits) {
                     Ok(report) => {
                         let (lufs, tp, f_count, top) = summarize_report(&report);
@@ -639,7 +731,7 @@ pub fn run_watch_loop(options: &WatchOptions, limits: &PlanLimits) -> i32 {
     }
 
     let mut cycle = 1u64;
-    let first = run_single_cycle(cycle, options, limits, &mut watched_paths);
+    let (first, mut last_stamp) = run_single_cycle(cycle, options, limits, &mut watched_paths);
     emit_event(&first, options.json);
     if options.once {
         return if first.ok { 0 } else { 1 };
@@ -648,7 +740,6 @@ pub fn run_watch_loop(options: &WatchOptions, limits: &PlanLimits) -> i32 {
         return if first.ok { 0 } else { 1 };
     }
 
-    let mut last_stamp = fingerprint_files(&watched_paths);
     loop {
         thread::sleep(poll);
         let next_stamp = fingerprint_files(&watched_paths);
@@ -656,9 +747,9 @@ pub fn run_watch_loop(options: &WatchOptions, limits: &PlanLimits) -> i32 {
             continue;
         }
         cycle += 1;
-        let ev = run_single_cycle(cycle, options, limits, &mut watched_paths);
+        let (ev, stamp) = run_single_cycle(cycle, options, limits, &mut watched_paths);
+        last_stamp = stamp;
         emit_event(&ev, options.json);
-        last_stamp = fingerprint_files(&watched_paths);
         if options.max_rebuilds.is_some_and(|max| cycle >= max) {
             return if ev.ok { 0 } else { 1 };
         }
@@ -666,6 +757,7 @@ pub fn run_watch_loop(options: &WatchOptions, limits: &PlanLimits) -> i32 {
 }
 
 fn emit_event(ev: &WatchCycleEvent, json: bool) {
+    use std::io::Write;
     if json {
         println!(
             "{}",
@@ -674,4 +766,5 @@ fn emit_event(ev: &WatchCycleEvent, json: bool) {
     } else {
         println!("{}", format_watch_event_human(ev));
     }
+    let _ = std::io::stdout().flush();
 }
