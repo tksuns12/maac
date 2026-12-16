@@ -56,9 +56,12 @@ tempfile = "3.27"
 
 # The tests render audio, which runs 10-20 times slower unoptimized: the suite
 # took about 980 s of test time at opt-level 0 and 89 s at 2. Debug assertions
-# and overflow checks stay on, and rendered output is unchanged.
+# and overflow checks stay on, and rendered output is unchanged. Line-tables-only
+# keeps file/line backtraces while keeping Linux ELF test binaries well below
+# the 256 MiB executable-identity limit and CI runner disk bounds.
 [profile.dev]
 opt-level = 2
+debug = "line-tables-only"
 
 [profile.release]
 codegen-units = 1
