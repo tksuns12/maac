@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use num_traits::ToPrimitive;
+use num_traits::{ToPrimitive, Zero};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -305,7 +305,7 @@ pub fn deliver(
     options: &DeliveryOptions,
     plan_limits: &PlanLimits,
 ) -> Result<DeliveryManifest, DeliveryError> {
-    deliver_concrete(ConcretePlan::Legacy(plan), options, plan_limits)
+    deliver_concrete(ConcretePlan::Legacy(plan), options, plan_limits, false)
 }
 
 /// Execute a named delivery from either retained plan representation.
@@ -318,7 +318,7 @@ pub fn deliver_versioned(
         VersionedPlan::Legacy(plan) => ConcretePlan::Legacy(plan),
         VersionedPlan::V3(plan) => ConcretePlan::V3(plan),
     };
-    deliver_concrete(plan, options, plan_limits)
+    deliver_concrete(plan, options, plan_limits, false)
 }
 
 /// Execute a named delivery from a validated standalone artifact, including sample kits.
@@ -327,13 +327,26 @@ pub fn deliver_artifact(
     options: &DeliveryOptions,
     plan_limits: &PlanLimits,
 ) -> Result<DeliveryManifest, DeliveryError> {
-    deliver_concrete(ConcretePlan::Artifact(plan), options, plan_limits)
+    deliver_concrete(ConcretePlan::Artifact(plan), options, plan_limits, false)
+}
+
+/// Execute a named delivery from a validated standalone artifact with seamless
+/// loop wrapping: every selected target's release/reverb tail is folded onto
+/// bar 1 so all stems loop cleanly together with identical frame counts and
+/// embedded RIFF `smpl` loop metadata.
+pub fn deliver_artifact_loop_wrapped(
+    plan: &PlanArtifact,
+    options: &DeliveryOptions,
+    plan_limits: &PlanLimits,
+) -> Result<DeliveryManifest, DeliveryError> {
+    deliver_concrete(ConcretePlan::Artifact(plan), options, plan_limits, true)
 }
 
 fn deliver_concrete(
     plan: ConcretePlan<'_>,
     options: &DeliveryOptions,
     plan_limits: &PlanLimits,
+    loop_wrap: bool,
 ) -> Result<DeliveryManifest, DeliveryError> {
     let view = plan.view();
     view.validate_with_limits(plan_limits)
@@ -370,48 +383,87 @@ fn deliver_concrete(
     if selected.is_empty() || selected.len() > limits.max_targets {
         return Err(resource());
     }
-    let (legacy_duration, engine_frames, output_frames, interval) = if plan.uses_exact_duration() {
-        let timing = TimingContext::new_with_limits(view.tempo, view.output, plan_limits)
-            .map_err(|e| error(e.code, e.message))?;
-        let engine_frames = timing
-            .duration_frames(view.output, plan_limits)
-            .map_err(|e| error(e.code, e.message))?;
-        let output_frames = timing
-            .ceil_time(&timing.duration, u64::from(delivery.rate))
-            .map_err(|e| error(e.code, e.message))?
-            .to_u64()
-            .ok_or_else(|| error("E_TIME_PRECISION", "delivery frame ceiling out of range"))?;
-        let interval = json!({
-            "score_start_q": view.output.score_start_q.to_string(),
-            "score_end_q": view.output.score_end_q.to_string(),
-            "tail_seconds": view.output.tail_seconds.to_string(),
-            "tempo": view.tempo,
-            "engine_frames": engine_frames,
-            "delivery_frames": output_frames,
-        });
-        (None, engine_frames, output_frames, interval)
-    } else {
-        let duration = view
-            .tempo
-            .seconds_at(&view.output.score_end_q)
-            .map_err(|e| error(e.code, e.message))?
-            - view
-                .tempo
-                .seconds_at(&view.output.score_start_q)
+    let (legacy_duration, render_engine_frames, converter_engine_frames, output_frames, interval) =
+        if loop_wrap {
+            let timing = TimingContext::new_with_limits(view.tempo, view.output, plan_limits)
+                .map_err(|e| error(e.code, e.message))?;
+            let render_frames = view.output.total_frames;
+            let loop_engine_frames = crate::export::score_loop_frames(view, plan_limits)
+                .map_err(|e| error(e.code(), e.to_string()))?;
+            let loop_output_frames = timing
+                .frame_at_score(
+                    &view.output.score_end_q,
+                    &Rational::zero(),
+                    u64::from(delivery.rate),
+                )
                 .map_err(|e| error(e.code, e.message))?
-            + &view.output.tail_seconds;
-        let output_frames =
-            convert::delivery_frames(delivery.rate, &duration).map_err(conversion)?;
-        let interval = json!({"score_start_q":view.output.score_start_q.to_string(), "score_end_q":view.output.score_end_q.to_string(),
-            "tail_seconds":view.output.tail_seconds.to_string(), "duration_seconds":duration.to_string(), "engine_frames":view.output.total_frames, "delivery_frames":output_frames});
-        (
-            Some(duration),
-            view.output.total_frames,
-            output_frames,
-            interval,
-        )
-    };
-    if engine_frames != view.output.total_frames {
+                .to_u64()
+                .ok_or_else(|| error("E_TIME_PRECISION", "delivery frame ceiling out of range"))?;
+            if loop_output_frames == 0 {
+                return Err(error(
+                    "E_RANGE",
+                    "loop-wrap requires a non-empty delivery duration",
+                ));
+            }
+            let interval = json!({
+                "score_start_q": view.output.score_start_q.to_string(),
+                "score_end_q": view.output.score_end_q.to_string(),
+                "tail_seconds": view.output.tail_seconds.to_string(),
+                "tempo": view.tempo,
+                "engine_frames": loop_engine_frames,
+                "delivery_frames": loop_output_frames,
+                "loop_wrapped": true,
+            });
+            (
+                None,
+                render_frames,
+                loop_engine_frames,
+                loop_output_frames,
+                interval,
+            )
+        } else if plan.uses_exact_duration() {
+            let timing = TimingContext::new_with_limits(view.tempo, view.output, plan_limits)
+                .map_err(|e| error(e.code, e.message))?;
+            let engine_frames = timing
+                .duration_frames(view.output, plan_limits)
+                .map_err(|e| error(e.code, e.message))?;
+            let output_frames = timing
+                .ceil_time(&timing.duration, u64::from(delivery.rate))
+                .map_err(|e| error(e.code, e.message))?
+                .to_u64()
+                .ok_or_else(|| error("E_TIME_PRECISION", "delivery frame ceiling out of range"))?;
+            let interval = json!({
+                "score_start_q": view.output.score_start_q.to_string(),
+                "score_end_q": view.output.score_end_q.to_string(),
+                "tail_seconds": view.output.tail_seconds.to_string(),
+                "tempo": view.tempo,
+                "engine_frames": engine_frames,
+                "delivery_frames": output_frames,
+            });
+            (None, engine_frames, engine_frames, output_frames, interval)
+        } else {
+            let duration = view
+                .tempo
+                .seconds_at(&view.output.score_end_q)
+                .map_err(|e| error(e.code, e.message))?
+                - view
+                    .tempo
+                    .seconds_at(&view.output.score_start_q)
+                    .map_err(|e| error(e.code, e.message))?
+                + &view.output.tail_seconds;
+            let output_frames =
+                convert::delivery_frames(delivery.rate, &duration).map_err(conversion)?;
+            let interval = json!({"score_start_q":view.output.score_start_q.to_string(), "score_end_q":view.output.score_end_q.to_string(),
+                "tail_seconds":view.output.tail_seconds.to_string(), "duration_seconds":duration.to_string(), "engine_frames":view.output.total_frames, "delivery_frames":output_frames});
+            (
+                Some(duration),
+                view.output.total_frames,
+                view.output.total_frames,
+                output_frames,
+                interval,
+            )
+        };
+    if render_engine_frames != view.output.total_frames {
         return Err(error("E_RANGE", "plan engine duration is inconsistent"));
     }
     let mut converters = Vec::new();
@@ -437,7 +489,7 @@ fn deliver_concrete(
         } else {
             Converter::from_frame_counts(
                 delivery.rate,
-                engine_frames,
+                converter_engine_frames,
                 output_frames,
                 channels,
                 conversion_limits,
@@ -449,7 +501,7 @@ fn deliver_concrete(
         dither.validate(format).map_err(conversion)?;
         let pcm_bytes = byte_count(output_frames, channels, format.bytes_per_sample())?;
         if pcm_bytes
-            .checked_add(128)
+            .checked_add(256)
             .is_none_or(|bytes| bytes > u64::from(u32::MAX))
         {
             return Err(error(
@@ -457,8 +509,11 @@ fn deliver_concrete(
                 "delivery exceeds RIFF/WAVE container size",
             ));
         }
-        checked_add(&mut spool_bytes, byte_count(engine_frames, channels, 8)?)?;
-        checked_add(&mut disk_bytes, pcm_bytes + 128)?;
+        checked_add(
+            &mut spool_bytes,
+            byte_count(render_engine_frames, channels, 8)?,
+        )?;
+        checked_add(&mut disk_bytes, pcm_bytes + 256)?;
         checked_add(&mut work, converter.work())?;
         checked_add(&mut work, analysis_work(output_frames, channels)?)?;
         let filename = artifact_filename(&options.delivery_id, id);
@@ -561,7 +616,7 @@ fn deliver_concrete(
     DspEngine::new_for_view(view, plan_limits)
         .map_err(|e| error(e.code(), e.to_string()))?
         .render_ports(&ports, |frames| {
-            if captured >= engine_frames || frames.len() != writers.len() {
+            if captured >= render_engine_frames || frames.len() != writers.len() {
                 return Err(RenderError::RenderState(
                     "delivery capture shape changed".into(),
                 ));
@@ -585,13 +640,23 @@ fn deliver_concrete(
             Ok(())
         })
         .map_err(|e| error(e.code(), e.to_string()))?;
-    if captured != engine_frames {
+    if captured != render_engine_frames {
         return Err(error("E_RENDER_STATE", "delivery capture ended early"));
     }
     for writer in &mut writers {
         writer.flush().map_err(io_error)?;
     }
     drop(writers);
+    if loop_wrap && converter_engine_frames < render_engine_frames {
+        for (spool, converter) in spools.iter_mut().zip(&converters) {
+            fold_spool_tail_in_place(
+                spool.as_file_mut(),
+                converter.channels(),
+                converter_engine_frames,
+                render_engine_frames,
+            )?;
+        }
+    }
     let mut manifest = DeliveryManifest {
         schema: if plan.uses_exact_duration() {
             "maac.production.delivery-manifest/2"
@@ -606,7 +671,7 @@ fn deliver_concrete(
         artifact_status: "complete".into(),
         check_status: "not_requested".into(),
         engine_rate: view.output.sample_rate_hz,
-        engine_frames: captured,
+        engine_frames: converter_engine_frames,
         rate: delivery.rate,
         frames: output_frames,
         interval,
@@ -622,7 +687,15 @@ fn deliver_concrete(
     for ((id, spool), converter) in selected.iter().zip(spools.iter_mut()).zip(&converters) {
         let target = &delivery.targets[id];
         let report = manifest.targets.get_mut(id).expect("selected target");
-        match export_target(spool.as_file_mut(), converter, target, options, id, report) {
+        match export_target_mode(
+            spool.as_file_mut(),
+            converter,
+            target,
+            options,
+            id,
+            report,
+            loop_wrap,
+        ) {
             Ok(()) => {}
             Err(e) => {
                 if report.artifact_status == "pending" {
@@ -797,6 +870,63 @@ impl<'a> SpoolReader<'a> {
     }
 }
 
+/// Fold `[loop_frames, total_frames)` additively back onto `[0, loop_frames)`
+/// in a raw interleaved little-endian `f64` spool file, then truncate to
+/// `loop_frames`.
+fn fold_spool_tail_in_place(
+    spool: &mut File,
+    channels: u8,
+    loop_frames: u64,
+    total_frames: u64,
+) -> Result<(), DeliveryError> {
+    let ch = usize::from(channels);
+    let frame_bytes = (ch * 8) as u64;
+    let chunk_frames: u64 = 2048;
+    let mut tail_buf = vec![0u8; (chunk_frames as usize) * ch * 8];
+    let mut head_buf = vec![0u8; (chunk_frames as usize) * ch * 8];
+    let mut tail_pos = loop_frames;
+    while tail_pos < total_frames {
+        let head_pos = (tail_pos - loop_frames) % loop_frames;
+        let run = (total_frames - tail_pos)
+            .min(loop_frames - head_pos)
+            .min(chunk_frames);
+        let run_bytes = (run * frame_bytes) as usize;
+        spool
+            .seek(SeekFrom::Start(tail_pos * frame_bytes))
+            .map_err(io_error)?;
+        spool
+            .read_exact(&mut tail_buf[..run_bytes])
+            .map_err(io_error)?;
+        spool
+            .seek(SeekFrom::Start(head_pos * frame_bytes))
+            .map_err(io_error)?;
+        spool
+            .read_exact(&mut head_buf[..run_bytes])
+            .map_err(io_error)?;
+        for idx in (0..run_bytes).step_by(8) {
+            let a = f64::from_le_bytes(head_buf[idx..idx + 8].try_into().expect("f64"));
+            let b = f64::from_le_bytes(tail_buf[idx..idx + 8].try_into().expect("f64"));
+            let sum = a + b;
+            if !sum.is_finite() {
+                return Err(error(
+                    "E_NONFINITE",
+                    "loop-wrapped delivery sample overflowed to nonfinite",
+                ));
+            }
+            head_buf[idx..idx + 8].copy_from_slice(&sum.to_le_bytes());
+        }
+        spool
+            .seek(SeekFrom::Start(head_pos * frame_bytes))
+            .map_err(io_error)?;
+        spool.write_all(&head_buf[..run_bytes]).map_err(io_error)?;
+        tail_pos += run;
+    }
+    spool.set_len(loop_frames * frame_bytes).map_err(io_error)?;
+    spool.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    Ok(())
+}
+
+#[cfg(test)]
 fn export_target(
     spool: &mut File,
     converter: &Converter,
@@ -805,17 +935,31 @@ fn export_target(
     id: &str,
     report: &mut TargetReport,
 ) -> Result<(), DeliveryError> {
-    export_target_with_analyzer(
+    export_target_mode(spool, converter, target, options, id, report, false)
+}
+
+fn export_target_mode(
+    spool: &mut File,
+    converter: &Converter,
+    target: &Target,
+    options: &DeliveryOptions,
+    id: &str,
+    report: &mut TargetReport,
+    loop_wrap: bool,
+) -> Result<(), DeliveryError> {
+    export_target_with_analyzer_mode(
         spool,
         converter,
         target,
         options,
         id,
         report,
+        loop_wrap,
         analysis::analyze_wav_with_limits,
     )
 }
 
+#[cfg(test)]
 fn export_target_with_analyzer(
     spool: &mut File,
     converter: &Converter,
@@ -823,6 +967,22 @@ fn export_target_with_analyzer(
     options: &DeliveryOptions,
     id: &str,
     report: &mut TargetReport,
+    analyze: impl FnOnce(&Path, AnalyzerLimits) -> Result<Analysis, analysis::AnalysisError>,
+) -> Result<(), DeliveryError> {
+    export_target_with_analyzer_mode(
+        spool, converter, target, options, id, report, false, analyze,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_target_with_analyzer_mode(
+    spool: &mut File,
+    converter: &Converter,
+    target: &Target,
+    options: &DeliveryOptions,
+    id: &str,
+    report: &mut TargetReport,
+    loop_wrap: bool,
     analyze: impl FnOnce(&Path, AnalyzerLimits) -> Result<Analysis, analysis::AnalysisError>,
 ) -> Result<(), DeliveryError> {
     let format = encoding(target.encoding);
@@ -856,6 +1016,14 @@ fn export_target_with_analyzer(
             writer.write_all(&[0]).map_err(io_error)?;
         }
         writer.flush().map_err(io_error)?;
+    }
+    if loop_wrap {
+        crate::export::append_wav_smpl_loop_chunk(
+            temporary.as_file_mut(),
+            converter.rate(),
+            converter.output_frames(),
+        )
+        .map_err(|e| error(e.code(), e.to_string()))?;
     }
     temporary.as_file().sync_all().map_err(io_error)?;
     report.pcm_hash = Some(format!(

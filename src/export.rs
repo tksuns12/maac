@@ -10,13 +10,15 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use hound::{SampleFormat, WavSpec, WavWriter};
+use num_traits::{ToPrimitive, Zero};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::disk_media::DiskMediaPlan;
 use crate::dsp::{self, RenderError};
+use crate::exact::Rational;
 use crate::plan::{OutputSettings, Plan, PlanError, PlanLimits, PlanView};
-use crate::plan_v3::VersionedPlan;
+use crate::plan_v3::{TimingContext, VersionedPlan};
 use crate::PlanArtifact;
 
 pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -688,6 +690,448 @@ pub fn render_wav_to_path_artifact_range_with_limits(
         limits,
         Some(range),
     )
+}
+
+/// Exact engine frame count of `[score_start_q, score_end_q]` (excluding `tail`),
+/// used by `--loop-wrap` to fold the release/reverb tail seamlessly back onto bar 1.
+pub(crate) fn score_loop_frames(
+    view: PlanView<'_>,
+    limits: &PlanLimits,
+) -> Result<u64, ExportError> {
+    let timing = TimingContext::new_with_limits(view.tempo, view.output, limits)
+        .map_err(|e| ExportError::Render(RenderError::Plan(e)))?;
+    let frame = timing
+        .frame_at_score(
+            &view.output.score_end_q,
+            &Rational::zero(),
+            u64::from(view.output.sample_rate_hz),
+        )
+        .map_err(|e| ExportError::Render(RenderError::Plan(e)))?;
+    let loop_frames = frame.to_u64().unwrap_or(0).min(view.output.total_frames);
+    if loop_frames == 0 {
+        return Err(ExportError::Render(RenderError::Plan(PlanError {
+            code: "E_RANGE".into(),
+            path: "output.score_end_q".into(),
+            message: "loop-wrap requires a non-empty score duration".into(),
+            span: None,
+        })));
+    }
+    Ok(loop_frames)
+}
+
+/// Exact engine frame count of `[score_start_q, score_end_q]` (excluding `tail`)
+/// for a compiled performance plan artifact.
+pub fn score_loop_frames_artifact(
+    plan: &PlanArtifact,
+    limits: &PlanLimits,
+) -> Result<u64, ExportError> {
+    score_loop_frames(plan.view(), limits)
+}
+
+/// Append a standard RIFF WAVE `smpl` sampler loop chunk (`[0, loop_frames - 1]`,
+/// infinite forward loop) to an already-finalized WAV sink and update the RIFF
+/// header size. Recognized automatically by Godot, Unity, Unreal, FMOD, Wwise,
+/// REAPER, and Audacity.
+pub(crate) fn append_wav_smpl_loop_chunk<W: Write + Seek>(
+    sink: &mut W,
+    sample_rate_hz: u32,
+    loop_frames: u64,
+) -> Result<(), ExportError> {
+    if loop_frames == 0 || loop_frames > u64::from(u32::MAX) {
+        return Err(ExportError::Wav {
+            message: format!("cannot encode WAV smpl loop chunk for {loop_frames} frames"),
+        });
+    }
+    let mut end_pos = sink.seek(SeekFrom::End(0)).map_err(ExportError::from)?;
+    if end_pos % 2 == 1 {
+        sink.write_all(&[0u8]).map_err(ExportError::from)?;
+        end_pos += 1;
+    }
+    let sample_period = (1_000_000_000u64 / u64::from(sample_rate_hz.max(1))) as u32;
+    let loop_end = (loop_frames - 1) as u32;
+    let mut chunk = [0u8; 68];
+    chunk[0..4].copy_from_slice(b"smpl");
+    chunk[4..8].copy_from_slice(&60u32.to_le_bytes()); // 36-byte header + 1 * 24-byte loop
+    chunk[8..12].copy_from_slice(&0u32.to_le_bytes()); // manufacturer
+    chunk[12..16].copy_from_slice(&0u32.to_le_bytes()); // product
+    chunk[16..20].copy_from_slice(&sample_period.to_le_bytes()); // sample period (ns)
+    chunk[20..24].copy_from_slice(&60u32.to_le_bytes()); // MIDI unity note (C4)
+    chunk[24..28].copy_from_slice(&0u32.to_le_bytes()); // MIDI pitch fraction
+    chunk[28..32].copy_from_slice(&0u32.to_le_bytes()); // SMPTE format
+    chunk[32..36].copy_from_slice(&0u32.to_le_bytes()); // SMPTE offset
+    chunk[36..40].copy_from_slice(&1u32.to_le_bytes()); // num sample loops
+    chunk[40..44].copy_from_slice(&0u32.to_le_bytes()); // sampler data bytes
+                                                        // Loop 0: forward infinite loop across the entire wrapped score.
+    chunk[44..48].copy_from_slice(&0u32.to_le_bytes()); // cue point id
+    chunk[48..52].copy_from_slice(&0u32.to_le_bytes()); // type: 0 = forward loop
+    chunk[52..56].copy_from_slice(&0u32.to_le_bytes()); // start frame = 0
+    chunk[56..60].copy_from_slice(&loop_end.to_le_bytes()); // inclusive end frame
+    chunk[60..64].copy_from_slice(&0u32.to_le_bytes()); // fraction
+    chunk[64..68].copy_from_slice(&0u32.to_le_bytes()); // play count: 0 = infinite
+    let new_len = end_pos
+        .checked_add(chunk.len() as u64)
+        .ok_or_else(|| ExportError::Wav {
+            message: "WAV RIFF size overflowed while appending smpl chunk".into(),
+        })?;
+    let riff_size = u32::try_from(new_len.saturating_sub(8)).map_err(|_| ExportError::Wav {
+        message: "WAV RIFF container exceeds 4 GiB after appending smpl chunk".into(),
+    })?;
+    sink.write_all(&chunk).map_err(ExportError::from)?;
+    sink.seek(SeekFrom::Start(4)).map_err(ExportError::from)?;
+    sink.write_all(&riff_size.to_le_bytes())
+        .map_err(ExportError::from)?;
+    sink.seek(SeekFrom::End(0)).map_err(ExportError::from)?;
+    sink.flush().map_err(ExportError::from)?;
+    Ok(())
+}
+
+/// Write pre-rendered interleaved `f64` samples (`frames * channels`) to a WAV
+/// sink using MaaC's exact encoding contract, optionally appending a RIFF `smpl`
+/// loop chunk when `loop_smpl` is true.
+pub(crate) fn write_f64_buffer_to_wav<W: Write + Seek>(
+    sink: &mut W,
+    sample_rate_hz: u32,
+    channels: u8,
+    format: WavFormat,
+    samples: &[f64],
+    loop_smpl: bool,
+) -> Result<WavStats, ExportError> {
+    let ch = usize::from(channels);
+    if ch == 0 || !samples.len().is_multiple_of(ch) {
+        return Err(ExportError::FrameShape {
+            expected: ch,
+            actual: samples.len() % ch.max(1),
+        });
+    }
+    let frame_count = (samples.len() / ch) as u64;
+    let spec = WavSpec {
+        channels: u16::from(channels),
+        sample_rate: sample_rate_hz,
+        bits_per_sample: match format {
+            WavFormat::Float32 => 32,
+            WavFormat::Pcm16 => 16,
+        },
+        sample_format: format.sample_format(),
+    };
+    {
+        let mut writer =
+            WavWriter::new(BufWriter::new(&mut *sink), spec).map_err(ExportError::from_hound)?;
+        for (frame_idx, frame) in samples.chunks_exact(ch).enumerate() {
+            let frame_u64 = frame_idx as u64;
+            for (channel, &sample) in frame.iter().enumerate() {
+                match format {
+                    WavFormat::Float32 => {
+                        let value = sample as f32;
+                        if !sample.is_finite() || !value.is_finite() {
+                            return Err(ExportError::Nonfinite {
+                                frame: frame_u64,
+                                channel,
+                            });
+                        }
+                        writer
+                            .write_sample(value)
+                            .map_err(ExportError::from_hound)?;
+                    }
+                    WavFormat::Pcm16 => {
+                        if !sample.is_finite() {
+                            return Err(ExportError::Nonfinite {
+                                frame: frame_u64,
+                                channel,
+                            });
+                        }
+                        if !(-1.0..=1.0).contains(&sample) {
+                            return Err(ExportError::Pcm16Overload {
+                                frame: frame_u64,
+                                channel,
+                                sample,
+                            });
+                        }
+                        writer
+                            .write_sample(quantize_pcm16(sample))
+                            .map_err(ExportError::from_hound)?;
+                    }
+                }
+            }
+        }
+        writer.finalize().map_err(ExportError::from_hound)?;
+    }
+    if loop_smpl && frame_count > 0 {
+        append_wav_smpl_loop_chunk(sink, sample_rate_hz, frame_count)?;
+    }
+    Ok(WavStats {
+        frames: frame_count,
+        channels,
+        format,
+    })
+}
+
+/// Atomically publish an interleaved `f64` buffer as a WAV file (with optional
+/// RIFF `smpl` loop chunk). Shared by `--loop-wrap` and `maac analyze --write-wav`.
+pub(crate) fn write_f64_buffer_to_wav_path(
+    path: &Path,
+    sample_rate_hz: u32,
+    channels: u8,
+    format: WavFormat,
+    force: bool,
+    samples: &[f64],
+    loop_smpl: bool,
+) -> Result<WavStats, ExportError> {
+    publish_wav_with(path, force, |file| {
+        write_f64_buffer_to_wav(file, sample_rate_hz, channels, format, samples, loop_smpl)
+    })
+}
+
+/// Incremental single-pass WAV writer with atomic publication, used by
+/// `maac analyze --write-wav` so non-wrapped renders stream in O(1) memory.
+pub(crate) struct StreamingWavPublisher {
+    path: PathBuf,
+    force: bool,
+    channels: u8,
+    format: WavFormat,
+    frames: u64,
+    writer: WavWriter<BufWriter<std::fs::File>>,
+    sync_file: std::fs::File,
+    temp_path: tempfile::TempPath,
+}
+
+impl StreamingWavPublisher {
+    pub(crate) fn create(
+        path: &Path,
+        sample_rate_hz: u32,
+        channels: u8,
+        format: WavFormat,
+        force: bool,
+    ) -> Result<Self, ExportError> {
+        if !force && path_exists(path)? {
+            return Err(ExportError::OutputExists {
+                path: path.to_owned(),
+            });
+        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let temporary = NamedTempFile::new_in(parent).map_err(ExportError::from)?;
+        let (file, temp_path) = temporary.into_parts();
+        let sync_file = file.try_clone().map_err(ExportError::from)?;
+        let spec = WavSpec {
+            channels: u16::from(channels),
+            sample_rate: sample_rate_hz,
+            bits_per_sample: match format {
+                WavFormat::Float32 => 32,
+                WavFormat::Pcm16 => 16,
+            },
+            sample_format: format.sample_format(),
+        };
+        let writer = WavWriter::new(BufWriter::new(file), spec).map_err(ExportError::from_hound)?;
+        Ok(Self {
+            path: path.to_owned(),
+            force,
+            channels,
+            format,
+            frames: 0,
+            writer,
+            sync_file,
+            temp_path,
+        })
+    }
+
+    pub(crate) fn push_frame(&mut self, frame: &[f64]) -> Result<(), ExportError> {
+        let expected = usize::from(self.channels);
+        if frame.len() != expected {
+            return Err(ExportError::FrameShape {
+                expected,
+                actual: frame.len(),
+            });
+        }
+        for (channel, &sample) in frame.iter().enumerate() {
+            match self.format {
+                WavFormat::Float32 => {
+                    let value = sample as f32;
+                    if !sample.is_finite() || !value.is_finite() {
+                        return Err(ExportError::Nonfinite {
+                            frame: self.frames,
+                            channel,
+                        });
+                    }
+                    self.writer
+                        .write_sample(value)
+                        .map_err(ExportError::from_hound)?;
+                }
+                WavFormat::Pcm16 => {
+                    if !sample.is_finite() {
+                        return Err(ExportError::Nonfinite {
+                            frame: self.frames,
+                            channel,
+                        });
+                    }
+                    if !(-1.0..=1.0).contains(&sample) {
+                        return Err(ExportError::Pcm16Overload {
+                            frame: self.frames,
+                            channel,
+                            sample,
+                        });
+                    }
+                    self.writer
+                        .write_sample(quantize_pcm16(sample))
+                        .map_err(ExportError::from_hound)?;
+                }
+            }
+        }
+        self.frames += 1;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<WavStats, ExportError> {
+        let Self {
+            path,
+            force,
+            channels,
+            format,
+            frames,
+            writer,
+            sync_file,
+            temp_path,
+        } = self;
+        writer.finalize().map_err(ExportError::from_hound)?;
+        sync_file.sync_all().map_err(ExportError::from)?;
+        drop(sync_file);
+        if force {
+            temp_path.persist(&path).map_err(|error| ExportError::Io {
+                message: error.error.to_string(),
+            })?;
+        } else {
+            temp_path.persist_noclobber(&path).map_err(|error| {
+                if path_exists(&path).unwrap_or(false) {
+                    ExportError::OutputExists { path: path.clone() }
+                } else {
+                    ExportError::Io {
+                        message: error.error.to_string(),
+                    }
+                }
+            })?;
+        }
+        Ok(WavStats {
+            frames,
+            channels,
+            format,
+        })
+    }
+}
+
+/// Fold a full render's tail `[loop_frames, total_frames)` additively onto
+/// `[0, loop_frames)` so reverb and release tails continue seamlessly across the
+/// loop seam, then write `loop_frames` frames plus a RIFF `smpl` loop chunk.
+fn write_wav_loop_wrapped_with_renderer<W, R>(
+    sink: &mut W,
+    sample_rate_hz: u32,
+    channels: u8,
+    format: WavFormat,
+    loop_frames: u64,
+    render: R,
+) -> Result<WavStats, ExportError>
+where
+    W: Write + Seek,
+    R: FnOnce(&mut dyn FnMut(&[f64]) -> dsp::Result<()>) -> dsp::Result<()>,
+{
+    let ch = usize::from(channels);
+    let loop_frames_usize = usize::try_from(loop_frames).map_err(|_| ExportError::Wav {
+        message: "loop-wrap frame count exceeds memory addressing".into(),
+    })?;
+    let total_samples = loop_frames_usize
+        .checked_mul(ch)
+        .ok_or_else(|| ExportError::Wav {
+            message: "loop-wrap buffer size overflowed".into(),
+        })?;
+    let mut folded = vec![0.0_f64; total_samples];
+    let mut render_frame = 0u64;
+    let mut write_error: Option<ExportError> = None;
+    let render_result = render(&mut |frame| {
+        if frame.len() != ch {
+            write_error = Some(ExportError::FrameShape {
+                expected: ch,
+                actual: frame.len(),
+            });
+            return Err(RenderError::Callback(
+                "WAV frame channel count mismatch".into(),
+            ));
+        }
+        let target_frame = (render_frame % loop_frames) as usize;
+        let base = target_frame * ch;
+        for (channel, &sample) in frame.iter().enumerate() {
+            if !sample.is_finite() {
+                write_error = Some(ExportError::Nonfinite {
+                    frame: render_frame,
+                    channel,
+                });
+                return Err(RenderError::Callback("nonfinite WAV sample".into()));
+            }
+            folded[base + channel] += sample;
+        }
+        render_frame += 1;
+        Ok(())
+    });
+    if let Some(error) = write_error {
+        return Err(error);
+    }
+    render_result.map_err(ExportError::Render)?;
+    write_f64_buffer_to_wav(sink, sample_rate_hz, channels, format, &folded, true)
+}
+
+/// Stream a seamlessly loop-wrapped WAV from a standalone artifact (folding the
+/// tail onto bar 1 and embedding a RIFF `smpl` forward-loop chunk).
+pub fn write_wav_artifact_loop_wrapped_with_limits<W: Write + Seek>(
+    mut sink: W,
+    plan: &PlanArtifact,
+    format: WavFormat,
+    limits: &PlanLimits,
+) -> Result<WavStats, ExportError> {
+    let view = plan.view();
+    let loop_frames = score_loop_frames(view, limits)?;
+    let mut engine = dsp::DspEngine::new_for_view(view, limits).map_err(ExportError::Render)?;
+    write_wav_loop_wrapped_with_renderer(
+        &mut sink,
+        view.output.sample_rate_hz,
+        view.output.channels,
+        format,
+        loop_frames,
+        |callback| engine.render(callback),
+    )
+}
+
+/// Render and atomically publish a seamlessly loop-wrapped WAV from a standalone
+/// artifact (folding the tail onto bar 1 and embedding a RIFF `smpl` loop chunk).
+pub fn render_wav_to_path_artifact_loop_wrapped_with_limits(
+    plan: &PlanArtifact,
+    path: impl AsRef<Path>,
+    format: WavFormat,
+    force: bool,
+    limits: &PlanLimits,
+) -> Result<WavStats, ExportError> {
+    publish_wav_with(path.as_ref(), force, |file| {
+        write_wav_artifact_loop_wrapped_with_limits(file, plan, format, limits)
+    })
+}
+
+pub(crate) fn render_wav_to_path_disk_media_loop_wrapped(
+    plan: &DiskMediaPlan,
+    path: impl AsRef<Path>,
+    format: WavFormat,
+    force: bool,
+    limits: &PlanLimits,
+) -> Result<WavStats, ExportError> {
+    let loop_frames = score_loop_frames(plan.view(), limits)?;
+    let output = plan.output();
+    publish_wav_with(path.as_ref(), force, |file| {
+        write_wav_loop_wrapped_with_renderer(
+            file,
+            output.sample_rate_hz,
+            output.channels,
+            format,
+            loop_frames,
+            |callback| plan.render(callback),
+        )
+    })
 }
 
 fn render_wav_for_view(

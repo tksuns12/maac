@@ -40,7 +40,7 @@ measurements are plain text and JSON, the same workflow also pairs cleanly with
 scripts or external coding assistants (`Claude`, `Codex`, `Gemini`, etc.) if you
 use them.
 
-**Status:** experimental, version 0.11.1. Tested on macOS, Linux, and Windows,
+**Status:** experimental, version 0.12.0. Tested on macOS, Linux, and Windows,
 with prebuilt CLI binaries and DAW plugins for all three. The
 [changelog](CHANGELOG.md) records what has changed.
 
@@ -233,21 +233,29 @@ Download the plugin archive for your OS from the
 [latest release](https://github.com/tksuns12/maac/releases/latest) (each has a
 `.sha256` checksum and a one-click installer; see [docs/plugins.md](docs/plugins.md)):
 
-- **macOS Apple silicon (CLAP, VST3, AUv2):** `maac-plugins-v0.11.1-aarch64-apple-darwin.tar.gz` → unpack and run `Install-macOS.command`
-- **Windows x86_64 (CLAP, VST3):** `maac-plugins-v0.11.1-x86_64-pc-windows-msvc.zip` → unpack and run `.\install-windows.ps1`
-- **Linux x86_64 (CLAP, VST3):** `maac-plugins-v0.11.1-x86_64-unknown-linux-gnu.tar.gz` → unpack and run `bash install-linux.sh`
+- **macOS Apple silicon (CLAP, VST3, AUv2):** `maac-plugins-v0.12.0-aarch64-apple-darwin.tar.gz` → unpack and run `Install-macOS.command`
+- **Windows x86_64 (CLAP, VST3):** `maac-plugins-v0.12.0-x86_64-pc-windows-msvc.zip` → unpack and run `.\install-windows.ps1`
+- **Linux x86_64 (CLAP, VST3):** `maac-plugins-v0.12.0-x86_64-unknown-linux-gnu.tar.gz` → unpack and run `bash install-linux.sh`
 
 ### CLI (`maac`)
 
-**Prebuilt binary.** Download from the
-[latest release](https://github.com/tksuns12/maac/releases/latest) for macOS
-Apple silicon (`aarch64-apple-darwin`), Linux x86_64 / arm64 (glibc 2.35+), or
-Windows x86_64 (`.zip`). Each archive holds `maac` and the `examples` folder:
+**One-line install (macOS Apple silicon, Linux x86_64 / arm64):** downloads the
+latest release archive, verifies its `.sha256` checksum, and installs `maac` to
+`~/.local/bin` (set `MAAC_INSTALL_DIR` or `MAAC_VERSION` to override):
 
 ```sh
-curl -LO https://github.com/tksuns12/maac/releases/download/v0.11.1/maac-v0.11.1-aarch64-apple-darwin.tar.gz
-tar -xzf maac-v0.11.1-aarch64-apple-darwin.tar.gz
-cd maac-v0.11.1-aarch64-apple-darwin
+curl -fsSL https://raw.githubusercontent.com/tksuns12/maac/main/install.sh | sh
+```
+
+**Manual archive download.** Prebuilt archives for macOS Apple silicon
+(`aarch64-apple-darwin`), Linux x86_64 / arm64 (glibc 2.35+), and Windows x86_64
+(`.zip`) are on the [latest release](https://github.com/tksuns12/maac/releases/latest).
+Each archive holds `maac` and the `examples` folder:
+
+```sh
+curl -LO https://github.com/tksuns12/maac/releases/download/v0.12.0/maac-v0.12.0-aarch64-apple-darwin.tar.gz
+tar -xzf maac-v0.12.0-aarch64-apple-darwin.tar.gz
+cd maac-v0.12.0-aarch64-apple-darwin
 ./maac --version
 ```
 
@@ -311,15 +319,26 @@ maac export-midi examples/homeward/homeward.maac --profile song -o homeward.mid
 maac export-midi examples/homeward/homeward.maac --profile song --split-tracks -o stems_midi/
 ```
 
-Inspect a render objectively section by section, or inspect and diff a live DAW
+Inspect a render objectively section by section (and optionally write the WAV in
+the exact same render pass with `--write-wav`), or inspect and diff a live DAW
 mix streamed from `MaaC Listen`:
 
 ```sh
 maac analyze examples/ferry/ferry.maac --profile song --section regions
+maac analyze song.maac --profile song --lead lead:out --write-wav song.wav --force
 maac listen                  # live multi-bus Markdown telemetry from your DAW
 maac listen --save-baseline  # pin a Before snapshot (synced with SNAP A in plugin)
 maac listen --diff           # Before -> After deltas & resolved/new clashes
 maac --json listen           # structured JSON for scripts and coding tools
+```
+
+Export seamless looping game BGM or sample-locked vertical-remixing stems
+(folds release/reverb tails back onto bar 1 and embeds a standard RIFF `smpl`
+loop chunk recognized by Godot, Unity, Unreal, FMOD, and Wwise):
+
+```sh
+maac build skills/maac-audio/examples/game-bgm-stems.maac --loop-wrap --format pcm16 --profile song -o bgm_loop.wav
+maac deliver skills/maac-audio/examples/game-bgm-stems.maac --delivery layers --loop-wrap --profile song --output-dir out/
 ```
 
 Browse built-in instruments and their controls:
@@ -347,9 +366,9 @@ If you want to audition or edit `.maac` scores visually without opening a DAW,
 an optional standalone native Rust scratchpad ([**MaaC Studio**](studio/README.md))
 lives in the separate [`studio/`](studio/Cargo.toml) workspace (kept out of the
 core `maac` crate) with prebuilt release archives for macOS
-(`maac-studio-v0.11.1-aarch64-apple-darwin.tar.gz`), Linux
-(`maac-studio-v0.11.1-x86_64-unknown-linux-gnu.tar.gz`), and Windows
-(`maac-studio-v0.11.1-x86_64-pc-windows-msvc.zip`).
+(`maac-studio-v0.12.0-aarch64-apple-darwin.tar.gz`), Linux
+(`maac-studio-v0.12.0-x86_64-unknown-linux-gnu.tar.gz`), and Windows
+(`maac-studio-v0.12.0-x86_64-pc-windows-msvc.zip`).
 
 <details>
 <summary>MaaC Studio features, screenshots &amp; Freeze → .maac walkthrough</summary>

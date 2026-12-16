@@ -77,6 +77,10 @@ pub enum Command {
         output: PathBuf,
         #[arg(long, value_enum, default_value_t = FormatArg::Float32)]
         format: FormatArg,
+        /// Fold the release/reverb tail back onto bar 1 for a seamless loop and
+        /// embed a RIFF `smpl` loop chunk.
+        #[arg(long)]
+        loop_wrap: bool,
         #[arg(long)]
         force: bool,
         /// Finite execution-work allowance; other resource limits stay unchanged.
@@ -98,6 +102,10 @@ pub enum Command {
         /// from reset state (faster preview, approximate effect tails).
         #[arg(long, value_name = "SECONDS", requires = "window")]
         preroll: Option<f64>,
+        /// Fold the release/reverb tail back onto bar 1 for a seamless loop and
+        /// embed a RIFF `smpl` loop chunk.
+        #[arg(long, conflicts_with = "window")]
+        loop_wrap: bool,
         #[arg(long)]
         force: bool,
         /// Root used to resolve project-relative imports and assets.
@@ -130,7 +138,17 @@ pub enum Command {
         /// Write spectrogram and piano-roll PNG files to this directory.
         #[arg(long)]
         images: Option<PathBuf>,
-        /// Replace existing image files.
+        /// Also write the project output WAV during the same single render pass.
+        #[arg(long, value_name = "WAV")]
+        write_wav: Option<PathBuf>,
+        /// With --write-wav: WAV sample encoding (`float32` or `pcm16`).
+        #[arg(long, value_enum, default_value_t = FormatArg::Float32, requires = "write_wav")]
+        format: FormatArg,
+        /// With --write-wav: fold the release/reverb tail back onto bar 1 for a
+        /// seamless loop and embed a RIFF `smpl` loop chunk.
+        #[arg(long, requires = "write_wav", conflicts_with = "window")]
+        loop_wrap: bool,
+        /// Replace existing image or `--write-wav` files.
         #[arg(long)]
         force: bool,
         /// List every measured note: its level, its share of its band, and
@@ -159,6 +177,10 @@ pub enum Command {
         /// Select a named target; repeat to select several (default: all).
         #[arg(long = "target")]
         targets: Vec<String>,
+        /// Fold each target's release/reverb tail back onto bar 1 for seamless
+        /// looping and embed RIFF `smpl` loop chunks.
+        #[arg(long)]
+        loop_wrap: bool,
         #[arg(long)]
         force: bool,
         #[arg(long)]
@@ -1346,11 +1368,18 @@ fn execute_disk_media(
             format,
             window,
             preroll,
+            loop_wrap,
             force,
             ..
         } => {
             let wav_format = (*format).into();
             let stats = if let Some(window_spec) = window {
+                if *loop_wrap {
+                    return Err(CliError::new(
+                        "E_USAGE",
+                        "--loop-wrap cannot be combined with --window",
+                    ));
+                }
                 let parsed = crate::analyze::Window::parse(window_spec).map_err(analyze_error)?;
                 let meter = entry_meter(project.bundle());
                 let (start_frame, end_frame) = crate::analyze::resolve_disk_media_window_frames(
@@ -1379,8 +1408,15 @@ fn execute_disk_media(
                 if preroll.is_some() {
                     return Err(CliError::new("E_USAGE", "--preroll needs --window"));
                 }
-                export::render_wav_to_path_disk_media(&plan, output, wav_format, *force)
+                if *loop_wrap {
+                    export::render_wav_to_path_disk_media_loop_wrapped(
+                        &plan, output, wav_format, *force, &limits,
+                    )
                     .map_err(CliError::from_export)?
+                } else {
+                    export::render_wav_to_path_disk_media(&plan, output, wav_format, *force)
+                        .map_err(CliError::from_export)?
+                }
             };
             CommandResult::render("build", &entry, output, wav_format, stats)
         }
@@ -1390,6 +1426,9 @@ fn execute_disk_media(
             preroll,
             sources,
             images,
+            write_wav,
+            format,
+            loop_wrap,
             force,
             notes: list_notes,
             leads,
@@ -1406,14 +1445,36 @@ fn execute_disk_media(
                 *list_notes,
             )?;
             let meter = entry_meter(project.bundle());
-            let report =
+            let wav_format: WavFormat = (*format).into();
+            let report = if let Some(wav_path) = write_wav {
+                let wav = crate::analyze::AnalyzeWavExport {
+                    path: wav_path.clone(),
+                    format: wav_format,
+                    force: *force,
+                    loop_wrap: *loop_wrap,
+                };
+                crate::analyze::analyze_disk_media_with_wav(
+                    &plan,
+                    meter.as_ref(),
+                    &options,
+                    &wav,
+                    &limits,
+                )
+                .map_err(analyze_error)?
+            } else {
+                if *loop_wrap {
+                    return Err(CliError::new("E_USAGE", "--loop-wrap requires --write-wav"));
+                }
                 crate::analyze::analyze_disk_media(&plan, meter.as_ref(), &options, &limits)
-                    .map_err(analyze_error)?;
+                    .map_err(analyze_error)?
+            };
             let mut result = CommandResult::check(&entry, notes, report.frames);
             result.command = "analyze".into();
-            result.output = images
+            result.output = write_wav
                 .as_ref()
-                .map(|directory| directory.display().to_string());
+                .or(images.as_ref())
+                .map(|path| path.display().to_string());
+            result.format = write_wav.as_ref().map(|_| wav_format.as_str().into());
             analysis = Some(Box::new(report));
             result
         }
@@ -1558,6 +1619,17 @@ fn format_analysis(input: &str, report: &crate::analyze::AnalysisReport) -> Stri
         text.push_str(&format!(
             "\nimage {} ({}x{})",
             image.file, image.width, image.height
+        ));
+    }
+    if let Some(wav) = &report.wav {
+        let mode = if wav.loop_wrapped {
+            ", loop-wrapped"
+        } else {
+            ""
+        };
+        text.push_str(&format!(
+            "\nwav {} ({}, {} frames{})",
+            wav.path, wav.format, wav.frames, mode
         ));
     }
     text
@@ -1833,9 +1905,16 @@ fn execute_impl(
             input,
             output,
             format,
+            loop_wrap,
             force,
             profile,
         } => {
+            if *loop_wrap && range.is_some() {
+                return Err(CliError::new(
+                    "E_USAGE",
+                    "--loop-wrap cannot be combined with --start-frame/--end-frame",
+                ));
+            }
             let limits = profile.limits();
             let plan = capability.decode(&read_bounded(input)?, &limits)?;
             counts.record(&plan);
@@ -1843,6 +1922,9 @@ fn execute_impl(
             let stats = match range {
                 Some(range) => export::render_wav_to_path_artifact_range_with_limits(
                     &plan, output, wav_format, *force, range, &limits,
+                ),
+                None if *loop_wrap => export::render_wav_to_path_artifact_loop_wrapped_with_limits(
+                    &plan, output, wav_format, *force, &limits,
                 ),
                 None => export::render_wav_to_path_artifact_with_limits(
                     &plan, output, wav_format, *force, &limits,
@@ -1859,6 +1941,7 @@ fn execute_impl(
             format,
             window,
             preroll,
+            loop_wrap,
             force,
             project_root,
             profile,
@@ -1870,6 +1953,12 @@ fn execute_impl(
             counts.record(&plan);
             let wav_format = (*format).into();
             let stats = if let Some(window_spec) = window {
+                if *loop_wrap {
+                    return Err(CliError::new(
+                        "E_USAGE",
+                        "--loop-wrap cannot be combined with --window",
+                    ));
+                }
                 let parsed = crate::analyze::Window::parse(window_spec).map_err(analyze_error)?;
                 let meter = entry_meter(&bundle);
                 let (start_frame, end_frame) =
@@ -1895,10 +1984,17 @@ fn execute_impl(
                 if preroll.is_some() {
                     return Err(CliError::new("E_USAGE", "--preroll needs --window"));
                 }
-                export::render_wav_to_path_artifact_with_limits(
-                    &plan, output, wav_format, *force, &limits,
-                )
-                .map_err(CliError::from_export)?
+                if *loop_wrap {
+                    export::render_wav_to_path_artifact_loop_wrapped_with_limits(
+                        &plan, output, wav_format, *force, &limits,
+                    )
+                    .map_err(CliError::from_export)?
+                } else {
+                    export::render_wav_to_path_artifact_with_limits(
+                        &plan, output, wav_format, *force, &limits,
+                    )
+                    .map_err(CliError::from_export)?
+                }
             };
             Ok(CommandResult::render(
                 "build", &input, output, wav_format, stats,
@@ -1911,6 +2007,9 @@ fn execute_impl(
             preroll,
             sources,
             images,
+            write_wav,
+            format,
+            loop_wrap,
             force,
             notes: list_notes,
             leads,
@@ -1942,14 +2041,37 @@ fn execute_impl(
                 (capability.compile(&bundle, &limits)?, entry_meter(&bundle))
             };
             counts.record(&plan);
-            let report = crate::analyze::analyze_artifact(&plan, meter.as_ref(), &options, &limits)
-                .map_err(analyze_error)?;
+            let wav_format: WavFormat = (*format).into();
+            let report = if let Some(wav_path) = write_wav {
+                let wav = crate::analyze::AnalyzeWavExport {
+                    path: wav_path.clone(),
+                    format: wav_format,
+                    force: *force,
+                    loop_wrap: *loop_wrap,
+                };
+                crate::analyze::analyze_artifact_with_wav(
+                    &plan,
+                    meter.as_ref(),
+                    &options,
+                    &wav,
+                    &limits,
+                )
+                .map_err(analyze_error)?
+            } else {
+                if *loop_wrap {
+                    return Err(CliError::new("E_USAGE", "--loop-wrap requires --write-wav"));
+                }
+                crate::analyze::analyze_artifact(&plan, meter.as_ref(), &options, &limits)
+                    .map_err(analyze_error)?
+            };
             let mut result =
                 CommandResult::check(&resolved, artifact_plan_stats(&plan).0, report.frames);
             result.command = "analyze".into();
-            result.output = images
+            result.output = write_wav
                 .as_ref()
-                .map(|directory| directory.display().to_string());
+                .or(images.as_ref())
+                .map(|path| path.display().to_string());
+            result.format = write_wav.as_ref().map(|_| wav_format.as_str().into());
             counts.analysis = Some(Box::new(report));
             Ok(result)
         }
@@ -2010,6 +2132,7 @@ fn execute_impl(
             delivery,
             output_dir,
             targets,
+            loop_wrap,
             force,
             project_root,
             profile,
@@ -2039,12 +2162,16 @@ fn execute_impl(
                     ProfileArg::Song => crate::production_delivery::DeliveryLimits::song(),
                 },
             };
-            let report = crate::production_delivery::deliver_artifact(&plan, &options, &limits)
-                .map_err(|e| {
-                    let mut result = CliError::new(e.code, e.message);
-                    result.delivery = e.manifest;
-                    result
-                })?;
+            let report = if *loop_wrap {
+                crate::production_delivery::deliver_artifact_loop_wrapped(&plan, &options, &limits)
+            } else {
+                crate::production_delivery::deliver_artifact(&plan, &options, &limits)
+            }
+            .map_err(|e| {
+                let mut result = CliError::new(e.code, e.message);
+                result.delivery = e.manifest;
+                result
+            })?;
             Ok(CommandResult {
                 ok: report.ok,
                 command: "deliver".into(),

@@ -396,6 +396,7 @@ fn range_helper_rejects_non_render_commands_before_publication() {
         format: FormatArg::Float32,
         window: None,
         preroll: None,
+        loop_wrap: false,
         force: false,
         project_root: None,
         profile: ProfileArg::Default,

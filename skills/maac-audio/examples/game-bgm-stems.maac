@@ -1,8 +1,8 @@
 maac 1;
 
 // Interactive vertical-remixing game BGM with zero-bleed stems delivered in one render.
-// Run: maac deliver game-bgm-stems.maac --delivery layers --output-dir out/ --profile song
-// Produces synchronized 24-bit WAV layers:
+// Run: maac deliver game-bgm-stems.maac --delivery layers --loop-wrap --output-dir out/ --profile song
+// Produces synchronized, seamlessly looping 24-bit WAV layers (with RIFF smpl loop chunks):
 //   - layers.master.wav   (full mix)
 //   - layers.explore.wav  (calm pad + piano bed)
 //   - layers.combat.wav   (bass + drums combat layer)
@@ -38,7 +38,8 @@ node mix_bus { type = "core.sum/1"; config = { channels = 2; }; }
 node master {
   type = "fx.limiter/1";
   config = { channels = 2; };
-  params = { gain = 2dB; ceiling = -1.2dB; release = 100ms; };
+  // Extra ceiling headroom keeps the wrapped tail + bar-1 downbeat safely below -1 dBTP.
+  params = { gain = 2dB; ceiling = -2dB; release = 100ms; };
 }
 
 connect c_k_exp { from = &keys:out; to = &explore_bus:in; }

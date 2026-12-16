@@ -222,6 +222,7 @@ listen before you call a track finished.
 
 ```sh
 maac analyze main.maac --section regions --lead melody:out --json > analysis.json
+maac analyze main.maac --section regions --lead melody:out --write-wav out.wav --force --profile song   # measure + render WAV in one pass
 maac analyze main.maac --source master:out --json   # faster, for loudness passes
 maac analyze main.maac --images analysis/           # spectrogram and piano roll
 maac analyze main.maac --window region:b --json     # one section, exact
@@ -348,6 +349,8 @@ asset schema { kind = descriptor; builtin = "maac.production/1"; }
 
 ```sh
 maac deliver main.maac --delivery release --output-dir out --profile song
+# For seamless game-audio loops (folds reverb/release tail onto bar 1 + embeds RIFF smpl chunk):
+maac deliver main.maac --delivery layers --loop-wrap --output-dir out --profile song
 ```
 
 The manifest's `check_status` must be `pass`. Give the listener the WAV and

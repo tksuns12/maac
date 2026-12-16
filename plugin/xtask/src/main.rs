@@ -228,7 +228,7 @@ fn read_workspace_version(plugin_root: &Path) -> String {
             }
         }
     }
-    "0.11.1".to_owned()
+    "0.12.0".to_owned()
 }
 
 #[cfg(target_os = "macos")]

@@ -1,6 +1,6 @@
 # MaaC 1 Syntax, Built-In Libraries & Analysis Reference
 
-Compact reference for `maac 0.11.1+`. For full language rules, run
+Compact reference for `maac 0.12.0+`. For full language rules, run
 `maac instruments <name> --library <id>` or consult `MaaC-1-Specification.md`.
 
 ## Minimal Project Skeleton
@@ -145,10 +145,13 @@ with `E_NONFINITE`.
   cleanly at articulation boundaries; `MaaC Arranger` and `maac export-midi`
   resolve the same `articulation = "..."` (and `label = "pizz"`) into keyswitches
   or UACC `CC32`.
-- **Custom instrument calibration & windowed WAV builds:**
+- **Custom instrument calibration, single-pass analyze+WAV, and seamless game-loop export:**
   ```sh
   maac calibrate song.maac --target -20 --pitch C4 --profile song
   maac build song.maac --window bars:9-16 --preroll 4 --profile song --force -o excerpt.wav
+  maac build song.maac --loop-wrap --format pcm16 --profile song --force -o bgm_loop.wav
+  maac deliver song.maac --delivery layers --loop-wrap --output-dir out/ --profile song
+  maac analyze song.maac --lead lead:out --write-wav bgm_loop.wav --loop-wrap --format pcm16 --force --profile song
   ```
 
 ## `maac analyze` Findings Triage

@@ -18,17 +18,25 @@ expressive Format 1 MIDI.
 
 ## Prerequisites
 
-Verify `maac` is installed (version `0.11.1+` recommended for built-in/external
-unified `articulation` presets, `velocity_ramp`, `maac build --window/--preroll`,
-`maac calibrate`, keyswitch/UACC articulation maps, per-piece drum kit outputs,
-`harmony_offset`, filter `config.clamp`, and tempo jumps):
+Verify `maac` is installed (latest release recommended for `--loop-wrap`
+seamless game-loop export with RIFF `smpl` metadata, single-pass
+`maac analyze --write-wav`, built-in/external unified `articulation` presets,
+`velocity_ramp`, `maac build --window/--preroll`, `maac calibrate`,
+keyswitch/UACC articulation maps, per-piece drum kit outputs, `harmony_offset`,
+filter `config.clamp`, and tempo jumps):
 
 ```sh
 maac --version
 ```
 
-If missing, install with `cargo install maac --locked` or download a prebuilt
-binary from `https://github.com/tksuns12/maac/releases/latest`.
+If missing, install in one line (macOS Apple silicon / Linux x86_64 & arm64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tksuns12/maac/main/install.sh | sh
+```
+
+Or install with `cargo install maac --locked` or download a Windows/macOS/Linux
+archive from `https://github.com/tksuns12/maac/releases/latest`.
 
 ## Core Workflow
 
@@ -96,13 +104,18 @@ Common non-destructive tweak patterns:
 
 ### 3. Check, measure, and iterate
 
-Always run `maac check` immediately after editing, then verify the mix through
-`maac analyze` before handing WAVs to the user:
+Always run `maac check` immediately after editing, then verify the mix and
+render the audition WAV in **one single pass** via `maac analyze --write-wav`
+before handing WAVs to the user:
 
 ```sh
 maac check song.maac --profile song
-maac analyze song.maac --lead lead:out --section regions --profile song
+maac analyze song.maac --lead lead:out --section regions --write-wav song.wav --force --profile song
 ```
+
+(Add `--loop-wrap --format pcm16` to `--write-wav` when iterating on a looping
+game BGM track so you measure the mix and export a ready-to-drop loop in one
+render.)
 
 Check these numbers first:
 1. **`findings`:** resolve every `error` and `warning` (`silent_note`,
@@ -111,29 +124,39 @@ Check these numbers first:
    [syntax-and-instruments.md](./references/syntax-and-instruments.md).
 2. **Loudness & headroom:** target `-16` to `-13 LUFS` integrated (or `-18` to
    `-15 LUFS` for calm/vlog beds) with `true_peak <= -1.0 dBTP`. Set
-   `fx.limiter/1` `ceiling = -1.2dB` (leaving ~0.2 dB margin for integer WAV
-   encoding).
+   `fx.limiter/1` `ceiling = -1.2dB` (or `-2dB` when using `--loop-wrap`, since
+   folding bar-end reverb/release tails onto bar 1's downbeat adds ~0.5–1 dB at
+   the loop seam).
 3. **Lead clarity:** aim for `lead` median margin around `+1` to `+4 dB` over
    the rest of the mix bus.
 
-For fast iteration on one section, analyze or audition only that region:
+For fast iteration on one section, analyze and export only that region in one pass:
 
 ```sh
-maac analyze song.maac --window region:section_b --preroll 4 --lead lead:out --profile song
-maac build song.maac --window region:section_b --preroll 4 --profile song --force -o section_b.wav
+maac analyze song.maac --window region:section_b --preroll 4 --lead lead:out --write-wav section_b.wav --force --profile song
 ```
 
-### 4. Render final WAV, stems, or MIDI
+### 4. Render final WAV, seamless game loops, stems, or MIDI
 
 - **Single stereo WAV (48 kHz float32, or `--format pcm16` for smaller game assets):**
   ```sh
   maac build song.maac --profile song --force -o song.wav
   ```
+- **Seamless looping game BGM (`--loop-wrap`):** folds the `tail` (reverb and
+  instrument release tails after `score_end`) additively back onto bar 1 so the
+  seam never cuts off, trims the file to exact score length, and embeds a
+  standard RIFF `smpl` forward-loop chunk recognized by Godot, Unity, Unreal,
+  FMOD, and Wwise:
+  ```sh
+  maac build song.maac --loop-wrap --format pcm16 --profile song --force -o bgm_loop.wav
+  ```
 - **Synchronized zero-bleed game/video stems in one render:** define an
   `extension deliveries` block (see
-  [game-bgm-stems.maac](./examples/game-bgm-stems.maac)) and run:
+  [game-bgm-stems.maac](./examples/game-bgm-stems.maac)) and run (add
+  `--loop-wrap` so every vertical-remixing layer wraps its reverb tail cleanly
+  to the exact same loop length):
   ```sh
-  maac deliver song.maac --delivery layers --output-dir out/ --profile song
+  maac deliver song.maac --delivery layers --loop-wrap --output-dir out/ --profile song
   ```
   Confirm the manifest reports `artifacts: complete, checks: pass`.
 - **Upgrade timbres with real external instrument plugins (no MIDI export

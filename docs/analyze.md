@@ -12,6 +12,8 @@ maac analyze main.maac --window region:b --json            # one section, exact
 maac analyze main.maac --window bars:13-16 --preroll 4     # quick preview
 maac analyze main.maac --json --notes                      # every note's checks
 maac analyze main.maac --section regions --lead lead:out   # is the melody on top?
+maac analyze main.maac --write-wav out.wav --force         # analyze + write WAV in one pass
+maac analyze main.maac --write-wav loop.wav --loop-wrap --format pcm16 --force
 ```
 
 ## Goal

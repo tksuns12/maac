@@ -169,6 +169,26 @@ impl Default for AnalyzeOptions {
     }
 }
 
+/// Optional WAV output written during the same render pass as analysis.
+#[derive(Clone, Debug)]
+pub struct AnalyzeWavExport {
+    pub path: PathBuf,
+    pub format: crate::export::WavFormat,
+    pub force: bool,
+    pub loop_wrap: bool,
+}
+
+/// Summary of the WAV file written during a single-pass `--write-wav` analysis.
+#[derive(Clone, Debug, Serialize)]
+pub struct WrittenWav {
+    pub path: String,
+    pub format: &'static str,
+    pub frames: u64,
+    pub channels: u8,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub loop_wrapped: bool,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct AnalyzeError {
     pub code: String,
@@ -188,6 +208,17 @@ impl AnalyzeError {
             &failure.code,
             format!("{}: {}", failure.path, failure.message),
         )
+    }
+
+    fn export(failure: crate::export::ExportError) -> Self {
+        let code = failure.code().to_owned();
+        let raw = failure.to_string();
+        let message = raw
+            .strip_prefix(&code)
+            .and_then(|rest| rest.strip_prefix(": ").or_else(|| rest.strip_prefix(' ')))
+            .unwrap_or(&raw)
+            .to_owned();
+        Self { code, message }
     }
 }
 
@@ -236,6 +267,9 @@ pub struct AnalysisReport {
     /// The analysed window, when not the whole piece.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowReport>,
+    /// WAV written during the same render pass when `--write-wav` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wav: Option<WrittenWav>,
 }
 
 /// A score window to analyse.
@@ -501,6 +535,28 @@ pub fn analyze_artifact(
     options: &AnalyzeOptions,
     limits: &PlanLimits,
 ) -> Result<AnalysisReport, AnalyzeError> {
+    analyze_artifact_inner(plan, meter, options, None, limits)
+}
+
+/// Analyse a compiled plan and write its master WAV during the exact same
+/// single render pass (`--write-wav`, optionally with `--loop-wrap`).
+pub fn analyze_artifact_with_wav(
+    plan: &PlanArtifact,
+    meter: Option<&MeterMap>,
+    options: &AnalyzeOptions,
+    wav: &AnalyzeWavExport,
+    limits: &PlanLimits,
+) -> Result<AnalysisReport, AnalyzeError> {
+    analyze_artifact_inner(plan, meter, options, Some(wav), limits)
+}
+
+fn analyze_artifact_inner(
+    plan: &PlanArtifact,
+    meter: Option<&MeterMap>,
+    options: &AnalyzeOptions,
+    wav: Option<&AnalyzeWavExport>,
+    limits: &PlanLimits,
+) -> Result<AnalysisReport, AnalyzeError> {
     let bytes = plan
         .to_json_with_limits(limits)
         .map_err(AnalyzeError::plan)?;
@@ -509,6 +565,7 @@ pub fn analyze_artifact(
         crate::bundle::sha256_digest(&bytes),
         meter,
         options,
+        wav,
         limits,
         |ports, taps, span, callback| {
             crate::dsp::render_ports_artifact_tapped_with_limits(
@@ -525,6 +582,27 @@ pub(crate) fn analyze_disk_media(
     options: &AnalyzeOptions,
     limits: &PlanLimits,
 ) -> Result<AnalysisReport, AnalyzeError> {
+    analyze_disk_media_inner(plan, meter, options, None, limits)
+}
+
+/// Analyse a disk-backed plan and write its master WAV in the same render pass.
+pub(crate) fn analyze_disk_media_with_wav(
+    plan: &crate::disk_media::DiskMediaPlan,
+    meter: Option<&MeterMap>,
+    options: &AnalyzeOptions,
+    wav: &AnalyzeWavExport,
+    limits: &PlanLimits,
+) -> Result<AnalysisReport, AnalyzeError> {
+    analyze_disk_media_inner(plan, meter, options, Some(wav), limits)
+}
+
+fn analyze_disk_media_inner(
+    plan: &crate::disk_media::DiskMediaPlan,
+    meter: Option<&MeterMap>,
+    options: &AnalyzeOptions,
+    wav: Option<&AnalyzeWavExport>,
+    limits: &PlanLimits,
+) -> Result<AnalysisReport, AnalyzeError> {
     let bytes = plan
         .artifact()
         .to_json_with_limits(limits)
@@ -534,6 +612,7 @@ pub(crate) fn analyze_disk_media(
         crate::bundle::sha256_digest(&bytes),
         meter,
         options,
+        wav,
         limits,
         |ports, taps, span, callback| plan.render_ports_tapped(ports, taps, span, callback),
     )
@@ -541,11 +620,25 @@ pub(crate) fn analyze_disk_media(
 
 type RenderPorts<'c> = &'c mut dyn FnMut(&[Vec<f64>], &[f64]) -> crate::dsp::Result<()>;
 
+enum WavSink<'a> {
+    Stream {
+        path: &'a Path,
+        publisher: crate::export::StreamingWavPublisher,
+    },
+    LoopWrap {
+        export: &'a AnalyzeWavExport,
+        loop_frames: u64,
+        channels: u8,
+        folded: Vec<f64>,
+    },
+}
+
 fn analyze_view(
     view: PlanView<'_>,
     plan_sha256: String,
     meter: Option<&MeterMap>,
     options: &AnalyzeOptions,
+    wav: Option<&AnalyzeWavExport>,
     limits: &PlanLimits,
     render: impl FnOnce(
         &[PortRef],
@@ -561,6 +654,14 @@ fn analyze_view(
             "E_RANGE",
             "analysis needs a sample rate of at least 10 Hz and at least one frame",
         ));
+    }
+    if let Some(export) = wav {
+        if export.loop_wrap && options.window.is_some() {
+            return Err(AnalyzeError::new(
+                "E_USAGE",
+                "--loop-wrap cannot be combined with --window",
+            ));
+        }
     }
     let hop = u64::from(rate / 10);
     let timing = TimingContext::new_with_limits(view.tempo, view.output, limits)
@@ -616,6 +717,50 @@ fn analyze_view(
     let leads = resolve_leads(&sources, &lead_ports)?;
     let analysed_frames = window_end - window_start;
 
+    let mut wav_sink = match wav {
+        Some(export) if export.loop_wrap => {
+            if !export.force
+                && crate::export::path_exists(&export.path).map_err(AnalyzeError::export)?
+            {
+                return Err(AnalyzeError::export(
+                    crate::export::ExportError::OutputExists {
+                        path: export.path.clone(),
+                    },
+                ));
+            }
+            let loop_frames =
+                crate::export::score_loop_frames(view, limits).map_err(AnalyzeError::export)?;
+            let ch = usize::from(view.output.channels);
+            let loop_frames_usize = usize::try_from(loop_frames).map_err(|_| {
+                AnalyzeError::new("E_WAV", "loop-wrap frame count exceeds memory addressing")
+            })?;
+            let total_samples = loop_frames_usize
+                .checked_mul(ch)
+                .ok_or_else(|| AnalyzeError::new("E_WAV", "loop-wrap buffer size overflowed"))?;
+            Some(WavSink::LoopWrap {
+                export,
+                loop_frames,
+                channels: view.output.channels,
+                folded: vec![0.0_f64; total_samples],
+            })
+        }
+        Some(export) => {
+            let publisher = crate::export::StreamingWavPublisher::create(
+                &export.path,
+                rate,
+                view.output.channels,
+                export.format,
+                export.force,
+            )
+            .map_err(AnalyzeError::export)?;
+            Some(WavSink::Stream {
+                path: &export.path,
+                publisher,
+            })
+        }
+        None => None,
+    };
+
     let columns_hop = image::frames_per_column(analysed_frames);
     let ports: Vec<PortRef> = sources.iter().map(|source| source.port.clone()).collect();
     let mut meters: Vec<SourceMeter> = sources
@@ -658,7 +803,53 @@ fn analyze_view(
         meters.len(),
     );
     let mut frame_index = render_start;
-    render(&ports, &tap_nodes, span, &mut |frame, reductions| {
+    let mut wav_error: Option<crate::export::ExportError> = None;
+    let render_result = render(&ports, &tap_nodes, span, &mut |frame, reductions| {
+        if let Some(sink) = wav_sink.as_mut() {
+            match sink {
+                WavSink::Stream { publisher, .. } => {
+                    if frame_index >= window_start {
+                        if let Err(err) = publisher.push_frame(&frame[0]) {
+                            wav_error = Some(err);
+                            return Err(crate::dsp::RenderError::Callback(
+                                "WAV export failed during analysis".into(),
+                            ));
+                        }
+                    }
+                }
+                WavSink::LoopWrap {
+                    loop_frames,
+                    channels,
+                    folded,
+                    ..
+                } => {
+                    let ch = usize::from(*channels);
+                    if frame[0].len() != ch {
+                        wav_error = Some(crate::export::ExportError::FrameShape {
+                            expected: ch,
+                            actual: frame[0].len(),
+                        });
+                        return Err(crate::dsp::RenderError::Callback(
+                            "WAV frame channel count mismatch".into(),
+                        ));
+                    }
+                    let target_frame = (frame_index % *loop_frames) as usize;
+                    let base = target_frame * ch;
+                    for (channel, &sample) in frame[0].iter().enumerate() {
+                        if !sample.is_finite() {
+                            wav_error = Some(crate::export::ExportError::Nonfinite {
+                                frame: frame_index,
+                                channel,
+                            });
+                            return Err(crate::dsp::RenderError::Callback(
+                                "nonfinite WAV sample".into(),
+                            ));
+                        }
+                        folded[base + channel] += sample;
+                    }
+                }
+            }
+        }
         if frame_index >= window_start {
             while next_section < section_order.len()
                 && sections[section_order[next_section]].start_frame <= frame_index
@@ -701,8 +892,11 @@ fn analyze_view(
         }
         frame_index += 1;
         Ok(())
-    })
-    .map_err(|failure| AnalyzeError::new("E_RENDER", failure.to_string()))?;
+    });
+    if let Some(error) = wav_error {
+        return Err(AnalyzeError::export(error));
+    }
+    render_result.map_err(|failure| AnalyzeError::new("E_RENDER", failure.to_string()))?;
     let mut blocks = Vec::with_capacity(meters.len());
     let mut section_sums = Vec::with_capacity(meters.len());
     let mut spectrograms = Vec::with_capacity(meters.len());
@@ -810,6 +1004,44 @@ fn analyze_view(
         None => Vec::new(),
     };
 
+    let written_wav = match wav_sink {
+        Some(WavSink::Stream { path, publisher }) => {
+            let stats = publisher.finish().map_err(AnalyzeError::export)?;
+            Some(WrittenWav {
+                path: path.display().to_string(),
+                format: stats.format.as_str(),
+                frames: stats.frames,
+                channels: stats.channels,
+                loop_wrapped: false,
+            })
+        }
+        Some(WavSink::LoopWrap {
+            export,
+            channels,
+            folded,
+            ..
+        }) => {
+            let stats = crate::export::write_f64_buffer_to_wav_path(
+                &export.path,
+                rate,
+                channels,
+                export.format,
+                export.force,
+                &folded,
+                true,
+            )
+            .map_err(AnalyzeError::export)?;
+            Some(WrittenWav {
+                path: export.path.display().to_string(),
+                format: stats.format.as_str(),
+                frames: stats.frames,
+                channels: stats.channels,
+                loop_wrapped: true,
+            })
+        }
+        None => None,
+    };
+
     Ok(AnalysisReport {
         schema: SCHEMA,
         profile: PROFILE,
@@ -843,6 +1075,7 @@ fn analyze_view(
             render_start_frame: render_start,
             approximate: render_start > 0,
         }),
+        wav: written_wav,
     })
 }
 

@@ -5,6 +5,56 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-16
+
+Minor release adding **seamless game-audio loop export (`--loop-wrap` + RIFF
+`smpl` loop metadata)** across `build`, `render`, `deliver`, and `analyze`,
+**single-pass analysis + WAV export (`F43`, `maac analyze --write-wav`)**, and
+a **one-line checksum-verified CLI installer (`install.sh`)**. Existing
+`maac 1` scores remain 100% backward-compatible with unchanged execution hashes
+and byte-identical default offline WAV renders.
+
+### Added
+
+- **Seamless Game-Loop Export & RIFF `smpl` Loop Metadata (`src/export.rs`, `src/production_delivery.rs`, `src/cli.rs`, `tests/loop_wrap.rs`):**
+  - `maac build --loop-wrap`, `maac render --loop-wrap`,
+    `maac deliver --loop-wrap`, and `maac analyze --write-wav ... --loop-wrap`
+    fold the rendered release/reverb tail `[score_frames, total_frames)`
+    additively back onto `[0, score_frames)` in exact `binary64` precision so
+    loop seams never cut off, trim the output to the exact score duration, and
+    embed a standard 68-byte RIFF WAVE `smpl` infinite forward-loop chunk
+    (`[0, frames - 1]`) recognized by Godot, Unity, Unreal, FMOD, Wwise, REAPER,
+    and Audacity.
+  - `maac deliver --loop-wrap` folds every target (master and zero-bleed stems)
+    in place to the exact same sample-locked loop length, verifies loudness and
+    true-peak limits against the final wrapped WAVs, and records
+    `"loop_wrapped": true` in the delivery manifest interval.
+  - Added public Rust API helpers `export::score_loop_frames_artifact`,
+    `export::write_wav_artifact_loop_wrapped_with_limits`,
+    `export::render_wav_to_path_artifact_loop_wrapped_with_limits`, and
+    `production_delivery::deliver_artifact_loop_wrapped`.
+- **Single-Pass Analyze + WAV Export (`F43`, `src/analyze/mod.rs`, `src/export.rs`, `src/cli.rs`, `tests/loop_wrap.rs`):**
+  - `maac analyze --write-wav <WAV> [--format float32|pcm16] [--loop-wrap]`
+    writes the project output WAV during the exact same DSP render pass as
+    per-section/per-source analysis (streaming in O(1) memory for non-wrapped
+    renders and supporting `--window` excerpts and `--loop-wrap`), halving mix
+    iteration time.
+  - Output WAV bytes match `maac build` byte-for-byte, refuse overwriting
+    existing files without `--force` (`E_OUTPUT_EXISTS`) before rendering, and
+    report written WAV metadata in both JSON (`analysis.wav`) and human output.
+  - Added public Rust API `analyze::AnalyzeWavExport`, `analyze::WrittenWav`,
+    and `analyze::analyze_artifact_with_wav`.
+- **One-Line CLI Installer & Game-BGM Skill Updates (`install.sh`, `README.md`, `skills/maac-audio/`):**
+  - Added POSIX `install.sh` (`curl -fsSL https://raw.githubusercontent.com/tksuns12/maac/main/install.sh | sh`)
+    for macOS Apple silicon and Linux x86_64/arm64 with automatic `.sha256`
+    verification, quarantine cleanup on macOS, and `MAAC_VERSION` /
+    `MAAC_INSTALL_DIR` overrides.
+  - Updated `skills/maac-audio/examples/game-bgm-stems.maac` limiter ceiling to
+    `-2 dB` so `--loop-wrap` stays safely below `-1 dBTP` when bar-end tails sum
+    onto bar 1, and updated `SKILL.md`, `docs/reference.md`, `docs/analyze.md`,
+    `docs/ai-producer-guide.md`, and `docs/reports/ai-production-trial-t6.md`
+    (marking `F43` fixed).
+
 ## [0.11.1] — 2026-12-15
 
 Patch release unifying **built-in synth articulations (`F41`)** with external
