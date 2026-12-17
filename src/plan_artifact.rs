@@ -346,6 +346,58 @@ impl PlanArtifact {
     pub fn event_count(&self) -> usize {
         self.view().events().len()
     }
+
+    /// Count resolved musical `Note` and `Hit` events in this plan.
+    pub fn note_and_hit_counts(&self) -> (usize, usize) {
+        let mut notes = 0usize;
+        let mut hits = 0usize;
+        for ev in self.view().events() {
+            match ev.kind {
+                EventKind::Note { .. } => notes += 1,
+                EventKind::Hit { .. } => hits += 1,
+                EventKind::Message { .. } => {}
+            }
+        }
+        (notes, hits)
+    }
+
+    /// Resolve every declared score `region` into sorted `(id, start_frame, end_frame)`
+    /// half-open frame intervals (extending the final region at `score_end_q` through
+    /// the project decay tail `total_frames`).
+    pub fn region_frame_ranges(
+        &self,
+        limits: &PlanLimits,
+    ) -> Result<Vec<(String, u64, u64)>, PlanError> {
+        use num_traits::{ToPrimitive, Zero};
+        let view = self.view();
+        let rate = view.output.sample_rate_hz;
+        let total_frames = view.output.total_frames;
+        let timing =
+            crate::plan_v3::TimingContext::new_with_limits(view.tempo, view.output, limits)?;
+        let mut sorted: Vec<_> = view.regions.iter().collect();
+        sorted.sort_by(|a, b| (&a.start_q, &a.id).cmp(&(&b.start_q, &b.id)));
+        let max_end_q = sorted.iter().map(|r| &r.end_q).max().cloned();
+        let mut out = Vec::with_capacity(sorted.len());
+        for reg in sorted {
+            let start_f = timing
+                .frame_at_score(&reg.start_q, &Rational::zero(), u64::from(rate))?
+                .to_u64()
+                .unwrap_or(0)
+                .min(total_frames);
+            let mut end_f = timing
+                .frame_at_score(&reg.end_q, &Rational::zero(), u64::from(rate))?
+                .to_u64()
+                .unwrap_or(total_frames)
+                .min(total_frames);
+            if Some(&reg.end_q) == max_end_q.as_ref() && reg.end_q == view.output.score_end_q {
+                end_f = total_frames;
+            }
+            if end_f > start_f {
+                out.push((reg.id.clone(), start_f, end_f));
+            }
+        }
+        Ok(out)
+    }
     /// Return events intersecting the exact half-open score window
     /// `[start_q, end_q)`. Notes are selected by gate overlap; hits and
     /// messages are selected by onset. An empty window returns no events.

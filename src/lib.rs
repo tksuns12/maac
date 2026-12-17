@@ -1,15 +1,21 @@
 pub mod analyze;
+#[cfg(feature = "native")]
 pub(crate) mod archive;
+#[cfg(feature = "native")]
 pub(crate) mod archive_edit;
+#[cfg(feature = "native")]
 pub(crate) mod archive_history;
+#[cfg(feature = "native")]
 pub(crate) mod archive_processors;
 pub mod articulation;
 mod audio_asset;
 mod audio_buffer;
 mod audio_clip;
 pub mod bundle;
+#[cfg(feature = "native")]
 pub mod bundle_fs;
 pub mod calibrate;
+#[cfg(feature = "native")]
 pub mod cli;
 pub mod compiler;
 pub mod diagnostic;
@@ -21,6 +27,7 @@ pub mod export;
 mod expression;
 pub mod extensions;
 pub mod external;
+#[cfg(feature = "native")]
 pub(crate) mod freeze;
 pub mod generic_lock;
 pub mod generic_lock_normalization;
@@ -34,11 +41,13 @@ mod kit;
 pub mod kit_instrument;
 pub mod library;
 mod located;
+#[cfg(feature = "native")]
 pub mod media_import;
 pub mod midi_export;
 pub mod midi_import;
 mod module_artifact;
 pub mod music;
+#[cfg(feature = "native")]
 pub(crate) mod node_freeze;
 pub mod normalization;
 pub mod ogg_vorbis;
@@ -68,12 +77,14 @@ pub mod production_analysis;
 mod production_compressor;
 pub mod production_convert;
 pub mod production_data;
+#[cfg(feature = "native")]
 pub mod production_delivery;
 mod production_eq;
 pub mod production_identity;
 mod production_limiter;
 mod production_reverb;
 pub mod sample_instrument;
+#[cfg(feature = "native")]
 pub mod sampler_import;
 mod seeded;
 pub mod semantic;
@@ -86,6 +97,7 @@ pub mod takes;
 pub mod templates;
 pub mod tempo;
 pub mod voice;
+#[cfg(feature = "native")]
 pub mod watch;
 pub mod wavetable;
 

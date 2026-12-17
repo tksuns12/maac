@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MaaC Playground — Music as a Code in Your Browser</title>
+  <meta
+    name="description"
+    content="Write, edit, analyze, and export deterministic game BGM and SFX as plain text right in your browser. 100% client-side WebAssembly, zero server, zero watermark."
+  />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">M</div>
+      <div class="brand-text">
+        <span class="brand-title">MaaC Playground</span>
+        <span class="pill accent" id="versionPill">loading wasm…</span>
+        <span class="pill ok">100% Local WASM · Zero Watermark</span>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button id="shareBtn" title="Copy shareable URL with current score">Share URL</button>
+      <a
+        class="btn-link"
+        href="https://github.com/tksuns12/maac#install"
+        target="_blank"
+        rel="noopener"
+      >CLI &amp; DAW Plugin</a>
+      <a
+        class="btn-link"
+        href="https://github.com/tksuns12/maac"
+        target="_blank"
+        rel="noopener"
+      >GitHub</a>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Pane: Score Editor -->
+    <section class="pane editor-pane" aria-label="MaaC Score Editor">
+      <div class="template-strip" id="templateStrip" role="tablist" aria-label="Starter Templates">
+        <!-- Populated from WASM embedded templates -->
+      </div>
+
+      <div class="tpl-desc">
+        <span id="templateDesc">Loading embedded MaaC templates…</span>
+        <button id="seasonalDiffBtn" class="seasonal hidden" title="Toggle additive holiday chimes &amp; sleigh bells over the exact same harmony timeline">
+          + Add Sleigh Bells
+        </button>
+      </div>
+
+      <div class="editor-toolbar">
+        <div class="toolbar-left">
+          <button id="importMidiBtn" title="Convert a Standard MIDI File (.mid) into editable .maac source">
+            Import .mid
+          </button>
+          <input id="midiFileInput" type="file" accept=".mid,.midi,.maac" class="hidden" />
+          <button id="copySourceBtn" title="Copy current .maac source to clipboard">Copy</button>
+          <button id="resetBtn" title="Restore original template source">Reset</button>
+        </div>
+        <div class="toolbar-right">
+          <span class="pill" id="dirtyPill">Ready</span>
+          <span class="pill" id="cursorPill">Ln 1, Col 1</span>
+        </div>
+      </div>
+
+      <div class="editor-wrap" id="editorDropZone">
+        <div class="gutter" id="lineGutter" aria-hidden="true">1</div>
+        <textarea
+          id="codeEditor"
+          class="code-input"
+          spellcheck="false"
+          autocapitalize="off"
+          autocomplete="off"
+          autocorrect="off"
+          aria-label="MaaC source code"
+        ></textarea>
+      </div>
+
+      <div class="error-banner" id="errorBanner" role="alert">
+        <span id="errorText"></span>
+        <button id="errorJumpBtn" class="error-jump hidden">Go to line</button>
+      </div>
+
+      <div class="editor-footer">
+        <span>Tip: Edit any note, chord, or BPM, then press <strong>Cmd/Ctrl + Enter</strong></span>
+        <span>Drop a <code>.mid</code> file anywhere in the editor to import</span>
+      </div>
+    </section>
+
+    <!-- Right Pane: Audio Transport, Export, SFX Pads & Analysis -->
+    <section class="pane inspector-pane" aria-label="Audio Render and Analysis">
+      <!-- Transport + Waveform Card -->
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Deterministic Render &amp; Audition</span>
+          <span class="pill" id="renderTimingPill">Idle</span>
+        </div>
+
+        <div class="transport-row">
+          <button id="renderPlayBtn" class="primary" disabled>
+            ▶ Render &amp; Play
+          </button>
+          <button id="stopBtn" class="danger" disabled>■ Stop</button>
+          <label class="toggle-label" title="Fold reverb &amp; release tails seamlessly onto bar 1 and embed loop tags">
+            <input type="checkbox" id="loopWrapToggle" checked />
+            Loop Wrap
+          </label>
+          <label class="toggle-label" title="Repeat playback seamlessly at loop boundary">
+            <input type="checkbox" id="loopPlayToggle" checked />
+            Loop Play
+          </label>
+          <label class="toggle-label" title="Run single-pass maac analyze telemetry (LUFS, True Peak, 10-band spectrum, findings)">
+            <input type="checkbox" id="analyzeToggle" checked />
+            Analyze
+          </label>
+        </div>
+
+        <div class="waveform-box" id="waveformBox" title="Click anywhere to seek">
+          <canvas id="waveformCanvas"></canvas>
+          <div class="waveform-empty" id="waveformEmpty">
+            <strong>Click "Render &amp; Play" (or press Cmd/Ctrl + Enter)</strong>
+            <span>Compiles and synthesizes 100% locally in WebAssembly</span>
+          </div>
+        </div>
+
+        <div class="transport-meta">
+          <span id="playTimeText">00:00.0 / 00:00.0</span>
+          <span id="scoreStatsText">—</span>
+        </div>
+
+        <div class="export-row">
+          <button id="dlOggBtn" class="emerald" disabled title="Download pure-Rust Ogg Vorbis with LOOPSTART/LOOPLENGTH Vorbis Comments when Loop Wrap is enabled">
+            ↓ Export .ogg
+          </button>
+          <button id="dlWav16Btn" disabled title="Download 16-bit PCM WAV (with RIFF smpl loop chunk when Loop Wrap is enabled)">
+            ↓ .wav (16-bit)
+          </button>
+          <button id="dlWav32Btn" disabled title="Download 32-bit Float WAV">
+            ↓ .wav (32-bit)
+          </button>
+          <button id="dlMidiBtn" disabled title="Download Format 1 Standard MIDI File (.mid)">
+            ↓ .mid
+          </button>
+        </div>
+      </div>
+
+      <!-- SFX Region Pad Grid (visible whenever score declares named regions) -->
+      <div class="card hidden" id="sfxCard">
+        <div class="card-header">
+          <span class="card-title">Region / SFX Pads (Audition &amp; Slice)</span>
+          <div class="sfx-controls">
+            <label class="toggle-label" title="Trim leading and trailing silence below -60 dBFS with 10 ms decay pad">
+              <input type="checkbox" id="sfxTrimToggle" checked />
+              Trim Silence
+            </label>
+            <label class="toggle-label" title="Apply deterministic ±35 cents micro-pitch jitter on variations v2 &amp; v3">
+              <input type="checkbox" id="sfxJitterToggle" checked />
+              ±35c Jitter
+            </label>
+            <select id="sfxVarSelect" aria-label="SFX Variation" style="background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; font-size: 12px;">
+              <option value="0">v1 (base seed)</option>
+              <option value="1">v2 (seed +1)</option>
+              <option value="2">v3 (seed +2)</option>
+            </select>
+          </div>
+        </div>
+        <div class="sfx-grid" id="sfxGrid"></div>
+      </div>
+
+      <!-- Analysis Telemetry Card -->
+      <div class="card" id="analysisCard">
+        <div class="card-header">
+          <span class="card-title">maac analyze Telemetry</span>
+          <span class="pill" id="findingsCountPill">—</span>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-label">Integrated</div>
+            <div class="kpi-val" id="kpiLufs">—</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">True Peak</div>
+            <div class="kpi-val" id="kpiPeak">—</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Crest / RMS</div>
+            <div class="kpi-val" id="kpiCrest">—</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Stereo Corr</div>
+            <div class="kpi-val" id="kpiStereo">—</div>
+          </div>
+        </div>
+
+        <div>
+          <div class="kpi-label" style="margin-bottom: 5px;">10-Octave Spectral Energy (dB rel. total)</div>
+          <div class="spectrum" id="spectrumBars"></div>
+        </div>
+
+        <div class="findings-list" id="findingsList">
+          <div class="finding">Render a score with Analyze enabled to inspect loudness, spectrum, and mix findings.</div>
+        </div>
+
+        <details id="sourcesDetails" class="hidden">
+          <summary style="cursor: pointer; color: var(--text-dim); font-size: 12px; font-weight: 600;">
+            Per-Stem Loudness Breakdown
+          </summary>
+          <div style="margin-top: 8px; overflow-x: auto;">
+            <table class="sources-table">
+              <thead>
+                <tr>
+                  <th>Port</th>
+                  <th>Role</th>
+                  <th>LUFS</th>
+                  <th>True Peak</th>
+                </tr>
+              </thead>
+              <tbody id="sourcesTableBody"></tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+
+      <!-- CLI Next-Step Card -->
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Run Locally with CLI / DAW Plugin</span>
+          <button id="copyCliBtn" style="padding: 3px 8px; font-size: 11px;">Copy Command</button>
+        </div>
+        <div class="cli-box">
+          <code id="cliHintText">maac init --template game-bgm &amp;&amp; maac build main.maac --loop-wrap --format ogg -o bgm.ogg</code>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="./app.js"></script>
+</body>
+</html>

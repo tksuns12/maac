@@ -13,7 +13,7 @@ default-run = "maac"
 # crates.io rejects uploads over 10 MB. They stay in the repository and the
 # README links to them there. The companion studio GUI lives in `studio/` as
 # its own workspace so core `maac` stays free of audio-device and GUI deps.
-exclude = ["/docs/assets/audio/", "/studio/", "/plugin/", "/crates/"]
+exclude = ["/docs/assets/audio/", "/studio/", "/plugin/", "/crates/", "/web/"]
 
 [lib]
 name = "maac"
@@ -22,9 +22,15 @@ path = "src/lib.rs"
 [[bin]]
 name = "maac"
 path = "src/main.rs"
+required-features = ["native"]
 
 [features]
-default = []
+default = ["native"]
+native = [
+    "dep:cap-std",
+    "dep:clap",
+    "dep:tempfile",
+]
 jit = [
     "dep:cranelift-codegen",
     "dep:cranelift-frontend",
@@ -34,8 +40,8 @@ jit = [
 ]
 
 [dependencies]
-cap-std = "4.0.3"
-clap = { version = "4.5", features = ["derive"] }
+cap-std = { version = "4.0.3", optional = true }
+clap = { version = "4.5", features = ["derive"], optional = true }
 cranelift-codegen = { version = "0.137.2", optional = true }
 cranelift-frontend = { version = "0.137.2", optional = true }
 cranelift-jit = { version = "0.137.2", optional = true }
@@ -50,7 +56,7 @@ oxideav-vorbis = "0.0.14"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.11"
-tempfile = "3.27"
+tempfile = { version = "3.27", optional = true }
 
 [dev-dependencies]
 

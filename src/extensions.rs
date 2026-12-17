@@ -61,6 +61,7 @@ pub fn builtin_schema(namespace: &str) -> Option<BuiltinSchema> {
 }
 
 /// The built-in schema with this resolved identity, if any.
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 pub(crate) fn builtin_schema_at(path: &str) -> Option<BuiltinSchema> {
     SCHEMAS.into_iter().find(|schema| schema.path == path)
 }

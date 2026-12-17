@@ -861,6 +861,7 @@ impl InstrumentRuntime {
         // Each voice: frames before its retirement, and its first error.
         self.active_scratch.clear();
         self.voice_errors_scratch.clear();
+        #[cfg(not(target_arch = "wasm32"))]
         let timer = std::time::Instant::now();
         for (index, voice) in self.voices.iter_mut().enumerate() {
             let (length, error) = render_voice(
@@ -878,7 +879,10 @@ impl InstrumentRuntime {
             self.active_scratch.push(length);
             self.voice_errors_scratch.push(error);
         }
-        self.last_fill_nanos = timer.elapsed().as_nanos() as u64;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.last_fill_nanos = timer.elapsed().as_nanos() as u64;
+        }
         // Combine the voices frame by frame, in voice order.
         let voice_channels = graph.channels;
         self.sums_scratch.resize(frames, [0.0; 2]);

@@ -1,9 +1,12 @@
 //! Immutable decoded PCM and bounded, frame-oriented source views.
 
 use crate::{audio_asset::AudioAsset, plan::PlanError};
+#[cfg(feature = "native")]
+use std::io::Write;
+#[cfg(any(feature = "native", not(unix)))]
+use std::io::{Seek, SeekFrom};
 use std::{
     fs::File,
-    io::{Seek, SeekFrom, Write},
     sync::{Arc, Mutex},
 };
 
@@ -199,6 +202,7 @@ impl DiskStorage {
         })
     }
 
+    #[cfg(feature = "native")]
     fn new(asset: &AudioAsset) -> Result<Self, PlanError> {
         let frame_bytes = usize::from(asset.channels) * std::mem::size_of::<f32>();
         let page_payload_bytes = (TARGET_PAGE_PAYLOAD_BYTES / frame_bytes) * frame_bytes;
@@ -244,6 +248,14 @@ impl DiskStorage {
                 next_victim: 0,
             }),
         })
+    }
+
+    #[cfg(not(feature = "native"))]
+    fn new(asset: &AudioAsset) -> Result<Self, PlanError> {
+        Err(disk_error(
+            &asset.id,
+            "disk audio storage requires the `native` feature",
+        ))
     }
 
     fn sample(&self, frame: u64, channel: usize) -> Result<f32, PlanError> {

@@ -70,6 +70,7 @@ pub struct BundleEditContext {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 enum ImportEditMode {
     Library {
         importer: String,
@@ -220,6 +221,7 @@ impl BundleEditContext {
 
     /// Trusted archive editing context with the exact private native PCM
     /// snapshots used by the archived composition.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn new_disk_media(
         bundle: &crate::bundle::SourceBundle,
         assets: &std::collections::BTreeMap<String, std::sync::Arc<crate::disk_media::DiskAsset>>,
@@ -239,6 +241,7 @@ impl BundleEditContext {
         })
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn new_disk_media_import_library(
         bundle: &crate::bundle::SourceBundle,
         assets: &std::collections::BTreeMap<String, std::sync::Arc<crate::disk_media::DiskAsset>>,
@@ -262,6 +265,7 @@ impl BundleEditContext {
         Ok(context)
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn new_disk_media_importer(
         bundle: &crate::bundle::SourceBundle,
         assets: &std::collections::BTreeMap<String, std::sync::Arc<crate::disk_media::DiskAsset>>,
@@ -282,6 +286,7 @@ impl BundleEditContext {
         Ok(context)
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn new_disk_media_group_importer(
         bundle: &crate::bundle::SourceBundle,
         assets: &std::collections::BTreeMap<String, std::sync::Arc<crate::disk_media::DiskAsset>>,
@@ -306,6 +311,7 @@ impl BundleEditContext {
     /// Validate a source against the original graph with private candidate
     /// replacements. Every ancestor pin is repaired only in this semantic
     /// context; the caller still has to journal the exact pin edits it emits.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn new_disk_media_graph_source(
         bundle: &crate::bundle::SourceBundle,
         assets: &std::collections::BTreeMap<String, std::sync::Arc<crate::disk_media::DiskAsset>>,

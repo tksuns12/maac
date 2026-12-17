@@ -6,23 +6,40 @@
 //! whichever thread takes its task and moved back, and the caller reads the
 //! results in its own order. Nothing is shared while a piece renders.
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn map<T: Send + 'static>(
+    jobs: Vec<Box<dyn FnOnce() -> T + Send + 'static>>,
+) -> Vec<Option<T>> {
+    jobs.into_iter()
+        .map(|job| std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok())
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::channel;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Condvar, Mutex, OnceLock};
 
+#[cfg(not(target_arch = "wasm32"))]
 type Run = Box<dyn FnOnce() + Send + 'static>;
 
 /// A piece of work, tagged with the call that queued it so that the caller
 /// helps with its own pieces only.
+#[cfg(not(target_arch = "wasm32"))]
 struct Task {
     call: u64,
     run: Run,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct Queue(VecDeque<Task>);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Queue {
     /// The first queued piece of one call.
     fn pop_of(&mut self, call: u64) -> Option<Task> {
@@ -31,16 +48,20 @@ impl Queue {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct Pool {
     tasks: Mutex<Queue>,
     wake: Condvar,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static NEXT_CALL: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(not(target_arch = "wasm32"))]
 static POOL: OnceLock<&'static Pool> = OnceLock::new();
 
 /// How many threads render beside the caller: the cores less one, at most 7.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn default_workers() -> usize {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     *WORKERS.get_or_init(|| {
@@ -51,6 +72,7 @@ pub(crate) fn default_workers() -> usize {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
@@ -86,6 +108,7 @@ fn pool() -> &'static Pool {
 ///
 /// The caller helps with its own queued jobs while it waits, so a job may
 /// itself call this, and the caller is never held by another caller's work.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn map<T: Send + 'static>(
     jobs: Vec<Box<dyn FnOnce() -> T + Send + 'static>>,
 ) -> Vec<Option<T>> {

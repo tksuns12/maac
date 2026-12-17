@@ -586,6 +586,37 @@ pub fn analyze_artifact_with_ogg(
     )
 }
 
+/// Analyse a compiled plan and capture its interleaved master `f64` PCM in
+/// the exact same single render pass (folding the tail onto bar 1 when
+/// `loop_wrap` is true).
+pub fn analyze_artifact_with_pcm(
+    plan: &PlanArtifact,
+    meter: Option<&MeterMap>,
+    options: &AnalyzeOptions,
+    loop_wrap: bool,
+    limits: &PlanLimits,
+) -> Result<(AnalysisReport, Vec<f64>), AnalyzeError> {
+    let mut pcm = Vec::new();
+    let bytes = plan
+        .to_json_with_limits(limits)
+        .map_err(AnalyzeError::plan)?;
+    let report = analyze_view(
+        plan.view(),
+        crate::bundle::sha256_digest(&bytes),
+        meter,
+        options,
+        None,
+        Some((&mut pcm, loop_wrap)),
+        limits,
+        |ports, taps, span, callback| {
+            crate::dsp::render_ports_artifact_tapped_with_limits(
+                plan, limits, ports, taps, span, callback,
+            )
+        },
+    )?;
+    Ok((report, pcm))
+}
+
 fn analyze_artifact_inner(
     plan: &PlanArtifact,
     meter: Option<&MeterMap>,
@@ -602,6 +633,7 @@ fn analyze_artifact_inner(
         meter,
         options,
         audio_out,
+        None,
         limits,
         |ports, taps, span, callback| {
             crate::dsp::render_ports_artifact_tapped_with_limits(
@@ -612,6 +644,7 @@ fn analyze_artifact_inner(
 }
 
 /// Analyse a disk-backed plan.
+#[cfg(feature = "native")]
 pub(crate) fn analyze_disk_media(
     plan: &crate::disk_media::DiskMediaPlan,
     meter: Option<&MeterMap>,
@@ -622,6 +655,7 @@ pub(crate) fn analyze_disk_media(
 }
 
 /// Analyse a disk-backed plan and write its master WAV in the same render pass.
+#[cfg(feature = "native")]
 pub(crate) fn analyze_disk_media_with_wav(
     plan: &crate::disk_media::DiskMediaPlan,
     meter: Option<&MeterMap>,
@@ -644,6 +678,7 @@ pub(crate) fn analyze_disk_media_with_wav(
 }
 
 /// Analyse a disk-backed plan and write its master OGG in the same render pass.
+#[cfg(feature = "native")]
 pub(crate) fn analyze_disk_media_with_ogg(
     plan: &crate::disk_media::DiskMediaPlan,
     meter: Option<&MeterMap>,
@@ -667,6 +702,7 @@ pub(crate) fn analyze_disk_media_with_ogg(
     )
 }
 
+#[cfg(feature = "native")]
 fn analyze_disk_media_inner(
     plan: &crate::disk_media::DiskMediaPlan,
     meter: Option<&MeterMap>,
@@ -684,6 +720,7 @@ fn analyze_disk_media_inner(
         meter,
         options,
         audio_out,
+        None,
         limits,
         |ports, taps, span, callback| plan.render_ports_tapped(ports, taps, span, callback),
     )
@@ -721,14 +758,21 @@ enum WavSink<'a> {
         channels: u8,
         folded: Vec<f64>,
     },
+    MemoryPcm {
+        out: &'a mut Vec<f64>,
+        loop_frames: Option<u64>,
+        channels: u8,
+    },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_view(
     view: PlanView<'_>,
     plan_sha256: String,
     meter: Option<&MeterMap>,
     options: &AnalyzeOptions,
     wav: Option<AudioOutSpec<'_>>,
+    pcm_out: Option<(&mut Vec<f64>, bool)>,
     limits: &PlanLimits,
     render: impl FnOnce(
         &[PortRef],
@@ -869,7 +913,47 @@ fn analyze_view(
                 })
             }
         },
-        None => None,
+        None => match pcm_out {
+            Some((out, true)) => {
+                if options.window.is_some() {
+                    return Err(AnalyzeError::new(
+                        "E_USAGE",
+                        "--loop-wrap cannot be combined with --window",
+                    ));
+                }
+                let loop_frames =
+                    crate::export::score_loop_frames(view, limits).map_err(AnalyzeError::export)?;
+                let ch = usize::from(view.output.channels);
+                let loop_frames_usize = usize::try_from(loop_frames).map_err(|_| {
+                    AnalyzeError::new("E_WAV", "loop-wrap frame count exceeds memory addressing")
+                })?;
+                let total_samples = loop_frames_usize.checked_mul(ch).ok_or_else(|| {
+                    AnalyzeError::new("E_WAV", "loop-wrap buffer size overflowed")
+                })?;
+                out.clear();
+                out.resize(total_samples, 0.0_f64);
+                Some(WavSink::MemoryPcm {
+                    out,
+                    loop_frames: Some(loop_frames),
+                    channels: view.output.channels,
+                })
+            }
+            Some((out, false)) => {
+                let ch = usize::from(view.output.channels);
+                let cap = usize::try_from(analysed_frames)
+                    .ok()
+                    .and_then(|f| f.checked_mul(ch))
+                    .unwrap_or(0);
+                out.clear();
+                out.reserve(cap);
+                Some(WavSink::MemoryPcm {
+                    out,
+                    loop_frames: None,
+                    channels: view.output.channels,
+                })
+            }
+            None => None,
+        },
     };
 
     let columns_hop = image::frames_per_column(analysed_frames);
@@ -985,6 +1069,51 @@ fn analyze_view(
                             ));
                         }
                         folded[base + channel] += sample;
+                    }
+                }
+                WavSink::MemoryPcm {
+                    out,
+                    loop_frames,
+                    channels,
+                } => {
+                    let ch = usize::from(*channels);
+                    if frame[0].len() != ch {
+                        wav_error = Some(crate::export::ExportError::FrameShape {
+                            expected: ch,
+                            actual: frame[0].len(),
+                        });
+                        return Err(crate::dsp::RenderError::Callback(
+                            "audio frame channel count mismatch".into(),
+                        ));
+                    }
+                    if let Some(loop_len) = loop_frames {
+                        let target_frame = (frame_index % *loop_len) as usize;
+                        let base = target_frame * ch;
+                        for (channel, &sample) in frame[0].iter().enumerate() {
+                            if !sample.is_finite() {
+                                wav_error = Some(crate::export::ExportError::Nonfinite {
+                                    frame: frame_index,
+                                    channel,
+                                });
+                                return Err(crate::dsp::RenderError::Callback(
+                                    "nonfinite audio sample".into(),
+                                ));
+                            }
+                            out[base + channel] += sample;
+                        }
+                    } else if frame_index >= window_start {
+                        for (channel, &sample) in frame[0].iter().enumerate() {
+                            if !sample.is_finite() {
+                                wav_error = Some(crate::export::ExportError::Nonfinite {
+                                    frame: frame_index,
+                                    channel,
+                                });
+                                return Err(crate::dsp::RenderError::Callback(
+                                    "nonfinite audio sample".into(),
+                                ));
+                            }
+                            out.push(sample);
+                        }
                     }
                 }
             }
@@ -1204,7 +1333,7 @@ fn analyze_view(
                 })
             }
         },
-        None => None,
+        Some(WavSink::MemoryPcm { .. }) | None => None,
     };
 
     Ok(AnalysisReport {
@@ -1277,6 +1406,7 @@ pub fn resolve_window_frames(
     resolve_view_window_frames(&plan.view(), meter, window, limits)
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn resolve_disk_media_window_frames(
     plan: &crate::disk_media::DiskMediaPlan,
     meter: Option<&MeterMap>,

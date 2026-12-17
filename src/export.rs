@@ -6,14 +6,19 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(feature = "native")]
+use std::io::Read;
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use hound::{SampleFormat, WavSpec, WavWriter};
 use num_traits::{ToPrimitive, Zero};
+#[cfg(feature = "native")]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "native")]
 use tempfile::NamedTempFile;
 
+#[cfg(feature = "native")]
 use crate::disk_media::DiskMediaPlan;
 use crate::dsp::{self, RenderError};
 use crate::exact::Rational;
@@ -575,6 +580,7 @@ pub fn render_wav_to_path_artifact_with_limits(
 
 /// Render a private file-backed media plan through the ordinary WAV encoding
 /// and atomic publication boundary. Disk media has no standalone wire format.
+#[cfg(feature = "native")]
 pub(crate) fn render_wav_to_path_disk_media(
     plan: &DiskMediaPlan,
     path: impl AsRef<Path>,
@@ -589,6 +595,7 @@ pub(crate) fn render_wav_to_path_disk_media(
     })
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn render_wav_to_path_disk_media_range(
     plan: &DiskMediaPlan,
     path: impl AsRef<Path>,
@@ -618,6 +625,7 @@ pub(crate) fn render_wav_to_path_disk_media_range(
 
 /// Publish a final float32 WAV rendered through a caller-owned graph path.
 /// Hash the completed temporary file before the atomic no-clobber publication.
+#[cfg(feature = "native")]
 pub(crate) fn render_wav_callback_to_path(
     sample_rate_hz: u32,
     channels: u8,
@@ -881,8 +889,50 @@ pub(crate) fn write_f64_buffer_to_wav_path(
     })
 }
 
+/// Encode an interleaved `f64` buffer into an in-memory WAV byte vector (with
+/// optional RIFF `smpl` forward-loop chunk when `loop_smpl` is true).
+pub fn encode_f64_buffer_to_wav_bytes(
+    sample_rate_hz: u32,
+    channels: u8,
+    format: WavFormat,
+    samples: &[f64],
+    loop_smpl: bool,
+) -> Result<(Vec<u8>, WavStats), ExportError> {
+    let mut cursor = io::Cursor::new(Vec::new());
+    let stats = write_f64_buffer_to_wav(
+        &mut cursor,
+        sample_rate_hz,
+        channels,
+        format,
+        samples,
+        loop_smpl,
+    )?;
+    Ok((cursor.into_inner(), stats))
+}
+
+/// Encode an interleaved `f64` buffer into an in-memory pure-Rust Ogg Vorbis
+/// byte vector (with optional `LOOPSTART`/`LOOPLENGTH` Vorbis Comments).
+pub fn encode_f64_buffer_to_ogg_bytes(
+    sample_rate_hz: u32,
+    channels: u8,
+    samples: &[f64],
+    loop_tags: bool,
+) -> Result<(Vec<u8>, u64), ExportError> {
+    let mut bytes = Vec::new();
+    let frames = crate::ogg_vorbis::write_f64_buffer_to_ogg(
+        &mut bytes,
+        sample_rate_hz,
+        channels,
+        samples,
+        loop_tags,
+        crate::ogg_vorbis::DEFAULT_VORBIS_QUALITY,
+    )?;
+    Ok((bytes, frames))
+}
+
 /// Incremental single-pass WAV writer with atomic publication, used by
 /// `maac analyze --write-wav` so non-wrapped renders stream in O(1) memory.
+#[cfg(feature = "native")]
 pub(crate) struct StreamingWavPublisher {
     path: PathBuf,
     force: bool,
@@ -894,6 +944,7 @@ pub(crate) struct StreamingWavPublisher {
     temp_path: tempfile::TempPath,
 }
 
+#[cfg(feature = "native")]
 impl StreamingWavPublisher {
     pub(crate) fn create(
         path: &Path,
@@ -1019,6 +1070,36 @@ impl StreamingWavPublisher {
     }
 }
 
+#[cfg(not(feature = "native"))]
+pub(crate) struct StreamingWavPublisher;
+
+#[cfg(not(feature = "native"))]
+impl StreamingWavPublisher {
+    pub(crate) fn create(
+        _path: &Path,
+        _sample_rate_hz: u32,
+        _channels: u8,
+        _format: WavFormat,
+        _force: bool,
+    ) -> Result<Self, ExportError> {
+        Err(ExportError::Io {
+            message: "streaming file publication requires the `native` feature".into(),
+        })
+    }
+
+    pub(crate) fn push_frame(&mut self, _frame: &[f64]) -> Result<(), ExportError> {
+        Err(ExportError::Io {
+            message: "streaming file publication requires the `native` feature".into(),
+        })
+    }
+
+    pub(crate) fn finish(self) -> Result<WavStats, ExportError> {
+        Err(ExportError::Io {
+            message: "streaming file publication requires the `native` feature".into(),
+        })
+    }
+}
+
 /// Fold a full render's tail `[loop_frames, total_frames)` additively onto
 /// `[0, loop_frames)` so reverb and release tails continue seamlessly across the
 /// loop seam, then write `loop_frames` frames plus a RIFF `smpl` loop chunk.
@@ -1113,6 +1194,7 @@ pub fn render_wav_to_path_artifact_loop_wrapped_with_limits(
     })
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn render_wav_to_path_disk_media_loop_wrapped(
     plan: &DiskMediaPlan,
     path: impl AsRef<Path>,
@@ -1331,6 +1413,7 @@ pub fn render_ogg_to_path_artifact_with_limits(
     )
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn render_ogg_to_path_disk_media(
     plan: &DiskMediaPlan,
     path: impl AsRef<Path>,
@@ -1410,6 +1493,7 @@ fn render_wav_for_view(
     })
 }
 
+#[cfg(feature = "native")]
 fn publish_wav_with<T>(
     path: &Path,
     force: bool,
@@ -1450,8 +1534,20 @@ fn publish_wav_with<T>(
     Ok(stats)
 }
 
+#[cfg(not(feature = "native"))]
+fn publish_wav_with<T>(
+    _path: &Path,
+    _force: bool,
+    _write: impl FnOnce(&mut std::fs::File) -> Result<T, ExportError>,
+) -> Result<T, ExportError> {
+    Err(ExportError::Io {
+        message: "atomic file publication requires the `native` feature".into(),
+    })
+}
+
 /// Atomically write a completed plan or other bounded artifact. This helper
 /// shares the same no-overwrite and same-directory publication policy as WAV.
+#[cfg(feature = "native")]
 pub fn atomic_write(path: impl AsRef<Path>, bytes: &[u8], force: bool) -> Result<(), ExportError> {
     let path = path.as_ref();
     if !force && path_exists(path)? {
@@ -1488,6 +1584,17 @@ pub fn atomic_write(path: impl AsRef<Path>, bytes: &[u8], force: bool) -> Result
         })?;
     }
     Ok(())
+}
+
+#[cfg(not(feature = "native"))]
+pub fn atomic_write(
+    _path: impl AsRef<Path>,
+    _bytes: &[u8],
+    _force: bool,
+) -> Result<(), ExportError> {
+    Err(ExportError::Io {
+        message: "atomic file publication requires the `native` feature".into(),
+    })
 }
 
 pub fn path_exists(path: &Path) -> Result<bool, ExportError> {

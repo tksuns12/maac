@@ -645,6 +645,153 @@ pub fn export_sfx_bundle(
     })
 }
 
+/// Render, slice, optionally trim, and pitch-jitter a single SFX clip (either a
+/// named `region` or the whole score when `region_id` is `None`) in memory for
+/// a given 0-based `variation_index`. Useful for browser/WASM auditioning and
+/// in-memory exports without touching the filesystem.
+#[allow(clippy::too_many_arguments)]
+pub fn render_sfx_clip_pcm(
+    bundle: &SourceBundle,
+    region_id: Option<&str>,
+    variation_index: u32,
+    seed_stride: u32,
+    pitch_jitter_cents: f64,
+    trim_silence: bool,
+    silence_threshold_db: f64,
+    pad_ms: f64,
+    format: SfxFormat,
+    limits: &PlanLimits,
+) -> Result<(SfxClipReport, Vec<f64>), SfxExportError> {
+    if !pitch_jitter_cents.is_finite() || !(0.0..=200.0).contains(&pitch_jitter_cents) {
+        return Err(SfxExportError::new(
+            "E_USAGE",
+            "pitch_jitter_cents must be between 0 and 200",
+        ));
+    }
+    if !silence_threshold_db.is_finite() || silence_threshold_db > 0.0 {
+        return Err(SfxExportError::new(
+            "E_USAGE",
+            "silence_threshold_db must be a finite value <= 0 dBFS",
+        ));
+    }
+    if !pad_ms.is_finite() || !(0.0..=5000.0).contains(&pad_ms) {
+        return Err(SfxExportError::new(
+            "E_USAGE",
+            "pad_ms must be between 0 and 5000 ms",
+        ));
+    }
+
+    let entry_source = bundle
+        .sources
+        .get(&bundle.entry)
+        .ok_or_else(|| SfxExportError::new("E_REFERENCE", "bundle entry source is missing"))?
+        .clone();
+    let (_, rewritten_seeds) = rewrite_source_seeds(&entry_source, 0)?;
+
+    let plan = if variation_index == 0 || rewritten_seeds == 0 {
+        compiler::compile_bundle_artifact_with_limits(bundle, limits)
+            .map_err(|d| SfxExportError::from_diags(&d))?
+    } else {
+        let delta = u64::from(variation_index) * u64::from(seed_stride.max(1));
+        let (variant_src, _) = rewrite_source_seeds(&entry_source, delta)?;
+        let mut variant_bundle = bundle.clone();
+        variant_bundle
+            .sources
+            .insert(bundle.entry.clone(), variant_src);
+        compiler::compile_bundle_artifact_with_limits(&variant_bundle, limits)
+            .map_err(|d| SfxExportError::from_diags(&d))?
+    };
+
+    let view = plan.view();
+    let rate = view.output.sample_rate_hz;
+    let channels = view.output.channels;
+    let ch = usize::from(channels);
+    let total_frames = view.output.total_frames;
+
+    let timing = TimingContext::new_with_limits(view.tempo, view.output, limits)
+        .map_err(SfxExportError::from_plan)?;
+    let frame_at = |q: &Rational| -> Result<u64, SfxExportError> {
+        let frame = timing
+            .frame_at_score(q, &Rational::zero(), u64::from(rate))
+            .map_err(SfxExportError::from_plan)?;
+        Ok(frame.to_u64().unwrap_or(0).min(total_frames))
+    };
+
+    let (id, start_f, end_f) = match region_id {
+        Some(req_id) => {
+            let max_end_q = view.regions.iter().map(|r| &r.end_q).max().cloned();
+            let reg = view
+                .regions
+                .iter()
+                .find(|r| r.id == req_id)
+                .ok_or_else(|| {
+                    SfxExportError::new("E_REFERENCE", format!("no region `{req_id}` to export"))
+                })?;
+            let start_f = frame_at(&reg.start_q)?;
+            let mut end_f = frame_at(&reg.end_q)?;
+            if Some(&reg.end_q) == max_end_q.as_ref() && reg.end_q == view.output.score_end_q {
+                end_f = total_frames;
+            }
+            (sanitize_filename_stem(&reg.id), start_f, end_f)
+        }
+        None => ("sfx".to_owned(), 0, total_frames),
+    };
+    if end_f <= start_f {
+        return Err(SfxExportError::new("E_RANGE", "SFX slice is empty"));
+    }
+
+    let mut engine = DspEngine::new_artifact_with_limits(&plan, limits)
+        .map_err(|err| SfxExportError::new(err.code(), err.to_string()))?;
+    let mut full_pcm = Vec::with_capacity((total_frames as usize) * ch);
+    engine
+        .render(|frame| {
+            full_pcm.extend_from_slice(frame);
+            Ok(())
+        })
+        .map_err(|err| SfxExportError::new(err.code(), err.to_string()))?;
+
+    let s_idx = (start_f as usize) * ch;
+    let e_idx = ((end_f as usize) * ch).min(full_pcm.len());
+    let mut clip_pcm = full_pcm[s_idx..e_idx].to_vec();
+
+    let (trimmed_leading, trimmed_trailing) = if trim_silence {
+        let (trimmed, lead, trail) =
+            trim_clip_silence(&clip_pcm, ch, rate, silence_threshold_db, pad_ms);
+        clip_pcm = trimmed;
+        (lead, trail)
+    } else {
+        (0, 0)
+    };
+
+    let pitch_cents = deterministic_jitter_cents(&id, variation_index, pitch_jitter_cents);
+    if pitch_cents.abs() > 0.0 {
+        clip_pcm = resample_pitch_cents(&clip_pcm, ch, pitch_cents);
+    }
+
+    let frames = (clip_pcm.len() / ch) as u64;
+    let ext = format.extension();
+    let file = if variation_index == 0 {
+        format!("{id}.{ext}")
+    } else {
+        format!("{id}_{:02}.{ext}", variation_index + 1)
+    };
+    let report = SfxClipReport {
+        id,
+        variation: variation_index + 1,
+        file,
+        format: format.as_str(),
+        sample_rate_hz: rate,
+        channels,
+        frames,
+        seconds: round3(frames as f64 / f64::from(rate)),
+        peak_dbfs: peak_dbfs(&clip_pcm),
+        trimmed_leading_frames: trimmed_leading,
+        trimmed_trailing_frames: trimmed_trailing,
+        pitch_shift_cents: pitch_cents,
+    };
+    Ok((report, clip_pcm))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

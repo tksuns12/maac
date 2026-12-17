@@ -345,3 +345,36 @@ jobs:
         run: |
           Set-Location plugin
           cargo run --package xtask --locked --offline -- bundle --all --release --locked --offline
+
+  web-wasm:
+    name: Browser Playground WASM checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain and wasm32 target
+        run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+
+      - name: Fetch locked dependencies
+        run: |
+          cargo fetch --locked
+          cargo fetch --manifest-path web/Cargo.toml --locked
+
+      - name: Check web formatting
+        run: cargo fmt --manifest-path web/Cargo.toml --all -- --check
+
+      - name: Run Clippy on maac and maac-web for wasm32
+        run: |
+          cargo clippy --lib --target wasm32-unknown-unknown --no-default-features --locked --offline -- -D warnings
+          cargo clippy --manifest-path web/Cargo.toml --target wasm32-unknown-unknown --locked --offline -- -D warnings
+
+      - name: Run maac-web unit tests
+        run: cargo test --manifest-path web/Cargo.toml --locked --offline
+
+      - name: Build wasm32 cdylib
+        run: cargo build --manifest-path web/Cargo.toml --target wasm32-unknown-unknown --locked --offline

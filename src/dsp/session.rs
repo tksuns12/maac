@@ -70,6 +70,7 @@ impl SessionPolicy {
         self
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(super) fn effective_prerender_threads(&self) -> Option<usize> {
         self.prerender_threads.or(self.render_threads)
     }
@@ -82,6 +83,7 @@ impl SessionPolicy {
 }
 
 /// What a background render of the rest of a plan starts from.
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 pub(super) struct PrerenderJob {
     pub plan: PlanArtifact,
     pub limits: PlanLimits,
@@ -151,10 +153,12 @@ impl RenderSession {
         self.set.checkpoints.iter().map(Checkpoint::frame).collect()
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(super) fn epoch(&self) -> u64 {
         self.epoch
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(super) fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -163,6 +167,7 @@ impl RenderSession {
     /// checkpoints that cannot be trusted for it are dropped. Returns what the
     /// edit let the session keep, or `None` when nothing was pending. On an
     /// error the session is as it was.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(super) fn adopt_pending(&mut self) -> Result<Option<Reuse>> {
         let Some(plan) = self.pending.as_ref() else {
             return Ok(None);
@@ -191,6 +196,7 @@ impl RenderSession {
     /// The plan a render would use now, and the latest checkpoint at or before
     /// `frame` that holds exactly what a fresh render of that plan holds there
     /// (`None`: start from frame 0). Nothing in the session changes.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(super) fn checkpoint_before(
         &self,
         frame: u64,
@@ -221,6 +227,7 @@ impl RenderSession {
     /// What a background render needs to fill the checkpoints from the last one
     /// to the end of the plan; `None` when there is nothing to fill or an edit
     /// is still pending.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(super) fn prerender_job(&self) -> Option<PrerenderJob> {
         if self.pending.is_some() {
             return None;
@@ -257,6 +264,7 @@ impl RenderSession {
 
     /// Add a checkpoint taken in the background, keeping the list ascending,
     /// free of repeats and within the budget.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(super) fn insert_checkpoint(&mut self, checkpoint: Checkpoint) {
         let frame = checkpoint.frame();
         match self
@@ -276,10 +284,12 @@ impl RenderSession {
         );
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(super) fn last_checkpoint_frame(&self) -> u64 {
         self.set.checkpoints.last().map_or(0, Checkpoint::frame)
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(super) fn checkpoint_count(&self) -> usize {
         self.set.checkpoints.len()
     }

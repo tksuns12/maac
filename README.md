@@ -8,6 +8,7 @@
 An offline Rust score language and deterministic synthesizer, paired with native **CLAP / VST3 / macOS AUv2** plugins<br>
 for **REAPER, Logic Pro, Ableton Live, FL Studio, Bitwig, and Cubase**.
 
+[![Try in Browser (WASM Playground)](https://img.shields.io/badge/Try%20in%20Browser-WASM%20Playground-38bdf8?logo=webassembly&logoColor=white)](https://tksuns12.github.io/maac/)
 [![CI](https://img.shields.io/github/actions/workflow/status/tksuns12/maac/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white)](https://github.com/tksuns12/maac/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/tksuns12/maac?label=release&logo=github&color=orange)](https://github.com/tksuns12/maac/releases/latest)
 [![crates.io](https://img.shields.io/crates/v/maac?logo=rust&logoColor=white&color=fc8d62)](https://crates.io/crates/maac)
@@ -19,9 +20,11 @@ for **REAPER, Logic Pro, Ableton Live, FL Studio, Bitwig, and Cubase**.
 [![Engine: Deterministic + Cranelift JIT](https://img.shields.io/badge/Engine-Deterministic%20%2B%20Cranelift%20JIT-06b6d4)](docs/reference.md)
 [![Platforms: macOS, Linux and Windows](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-0969da)](#install)
 
-[Use inside your DAW](#use-inside-your-daw) · [What a score looks like](#what-a-score-looks-like) · [Listen](#listen) · [Install](#install) · [Quick start](#quick-start) · [Documentation](#documentation)
+[**▶ Try in Browser**](https://tksuns12.github.io/maac/) · [Use inside your DAW](#use-inside-your-daw) · [What a score looks like](#what-a-score-looks-like) · [Listen](#listen) · [Install](#install) · [Quick start](#quick-start) · [Documentation](#documentation)
 
 </div>
+
+> **Try MaaC right in your browser (zero install):** Open the [**MaaC WASM Playground**](https://tksuns12.github.io/maac/) to edit scores, audition seamless game BGM loops and SFX variations, inspect `maac analyze` telemetry, import `.mid` files, and export `.ogg` / `.wav` / `.mid` — 100% locally in WebAssembly with no server and no watermark.
 
 MaaC is a plain-text score language, an offline Rust compiler and synthesizer
 (`maac`), and two native DAW plugins ([**`MaaC Arranger`** and

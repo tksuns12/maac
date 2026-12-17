@@ -317,15 +317,19 @@ fn parallel_batch_min_nanos() -> u64 {
     })
 }
 
+#[cfg(feature = "native")]
 mod background;
 mod checkpoint;
 mod host;
+#[cfg(feature = "native")]
 mod playback;
 mod pool;
 mod session;
+#[cfg(feature = "native")]
 pub use background::{BackgroundSession, SessionStatus};
 pub use checkpoint::{CheckpointSet, Resumed, Reuse};
 pub use host::{HostBlockContext, HostNoteEvent, HostProcessor};
+#[cfg(feature = "native")]
 pub use playback::{Playback, PlaybackConfig, PlaybackStatus, PlaybackSwitch};
 pub use session::{RenderReport, RenderSession, SessionPolicy, ESTIMATED_CHECKPOINT_BYTES};
 
@@ -866,6 +870,7 @@ impl<'a> DspEngine<'a> {
         self.apply_muted_nodes(muted, true);
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn set_muted_nodes_immediate(&mut self, muted: &HashSet<String>) {
         self.apply_muted_nodes(muted, false);
     }
@@ -1048,6 +1053,7 @@ impl<'a> DspEngine<'a> {
 
     /// Check that a boundary is one project-level native effect's audio output.
     /// The returned width is the number of samples required per replacement frame.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn validate_node_freeze_boundary(&self, boundary: &PortRef) -> Result<usize> {
         if boundary.port != "out" {
             return Err(RenderError::RenderState(
@@ -1109,6 +1115,7 @@ impl<'a> DspEngine<'a> {
     /// Validate independent native effects and return their boundaries in a
     /// stable order. A path through audio, sidechain, modulation, or delayed
     /// feedback edges makes two selected effects dependent.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn validate_node_freeze_group(
         &self,
         boundaries: &[PortRef],
@@ -1164,6 +1171,7 @@ impl<'a> DspEngine<'a> {
     }
 
     /// Capture the exact f64 output of one validated native effect each frame.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn render_node_freeze_boundary<F>(
         &mut self,
         boundary: &PortRef,
@@ -1180,6 +1188,7 @@ impl<'a> DspEngine<'a> {
 
     /// Replace one native effect's output at its topological position. Its
     /// processor is not stepped; other nodes and the normal schedule still run.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn render_with_node_replacement<R, F>(
         &mut self,
         boundary: &PortRef,
@@ -1210,6 +1219,7 @@ impl<'a> DspEngine<'a> {
 
     /// Capture all selected native-effect outputs in one reset-origin render.
     /// Frames contain one slice per boundary in canonical group order.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn render_node_freeze_group<F>(
         &mut self,
         boundaries: &[PortRef],
@@ -1225,6 +1235,7 @@ impl<'a> DspEngine<'a> {
 
     /// Replace each selected processor at its normal topological position.
     /// The replacement index is its position in canonical group order.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn render_with_node_replacements<R, F>(
         &mut self,
         boundaries: &[PortRef],

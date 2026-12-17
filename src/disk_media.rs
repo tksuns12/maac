@@ -1,19 +1,29 @@
 //! Opt-in project media snapshots outside the standalone artifact wire format.
 
+#[cfg(feature = "native")]
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
+#[cfg(feature = "native")]
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(feature = "native")]
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(feature = "native")]
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "native")]
 use crate::bundle::SourceBundle;
+#[cfg(feature = "native")]
 use crate::diagnostic::{Diagnostic, DiagnosticCode, Diagnostics};
+#[cfg(feature = "native")]
 use crate::dsp::{self, AudioStorageMode, DspEngine};
+#[cfg(feature = "native")]
 use crate::plan::{OutputSettings, PlanLimits, PlanView, PortRef, Processor, ProcessorView};
+#[cfg(feature = "native")]
 use crate::plan_artifact::PlanArtifact;
 
+#[cfg(feature = "native")]
 pub(crate) const MAX_DISK_MEDIA_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 pub(crate) const MAX_DISK_MEDIA_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -31,6 +41,7 @@ impl PartialEq for DiskAsset {
 }
 impl Eq for DiskAsset {}
 
+#[cfg(feature = "native")]
 impl DiskAsset {
     pub(crate) fn snapshot(
         mut source: File,
@@ -136,6 +147,7 @@ impl DiskAsset {
     }
 }
 
+#[cfg(feature = "native")]
 fn fail(code: DiagnosticCode, message: impl Into<String>) -> Diagnostics {
     let mut diagnostics = Diagnostics::new();
     diagnostics.push(Diagnostic::error(code, message, None));
@@ -143,11 +155,13 @@ fn fail(code: DiagnosticCode, message: impl Into<String>) -> Diagnostics {
 }
 
 /// A pinned, dependency-complete project load with private native PCM snapshots.
+#[cfg(feature = "native")]
 pub(crate) struct DiskMediaProject {
     bundle: SourceBundle,
     assets: BTreeMap<String, Arc<DiskAsset>>,
 }
 
+#[cfg(feature = "native")]
 impl DiskMediaProject {
     pub(crate) fn load(entry: &Path, project_root: &Path) -> Result<Self, Diagnostics> {
         let root =
@@ -184,11 +198,13 @@ impl DiskMediaProject {
     }
 }
 
+#[cfg(feature = "native")]
 pub(crate) struct DiskMediaPlan {
     artifact: PlanArtifact,
     limits: PlanLimits,
 }
 
+#[cfg(feature = "native")]
 impl DiskMediaPlan {
     pub(crate) fn view(&self) -> PlanView<'_> {
         self.artifact.view()
@@ -196,6 +212,7 @@ impl DiskMediaPlan {
 
     /// V2 permits only downstream gain and pan parameters. Any audio or
     /// modulation path back to the boundary, including delay feedback, excludes it.
+    #[cfg(feature = "native")]
     pub(crate) fn selective_node_params(
         &self,
         boundary: &PortRef,
@@ -205,6 +222,7 @@ impl DiskMediaPlan {
 
     /// V3 also permits unrelated gain and pan nodes, provided they cannot
     /// influence the boundary through audio or modulation dependencies.
+    #[cfg(feature = "native")]
     pub(crate) fn selective_node_params_v3(
         &self,
         boundary: &PortRef,
@@ -212,6 +230,7 @@ impl DiskMediaPlan {
         self.selective_node_params_inner(boundary, false)
     }
 
+    #[cfg(feature = "native")]
     fn selective_node_params_inner(
         &self,
         boundary: &PortRef,
@@ -276,6 +295,7 @@ impl DiskMediaPlan {
         self.artifact.view().output
     }
 
+    #[cfg(feature = "native")]
     pub(crate) fn stats(&self) -> (usize, usize, usize) {
         let mut notes = 0;
         let mut hits = 0;
@@ -296,6 +316,7 @@ impl DiskMediaPlan {
     /// Capture selected ports of a disk-backed execution, over `span` or the
     /// whole plan, with the gain reduction of the dynamics processors in
     /// `taps`; see [`DspEngine::render_ports_tapped`].
+    #[cfg(feature = "native")]
     pub(crate) fn render_ports_tapped<F>(
         &self,
         ports: &[PortRef],
@@ -337,10 +358,12 @@ impl DiskMediaPlan {
         )
     }
 
+    #[cfg(feature = "native")]
     pub(crate) fn node_freeze_channels(&self, boundary: &PortRef) -> dsp::Result<usize> {
         self.engine()?.validate_node_freeze_boundary(boundary)
     }
 
+    #[cfg(feature = "native")]
     pub(crate) fn validate_node_freeze_group(
         &self,
         boundaries: &[PortRef],
@@ -348,6 +371,7 @@ impl DiskMediaPlan {
         self.engine()?.validate_node_freeze_group(boundaries)
     }
 
+    #[cfg(feature = "native")]
     pub(crate) fn render_node_freeze_boundary<F>(
         &self,
         boundary: &PortRef,
@@ -360,6 +384,7 @@ impl DiskMediaPlan {
             .render_node_freeze_boundary(boundary, callback)
     }
 
+    #[cfg(feature = "native")]
     pub(crate) fn render_node_freeze_group<F>(
         &self,
         boundaries: &[PortRef],
@@ -372,6 +397,7 @@ impl DiskMediaPlan {
             .render_node_freeze_group(boundaries, callback)
     }
 
+    #[cfg(feature = "native")]
     pub(crate) fn render_with_node_replacement<R, F>(
         &self,
         boundary: &PortRef,
@@ -386,6 +412,7 @@ impl DiskMediaPlan {
             .render_with_node_replacement(boundary, replacement, callback)
     }
 
+    #[cfg(feature = "native")]
     pub(crate) fn render_with_node_replacements<R, F>(
         &self,
         boundaries: &[PortRef],
@@ -401,7 +428,7 @@ impl DiskMediaPlan {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
     use std::fs;
