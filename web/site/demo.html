@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MaaC Arcade — 4-Genre Playable Game Audio Demo (Studio Plugins + WASM + .sf2)</title>
+  <meta
+    name="description"
+    content="Play 4 completely different mini-games — Top-Down Cozy Town RPG (+ Winter Diff), Rainy Midnight Café Lo-Fi Rhythm, Cyber Boss Bullet-Hell Synthwave, and Citadel JRPG Orchestra Battle — scored in plain-text .maac, auditioned through real external plugins (BBCSO Discover, Dexed, Apple DLS) or live-compiled in WebAssembly with in-browser .sf2 / Web MIDI / WAM2 plugin loading."
+  />
+  <link rel="stylesheet" href="./demo.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">M</div>
+      <span class="brand-title">MaaC Arcade — 4-Genre Playable Demo</span>
+      <span class="pill ok" id="audioModePill">🎛 Studio Plugins (BBCSO · Dexed · DLS)</span>
+      <span class="pill morning" id="seasonPill">☀ Town RPG</span>
+    </div>
+    <div class="topbar-actions">
+      <button id="audioEngineBtn" class="emerald" disabled title="Toggle between Studio External Plugin renders (BBCSO Discover, Dexed, DLS) and Built-in Live WASM Synth (Key G)">
+        🎛 Studio Plugins
+      </button>
+      <button id="cinemaBtn" title="Hide side inspector for clean fullscreen gameplay / screen recording (H)">
+        Cinema Mode (H)
+      </button>
+      <a class="btn-link" href="./index.html">← Score Playground</a>
+      <a class="btn-link" href="https://github.com/tksuns12/maac" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </header>
+
+  <main class="stage-grid">
+    <!-- Left / Primary: Interactive 60fps 4-in-1 Multi-Genre Canvas -->
+    <section class="game-column" aria-label="4-Genre Playable MaaC Arcade">
+      <div class="canvas-stage">
+        <canvas id="gameCanvas"></canvas>
+
+        <!-- Dynamic Game HUD -->
+        <div class="hud-overlay">
+          <div class="hud-box">
+            <div class="hud-stat">
+              <span class="lbl" id="hudStat1Lbl">Lanterns</span>
+              <span class="val" id="hudStat1Val">0</span>
+            </div>
+            <div class="hud-stat">
+              <span class="lbl" id="hudStat2Lbl">Barrels</span>
+              <span class="val" id="hudStat2Val">0</span>
+            </div>
+            <div class="hud-stat">
+              <span class="lbl">BGM</span>
+              <span class="val" id="hudBgm">Harbor Morning</span>
+            </div>
+            <div class="hud-stat">
+              <span class="lbl">Loop</span>
+              <span class="val" id="hudLoop">0.0s / 8.0s</span>
+            </div>
+          </div>
+
+          <div class="hud-box">
+            <button id="seasonToggleBtn" class="winter-btn" disabled title="Sample-locked crossfade to additive Winter Festival .maac diff (F)">
+              ❄ Winter Diff (F)
+            </button>
+            <button id="autoPlayBtn" disabled title="Toggle autonomous showcase AI for the active game (P)">
+              Auto-Play: ON
+            </button>
+          </div>
+        </div>
+
+        <!-- 4-Genre Mini-Game Switcher Bar (Keys 1-4) -->
+        <div class="biome-bar" role="tablist" aria-label="Playable Game Genres">
+          <button class="biome-btn active" data-biome="town" disabled title="Top-Down Cozy Town RPG · Modern Studio + 1-click Winter Diff (Key 1)">
+            1 · ☀ Town RPG
+          </button>
+          <button class="biome-btn" data-biome="lofi" disabled title="Rainy Midnight Café 4-Lane Rhythm · 90 BPM Swung Lo-Fi (Key 2)">
+            2 · 🌙 Café Rhythm
+          </button>
+          <button class="biome-btn" data-biome="cyber" disabled title="Top-Down Neon Boss Bullet-Hell · 128 BPM Supersaw Sidechain (Key 3)">
+            3 · ⚡ Cyber Shmup
+          </button>
+          <button class="biome-btn" data-biome="orch" disabled title="Turn-Based Fantasy Boss Battle · 116 BPM Grand Orchestra (Key 4)">
+            4 · ⚔ JRPG Battle
+          </button>
+        </div>
+
+        <!-- Live MaaC SFX & Audio Event Feed -->
+        <div class="sfx-feed" id="sfxFeed" aria-live="polite"></div>
+
+        <!-- Boot / Compile Overlay -->
+        <div class="boot-overlay" id="bootOverlay">
+          <div class="boot-card">
+            <span class="pill ok">Studio Plugins (BBCSO · Dexed · DLS) + Live WASM &amp; .sf2</span>
+            <h1 class="boot-title">MaaC Game Audio Arcade</h1>
+            <p class="boot-sub">
+              Every track across all <strong>4 playable game genres</strong> is scored in plain-text <code>.maac</code> code —
+              played through real <strong>Studio External Plugins</strong> (Spitfire BBCSO Discover, Dexed FM, Apple DLS) by default,
+              with 1-click toggle to live <strong>WebAssembly synth</strong>, <strong>.sf2 SoundFont</strong>, <strong>Web MIDI Out</strong>, and <strong>WAM2</strong> plugins.
+            </p>
+            <div class="boot-badges">
+              <span class="pill morning">1 · ☀ Town RPG (BBCSO + ❄ Diff)</span>
+              <span class="pill lofi">2 · 🌙 Café Rhythm (Dexed + DLS Lo-Fi)</span>
+              <span class="pill cyber">3 · ⚡ Cyber Shmup (Dexed + Sidechain)</span>
+              <span class="pill orch">4 · ⚔ JRPG Battle (100% BBCSO Orch)</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="bootProgress"></div>
+            </div>
+            <div class="boot-status" id="bootStatus">Loading MaaC WASM engine &amp; Studio Plugin audio…</div>
+            <button id="startGameBtn" class="primary" disabled style="padding: 10px 22px; font-size: 14px;">
+              ▶ Launch Arcade (Studio Plugins + Live WASM)
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Context-Aware Controls Dock (adapts per active game!) -->
+      <div class="controls-dock">
+        <div class="dock-group">
+          <button id="actBtn1" disabled>🔔 Ring Bell (Space)</button>
+          <button id="actBtn2" disabled>💥 Open Barrel (E)</button>
+          <button id="actBtn3" disabled>✦ Drop Lanterns (C)</button>
+          <button id="actBtn4" class="hidden" disabled>🛡 Action 4</button>
+          <button id="muteBtn" disabled>🔊 Audio ON</button>
+        </div>
+        <div class="key-hint" id="keyHint">
+          <kbd>1</kbd>–<kbd>4</kbd> Games · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Walk · <kbd>Space</kbd> Bell · <kbd>E</kbd> Barrel · <kbd>F</kbd> Winter · <kbd>P</kbd> Auto · <kbd>H</kbd> Cinema
+        </div>
+      </div>
+    </section>
+
+    <!-- Right: Live .maac Inspector & Hot Reload -->
+    <aside class="side-panel" aria-label="Live MaaC Audio Source Inspector">
+      <div class="panel-tabs">
+        <button class="panel-tab active" data-tab="diff" id="diffTabBtn">Seasonal Diff (+25L)</button>
+        <button class="panel-tab" data-tab="edit">Live Edit</button>
+        <button class="panel-tab" data-tab="plugins" id="pluginsTabBtn">🔌 Plugins</button>
+        <button class="panel-tab" data-tab="export">Export</button>
+      </div>
+
+      <div class="panel-body">
+        <!-- Tab 1: Active Genre / Seasonal Diff Highlights -->
+        <div class="panel-pane active" id="pane-diff">
+          <div class="diff-view" id="diffView"></div>
+          <div class="panel-footer">
+            <span class="pill" id="diffStatusPill">Base BGM active · Holiday layer muted</span>
+            <button id="panelSeasonBtn" class="winter-btn" disabled>❄ Toggle Winter Diff</button>
+          </div>
+        </div>
+
+        <!-- Tab 2: Live Edit & Hot-Reload -->
+        <div class="panel-pane" id="pane-edit">
+          <textarea
+            id="liveBgmEditor"
+            class="live-editor"
+            spellcheck="false"
+            aria-label="Live BGM MaaC Source"
+          ></textarea>
+          <div class="panel-footer">
+            <span class="pill" id="hotReloadStatus">Edit tempo/notes &amp; hot-reload</span>
+            <button id="hotReloadBtn" class="primary" disabled>↻ Hot-Reload BGM</button>
+          </div>
+        </div>
+
+        <!-- Tab 3: In-Browser External Plugins (.sf2 WASM, Live Web MIDI Out, WAM2) -->
+        <div class="panel-pane" id="pane-plugins">
+          <div class="plugin-pane-wrap">
+            <div class="ext-section">
+              <div class="ext-row-head">
+                <span class="ext-badge sf2">1. Local .sf2 SoundFont (100% WASM)</span>
+                <button id="demoSf2PickBtn" disabled>Load .sf2…</button>
+                <input id="demoSf2FileInput" type="file" accept=".sf2,.SF2" class="hidden" />
+              </div>
+              <div class="ext-controls">
+                <select id="demoSf2PresetSelect" class="ext-select" disabled aria-label="SoundFont Preset">
+                  <option value="">Choose a local .sf2 file…</option>
+                </select>
+                <select id="demoSf2NodeSelect" class="ext-select narrow" disabled aria-label="Target Track">
+                  <option value="">Track</option>
+                </select>
+              </div>
+              <div class="ext-controls">
+                <button id="demoSf2ApplyBtn" class="primary" disabled>Apply .sf2 to Active Game</button>
+                <button id="demoSf2ClearBtn" class="hidden">Restore Studio Audio</button>
+              </div>
+            </div>
+
+            <div class="ext-section">
+              <div class="ext-row-head">
+                <span class="ext-badge midi">2. Live Web MIDI Out → Native DAW VST3/CLAP/AUv2</span>
+                <button id="demoMidiConnectBtn" disabled>Connect MIDI</button>
+              </div>
+              <div class="ext-controls">
+                <select id="demoMidiPortSelect" class="ext-select" disabled aria-label="MIDI Output Port">
+                  <option value="">Click Connect MIDI (IAC / loopMIDI)</option>
+                </select>
+                <select id="demoMidiNodeSelect" class="ext-select narrow" disabled aria-label="MIDI Track">
+                  <option value="__all__">All tracks</option>
+                </select>
+              </div>
+              <div class="ext-controls">
+                <button id="demoMidiStreamBtn" class="emerald" disabled>▶ Stream Active Game MIDI</button>
+              </div>
+            </div>
+
+            <div class="ext-section">
+              <div class="ext-row-head">
+                <span class="ext-badge wam">3. WebAudio Module (WAM2) URL</span>
+              </div>
+              <div class="ext-controls">
+                <input id="demoWamUrlInput" class="ext-input" type="url" placeholder="https://.../wam2-plugin/index.js" aria-label="WAM2 Plugin URL" />
+              </div>
+              <div class="ext-controls">
+                <button id="demoWamLoadBtn" disabled>Load WAM2</button>
+                <button id="demoWamPlayBtn" class="emerald hidden">▶ Drive WAM2</button>
+                <button id="demoWamUnloadBtn" class="hidden">Unload</button>
+              </div>
+            </div>
+
+            <div class="ext-footnote" id="demoExtFootnote">
+              Studio Plugins mode plays the exact <code>.maac</code> scores rendered via Spitfire BBCSO Discover, Dexed FM, and Apple DLS. Drop any local <code>.sf2</code> SoundFont here to swap instruments right inside WebAssembly, or route live Web MIDI Out to your DAW!
+            </div>
+          </div>
+          <div class="panel-footer">
+            <span class="pill ok" id="demoExtStatusPill">Studio Plugins active</span>
+            <button id="demoEngineSwitchBtn2" class="emerald" disabled>Switch to WASM Synth</button>
+          </div>
+        </div>
+
+        <!-- Tab 4: Export Game Assets -->
+        <div class="panel-pane" id="pane-export">
+          <div class="export-card">
+            <div class="export-item">
+              <div class="export-meta">
+                <span class="export-title">1. Town RPG — Harbor Morning / Winter Diff</span>
+                <span class="export-sub">120 BPM · 8.0s loop · LOOPSTART=0 · 48 kHz</span>
+              </div>
+              <div style="display:flex; gap:6px;">
+                <button class="emerald" id="expBaseOgg" disabled>Base .ogg</button>
+                <button id="expHolOgg" disabled>Winter .ogg</button>
+              </div>
+            </div>
+            <div class="export-item">
+              <div class="export-meta">
+                <span class="export-title">2. Café Rhythm — Midnight Rain Lo-Fi</span>
+                <span class="export-sub">90 BPM · Swung Rhodes, Nylon Guitar, Rain</span>
+              </div>
+              <div style="display:flex; gap:6px;">
+                <button class="emerald" id="expLofiOgg" disabled>.ogg</button>
+                <button id="expLofiWav" disabled>.wav</button>
+              </div>
+            </div>
+            <div class="export-item">
+              <div class="export-meta">
+                <span class="export-title">3. Cyber Shmup — Hyperdrive Synthwave</span>
+                <span class="export-sub">128 BPM · 5-voice Supersaw + Kick Sidechain</span>
+              </div>
+              <div style="display:flex; gap:6px;">
+                <button class="emerald" id="expCyberOgg" disabled>.ogg</button>
+                <button id="expCyberWav" disabled>.wav</button>
+              </div>
+            </div>
+            <div class="export-item">
+              <div class="export-meta">
+                <span class="export-title">4. JRPG Battle — Citadel Overture</span>
+                <span class="export-sub">116 BPM · Strings, Concert Harp, Brass, Timpani</span>
+              </div>
+              <div style="display:flex; gap:6px;">
+                <button class="emerald" id="expOrchOgg" disabled>.ogg</button>
+                <button id="expOrchWav" disabled>.wav</button>
+              </div>
+            </div>
+            <div class="export-item">
+              <div class="export-meta">
+                <span class="export-title">Trimmed SFX Variations (All 4 Games)</span>
+                <span class="export-sub">click / coin / jump / hit · silence-trimmed</span>
+              </div>
+              <div style="display:flex; gap:6px;">
+                <button id="expCoinOgg" disabled>coin.ogg</button>
+                <button id="expJumpOgg" disabled>jump.ogg</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="./external_plugins.js"></script>
+  <script src="./demo.js"></script>
+</body>
+</html>

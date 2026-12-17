@@ -242,6 +242,107 @@ self.onmessage = async (event) => {
       return;
     }
 
+    if (type === "list_instrument_nodes") {
+      const status = callWithUtf8(payload.source, (ptr, len) =>
+        wasm.maac_list_instrument_nodes(ptr, len)
+      );
+      const result = readResultJson();
+      if (status !== 0) {
+        self.postMessage({ id, ok: false, error: result });
+      } else {
+        self.postMessage({ id, ok: true, result });
+      }
+      return;
+    }
+
+    if (type === "sf2_list_presets") {
+      const sf2Bytes = new Uint8Array(payload.bytes);
+      const sf2Ptr = writeBytes(sf2Bytes);
+      let status = 1;
+      try {
+        status = wasm.maac_sf2_list_presets(sf2Ptr, sf2Bytes.length);
+      } finally {
+        wasm.dealloc(sf2Ptr, sf2Bytes.length);
+      }
+      const result = readResultJson();
+      if (status !== 0) {
+        self.postMessage({ id, ok: false, error: result });
+      } else {
+        self.postMessage({ id, ok: true, result });
+      }
+      return;
+    }
+
+    if (type === "sf2_render_override") {
+      const t0 = performance.now();
+      const srcBytes = textEncoder.encode(payload.source);
+      const sf2Bytes = new Uint8Array(payload.bytes);
+      const nodeBytes = textEncoder.encode(payload.targetNode || "");
+      const srcPtr = writeBytes(srcBytes);
+      const sf2Ptr = writeBytes(sf2Bytes);
+      const nodePtr = writeBytes(nodeBytes);
+      let status = 1;
+      try {
+        status = wasm.maac_sf2_render_override(
+          srcPtr,
+          srcBytes.length,
+          sf2Ptr,
+          sf2Bytes.length,
+          payload.bank || 0,
+          payload.program || 0,
+          nodePtr,
+          nodeBytes.length,
+          payload.loopWrap ? 1 : 0,
+          payload.analyze ? 1 : 0
+        );
+      } finally {
+        wasm.dealloc(srcPtr, srcBytes.length);
+        wasm.dealloc(sf2Ptr, sf2Bytes.length);
+        wasm.dealloc(nodePtr, nodeBytes.length);
+      }
+      const elapsedMs = Math.round(performance.now() - t0);
+      if (status !== 0) {
+        self.postMessage({ id, ok: false, error: readResultJson(), elapsedMs });
+        return;
+      }
+      const raw = readResultBytes();
+      const { meta, pcm } = unpackMetaAndPcm(raw);
+      self.postMessage(
+        { id, ok: true, result: { meta, pcm, elapsedMs } },
+        [pcm.buffer]
+      );
+      return;
+    }
+
+    if (type === "export_cached_audio") {
+      const t0 = performance.now();
+      const status = wasm.maac_export_cached_audio(payload.formatCode || 0);
+      const elapsedMs = Math.round(performance.now() - t0);
+      if (status !== 0) {
+        self.postMessage({ id, ok: false, error: readResultJson(), elapsedMs });
+        return;
+      }
+      const bytes = readResultBytes();
+      self.postMessage(
+        { id, ok: true, result: { bytes, elapsedMs } },
+        [bytes.buffer]
+      );
+      return;
+    }
+
+    if (type === "midi_schedule") {
+      const status = callWithUtf8(payload.source, (ptr, len) =>
+        wasm.maac_midi_schedule_json(ptr, len)
+      );
+      const result = readResultJson();
+      if (status !== 0) {
+        self.postMessage({ id, ok: false, error: result });
+      } else {
+        self.postMessage({ id, ok: true, result });
+      }
+      return;
+    }
+
     throw new Error(`Unknown worker action: ${type}`);
   } catch (err) {
     const panicDetail = lastPanicMessage ? ` | PANIC: ${lastPanicMessage}` : "";

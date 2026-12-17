@@ -21,6 +21,12 @@
       </div>
     </div>
     <div class="topbar-actions">
+      <a
+        class="btn-link"
+        href="./demo.html"
+        style="background: rgba(167, 139, 250, 0.18); border-color: rgba(167, 139, 250, 0.5); color: #ede9fe;"
+        title="Play 4 distinct mini-games (Town RPG, Lo-Fi Rhythm, Cyber Shmup, JRPG Battle) whose BGM and SFX are 100% compiled live from .maac in WebAssembly"
+      >▶ Play 4-Game Arcade</a>
       <button id="shareBtn" title="Copy shareable URL with current score">Share URL</button>
       <a
         class="btn-link"
@@ -147,6 +153,64 @@
         </div>
       </div>
 
+      <!-- External Instruments & Browser Plugins Card (.sf2 WASM, Web MIDI Out, WAM2) -->
+      <div class="card" id="extPluginCard">
+        <div class="card-header">
+          <span class="card-title">🔌 External Instruments &amp; Plugins (Browser)</span>
+          <span class="pill" id="extStatusPill">Built-in Synth</span>
+        </div>
+
+        <div class="ext-section">
+          <div class="ext-row-head">
+            <span class="ext-badge sf2">1. Local .sf2 SoundFont (100% WASM)</span>
+            <button id="sf2PickBtn" disabled>Load .sf2 File…</button>
+            <input id="sf2FileInput" type="file" accept=".sf2,.SF2" class="hidden" />
+          </div>
+          <div class="ext-controls">
+            <select id="sf2PresetSelect" class="ext-select" disabled aria-label="SoundFont Preset">
+              <option value="">Drop or load a .sf2 SoundFont…</option>
+            </select>
+            <select id="sf2NodeSelect" class="ext-select narrow" disabled aria-label="Target .maac Track Node">
+              <option value="">Track node</option>
+            </select>
+            <button id="sf2ApplyBtn" class="primary" disabled>Apply .sf2</button>
+            <button id="sf2ClearBtn" class="hidden">Reset</button>
+          </div>
+        </div>
+
+        <div class="ext-section">
+          <div class="ext-row-head">
+            <span class="ext-badge midi">2. Live Web MIDI Out → Native DAW VST3 / CLAP / AUv2</span>
+            <button id="midiConnectBtn" disabled>Connect MIDI</button>
+          </div>
+          <div class="ext-controls">
+            <select id="midiPortSelect" class="ext-select" disabled aria-label="Web MIDI Output Port">
+              <option value="">Click Connect MIDI (IAC Driver / loopMIDI)</option>
+            </select>
+            <select id="midiNodeSelect" class="ext-select narrow" disabled aria-label="MIDI Track Filter">
+              <option value="__all__">All tracks</option>
+            </select>
+            <button id="midiStreamBtn" class="emerald" disabled>▶ Stream MIDI</button>
+          </div>
+        </div>
+
+        <div class="ext-section">
+          <div class="ext-row-head">
+            <span class="ext-badge wam">3. WebAudio Module (WAM2) Plugin URL</span>
+          </div>
+          <div class="ext-controls">
+            <input id="wamUrlInput" class="ext-input" type="url" placeholder="https://.../wam2-plugin/index.js" aria-label="WAM2 Plugin Module URL" />
+            <button id="wamLoadBtn" disabled>Load WAM2</button>
+            <button id="wamPlayBtn" class="emerald hidden">▶ Drive</button>
+            <button id="wamUnloadBtn" class="hidden">Unload</button>
+          </div>
+        </div>
+
+        <div class="ext-footnote" id="extFootnote">
+          Load any local <code>.sf2</code> SoundFont directly in WebAssembly, load a WAM2 browser synth URL, or stream live Web MIDI Out to native DAW plugins (BBCSO, Dexed, Kontakt).
+        </div>
+      </div>
+
       <!-- SFX Region Pad Grid (visible whenever score declares named regions) -->
       <div class="card hidden" id="sfxCard">
         <div class="card-header">
@@ -239,6 +303,7 @@
   </main>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="./external_plugins.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

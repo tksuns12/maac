@@ -4,12 +4,15 @@
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
+#[cfg(feature = "native")]
 use std::path::Path;
 
+#[cfg(feature = "native")]
 use tempfile::NamedTempFile;
 
 use crate::bundle::{sha256_digest, SourceBundle};
 use crate::compiler::check_bundle_artifact_with_limits;
+#[cfg(feature = "native")]
 use crate::disk_media::DiskMediaProject;
 use crate::plan::PlanLimits;
 
@@ -68,6 +71,7 @@ fn encode_float32_wav(samples: &[f32], rate_hz: u32, channels: u8) -> Result<Vec
     Ok(cursor.into_inner())
 }
 
+#[cfg(feature = "native")]
 fn encode_f32le_pcm(samples: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(samples.len() * 4);
     for &s in samples {
@@ -135,9 +139,244 @@ fn format_frac_unit(val: f32) -> String {
 
 pub type EmittedLibrary = (ImportSummary, String, BTreeMap<String, Vec<u8>>);
 
+/// Compile an `ImportedInstrument` into a validated in-memory inline `.maac`
+/// library + float32 `.wav` asset map without touching the filesystem (works in
+/// both native builds and `wasm32-unknown-unknown` browser playgrounds).
+pub fn emit_inline_bundle_assets(
+    mut inst: ImportedInstrument,
+    slug_override: Option<&str>,
+    limits: &PlanLimits,
+) -> Result<EmittedLibrary, String> {
+    let original_zones = inst.zones.len();
+    let mut warnings = std::mem::take(&mut inst.warnings);
+
+    if inst.zones.len() > MAX_MAAC_ZONES {
+        let step = inst.zones.len().div_ceil(MAX_MAAC_ZONES);
+        let thinned: Vec<ImportedZone> = inst.zones.iter().step_by(step).cloned().collect();
+        warnings.push(format!(
+            "Thinned {} zones to {} to fit MaaC's 128-zone limit",
+            inst.zones.len(),
+            thinned.len()
+        ));
+        inst.zones = thinned;
+    }
+
+    let mut used_old_to_new: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut kept_samples: Vec<ImportedSample> = Vec::new();
+    let mut kept_zones: Vec<ImportedZone> = Vec::new();
+    for z in &inst.zones {
+        let new_idx = if let Some(&idx) = used_old_to_new.get(&z.sample_index) {
+            idx
+        } else if kept_samples.len() < MAX_MAAC_SAMPLES {
+            let idx = kept_samples.len();
+            kept_samples.push(inst.samples[z.sample_index].clone());
+            used_old_to_new.insert(z.sample_index, idx);
+            idx
+        } else {
+            let target_root = inst.samples[z.sample_index].root_midi;
+            kept_samples
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.root_midi.abs_diff(target_root))
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        kept_zones.push(ImportedZone {
+            sample_index: new_idx,
+            ..*z
+        });
+    }
+    if kept_samples.len() < inst.samples.len() {
+        warnings.push(format!(
+            "Consolidated {} source samples into {} samples (64-sample cap)",
+            inst.samples.len(),
+            kept_samples.len()
+        ));
+    }
+
+    let raw_stereo_values: usize = kept_samples.iter().map(|s| s.frames() * 2).sum();
+    let target_ch = if inst.channels == 2 && raw_stereo_values <= EMBEDDED_SAMPLE_VALUE_BUDGET {
+        2u8
+    } else {
+        if inst.channels == 2 {
+            warnings.push("Mixed stereo samples to mono to fit inline sample budget".into());
+        }
+        1u8
+    };
+    for s in &mut kept_samples {
+        normalize_channels(s, target_ch);
+    }
+
+    let mut total_values: usize = kept_samples.iter().map(|s| s.samples.len()).sum();
+    if total_values > EMBEDDED_SAMPLE_VALUE_BUDGET {
+        let factor = total_values.div_ceil(EMBEDDED_SAMPLE_VALUE_BUDGET).min(4);
+        for s in &mut kept_samples {
+            decimate_sample(s, factor);
+        }
+        total_values = kept_samples.iter().map(|s| s.samples.len()).sum();
+        if total_values > EMBEDDED_SAMPLE_VALUE_BUDGET {
+            let max_per_sample = (EMBEDDED_SAMPLE_VALUE_BUDGET / kept_samples.len().max(1))
+                .max(usize::from(target_ch) * 64);
+            let max_frames = max_per_sample / usize::from(target_ch);
+            for s in &mut kept_samples {
+                if s.frames() > max_frames {
+                    s.samples.truncate(max_frames * usize::from(target_ch));
+                    if let Some((a, b)) = s.loop_range {
+                        let b2 = b.min(max_frames as u32);
+                        s.loop_range = (b2 > a + 1).then_some((a2_clamp(a, b2), b2));
+                    }
+                }
+            }
+            total_values = kept_samples.iter().map(|s| s.samples.len()).sum();
+        }
+        warnings.push(format!(
+            "Compacted samples to {total_values} values to fit MaaC's inline 262,144-value budget"
+        ));
+    }
+
+    if !kept_zones.is_empty() {
+        let min_lo = kept_zones.iter().map(|z| z.low_key).min().unwrap_or(0);
+        let max_hi = kept_zones.iter().map(|z| z.high_key).max().unwrap_or(127);
+        if min_lo > 0 {
+            for z in &mut kept_zones {
+                if z.low_key == min_lo {
+                    z.low_key = 0;
+                }
+            }
+        }
+        if max_hi < 127 {
+            for z in &mut kept_zones {
+                if z.high_key == max_hi {
+                    z.high_key = 127;
+                }
+            }
+        }
+    }
+
+    let slug = match slug_override {
+        Some(raw) if !raw.trim().is_empty() => sanitize_maac_ident(raw),
+        _ => inst.slug.clone(),
+    };
+    let lib_dir_rel = format!("imported/{slug}");
+    let lib_rel_path = format!("{lib_dir_rel}/{slug}.maac");
+
+    let mut bundle_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut sample_decls = String::new();
+    for s in &kept_samples {
+        let loop_clause = match s.loop_range {
+            Some((a, b)) => format!(" loop = [{a}frame, {b}frame];"),
+            None => String::new(),
+        };
+        let wav = encode_float32_wav(&s.samples, s.rate_hz, s.channels)?;
+        let hash = sha256_digest(&wav);
+        let rel_from_lib = format!("samples/{}.wav", s.id);
+        let rel_from_root = format!("{lib_dir_rel}/{rel_from_lib}");
+        bundle_assets.insert(rel_from_root, wav);
+        sample_decls.push_str(&format!(
+            "sample {} {{ path = \"{rel_from_lib}\"; hash = \"{hash}\"; root = key({});{loop_clause} }}\n",
+            s.id, s.root_midi
+        ));
+    }
+
+    let mut zone_entries = Vec::with_capacity(kept_zones.len());
+    for z in &kept_zones {
+        let sid = &kept_samples[z.sample_index].id;
+        let vel_clause = if z.low_vel > 0 || z.high_vel < 127 {
+            let v0 = format_frac_unit(f32::from(z.low_vel) / 127.0);
+            let v1 = if z.high_vel >= 127 {
+                "1".to_owned()
+            } else {
+                format_frac_unit((f32::from(z.high_vel) + 1.0).min(127.0) / 127.0)
+            };
+            format!(" velocity = [{v0}, {v1}];")
+        } else {
+            String::new()
+        };
+        zone_entries.push(format!(
+            "      {{ sample = &{sid}; low = key({}); high = key({});{vel_clause} }}",
+            z.low_key, z.high_key
+        ));
+    }
+
+    let ch_clause = if target_ch == 2 { " channels = 2;" } else { "" };
+    let release_str = format_frac_seconds(inst.release_s);
+    let (pan_control, shared_stage) = if target_ch == 1 {
+        (
+            "           control pan { target = &stage.stereo.params.pan; default = 0; }\n",
+            "           shared stage {\n\
+             \x20            channels = 2;\n\
+             \x20            output = &stereo:out;\n\
+             \x20            node stereo { type = \"synth.pan/1\"; params = { pan = 0; }; }\n\
+             \x20            connect input_stereo { from = &input:out; to = &stereo:in; }\n\
+             \x20          }\n",
+        )
+    } else {
+        ("", "")
+    };
+    let lib_source = format!(
+        "maac 1;\n\
+         // Imported from \"{}\" by MaaC\n\
+         library {slug}_lib {{ version = \"1.0.0\"; }}\n\n\
+         {sample_decls}\n\
+         instrument {slug} {{\n\
+           channels = 2;\n\
+           control level {{ target = &v.smp.params.level; default = 8/10; }}\n\
+           control release {{ target = &v.amp.params.release; default = {release_str}; }}\n\
+         {pan_control}\
+           voice v {{\n\
+             channels = {target_ch};\n\
+             amplitude = &amp;\n\
+             output = &smp:out;\n\
+             node amp {{ type = \"synth.adsr/1\"; params = {{ attack = {}; decay = {}; sustain = {}; release = {release_str}; }}; }}\n\
+             node smp {{ type = \"synth.sample/1\"; config = {{{ch_clause} zones = [\n\
+         {}\n\
+             ]; }}; params = {{ level = 8/10; }}; }}\n\
+           }}\n\
+         {shared_stage}\
+         }}\n",
+        inst.name.replace('"', "'"),
+        format_frac_seconds(inst.attack_s),
+        format_frac_seconds(inst.decay_s),
+        format_frac_unit(inst.sustain),
+        zone_entries.join(",\n")
+    );
+
+    let library_hash = sha256_digest(lib_source.as_bytes());
+    let test_bundle = SourceBundle {
+        entry: lib_rel_path.clone(),
+        sources: BTreeMap::from([(lib_rel_path.clone(), lib_source.clone())]),
+        assets: bundle_assets.clone(),
+    };
+    check_bundle_artifact_with_limits(&test_bundle, limits).map_err(|diags| {
+        diags
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
+
+    Ok((
+        ImportSummary {
+            library_rel_path: lib_rel_path,
+            library_hash,
+            alias: slug.clone(),
+            instrument_name: slug,
+            emitted_samples: kept_samples.len(),
+            emitted_zones: kept_zones.len(),
+            original_zones,
+            total_values,
+            disk_media: false,
+            warnings,
+        },
+        lib_source,
+        bundle_assets,
+    ))
+}
+
 /// Emit `imported/<slug>/<slug>.maac` + pinned inline `.wav` files under
 /// `project_root`, validate with `maac::compiler`, and return
 /// `(ImportSummary, library_source, assets)`. Overwrites existing target files.
+#[cfg(feature = "native")]
 pub fn emit_maac_library(
     inst: ImportedInstrument,
     project_root: &Path,
@@ -159,6 +398,7 @@ pub fn emit_maac_library(
 /// (`--disk-media`, full studio quality without decimation) files under
 /// `project_root`, validate the emitted library, and return its summary and
 /// source/asset payload.
+#[cfg(feature = "native")]
 pub fn emit_maac_library_with_options(
     mut inst: ImportedInstrument,
     project_root: &Path,
@@ -448,6 +688,7 @@ fn a2_clamp(a: u32, b2: u32) -> u32 {
 
 /// Validate a `--disk-media` emitted library end-to-end through `DiskMediaProject`
 /// using an auto-deleted temporary probe score inside `project_root`.
+#[cfg(feature = "native")]
 fn validate_disk_media_library(
     project_root: &Path,
     lib_rel_path: &str,
@@ -490,7 +731,9 @@ fn validate_disk_media_library(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sampler_import::{sf2, sfz};
+    use crate::sampler_import::sf2;
+    #[cfg(feature = "native")]
+    use crate::sampler_import::sfz;
 
     fn make_sine_i16(frames: usize, freq: f64, rate: f64) -> Vec<i16> {
         (0..frames)
@@ -602,6 +845,23 @@ mod tests {
         riff
     }
 
+    #[test]
+    fn imports_synthetic_sf2_in_memory_without_disk_io() {
+        let bytes = build_synthetic_sf2();
+        let presets = sf2::list_sf2_presets_bytes(&bytes).expect("list bytes presets");
+        assert_eq!(presets.len(), 1);
+        assert_eq!(presets[0].name, "Warm Piano");
+        let inst = sf2::parse_sf2_preset_bytes(&bytes, 0, 0, "fallback").expect("parse bytes");
+        let limits = PlanLimits::song();
+        let (summary, lib_src, assets) =
+            emit_inline_bundle_assets(inst, Some("ext_sf2"), &limits).expect("emit in memory");
+        assert_eq!(summary.instrument_name, "ext_sf2");
+        assert_eq!(summary.emitted_samples, 1);
+        assert!(!assets.is_empty());
+        assert!(lib_src.contains("instrument ext_sf2"));
+    }
+
+    #[cfg(feature = "native")]
     #[test]
     fn imports_synthetic_sf2_and_sfz_into_inline_and_disk_media_maac_libraries() {
         let dir = tempfile::tempdir().unwrap();

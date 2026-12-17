@@ -24,7 +24,7 @@ for **REAPER, Logic Pro, Ableton Live, FL Studio, Bitwig, and Cubase**.
 
 </div>
 
-> **Try MaaC right in your browser (zero install):** Open the [**MaaC WASM Playground**](https://tksuns12.github.io/maac/) to edit scores, audition seamless game BGM loops and SFX variations, inspect `maac analyze` telemetry, import `.mid` files, and export `.ogg` / `.wav` / `.mid` — 100% locally in WebAssembly with no server and no watermark.
+> **Try MaaC right in your browser (zero install):** Open the [**MaaC WASM Playground**](https://tksuns12.github.io/maac/) to edit scores, load local `.sf2` SoundFonts directly in WebAssembly, load WAM2 browser plugins or stream live Web MIDI Out to native DAW instruments, inspect `maac analyze` telemetry, import `.mid`, and export `.ogg` / `.wav` / `.mid` — or play the [**MaaC 4-Genre Game Arcade**](https://tksuns12.github.io/maac/demo.html) (Top-Down Cozy Town RPG + 0ms Winter Diff, Midnight Café Lo-Fi Rhythm, Cyber Boss Bullet-Hell Shmup, and Citadel JRPG Orchestra Battle), featuring real Studio External Plugin renders (Spitfire BBCSO Discover, Dexed, Apple DLS) alongside 1-click live WebAssembly synth editing and `.sf2` / Web MIDI / WAM2 loading.
 
 MaaC is a plain-text score language, an offline Rust compiler and synthesizer
 (`maac`), and two native DAW plugins ([**`MaaC Arranger`** and

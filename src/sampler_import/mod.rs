@@ -6,6 +6,7 @@
 
 pub mod emit_maac;
 pub mod sf2;
+#[cfg(feature = "native")]
 pub mod sfz;
 
 use serde::Serialize;

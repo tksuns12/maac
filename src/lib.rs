@@ -84,7 +84,6 @@ pub mod production_identity;
 mod production_limiter;
 mod production_reverb;
 pub mod sample_instrument;
-#[cfg(feature = "native")]
 pub mod sampler_import;
 mod seeded;
 pub mod semantic;

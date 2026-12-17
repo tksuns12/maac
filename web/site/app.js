@@ -53,15 +53,34 @@
     copyCliBtn: $("copyCliBtn"),
     shareBtn: $("shareBtn"),
     toast: $("toast"),
+    extStatusPill: $("extStatusPill"),
+    sf2PickBtn: $("sf2PickBtn"),
+    sf2FileInput: $("sf2FileInput"),
+    sf2PresetSelect: $("sf2PresetSelect"),
+    sf2NodeSelect: $("sf2NodeSelect"),
+    sf2ApplyBtn: $("sf2ApplyBtn"),
+    sf2ClearBtn: $("sf2ClearBtn"),
+    midiConnectBtn: $("midiConnectBtn"),
+    midiPortSelect: $("midiPortSelect"),
+    midiNodeSelect: $("midiNodeSelect"),
+    midiStreamBtn: $("midiStreamBtn"),
+    wamUrlInput: $("wamUrlInput"),
+    wamLoadBtn: $("wamLoadBtn"),
+    wamPlayBtn: $("wamPlayBtn"),
+    wamUnloadBtn: $("wamUnloadBtn"),
+    extFootnote: $("extFootnote"),
   };
 
   const TEMPLATE_SHORT_LABELS = {
-    "town-loop": "Town Loop (Fast)",
+    "town-loop": "Town Loop",
     "town-holiday": "Holiday Diff",
+    "lofi-cafe": "Lo-Fi Rain",
+    "cyber-synth": "Cyber Synth",
+    "epic-orchestra": "Grand Orchestra",
     "sfx-pack": "SFX Pack",
     hello: "Piano Starter",
-    "game-bgm": "Full Orchestra",
-    christmas: "Orch. Christmas",
+    "game-bgm": "16-Bar Orch.",
+    christmas: "16-Bar Xmas",
     "game-stems": "Game Stems",
   };
 
@@ -79,6 +98,8 @@
   let lastPeaks = null;
   let lastErrorLine = null;
   let busy = false;
+  let extPlugins = null;
+  let sf2OverrideActive = false;
 
   // Web Audio state
   let audioCtx = null;
@@ -182,6 +203,10 @@
     el.dlWav16Btn.disabled = flag || !worker;
     el.dlWav32Btn.disabled = flag || !worker;
     el.dlMidiBtn.disabled = flag || !worker;
+    if (el.sf2PickBtn) el.sf2PickBtn.disabled = flag || !worker;
+    if (el.sf2ApplyBtn) el.sf2ApplyBtn.disabled = flag || !worker || !extPlugins || !extPlugins.sf2Bytes;
+    if (el.midiConnectBtn) el.midiConnectBtn.disabled = flag || !worker;
+    if (el.wamLoadBtn) el.wamLoadBtn.disabled = flag || !worker;
     if (flag) {
       el.renderPlayBtn.textContent = label || "Rendering…";
       el.renderTimingPill.textContent = label || "Working…";
@@ -601,6 +626,8 @@
 
     try {
       const res = await workerCall("render", { source, loopWrap, analyze });
+      sf2OverrideActive = false;
+      if (extPlugins) extPlugins.clearSf2Override();
       lastRenderedSource = source;
       lastRenderedLoopWrap = loopWrap;
       lastMeta = res.meta;
@@ -650,15 +677,21 @@
       const loopWrap = el.loopWrapToggle.checked;
       const stem = activeTemplateId || "maac_score";
       if (kind === "ogg") {
-        const res = await workerCall("export_ogg", { source, loopWrap });
+        const res = sf2OverrideActive
+          ? await workerCall("export_cached_audio", { formatCode: 2 })
+          : await workerCall("export_ogg", { source, loopWrap });
         triggerDownload(res.bytes, `${stem}.ogg`, "audio/ogg");
         showToast(`Downloaded ${stem}.ogg (${(res.bytes.byteLength / 1024).toFixed(1)} KB in ${res.elapsedMs} ms)`);
       } else if (kind === "wav16") {
-        const res = await workerCall("export_wav", { source, format: "pcm16", loopWrap });
+        const res = sf2OverrideActive
+          ? await workerCall("export_cached_audio", { formatCode: 0 })
+          : await workerCall("export_wav", { source, format: "pcm16", loopWrap });
         triggerDownload(res.bytes, `${stem}.wav`, "audio/wav");
         showToast(`Downloaded ${stem}.wav (16-bit, ${(res.bytes.byteLength / 1024).toFixed(0)} KB)`);
       } else if (kind === "wav32") {
-        const res = await workerCall("export_wav", { source, format: "float32", loopWrap });
+        const res = sf2OverrideActive
+          ? await workerCall("export_cached_audio", { formatCode: 1 })
+          : await workerCall("export_wav", { source, format: "float32", loopWrap });
         triggerDownload(res.bytes, `${stem}_32f.wav`, "audio/wav");
         showToast(`Downloaded ${stem}_32f.wav (${(res.bytes.byteLength / 1024).toFixed(0)} KB)`);
       } else if (kind === "midi") {
@@ -689,8 +722,12 @@
       showToast(`Loaded ${file.name}`);
       return;
     }
+    if (lower.endsWith(".sf2")) {
+      await handleSf2File(file);
+      return;
+    }
     if (!lower.endsWith(".mid") && !lower.endsWith(".midi")) {
-      showToast("Please select a .mid or .maac file");
+      showToast("Please select a .mid, .maac, or .sf2 file");
       return;
     }
     clearError();
@@ -750,7 +787,221 @@
       updateGutter();
       updateCursor();
       updateDirtyState();
+      refreshExternalNodes();
     }
+  }
+
+  async function refreshExternalNodes() {
+    if (!extPlugins || !worker) return;
+    const nodes = await extPlugins.refreshNodes(el.sf2NodeSelect);
+    if (el.sf2NodeSelect) el.sf2NodeSelect.disabled = nodes.length === 0;
+    if (el.midiNodeSelect) {
+      const prev = el.midiNodeSelect.value || "__all__";
+      el.midiNodeSelect.innerHTML = `<option value="__all__">All tracks</option>`;
+      nodes.forEach((n) => {
+        const opt = document.createElement("option");
+        opt.value = n;
+        opt.textContent = n;
+        el.midiNodeSelect.appendChild(opt);
+      });
+      if (prev === "__all__" || nodes.includes(prev)) el.midiNodeSelect.value = prev;
+    }
+  }
+
+  async function handleSf2File(file) {
+    if (!extPlugins || !file) return;
+    clearError();
+    try {
+      el.extStatusPill.textContent = `Parsing ${file.name}…`;
+      el.extStatusPill.className = "pill warn";
+      const info = await extPlugins.loadSf2File(file);
+      el.sf2PresetSelect.innerHTML = "";
+      info.presets.forEach((p, idx) => {
+        const opt = document.createElement("option");
+        opt.value = `${p.bank}:${p.program}`;
+        opt.dataset.name = p.name;
+        opt.textContent = `[B${p.bank}:P${p.program}] ${p.name}`;
+        if (idx === 0) opt.selected = true;
+        el.sf2PresetSelect.appendChild(opt);
+      });
+      el.sf2PresetSelect.disabled = false;
+      el.sf2ApplyBtn.disabled = false;
+      await refreshExternalNodes();
+      el.extStatusPill.textContent = `.sf2 loaded (${info.presets.length} presets)`;
+      el.extStatusPill.className = "pill ok";
+      el.extFootnote.textContent = `Loaded ${info.fileName} (${info.sizeKB} KB, ${info.presets.length} presets). Pick a preset & track node, then click "Apply .sf2".`;
+      showToast(`Loaded ${info.fileName} (${info.presets.length} presets)`);
+    } catch (err) {
+      el.extStatusPill.textContent = ".sf2 Error";
+      el.extStatusPill.className = "pill err";
+      showError(err);
+    }
+  }
+
+  function wireExternalPlugins() {
+    if (!window.MaacExternalPlugins) return;
+    extPlugins = new window.MaacExternalPlugins({
+      workerCall,
+      getSource: () => el.codeEditor.value,
+      getAudioContext: ensureAudioContext,
+      getLoopWrap: () => el.loopWrapToggle.checked,
+      getAnalyze: () => el.analyzeToggle.checked,
+      onSf2Rendered: (meta, pcm, info) => {
+        sf2OverrideActive = true;
+        lastRenderedSource = el.codeEditor.value;
+        lastRenderedLoopWrap = el.loopWrapToggle.checked;
+        lastMeta = meta;
+        currentBuffer = buildAudioBuffer(pcm, meta.sample_rate_hz, meta.channels);
+        lastPeaks = computePeaks(pcm, meta.channels);
+        el.waveformEmpty.classList.add("hidden");
+        el.renderTimingPill.textContent = `SF2 · ${info.elapsedMs} ms · ${Math.round(meta.sample_rate_hz / 1000)} kHz`;
+        el.renderTimingPill.className = "pill ok";
+        el.scoreStatsText.textContent = `${meta.notes} notes · ${info.presetName} → ${info.targetNode}`;
+        el.playTimeText.textContent = `00:00.0 / ${formatTime(currentBuffer.duration)}`;
+        drawWaveform(0);
+        renderAnalysisUI(meta);
+        renderSfxPads(meta);
+        el.sf2ClearBtn.classList.remove("hidden");
+        startPlayback(0);
+      },
+      onExternalStatus: (st) => {
+        if (st.active) {
+          el.extStatusPill.textContent = st.label.slice(0, 38);
+          el.extStatusPill.className = "pill ok";
+        } else if (!extPlugins.activeSf2Label && !extPlugins.midiStreaming && !extPlugins.wamInstance) {
+          el.extStatusPill.textContent = "Built-in Synth";
+          el.extStatusPill.className = "pill";
+        }
+      },
+      onError: (err) => showError(err),
+    });
+
+    el.sf2PickBtn.addEventListener("click", () => el.sf2FileInput.click());
+    el.sf2FileInput.addEventListener("change", (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (f) handleSf2File(f);
+      e.target.value = "";
+    });
+
+    el.sf2ApplyBtn.addEventListener("click", async () => {
+      if (busy || !extPlugins || !extPlugins.sf2Bytes) return;
+      const val = el.sf2PresetSelect.value || "0:0";
+      const [bank, program] = val.split(":").map((x) => Number(x) || 0);
+      const opt = el.sf2PresetSelect.selectedOptions[0];
+      const presetName = (opt && opt.dataset.name) || val;
+      const targetNode = el.sf2NodeSelect.value || "";
+      clearError();
+      stopPlayback();
+      setBusy(true, `Rendering .sf2 (${presetName})…`);
+      try {
+        await extPlugins.applySf2Override({ bank, program, targetNode, presetName });
+        showToast(`Swapped ${targetNode || "track"} → ${presetName} (.sf2)`);
+      } catch (err) {
+        showError(err);
+      } finally {
+        setBusy(false);
+      }
+    });
+
+    el.sf2ClearBtn.addEventListener("click", () => {
+      sf2OverrideActive = false;
+      extPlugins.clearSf2Override();
+      el.sf2ClearBtn.classList.add("hidden");
+      renderAndPlay(true);
+    });
+
+    el.midiConnectBtn.addEventListener("click", async () => {
+      try {
+        const ports = await extPlugins.connectWebMidi();
+        el.midiPortSelect.innerHTML = "";
+        if (ports.length === 0) {
+          el.midiPortSelect.innerHTML = `<option value="">No MIDI outputs (enable IAC Driver / loopMIDI)</option>`;
+          el.midiPortSelect.disabled = true;
+          el.midiStreamBtn.disabled = true;
+          el.extFootnote.textContent = "No MIDI outputs detected. On macOS enable Audio MIDI Setup → IAC Driver; on Windows run loopMIDI to drive DAW VST3/CLAP/AUv2 plugins.";
+          showToast("No MIDI output ports found");
+          return;
+        }
+        ports.forEach((p) => {
+          const opt = document.createElement("option");
+          opt.value = p.id;
+          opt.textContent = p.name;
+          el.midiPortSelect.appendChild(opt);
+        });
+        el.midiPortSelect.disabled = false;
+        el.midiNodeSelect.disabled = false;
+        el.midiStreamBtn.disabled = false;
+        await refreshExternalNodes();
+        showToast(`Connected Web MIDI (${ports.length} output${ports.length > 1 ? "s" : ""})`);
+      } catch (err) {
+        el.extFootnote.textContent = err.message || String(err);
+        showToast("Web MIDI unavailable in this browser");
+      }
+    });
+
+    el.midiStreamBtn.addEventListener("click", async () => {
+      if (extPlugins.midiStreaming) {
+        extPlugins.stopMidiStream();
+        el.midiStreamBtn.textContent = "▶ Stream MIDI";
+        showToast("Stopped Web MIDI stream");
+        return;
+      }
+      try {
+        const info = await extPlugins.startMidiStream(el.midiPortSelect.value, el.midiNodeSelect.value || "__all__");
+        el.midiStreamBtn.textContent = "■ Stop MIDI";
+        el.extFootnote.textContent = `Streaming ${info.tracks} track(s) live to "${info.portName}" (${info.loopSeconds.toFixed(2)}s loop). Route this port to any DAW instrument!`;
+        showToast(`Streaming live MIDI → ${info.portName}`);
+      } catch (err) {
+        showError(err);
+      }
+    });
+
+    el.wamLoadBtn.addEventListener("click", async () => {
+      const url = el.wamUrlInput.value.trim();
+      if (!url) {
+        showToast("Paste a WAM2 plugin URL (https://.../index.js)");
+        return;
+      }
+      try {
+        el.wamLoadBtn.disabled = true;
+        el.wamLoadBtn.textContent = "Loading…";
+        const info = await extPlugins.loadWam2Url(url);
+        el.wamPlayBtn.classList.remove("hidden");
+        el.wamUnloadBtn.classList.remove("hidden");
+        el.extFootnote.textContent = `Loaded WAM2 plugin "${info.name}" in Web Audio. Click "▶ Drive" to sequence it live from this .maac score.`;
+        showToast(`Loaded WAM2 plugin: ${info.name}`);
+      } catch (err) {
+        el.extFootnote.textContent = `WAM2 load failed (check URL & CORS headers): ${err.message || err}`;
+        showToast("WAM2 load failed — see status note");
+      } finally {
+        el.wamLoadBtn.disabled = false;
+        el.wamLoadBtn.textContent = "Load WAM2";
+      }
+    });
+
+    el.wamPlayBtn.addEventListener("click", async () => {
+      if (extPlugins.wamPlaying) {
+        extPlugins.stopWam2Stream();
+        el.wamPlayBtn.textContent = "▶ Drive";
+        return;
+      }
+      try {
+        const node = el.sf2NodeSelect.value || "";
+        const info = await extPlugins.startWam2Stream(node);
+        el.wamPlayBtn.textContent = "■ Stop WAM2";
+        showToast(`Driving WAM2 from track "${info.node}"`);
+      } catch (err) {
+        showError(err);
+      }
+    });
+
+    el.wamUnloadBtn.addEventListener("click", () => {
+      extPlugins.unloadWam2();
+      el.wamPlayBtn.classList.add("hidden");
+      el.wamPlayBtn.textContent = "▶ Drive";
+      el.wamUnloadBtn.classList.add("hidden");
+      showToast("Unloaded WAM2 plugin");
+    });
   }
 
   // URL hash sharing (base64url UTF-8, compact enough for instant sharing)
@@ -904,6 +1155,7 @@
 
   async function boot() {
     wireEvents();
+    wireExternalPlugins();
     worker = new Worker("./worker.js");
     worker.onmessage = (event) => {
       const { id, ok, result, error } = event.data;
@@ -920,10 +1172,14 @@
       const mb = (info.wasmBytes / (1024 * 1024)).toFixed(2);
       el.versionPill.textContent = `v${info.version} · ${mb} MB`;
 
-      // Order fast interactive starters first so first-time visitors hear music in ~1-2s!
+      // Order fast multi-genre game starters first so visitors hear Cozy Town, Holiday Diff,
+      // Lo-Fi Rain, Cyber Synthwave, Grand Orchestra, and SFX Pack within seconds!
       const order = [
         "town-loop",
         "town-holiday",
+        "lofi-cafe",
+        "cyber-synth",
+        "epic-orchestra",
         "sfx-pack",
         "hello",
         "game-bgm",
@@ -958,6 +1214,7 @@
       }
 
       setBusy(false);
+      await refreshExternalNodes();
       el.renderTimingPill.textContent = "WASM Ready";
       el.renderTimingPill.className = "pill ok";
     } catch (err) {

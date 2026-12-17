@@ -199,11 +199,9 @@ fn timecents_to_seconds(tc: i16) -> f32 {
     2.0_f32.powf(f32::from(tc) / 1200.0).clamp(0.001, 20.0)
 }
 
-/// List all `(bank, program, name)` presets stored in a `.sf2` file.
-pub fn list_sf2_presets(path: &Path) -> Result<Vec<Sf2PresetInfo>, String> {
-    let bytes =
-        std::fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    let sf2 = parse_sf2_bytes(&bytes)?;
+/// List all `(bank, program, name)` presets stored in an in-memory `.sf2` byte slice.
+pub fn list_sf2_presets_bytes(bytes: &[u8]) -> Result<Vec<Sf2PresetInfo>, String> {
+    let sf2 = parse_sf2_bytes(bytes)?;
     let mut presets: Vec<Sf2PresetInfo> = sf2
         .phdrs
         .iter()
@@ -222,6 +220,13 @@ pub fn list_sf2_presets(path: &Path) -> Result<Vec<Sf2PresetInfo>, String> {
     Ok(presets)
 }
 
+/// List all `(bank, program, name)` presets stored in a `.sf2` file.
+pub fn list_sf2_presets(path: &Path) -> Result<Vec<Sf2PresetInfo>, String> {
+    let bytes =
+        std::fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    list_sf2_presets_bytes(&bytes)
+}
+
 /// Parse one `(bank, program)` preset from a `.sf2` file into our unified
 /// `ImportedInstrument` representation.
 pub fn parse_sf2_preset(
@@ -231,7 +236,22 @@ pub fn parse_sf2_preset(
 ) -> Result<ImportedInstrument, String> {
     let bytes =
         std::fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    let sf2 = parse_sf2_bytes(&bytes)?;
+    let fallback = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sf2_instrument".into());
+    parse_sf2_preset_bytes(&bytes, bank, program, &fallback)
+}
+
+/// Parse one `(bank, program)` preset from in-memory `.sf2` bytes into our
+/// unified `ImportedInstrument` representation (usable in WebAssembly).
+pub fn parse_sf2_preset_bytes(
+    bytes: &[u8],
+    bank: u16,
+    program: u16,
+    fallback_name: &str,
+) -> Result<ImportedInstrument, String> {
+    let sf2 = parse_sf2_bytes(bytes)?;
 
     let preset_idx = sf2
         .phdrs
@@ -453,9 +473,11 @@ pub fn parse_sf2_preset(
     }
 
     let name = if phdr.name.is_empty() {
-        path.file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "sf2_instrument".into())
+        if fallback_name.trim().is_empty() {
+            "sf2_instrument".into()
+        } else {
+            fallback_name.trim().to_owned()
+        }
     } else {
         phdr.name.clone()
     };
