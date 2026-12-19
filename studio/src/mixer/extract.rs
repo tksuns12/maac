@@ -17,18 +17,33 @@ use super::{
 };
 
 /// Extract all parameter-bearing nodes from a compiled plan JSON + entry source.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_mixer_nodes(
     bundle: &SourceBundle,
     plan_json: &Value,
     tracks: &[TrackInfo],
     sample_rate_hz: u32,
 ) -> Vec<MixerNodeInfo> {
-    let authored_tree = bundle
+    let parsed_doc = bundle
         .sources
         .get(&bundle.entry)
-        .and_then(|src| SourceDocument::parse(src).ok())
-        .map(|doc| doc.authored().tree().clone());
+        .and_then(|src| SourceDocument::parse(src).ok());
+    extract_mixer_nodes_with_tree(
+        parsed_doc.as_ref().map(|doc| doc.authored().tree()),
+        plan_json,
+        tracks,
+        sample_rate_hz,
+    )
+}
 
+/// Extract all parameter-bearing nodes from a compiled plan JSON using an
+/// already-parsed entry authored tree (avoiding redundant `.maac` parsing).
+pub fn extract_mixer_nodes_with_tree(
+    authored_tree: Option<&Value>,
+    plan_json: &Value,
+    tracks: &[TrackInfo],
+    sample_rate_hz: u32,
+) -> Vec<MixerNodeInfo> {
     let resources: Option<InstrumentResources> = plan_json
         .get("instruments")
         .cloned()

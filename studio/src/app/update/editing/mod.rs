@@ -62,17 +62,16 @@ impl StudioApp {
         self.edit_error = None;
         Task::perform(
             async move {
-                let handle = std::thread::spawn(move || {
+                run_blocking(move || {
                     let started = Instant::now();
                     let (edited, summary) =
                         set_project_bpm(&bundle, target_bpm, &limits, Some(&base_plan))?;
                     let mut recompiled = load_from_edited(entry_path, project_root, edited)?;
                     recompiled.compile_ms = started.elapsed().as_millis() as u64;
                     Ok((Box::new(recompiled), summary))
-                });
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err("BPM edit worker panicked".into()))
+                })
+                .await
+                .unwrap_or_else(|_| Err("BPM edit worker panicked".into()))
             },
             move |res| match res {
                 Ok((data, summary)) => Message::NoteEditApplied {
@@ -125,16 +124,15 @@ impl StudioApp {
         self.last_reload_note = Some(status_note);
         Task::perform(
             async move {
-                let handle = std::thread::spawn(move || {
+                run_blocking(move || {
                     let started = Instant::now();
                     let (edited, summary) = edit_fn(&bundle, &limits, &base_plan)?;
                     let mut recompiled = load_from_edited(entry_path, project_root, edited)?;
                     recompiled.compile_ms = started.elapsed().as_millis() as u64;
                     Ok((Box::new(recompiled), summary))
-                });
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err("bundle edit worker panicked".into()))
+                })
+                .await
+                .unwrap_or_else(|_| Err("bundle edit worker panicked".into()))
             },
             move |res| match res {
                 Ok((data, summary)) => Message::NoteEditApplied {

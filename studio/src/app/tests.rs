@@ -195,10 +195,10 @@ fn dirty_edits_are_protected_from_watcher_and_clean_reloads_still_apply() {
     // 1. Clean (non-dirty) external reload applies seamlessly.
     let mut external_proj = proj.clone();
     let external_src = format!("{orig_src}\n// external clean edit\n");
-    external_proj
-        .bundle
+    let entry_key = external_proj.bundle.entry.clone();
+    Arc::make_mut(&mut external_proj.bundle)
         .sources
-        .insert(external_proj.bundle.entry.clone(), external_src.clone());
+        .insert(entry_key, external_src.clone());
     let _ = app.update(Message::ProjectCompiled {
         path: path.clone(),
         is_reload: true,
@@ -221,10 +221,7 @@ fn dirty_edits_are_protected_from_watcher_and_clean_reloads_still_apply() {
 
     // 2. Make an unsaved in-memory edit (dirty buffer + undo history).
     let unsaved_src = format!("{external_src}\n// unsaved studio edit\n");
-    app.project
-        .as_mut()
-        .unwrap()
-        .bundle
+    Arc::make_mut(&mut app.project.as_mut().unwrap().bundle)
         .sources
         .insert(proj.bundle.entry.clone(), unsaved_src.clone());
     app.undo_stack.push(external_src.clone());
@@ -242,10 +239,10 @@ fn dirty_edits_are_protected_from_watcher_and_clean_reloads_still_apply() {
     // 4. Even an already-in-flight auto reload arriving while dirty must be blocked.
     let mut newer_disk = proj.clone();
     let newer_disk_src = format!("{orig_src}\n// newer disk version\n");
-    newer_disk
-        .bundle
+    let newer_entry = newer_disk.bundle.entry.clone();
+    Arc::make_mut(&mut newer_disk.bundle)
         .sources
-        .insert(newer_disk.bundle.entry.clone(), newer_disk_src.clone());
+        .insert(newer_entry, newer_disk_src.clone());
     let _ = app.update(Message::ProjectCompiled {
         path: path.clone(),
         is_reload: true,
@@ -330,8 +327,7 @@ fn stale_project_gen_and_agent_running_guard_reject_races() {
 
     // Stale async completions from gen_a are cleanly dropped without mutating gen_b state.
     let mut stale_proj = proj.clone();
-    stale_proj
-        .bundle
+    Arc::make_mut(&mut stale_proj.bundle)
         .sources
         .insert(proj.bundle.entry.clone(), "// stale gen_a\n".into());
 
@@ -518,4 +514,15 @@ fn collab_seek_clamps_and_accept_reject_surface_write_errors() {
     assert_eq!(app.saved_source.as_deref(), Some("// baseline"));
 
     let _ = std::fs::remove_dir_all(&unwritable_dir);
+}
+
+#[test]
+fn run_blocking_resolves_value_and_handles_panic_cleanly() {
+    let ok = iced::futures::executor::block_on(run_blocking(|| 40 + 2));
+    assert_eq!(ok, Ok(42));
+
+    let panicked = iced::futures::executor::block_on(run_blocking(|| -> i32 {
+        panic!("intentional worker panic test");
+    }));
+    assert_eq!(panicked, Err(()));
 }

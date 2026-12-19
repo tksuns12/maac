@@ -39,9 +39,39 @@ pub struct AutomationLane {
 
 /// Extract all resolved automation lanes from `plan_json` and match them to
 /// their editable `curve` objects in the entry source document.
+#[allow(dead_code)]
 pub fn extract_automations(
     bundle: &SourceBundle,
     plan_json: &Value,
+    tracks: &[TrackInfo],
+    mixer_nodes: &[MixerNodeInfo],
+    sample_rate_hz: u32,
+    total_frames: u64,
+) -> Vec<AutomationLane> {
+    let parsed_doc = bundle
+        .sources
+        .get(&bundle.entry)
+        .and_then(|src| SourceDocument::parse(src).ok());
+    extract_automations_with_tree(
+        parsed_doc.as_ref().map(|doc| doc.authored().tree()),
+        plan_json,
+        None,
+        None,
+        tracks,
+        mixer_nodes,
+        sample_rate_hz,
+        total_frames,
+    )
+}
+
+/// Extract all resolved automation lanes using an already-parsed entry authored
+/// tree and pre-checked tempo map when available.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_automations_with_tree(
+    authored_tree: Option<&Value>,
+    plan_json: &Value,
+    prechecked_tempo: Option<&maac::music::TempoMap>,
+    score_start_q_override: Option<&maac::Rational>,
     tracks: &[TrackInfo],
     mixer_nodes: &[MixerNodeInfo],
     sample_rate_hz: u32,
@@ -54,32 +84,36 @@ pub fn extract_automations(
         return Vec::new();
     }
 
-    let authored_tree = bundle
-        .sources
-        .get(&bundle.entry)
-        .and_then(|src| SourceDocument::parse(src).ok())
-        .map(|doc| doc.authored().tree().clone());
+    let owned_tempo = if prechecked_tempo.is_none() {
+        plan_json
+            .get("tempo")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<TempoMap>(v).ok())
+            .and_then(|tm| tm.checked().ok())
+    } else {
+        None
+    };
+    let checked_tempo = prechecked_tempo.or(owned_tempo.as_ref());
 
-    let checked_tempo = plan_json
-        .get("tempo")
-        .cloned()
-        .and_then(|v| serde_json::from_value::<TempoMap>(v).ok())
-        .and_then(|tm| tm.checked().ok());
-
-    let score_start_q_str = plan_json
-        .pointer("/output/score_start_q")
-        .and_then(|v| v.as_str())
-        .unwrap_or("0/1");
-    let score_start_q =
-        parse_rational(score_start_q_str).unwrap_or_else(|_| parse_rational("0").unwrap());
+    let owned_score_start_q;
+    let score_start_q = if let Some(q) = score_start_q_override {
+        q
+    } else {
+        let score_start_q_str = plan_json
+            .pointer("/output/score_start_q")
+            .and_then(|v| v.as_str())
+            .unwrap_or("0/1");
+        owned_score_start_q =
+            parse_rational(score_start_q_str).unwrap_or_else(|_| parse_rational("0").unwrap());
+        &owned_score_start_q
+    };
     let origin_s = checked_tempo
-        .as_ref()
-        .and_then(|t| t.seconds_at(&score_start_q).ok())
+        .and_then(|t| t.seconds_at(score_start_q).ok())
         .and_then(|s| s.to_f64())
         .unwrap_or(0.0);
 
     let q_to_frame = |q_f: f64| -> u64 {
-        if let Some(tempo) = &checked_tempo {
+        if let Some(tempo) = checked_tempo {
             let scaled = (q_f * 16.0).round() as i64;
             let q_str = format!("{scaled}/16");
             if let Ok(q_rat) = parse_rational(&q_str) {

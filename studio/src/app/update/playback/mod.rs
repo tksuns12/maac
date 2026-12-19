@@ -27,7 +27,7 @@ impl StudioApp {
         self.edit_error = None;
         Task::perform(
             async move {
-                let handle = std::thread::spawn(move || {
+                match run_blocking(move || {
                     let (edited, summary) = op(&proj)?;
                     let recompiled = load_from_edited(
                         proj.entry_path.clone(),
@@ -35,8 +35,9 @@ impl StudioApp {
                         edited,
                     )?;
                     Ok((Box::new(recompiled), summary))
-                });
-                match handle.join() {
+                })
+                .await
+                {
                     Ok(Ok((data, summary))) => Message::RoutingEditApplied {
                         project_gen,
                         prev_source,
@@ -49,7 +50,7 @@ impl StudioApp {
                         summary: String::new(),
                         result: Err(err),
                     },
-                    Err(_) => Message::RoutingEditApplied {
+                    Err(()) => Message::RoutingEditApplied {
                         project_gen,
                         prev_source,
                         summary: String::new(),

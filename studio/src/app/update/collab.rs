@@ -185,10 +185,8 @@ impl StudioApp {
                 let project_gen = self.project_gen;
                 Task::perform(
                     async move {
-                        let handle =
-                            std::thread::spawn(move || measure_region_audio(&proj, lr, ph));
-                        handle
-                            .join()
+                        run_blocking(move || measure_region_audio(&proj, lr, ph))
+                            .await
                             .unwrap_or_else(|_| Err("audio snapshot worker panicked".into()))
                     },
                     move |res| Message::AudioSnapshotReady(project_gen, res),
@@ -332,12 +330,11 @@ impl StudioApp {
                 let before_proj_box = Box::new(proj.clone());
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             run_agent_turn(&agent, &proj, &before_src_clone, &prompt).map(Box::new)
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("agent runner thread panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("agent runner thread panicked".into()))
                     },
                     move |result| Message::AgentTurnFinished {
                         project_gen,

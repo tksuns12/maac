@@ -58,43 +58,71 @@ pub struct HarmonySummary {
 
 /// Extract all top-level `harmony` declarations and project their placements
 /// onto audio frames using `plan_json`'s `TempoMap`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_harmony_summary(
     bundle: &SourceBundle,
     plan_json: Option<&Value>,
     sample_rate_hz: u32,
     total_frames: u64,
 ) -> HarmonySummary {
-    let mut out = HarmonySummary::default();
     let Some(entry_src) = bundle.sources.get(&bundle.entry) else {
-        return out;
+        return HarmonySummary::default();
     };
     let Ok(doc) = SourceDocument::parse(entry_src) else {
-        return out;
+        return HarmonySummary::default();
     };
-    let Some(objects) = doc
-        .authored()
-        .tree()
-        .get("objects")
-        .and_then(|v| v.as_object())
-    else {
+    extract_harmony_summary_with_tree(
+        doc.authored().tree(),
+        plan_json,
+        None,
+        None,
+        sample_rate_hz,
+        total_frames,
+    )
+}
+
+/// Extract all top-level `harmony` declarations using an already-parsed
+/// authored entry tree and pre-checked tempo map when available.
+pub fn extract_harmony_summary_with_tree(
+    authored_tree: &Value,
+    plan_json: Option<&Value>,
+    prechecked_tempo: Option<&maac::music::TempoMap>,
+    score_start_q_override: Option<&maac::Rational>,
+    sample_rate_hz: u32,
+    total_frames: u64,
+) -> HarmonySummary {
+    let mut out = HarmonySummary::default();
+    let Some(objects) = authored_tree.get("objects").and_then(|v| v.as_object()) else {
         return out;
     };
 
-    let checked_tempo = plan_json
-        .and_then(|j| j.get("tempo"))
-        .cloned()
-        .and_then(|v| serde_json::from_value::<TempoMap>(v).ok())
-        .and_then(|tm| tm.checked().ok());
-    let origin_s = plan_json
-        .and_then(|j| j.pointer("/output/score_start_q"))
-        .and_then(|v| v.as_str())
-        .and_then(|s| parse_rational(s).ok())
-        .and_then(|q| checked_tempo.as_ref()?.seconds_at(&q).ok())
-        .and_then(|s| s.to_f64())
-        .unwrap_or(0.0);
+    let owned_tempo = if prechecked_tempo.is_none() {
+        plan_json
+            .and_then(|j| j.get("tempo"))
+            .cloned()
+            .and_then(|v| serde_json::from_value::<TempoMap>(v).ok())
+            .and_then(|tm| tm.checked().ok())
+    } else {
+        None
+    };
+    let checked_tempo = prechecked_tempo.or(owned_tempo.as_ref());
+    let origin_s = if let Some(q) = score_start_q_override {
+        checked_tempo
+            .and_then(|t| t.seconds_at(q).ok())
+            .and_then(|s| s.to_f64())
+            .unwrap_or(0.0)
+    } else {
+        plan_json
+            .and_then(|j| j.pointer("/output/score_start_q"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| parse_rational(s).ok())
+            .and_then(|q| checked_tempo?.seconds_at(&q).ok())
+            .and_then(|s| s.to_f64())
+            .unwrap_or(0.0)
+    };
     let sr = f64::from(sample_rate_hz.max(1));
     let q_to_frame = |q: f64| -> u64 {
-        if let Some(tempo) = &checked_tempo {
+        if let Some(tempo) = checked_tempo {
             let scaled = (q.max(0.0) * 64.0).round() as i64;
             if let Ok(q_rat) = parse_rational(&format!("{scaled}/64")) {
                 if let Some(secs) = tempo.seconds_at(&q_rat).ok().and_then(|s| s.to_f64()) {

@@ -6,8 +6,8 @@
 //! then hands pre-rendered stereo `Arc<Vec<[f64; 2]>>` clips to `AudioEngine`
 //! for zero-allocation playback inside the `cpal` callback.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc::{self, Sender};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use maac::dsp::{DspEngine, RenderError};
@@ -19,6 +19,7 @@ use crate::audio::{PreviewClip, PreviewHandle};
 use crate::plugins::HostRack;
 
 const MAX_CACHED_CLIPS: usize = 64;
+const MAX_COALESCE_DRAIN: usize = 512;
 
 /// Audition & live MIDI preview sound source mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,6 +93,20 @@ enum WorkerMsg {
     },
 }
 
+#[derive(Clone, Debug)]
+struct PreviewSkeleton {
+    plan: serde_json::Value,
+    sample_rate_hz: u64,
+    version: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum CoalesceKey {
+    OneShotNote(String),
+    SustainedNote(String, u8),
+    Hit(String),
+}
+
 pub struct TrackPreviewService {
     tx: Sender<WorkerMsg>,
 }
@@ -103,134 +118,146 @@ impl TrackPreviewService {
             .name("maac-studio-preview".into())
             .spawn(move || {
                 let mut plan_id: u64 = 0;
-                let mut plan_json: Option<Arc<serde_json::Value>> = None;
+                let mut skeleton: Option<PreviewSkeleton> = None;
                 let mut limits = PlanLimits::song();
                 let mut sample_rate_hz: u32 = 48_000;
                 let mut cache: HashMap<CacheKey, PreviewClip> = HashMap::new();
                 let mut lru: VecDeque<CacheKey> = VecDeque::new();
 
-                while let Ok(msg) = rx.recv() {
-                    match msg {
-                        WorkerMsg::SetProject {
-                            plan_id: pid,
-                            plan_json: pj,
-                            limits: lim,
-                            sample_rate_hz: sr,
-                        } => {
-                            plan_id = pid;
-                            plan_json = pj;
-                            limits = lim;
-                            sample_rate_hz = sr.max(8_000);
-                            cache.clear();
-                            lru.clear();
-                        }
-                        WorkerMsg::InvalidateCache => {
-                            cache.clear();
-                            lru.clear();
-                        }
-                        WorkerMsg::RenderNote {
-                            track_name,
-                            midi,
-                            velocity,
-                            sustained,
-                            fallback_to_synth,
-                        } => {
-                            let vel_bucket =
-                                ((velocity.clamp(0.05, 1.0) * 8.0).round() as u8).clamp(1, 8);
-                            let cache_key = CacheKey::Note {
-                                plan_id,
-                                track_name: track_name.clone(),
-                                midi,
-                                vel_bucket,
-                                sustained,
-                            };
-
-                            if let Some(clip) = cache.get(&cache_key) {
-                                preview_handle.play_clip(clip.clone(), midi, sustained);
-                                continue;
+                while let Ok(first_msg) = rx.recv() {
+                    let batch = drain_and_coalesce_messages(first_msg, &rx);
+                    for msg in batch {
+                        match msg {
+                            WorkerMsg::SetProject {
+                                plan_id: pid,
+                                plan_json: pj,
+                                limits: lim,
+                                sample_rate_hz: sr,
+                            } => {
+                                plan_id = pid;
+                                skeleton = pj.as_deref().map(build_preview_skeleton);
+                                limits = lim;
+                                sample_rate_hz = sr.max(8_000);
+                                cache.clear();
+                                lru.clear();
                             }
+                            WorkerMsg::InvalidateCache => {
+                                cache.clear();
+                                lru.clear();
+                            }
+                            WorkerMsg::RenderNote {
+                                track_name,
+                                midi,
+                                velocity,
+                                sustained,
+                                fallback_to_synth,
+                            } => {
+                                let vel_bucket =
+                                    ((velocity.clamp(0.05, 1.0) * 8.0).round() as u8).clamp(1, 8);
+                                let cache_key = CacheKey::Note {
+                                    plan_id,
+                                    track_name: track_name.clone(),
+                                    midi,
+                                    vel_bucket,
+                                    sustained,
+                                };
 
-                            // 1. Prefer hosted AU/CLAP/VST3 instrument when mounted on this track
-                            //    (only when transport is not actively locking the rack for playback).
-                            let plugin_clip = if !preview_handle.is_playing() {
-                                host_rack.try_lock().ok().and_then(|mut rack| {
-                                    let hold_ms = if sustained { 900 } else { 240 };
-                                    let total_ms = if sustained { 1500 } else { 900 };
-                                    let hold = ((sample_rate_hz as usize) * hold_ms) / 1000;
-                                    let total = ((sample_rate_hz as usize) * total_ms) / 1000;
-                                    rack.render_instrument_preview(
+                                if let Some(clip) = cache.get(&cache_key) {
+                                    preview_handle.play_clip(clip.clone(), midi, sustained);
+                                    continue;
+                                }
+
+                                // 1. Prefer hosted AU/CLAP/VST3 instrument when mounted on this track
+                                //    (only when transport is not actively locking the rack for playback).
+                                let plugin_clip = if !preview_handle.is_playing() {
+                                    host_rack.try_lock().ok().and_then(|mut rack| {
+                                        let hold_ms = if sustained { 900 } else { 240 };
+                                        let total_ms = if sustained { 1500 } else { 900 };
+                                        let hold = ((sample_rate_hz as usize) * hold_ms) / 1000;
+                                        let total = ((sample_rate_hz as usize) * total_ms) / 1000;
+                                        rack.render_instrument_preview(
+                                            &track_name,
+                                            midi,
+                                            velocity,
+                                            hold,
+                                            total,
+                                        )
+                                        .map(
+                                            |(sr, samples)| PreviewClip {
+                                                sample_rate: sr,
+                                                samples: Arc::new(samples),
+                                            },
+                                        )
+                                    })
+                                } else {
+                                    None
+                                };
+
+                                let rendered = if let Some(clip) = plugin_clip {
+                                    Ok(clip)
+                                } else if let Some(skel) = skeleton.as_ref() {
+                                    render_maac_track_note_from_skeleton(
+                                        skel,
+                                        &limits,
                                         &track_name,
                                         midi,
                                         velocity,
-                                        hold,
-                                        total,
+                                        sustained,
                                     )
-                                    .map(|(sr, samples)| {
-                                        PreviewClip {
-                                            sample_rate: sr,
-                                            samples: Arc::new(samples),
-                                        }
-                                    })
-                                })
-                            } else {
-                                None
-                            };
+                                } else {
+                                    Err("no project loaded".into())
+                                };
 
-                            let rendered = if let Some(clip) = plugin_clip {
-                                Ok(clip)
-                            } else if let Some(pj) = plan_json.as_deref() {
-                                render_maac_track_note(
-                                    pj,
-                                    &limits,
-                                    &track_name,
-                                    midi,
-                                    velocity,
-                                    sustained,
-                                )
-                            } else {
-                                Err("no project loaded".into())
-                            };
-
-                            match rendered {
-                                Ok(clip) if !clip.samples.is_empty() => {
-                                    insert_lru(&mut cache, &mut lru, cache_key, clip.clone());
-                                    preview_handle.play_clip(clip, midi, sustained);
-                                }
-                                _ => {
-                                    if fallback_to_synth {
-                                        if sustained {
-                                            preview_handle.midi_note_on(midi, velocity);
-                                        } else {
-                                            preview_handle.audition_note(midi, velocity, 220);
+                                match rendered {
+                                    Ok(clip) if !clip.samples.is_empty() => {
+                                        insert_lru(&mut cache, &mut lru, cache_key, clip.clone());
+                                        preview_handle.play_clip(clip, midi, sustained);
+                                    }
+                                    _ => {
+                                        if fallback_to_synth {
+                                            if sustained {
+                                                preview_handle.midi_note_on(midi, velocity);
+                                            } else {
+                                                preview_handle.audition_note(midi, velocity, 220);
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        WorkerMsg::RenderHit {
-                            track_name,
-                            key,
-                            velocity,
-                        } => {
-                            let vel_bucket =
-                                ((velocity.clamp(0.05, 1.0) * 8.0).round() as u8).clamp(1, 8);
-                            let cache_key = CacheKey::Hit {
-                                plan_id,
-                                track_name: track_name.clone(),
-                                key: key.clone(),
-                                vel_bucket,
-                            };
-                            if let Some(clip) = cache.get(&cache_key) {
-                                preview_handle.play_clip(clip.clone(), 255, false);
-                                continue;
-                            }
-                            if let Some(pj) = plan_json.as_deref() {
-                                if let Ok(clip) =
-                                    render_maac_track_hit(pj, &limits, &track_name, &key, velocity)
-                                {
-                                    if !clip.samples.is_empty() {
-                                        insert_lru(&mut cache, &mut lru, cache_key, clip.clone());
-                                        preview_handle.play_clip(clip, 255, false);
+                            WorkerMsg::RenderHit {
+                                track_name,
+                                key,
+                                velocity,
+                            } => {
+                                let vel_bucket =
+                                    ((velocity.clamp(0.05, 1.0) * 8.0).round() as u8).clamp(1, 8);
+                                let cache_key = CacheKey::Hit {
+                                    plan_id,
+                                    track_name: track_name.clone(),
+                                    key: key.clone(),
+                                    vel_bucket,
+                                };
+                                if let Some(clip) = cache.get(&cache_key) {
+                                    preview_handle.play_clip(clip.clone(), 255, false);
+                                    continue;
+                                }
+                                if let Some(skel) = skeleton.as_ref() {
+                                    if let Ok(clip) = render_maac_track_hit_from_skeleton(
+                                        skel,
+                                        &limits,
+                                        &track_name,
+                                        &key,
+                                        velocity,
+                                    ) {
+                                        if !clip.samples.is_empty() {
+                                            insert_lru(
+                                                &mut cache,
+                                                &mut lru,
+                                                cache_key,
+                                                clip.clone(),
+                                            );
+                                            preview_handle.play_clip(clip, 255, false);
+                                        }
                                     }
                                 }
                             }
@@ -302,7 +329,77 @@ fn insert_lru(
     cache.insert(key, clip);
 }
 
+/// Drain immediately pending messages (up to `MAX_COALESCE_DRAIN`) and coalesce
+/// redundant requests so rapid note drags across many pitches never queue a
+/// backlog of sequential synth renders.
+fn drain_and_coalesce_messages(first: WorkerMsg, rx: &Receiver<WorkerMsg>) -> Vec<WorkerMsg> {
+    let mut raw = vec![first];
+    while raw.len() < MAX_COALESCE_DRAIN {
+        match rx.try_recv() {
+            Ok(m) => raw.push(m),
+            Err(_) => break,
+        }
+    }
+    coalesce_worker_messages(raw)
+}
+
+fn coalesce_worker_messages(messages: Vec<WorkerMsg>) -> Vec<WorkerMsg> {
+    if messages.len() <= 1 {
+        return messages;
+    }
+
+    // If a newer SetProject arrived, supersede any earlier SetProject,
+    // InvalidateCache, or stale renders targeting the previous project.
+    let start_idx = messages
+        .iter()
+        .rposition(|m| matches!(m, WorkerMsg::SetProject { .. }))
+        .unwrap_or(0);
+
+    let mut out = Vec::new();
+    let mut saw_invalidate = false;
+    let mut renders: Vec<(CoalesceKey, WorkerMsg)> = Vec::new();
+
+    for msg in messages.into_iter().skip(start_idx) {
+        match msg {
+            WorkerMsg::SetProject { .. } => {
+                out.push(msg);
+            }
+            WorkerMsg::InvalidateCache => {
+                if !saw_invalidate {
+                    saw_invalidate = true;
+                    out.push(msg);
+                }
+            }
+            WorkerMsg::RenderNote {
+                ref track_name,
+                midi,
+                sustained,
+                ..
+            } => {
+                let key = if sustained {
+                    CoalesceKey::SustainedNote(track_name.clone(), midi)
+                } else {
+                    CoalesceKey::OneShotNote(track_name.clone())
+                };
+                renders.retain(|(k, _)| k != &key);
+                renders.push((key, msg));
+            }
+            WorkerMsg::RenderHit { ref track_name, .. } => {
+                let key = CoalesceKey::Hit(track_name.clone());
+                renders.retain(|(k, _)| k != &key);
+                renders.push((key, msg));
+            }
+        }
+    }
+
+    for (_, render_msg) in renders {
+        out.push(render_msg);
+    }
+    out
+}
+
 /// Render a single note through `track_name`'s actual MaaC instrument & graph.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_maac_track_note(
     plan_json: &serde_json::Value,
     limits: &PlanLimits,
@@ -311,12 +408,20 @@ pub fn render_maac_track_note(
     velocity: f32,
     sustained: bool,
 ) -> Result<PreviewClip, String> {
-    let mut cloned = plan_json.clone();
-    let sr = cloned
-        .pointer("/output/sample_rate_hz")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(48_000)
-        .max(8_000);
+    let skeleton = build_preview_skeleton(plan_json);
+    render_maac_track_note_from_skeleton(&skeleton, limits, track_name, midi, velocity, sustained)
+}
+
+fn render_maac_track_note_from_skeleton(
+    skeleton: &PreviewSkeleton,
+    limits: &PlanLimits,
+    track_name: &str,
+    midi: u8,
+    velocity: f32,
+    sustained: bool,
+) -> Result<PreviewClip, String> {
+    let mut cloned = skeleton.plan.clone();
+    let sr = skeleton.sample_rate_hz;
 
     // At 120 BPM: 1q = 0.5 s.
     // Sustained MIDI preview holds 1.0 s (2q) + 0.5 s tail; one-shot holds 0.25 s (1/2q) + 0.75 s tail.
@@ -326,9 +431,8 @@ pub fn render_maac_track_note(
         ("1/1", "1/2", sr, "1/2", "1/4", sr / 4)
     };
 
-    prepare_preview_skeleton(&mut cloned, score_end_q, tail_s, total_frames);
+    apply_preview_timing(&mut cloned, score_end_q, tail_s, total_frames);
 
-    let version = cloned.get("version").and_then(|v| v.as_u64()).unwrap_or(5);
     let pitch_hz = 440.0 * 2.0_f64.powf((f64::from(midi) - 69.0) / 12.0);
     let vel_str = reduced_velocity_rational(velocity);
 
@@ -350,7 +454,7 @@ pub fn render_maac_track_note(
         "off_frame": off_frame,
         "order": 0
     });
-    if version <= 2 {
+    if skeleton.version <= 2 {
         if let Some(obj) = event.as_object_mut() {
             obj.insert("on_seconds".into(), json!("0/1"));
             obj.insert("off_seconds".into(), json!(off_s));
@@ -362,6 +466,7 @@ pub fn render_maac_track_note(
 }
 
 /// Render a single drum hit (`key`) through `track_name`'s actual MaaC drum kit & graph.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_maac_track_hit(
     plan_json: &serde_json::Value,
     limits: &PlanLimits,
@@ -369,17 +474,23 @@ pub fn render_maac_track_hit(
     key: &str,
     velocity: f32,
 ) -> Result<PreviewClip, String> {
-    let mut cloned = plan_json.clone();
-    let sr = cloned
-        .pointer("/output/sample_rate_hz")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(48_000)
-        .max(8_000);
+    let skeleton = build_preview_skeleton(plan_json);
+    render_maac_track_hit_from_skeleton(&skeleton, limits, track_name, key, velocity)
+}
+
+fn render_maac_track_hit_from_skeleton(
+    skeleton: &PreviewSkeleton,
+    limits: &PlanLimits,
+    track_name: &str,
+    key: &str,
+    velocity: f32,
+) -> Result<PreviewClip, String> {
+    let mut cloned = skeleton.plan.clone();
+    let sr = skeleton.sample_rate_hz;
 
     let total_frames = sr; // 1.0 s max for drum one-shots (early-stopped once silent)
-    prepare_preview_skeleton(&mut cloned, "1/1", "1/2", total_frames);
+    apply_preview_timing(&mut cloned, "1/1", "1/2", total_frames);
 
-    let version = cloned.get("version").and_then(|v| v.as_u64()).unwrap_or(5);
     let vel_str = reduced_velocity_rational(velocity);
 
     let mut event = json!({
@@ -400,7 +511,7 @@ pub fn render_maac_track_hit(
         "off_frame": null,
         "order": 0
     });
-    if version <= 2 {
+    if skeleton.version <= 2 {
         if let Some(obj) = event.as_object_mut() {
             obj.insert("on_seconds".into(), json!("0/1"));
             obj.insert("off_seconds".into(), json!(null));
@@ -426,36 +537,148 @@ fn reduced_velocity_rational(velocity: f32) -> String {
     format!("{n}/{d}")
 }
 
-fn prepare_preview_skeleton(
+/// Build a minimal preview skeleton once per project without cloning the full
+/// song's `events`, `automation`, `regions`, `source_mappings`, or audio-clip
+/// `audio_assets`.
+///
+/// Audio/warp clip nodes are replaced with silent `core/sum` nodes of matching
+/// channel width so downstream FX/mix connections remain valid while allowing
+/// all clip-only PCM assets to be stripped from `audio_assets`. Assets actually
+/// referenced by sample `kit` nodes or `instruments.samples` are preserved.
+fn build_preview_skeleton(plan_json: &serde_json::Value) -> PreviewSkeleton {
+    let mut out = serde_json::Map::new();
+    if let Some(src) = plan_json.as_object() {
+        for key in [
+            "version",
+            "output",
+            "nodes",
+            "connections",
+            "modulations",
+            "instruments",
+        ] {
+            if let Some(val) = src.get(key) {
+                out.insert(key.to_owned(), val.clone());
+            }
+        }
+        for empty_key in ["regions", "automation", "audio_clips", "clip_sets"] {
+            if src.contains_key(empty_key) {
+                out.insert(empty_key.to_owned(), json!([]));
+            }
+        }
+    }
+
+    out.insert(
+        "tempo".into(),
+        json!({
+            "points": [
+                { "q": "0/1", "bpm": "120/1", "shape": "step" }
+            ]
+        }),
+    );
+    out.insert("events".into(), json!([]));
+
+    // Replace audio/warp/clip transport nodes with silent `core/sum` nodes so
+    // they neither play during note preview nor require their inline PCM assets.
+    let mut referenced_assets: HashSet<String> = HashSet::new();
+    if let Some(nodes) = out.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+        for node in nodes {
+            let kind = node
+                .pointer("/processor/kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match kind {
+                "audio" | "warp_rate" | "clips" => {
+                    let ch = node
+                        .pointer("/processor/clip/channels")
+                        .or_else(|| node.pointer("/processor/channels"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(2)
+                        .clamp(1, 8);
+                    if let Some(node_obj) = node.as_object_mut() {
+                        node_obj.insert(
+                            "processor".into(),
+                            json!({
+                                "kind": "core",
+                                "processor": { "kind": "sum", "channels": ch }
+                            }),
+                        );
+                        node_obj.remove("params");
+                    }
+                }
+                "kit" => {
+                    if let Some(samples) = node
+                        .pointer("/processor/samples")
+                        .and_then(|v| v.as_array())
+                    {
+                        for sample in samples {
+                            if let Some(asset_id) = sample.get("asset").and_then(|v| v.as_str()) {
+                                referenced_assets.insert(asset_id.to_owned());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(samples) = out
+        .get("instruments")
+        .and_then(|v| v.get("samples"))
+        .and_then(|v| v.as_array())
+    {
+        for sample in samples {
+            if let Some(asset_id) = sample.pointer("/asset/id").and_then(|v| v.as_str()) {
+                referenced_assets.insert(asset_id.to_owned());
+            }
+        }
+    }
+
+    if let Some(src_assets) = plan_json.get("audio_assets").and_then(|v| v.as_array()) {
+        let kept: Vec<serde_json::Value> = if referenced_assets.is_empty() {
+            Vec::new()
+        } else {
+            src_assets
+                .iter()
+                .filter(|asset| {
+                    asset
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| referenced_assets.contains(id))
+                })
+                .cloned()
+                .collect()
+        };
+        out.insert("audio_assets".into(), serde_json::Value::Array(kept));
+    }
+
+    let mut plan = serde_json::Value::Object(out);
+    let sample_rate_hz = plan
+        .pointer("/output/sample_rate_hz")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(48_000)
+        .max(8_000);
+    let version = plan.get("version").and_then(|v| v.as_u64()).unwrap_or(5);
+    apply_preview_timing(&mut plan, "1/1", "1/2", sample_rate_hz);
+
+    PreviewSkeleton {
+        plan,
+        sample_rate_hz,
+        version,
+    }
+}
+
+fn apply_preview_timing(
     plan: &mut serde_json::Value,
     score_end_q: &str,
     tail_seconds: &str,
     total_frames: u64,
 ) {
-    plan["tempo"] = json!({
-        "points": [
-            { "q": "0/1", "bpm": "120/1", "shape": "step" }
-        ]
-    });
     if let Some(output) = plan.get_mut("output").and_then(|v| v.as_object_mut()) {
         output.insert("score_start_q".into(), json!("0/1"));
         output.insert("score_end_q".into(), json!(score_end_q));
         output.insert("tail_seconds".into(), json!(tail_seconds));
         output.insert("total_frames".into(), json!(total_frames));
-    }
-    if let Some(obj) = plan.as_object_mut() {
-        if obj.contains_key("regions") {
-            obj.insert("regions".into(), json!([]));
-        }
-        if obj.contains_key("automation") {
-            obj.insert("automation".into(), json!([]));
-        }
-        if obj.contains_key("audio_clips") {
-            obj.insert("audio_clips".into(), json!([]));
-        }
-        if obj.contains_key("clip_sets") {
-            obj.insert("clip_sets".into(), json!([]));
-        }
     }
 }
 
@@ -572,5 +795,206 @@ mod tests {
             diff > 0.5,
             "kick and snare previews should sound distinct, diff={diff}"
         );
+    }
+
+    #[test]
+    fn preview_skeleton_strips_clip_audio_assets_and_preserves_kit_assets() {
+        let synthetic = json!({
+            "version": 7,
+            "output": {
+                "score_start_q": "0/1",
+                "score_end_q": "16/1",
+                "tail_seconds": "2/1",
+                "sample_rate_hz": 48_000,
+                "channels": 2,
+                "total_frames": 480_000,
+                "output": { "node": "mix", "port": "out" }
+            },
+            "tempo": { "points": [{ "q": "0/1", "bpm": "128/1", "shape": "step" }] },
+            "nodes": [
+                {
+                    "id": "vocal_clip",
+                    "processor": {
+                        "kind": "audio",
+                        "clip": { "asset": "vocal_pcm", "channels": 2, "start_frame": 0, "end_frame": 96_000 }
+                    },
+                    "params": {}
+                },
+                {
+                    "id": "kit",
+                    "processor": {
+                        "kind": "kit",
+                        "channels": 1,
+                        "voices": 4,
+                        "samples": [{ "key": "kick", "asset": "kick_pcm" }]
+                    },
+                    "params": { "level": "1/1" }
+                },
+                {
+                    "id": "mix",
+                    "processor": { "kind": "core", "processor": { "kind": "sum", "channels": 2 } },
+                    "params": {}
+                }
+            ],
+            "audio_assets": [
+                { "id": "vocal_pcm", "format": "pcm_f32le_interleaved/1", "rate_hz": 48_000, "channels": 2, "frames": 2, "hash": "sha256:aa", "bytes": [0, 1, 2, 3] },
+                { "id": "kick_pcm", "format": "pcm_f32le_interleaved/1", "rate_hz": 48_000, "channels": 1, "frames": 1, "hash": "sha256:bb", "bytes": [0, 0, 0, 0] }
+            ],
+            "connections": [],
+            "modulations": [],
+            "automation": [{ "id": "auto0" }],
+            "regions": [{ "id": "intro" }],
+            "source_mappings": [{ "object": "n0", "path": ["p", "n0"] }],
+            "events": [{ "address": "song/e0" }, { "address": "song/e1" }]
+        });
+
+        let skel = build_preview_skeleton(&synthetic);
+        assert_eq!(skel.plan["events"].as_array().unwrap().len(), 0);
+        assert_eq!(skel.plan["automation"].as_array().unwrap().len(), 0);
+        assert_eq!(skel.plan["regions"].as_array().unwrap().len(), 0);
+        assert!(skel.plan.get("source_mappings").is_none());
+
+        // Audio clip node replaced by silent core/sum.
+        let vocal = skel.plan["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "vocal_clip")
+            .unwrap();
+        assert_eq!(vocal.pointer("/processor/kind").unwrap(), "core");
+        assert_eq!(vocal.pointer("/processor/processor/kind").unwrap(), "sum");
+        assert_eq!(vocal.pointer("/processor/processor/channels").unwrap(), 2);
+
+        // Clip-only PCM asset stripped; kit sample asset preserved.
+        let assets = skel.plan["audio_assets"].as_array().unwrap();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0]["id"], "kick_pcm");
+
+        // Real project test: examples/audio-clips.maac has 3 audio clips + kit + sine tone.
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/audio-clips.maac");
+        let proj = load_and_compile(&path).expect("audio-clips.maac compiles");
+        let pj = proj.plan_json.as_deref().expect("plan json");
+        let real_skel = build_preview_skeleton(pj);
+        let tone =
+            render_maac_track_note_from_skeleton(&real_skel, &proj.limits, "tone", 60, 0.8, false)
+                .expect("tone renders cleanly with stripped clip nodes");
+        assert!(!tone.samples.is_empty());
+        let kit_hit =
+            render_maac_track_hit_from_skeleton(&real_skel, &proj.limits, "kit", "kick", 0.8)
+                .expect("kit kick renders cleanly with preserved kit sample asset");
+        assert!(!kit_hit.samples.is_empty());
+    }
+
+    #[test]
+    fn coalesces_queued_preview_requests_latest_wins_per_track() {
+        // 1. Dragging a note across 20 pitches on the same track collapses to 1 latest render.
+        let mut drag_msgs = Vec::new();
+        for midi in 50..70u8 {
+            drag_msgs.push(WorkerMsg::RenderNote {
+                track_name: "piano".into(),
+                midi,
+                velocity: 0.75,
+                sustained: false,
+                fallback_to_synth: true,
+            });
+        }
+        drag_msgs.push(WorkerMsg::RenderNote {
+            track_name: "bass".into(),
+            midi: 40,
+            velocity: 0.8,
+            sustained: false,
+            fallback_to_synth: true,
+        });
+        let coalesced = coalesce_worker_messages(drag_msgs);
+        assert_eq!(coalesced.len(), 2, "expected 1 per track");
+        assert!(matches!(
+            &coalesced[0],
+            WorkerMsg::RenderNote { track_name, midi: 69, sustained: false, .. } if track_name == "piano"
+        ));
+        assert!(matches!(
+            &coalesced[1],
+            WorkerMsg::RenderNote { track_name, midi: 40, sustained: false, .. } if track_name == "bass"
+        ));
+
+        // 2. Live sustained MIDI chord preserves distinct pitches while collapsing duplicates.
+        let chord_msgs = vec![
+            WorkerMsg::RenderNote {
+                track_name: "piano".into(),
+                midi: 60,
+                velocity: 0.7,
+                sustained: true,
+                fallback_to_synth: true,
+            },
+            WorkerMsg::RenderNote {
+                track_name: "piano".into(),
+                midi: 64,
+                velocity: 0.7,
+                sustained: true,
+                fallback_to_synth: true,
+            },
+            WorkerMsg::RenderNote {
+                track_name: "piano".into(),
+                midi: 67,
+                velocity: 0.7,
+                sustained: true,
+                fallback_to_synth: true,
+            },
+            WorkerMsg::RenderNote {
+                track_name: "piano".into(),
+                midi: 60,
+                velocity: 0.9,
+                sustained: true,
+                fallback_to_synth: true,
+            },
+        ];
+        let chord_out = coalesce_worker_messages(chord_msgs);
+        assert_eq!(
+            chord_out.len(),
+            3,
+            "chord notes 64, 67, and latest 60 preserved"
+        );
+
+        // 3. Rapid drum hit scrubs collapse to latest per track, and newer SetProject supersedes stale renders.
+        let mixed = vec![
+            WorkerMsg::RenderNote {
+                track_name: "piano".into(),
+                midi: 60,
+                velocity: 0.7,
+                sustained: false,
+                fallback_to_synth: true,
+            },
+            WorkerMsg::SetProject {
+                plan_id: 1,
+                plan_json: None,
+                limits: PlanLimits::song(),
+                sample_rate_hz: 48_000,
+            },
+            WorkerMsg::SetProject {
+                plan_id: 2,
+                plan_json: None,
+                limits: PlanLimits::song(),
+                sample_rate_hz: 48_000,
+            },
+            WorkerMsg::RenderHit {
+                track_name: "drums".into(),
+                key: "kick".into(),
+                velocity: 0.8,
+            },
+            WorkerMsg::RenderHit {
+                track_name: "drums".into(),
+                key: "snare".into(),
+                velocity: 0.85,
+            },
+        ];
+        let mixed_out = coalesce_worker_messages(mixed);
+        assert_eq!(mixed_out.len(), 2);
+        assert!(matches!(
+            mixed_out[0],
+            WorkerMsg::SetProject { plan_id: 2, .. }
+        ));
+        assert!(matches!(
+            &mixed_out[1],
+            WorkerMsg::RenderHit { track_name, key, .. } if track_name == "drums" && key == "snare"
+        ));
     }
 }

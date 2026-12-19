@@ -17,9 +17,11 @@ use std::collections::BTreeSet;
 use maac::editing::Operation;
 use serde_json::{json, Value};
 
+#[cfg(test)]
+pub use self::arrangement::extract_placements_by_node;
 pub use self::arrangement::{
     delete_placement, duplicate_placement_after, edit_pattern_length_q, edit_placement_at_q,
-    edit_placement_count, extract_placements_by_node, PlacementInfo,
+    edit_placement_count, extract_placements_by_node_from_tree, PlacementInfo,
 };
 pub use self::notes::{
     add_hit_at_score_pos, add_note_at_score_pos, add_notes_batch_at_score_pos,

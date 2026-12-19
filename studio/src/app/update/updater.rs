@@ -20,9 +20,8 @@ impl StudioApp {
                 }
                 Task::perform(
                     async {
-                        let handle = std::thread::spawn(check_for_updates);
-                        handle
-                            .join()
+                        run_blocking(check_for_updates)
+                            .await
                             .unwrap_or_else(|_| Err("update check thread panicked".into()))
                     },
                     move |result| Message::UpdateCheckFinished { manual, result },
@@ -81,12 +80,11 @@ impl StudioApp {
                 self.update_banner_dismissed = false;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             download_and_schedule_update(&info, reopen_path.as_deref())
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("update installer thread panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("update installer thread panicked".into()))
                     },
                     Message::UpdateInstallFinished,
                 )

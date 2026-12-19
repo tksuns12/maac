@@ -524,7 +524,7 @@ fn edits_chord_pitches_strum_and_note_expressions_and_slur_slide() {
     let expr_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/pitch-expression.maac");
     let expr_proj = load_and_compile(&expr_path).expect("compile pitch-expression");
     let note_path = vec!["duet".to_owned(), "rising".to_owned()];
-    let mut cur_bundle = expr_proj.bundle.clone();
+    let mut cur_bundle = (*expr_proj.bundle).clone();
     let mut cur_plan = Some(expr_proj.plan.clone());
     for preset in [
         ExpressionPreset::Vibrato,

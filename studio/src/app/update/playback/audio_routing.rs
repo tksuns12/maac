@@ -22,11 +22,11 @@ impl StudioApp {
                 Task::perform(
                     async move {
                         let mut dlg =
-                            rfd::FileDialog::new().add_filter("WAV Audio", &["wav", "WAV"]);
+                            rfd::AsyncFileDialog::new().add_filter("WAV Audio", &["wav", "WAV"]);
                         if let Some(d) = dir {
                             dlg = dlg.set_directory(d);
                         }
-                        dlg.pick_file()
+                        dlg.pick_file().await.map(|f| f.path().to_path_buf())
                     },
                     Message::ImportWavPicked,
                 )
@@ -53,7 +53,7 @@ impl StudioApp {
                 self.last_reload_note = Some(format!("Importing WAV {label}..."));
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        match run_blocking(move || {
                             let (rate, ch, samples) = read_wav_to_pcm_f32(&wav_path)?;
                             let (edited, _pcm_path, clip_id, summary) = import_pcm_as_audio_clip(
                                 &proj.bundle,
@@ -73,8 +73,9 @@ impl StudioApp {
                                 edited,
                             )?;
                             Ok((Box::new(recompiled), clip_id, summary))
-                        });
-                        match handle.join() {
+                        })
+                        .await
+                        {
                             Ok(Ok((recompiled, clip_id, summary))) => Message::AudioClipImported {
                                 project_gen,
                                 prev_source,
@@ -89,7 +90,7 @@ impl StudioApp {
                                 summary: String::new(),
                                 result: Err(err),
                             },
-                            Err(_) => Message::AudioClipImported {
+                            Err(()) => Message::AudioClipImported {
                                 project_gen,
                                 prev_source,
                                 clip_id: String::new(),
@@ -133,7 +134,7 @@ impl StudioApp {
                     ));
                     return Task::perform(
                         async move {
-                            let handle = std::thread::spawn(move || {
+                            match run_blocking(move || {
                                 let (edited, clip_id, summary) =
                                     if let Some(group) = target_take_group {
                                         let (ed, _p, _tk, sum) = add_pcm_take_to_group(
@@ -169,8 +170,9 @@ impl StudioApp {
                                     edited,
                                 )?;
                                 Ok((Box::new(recompiled), clip_id, summary))
-                            });
-                            match handle.join() {
+                            })
+                            .await
+                            {
                                 Ok(Ok((recompiled, clip_id, summary))) => {
                                     Message::AudioClipImported {
                                         project_gen,
@@ -187,7 +189,7 @@ impl StudioApp {
                                     summary: String::new(),
                                     result: Err(err),
                                 },
-                                Err(_) => Message::AudioClipImported {
+                                Err(()) => Message::AudioClipImported {
                                     project_gen,
                                     prev_source,
                                     clip_id: String::new(),
@@ -276,7 +278,7 @@ impl StudioApp {
                 self.edit_error = None;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        match run_blocking(move || {
                             let (edited, summary) = apply_audio_clip_edit(
                                 &proj.bundle,
                                 &clip_id,
@@ -290,8 +292,9 @@ impl StudioApp {
                                 edited,
                             )?;
                             Ok((Box::new(recompiled), summary))
-                        });
-                        match handle.join() {
+                        })
+                        .await
+                        {
                             Ok(Ok((recompiled, summary))) => Message::AudioClipEdited {
                                 project_gen,
                                 prev_source,
@@ -306,7 +309,7 @@ impl StudioApp {
                                 summary: String::new(),
                                 result: Err(err),
                             },
-                            Err(_) => Message::AudioClipEdited {
+                            Err(()) => Message::AudioClipEdited {
                                 project_gen,
                                 prev_source,
                                 clear_selection,

@@ -109,20 +109,21 @@ impl LfoWave {
 
 /// Inspect the entry `.maac` document to extract meter, tempo ramp, send-bus,
 /// sidechain, and LFO modulation metadata for Studio's sidebar UI.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_routing_summary(bundle: &SourceBundle) -> RoutingSummary {
-    let mut summary = RoutingSummary::default();
     let Some(entry_src) = bundle.sources.get(&bundle.entry) else {
-        return summary;
+        return RoutingSummary::default();
     };
     let Ok(doc) = SourceDocument::parse(entry_src) else {
-        return summary;
+        return RoutingSummary::default();
     };
-    let Some(objects) = doc
-        .authored()
-        .tree()
-        .get("objects")
-        .and_then(|v| v.as_object())
-    else {
+    extract_routing_summary_from_tree(doc.authored().tree())
+}
+
+/// Extract routing summary from an already-parsed authored entry tree.
+pub fn extract_routing_summary_from_tree(authored_tree: &Value) -> RoutingSummary {
+    let mut summary = RoutingSummary::default();
+    let Some(objects) = authored_tree.get("objects").and_then(|v| v.as_object()) else {
         return summary;
     };
 

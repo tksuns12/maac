@@ -6,8 +6,9 @@
 //! entry `.maac` document via `maac::editing` so pure MaaC CLI/CI renders
 //! bit-identically.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use maac::bundle::{sha256_digest, SourceBundle};
 use maac::editing::{Operation, SourceDocument, Transaction};
@@ -21,6 +22,103 @@ use crate::project::{build_edit_context, EditedBundle};
 /// within MaaC's 4 MiB `PlanLimits::MAX_JSON_BYTES` inline budget.
 const MAX_INLINE_PCM_BYTES: usize = 900_000;
 const WAVEFORM_BINS: usize = 96;
+const WAVEFORM_PEAK_CACHE_CAPACITY: usize = 256;
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct WaveformCacheKey {
+    asset_len: usize,
+    asset_digest: String,
+    channels: usize,
+    start_frame: usize,
+    end_frame: usize,
+    reverse: bool,
+    bins: usize,
+}
+
+struct WaveformPeakCache {
+    entries: HashMap<WaveformCacheKey, Vec<f32>>,
+    order: VecDeque<WaveformCacheKey>,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl WaveformPeakCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    fn get_or_compute(&mut self, key: WaveformCacheKey, bytes: &[u8]) -> Vec<f32> {
+        if let Some(cached) = self.entries.get(&key) {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return cached.clone();
+        }
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        let peaks = compute_pcm_f32le_peaks(
+            bytes,
+            key.channels,
+            key.start_frame,
+            key.end_frame,
+            key.reverse,
+            key.bins,
+        );
+        if self.entries.len() >= WAVEFORM_PEAK_CACHE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, peaks.clone());
+        peaks
+    }
+}
+
+fn waveform_peak_cache() -> &'static Mutex<WaveformPeakCache> {
+    static CACHE: OnceLock<Mutex<WaveformPeakCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(WaveformPeakCache::new()))
+}
+
+fn cached_pcm_f32le_peaks(
+    bytes: &[u8],
+    authored_digest: Option<&str>,
+    channels: usize,
+    start_frame: usize,
+    end_frame: usize,
+    reverse: bool,
+    bins: usize,
+) -> Vec<f32> {
+    let asset_digest = match authored_digest.filter(|s| !s.is_empty()) {
+        Some(d) => d.to_owned(),
+        None => sha256_digest(bytes),
+    };
+    let key = WaveformCacheKey {
+        asset_len: bytes.len(),
+        asset_digest,
+        channels,
+        start_frame,
+        end_frame,
+        reverse,
+        bins,
+    };
+    let mut cache = waveform_peak_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.get_or_compute(key, bytes)
+}
 
 /// Visual + authored summary of one `audio` clip for the Studio timeline lane
 /// and sidebar inspector.
@@ -102,25 +200,39 @@ pub fn read_wav_to_pcm_f32(path: &Path) -> Result<(u32, u16, Vec<f32>), String> 
 
 /// Extract all top-level `audio` clips from `bundle` + compiled `plan_json`,
 /// computing normalized waveform peak envelopes directly from the PCM assets.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_audio_clips(
     bundle: &SourceBundle,
     plan_json: Option<&Value>,
     sample_rate_hz: u32,
     total_frames: u64,
 ) -> Vec<AudioClipVisual> {
-    let mut out = Vec::new();
     let Some(entry_src) = bundle.sources.get(&bundle.entry) else {
-        return out;
+        return Vec::new();
     };
     let Ok(doc) = SourceDocument::parse(entry_src) else {
-        return out;
+        return Vec::new();
     };
-    let Some(objects) = doc
-        .authored()
-        .tree()
-        .get("objects")
-        .and_then(|v| v.as_object())
-    else {
+    extract_audio_clips_with_tree(
+        bundle,
+        doc.authored().tree(),
+        plan_json,
+        sample_rate_hz,
+        total_frames,
+    )
+}
+
+/// Extract all top-level `audio` clips using an already-parsed authored entry
+/// tree and cached PCM waveform peaks.
+pub fn extract_audio_clips_with_tree(
+    bundle: &SourceBundle,
+    authored_tree: &Value,
+    plan_json: Option<&Value>,
+    sample_rate_hz: u32,
+    total_frames: u64,
+) -> Vec<AudioClipVisual> {
+    let mut out = Vec::new();
+    let Some(objects) = authored_tree.get("objects").and_then(|v| v.as_object()) else {
         return out;
     };
 
@@ -220,12 +332,14 @@ pub fn extract_audio_clips(
             (0, dur_frames.min(total_frames.max(1)))
         });
 
+        let asset_hash = asset_obj.pointer("/fields/hash/v").and_then(|v| v.as_str());
         let peaks = bundle
             .assets
             .get(asset_path)
             .map(|bytes| {
-                compute_pcm_f32le_peaks(
+                cached_pcm_f32le_peaks(
                     bytes,
+                    asset_hash,
                     asset_channels,
                     source_start_frame as usize,
                     source_end_frame as usize,
@@ -1170,5 +1284,78 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn waveform_peak_cache_hits_by_asset_digest_and_bounds_capacity() {
+        let mut pcm_bytes = Vec::with_capacity(4_096 * 4);
+        for i in 0..4_096usize {
+            let v = ((i as f32 * 0.05).sin() * 0.75).clamp(-1.0, 1.0);
+            pcm_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let digest = sha256_digest(&pcm_bytes);
+        let key = WaveformCacheKey {
+            asset_len: pcm_bytes.len(),
+            asset_digest: digest.clone(),
+            channels: 1,
+            start_frame: 0,
+            end_frame: 4_096,
+            reverse: false,
+            bins: WAVEFORM_BINS,
+        };
+
+        let mut cache = WaveformPeakCache::new();
+        let first = cache.get_or_compute(key.clone(), &pcm_bytes);
+        assert_eq!(cache.misses, 1);
+        assert_eq!(cache.hits, 0);
+
+        // Second lookup with the same asset digest & slice hits cache without re-decoding.
+        let second = cache.get_or_compute(key.clone(), &pcm_bytes);
+        assert_eq!(cache.misses, 1);
+        assert_eq!(cache.hits, 1);
+        assert_eq!(first, second);
+
+        // Changing reverse or digest misses cleanly.
+        let mut rev_key = key.clone();
+        rev_key.reverse = true;
+        let reversed = cache.get_or_compute(rev_key, &pcm_bytes);
+        assert_eq!(cache.misses, 2);
+        assert_eq!(cache.hits, 1);
+        let mut expected_rev = first.clone();
+        expected_rev.reverse();
+        assert_eq!(reversed, expected_rev);
+
+        // Verify bounded eviction never exceeds WAVEFORM_PEAK_CACHE_CAPACITY.
+        for i in 0..(WAVEFORM_PEAK_CACHE_CAPACITY + 24) {
+            let k = WaveformCacheKey {
+                asset_len: pcm_bytes.len(),
+                asset_digest: format!("sha256:synthetic-{i}"),
+                channels: 1,
+                start_frame: 0,
+                end_frame: 4_096,
+                reverse: false,
+                bins: 8,
+            };
+            let _ = cache.get_or_compute(k, &pcm_bytes);
+        }
+        assert!(cache.entries.len() <= WAVEFORM_PEAK_CACHE_CAPACITY);
+
+        // Also verify global cache hit via cached_pcm_f32le_peaks on a unique digest.
+        let unique_digest = format!("sha256:test-hit-{}", std::process::id());
+        let p1 = cached_pcm_f32le_peaks(&pcm_bytes, Some(&unique_digest), 1, 0, 4_096, false, 32);
+        let hits_before = waveform_peak_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hits;
+        let p2 = cached_pcm_f32le_peaks(&pcm_bytes, Some(&unique_digest), 1, 0, 4_096, false, 32);
+        let hits_after = waveform_peak_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hits;
+        assert_eq!(p1, p2);
+        assert!(
+            hits_after > hits_before,
+            "expected global waveform peak cache hit ({hits_before} -> {hits_after})"
+        );
     }
 }

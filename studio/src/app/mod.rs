@@ -78,7 +78,7 @@ use crate::plugins::{
 use crate::preview::{AuditionMode, TrackPreviewService};
 use crate::project::{
     export_stems_to_dir, format_time, load_and_compile, load_from_bundle, load_from_edited,
-    ProjectData,
+    plan_with_muted_for_export, ProjectData,
 };
 use crate::recent::{
     classify_dropped_file, clear_recent_projects, display_short_parent, drop_action_label,
@@ -435,8 +435,9 @@ impl StudioApp {
 
         let scan_task = Task::perform(
             async {
-                let handle = std::thread::spawn(scan_installed_plugins);
-                handle.join().unwrap_or_default()
+                run_blocking(scan_installed_plugins)
+                    .await
+                    .unwrap_or_default()
             },
             Message::PluginScanReady,
         );
@@ -743,7 +744,7 @@ impl StudioApp {
         let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
             return Task::none();
         };
-        let mut bundle = proj.bundle.clone();
+        let mut bundle = (*proj.bundle).clone();
         if let Some(files) = target_files {
             if !files.is_empty() {
                 bundle.sources = files;
@@ -757,12 +758,11 @@ impl StudioApp {
         self.edit_error = None;
         Task::perform(
             async move {
-                let handle = std::thread::spawn(move || {
+                run_blocking(move || {
                     load_from_bundle(entry_path, project_root, bundle).map(Box::new)
-                });
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err("history restore worker panicked".into()))
+                })
+                .await
+                .unwrap_or_else(|_| Err("history restore worker panicked".into()))
             },
             move |result| Message::HistoryRestored {
                 project_gen,
@@ -957,7 +957,7 @@ impl StudioApp {
         self.last_reload_note = Some("Importing SF2/SFZ instrument into MaaC library...".into());
         Task::perform(
             async move {
-                let handle = std::thread::spawn(move || {
+                run_blocking(move || {
                     let started = Instant::now();
                     let inst = match sf2_preset {
                         Some((bank, program)) => parse_sf2_preset(&path, bank, program)?,
@@ -990,10 +990,9 @@ impl StudioApp {
                         recompiled.compile_ms
                     );
                     Ok((Box::new(recompiled), note))
-                });
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err("sampler import worker panicked".into()))
+                })
+                .await
+                .unwrap_or_else(|_| Err("sampler import worker panicked".into()))
             },
             move |res| match res {
                 Ok((data, summary)) => Message::SamplerImported {
@@ -1360,6 +1359,28 @@ impl Drop for StudioApp {
     }
 }
 
+/// Run CPU- or I/O-bound work on a dedicated OS thread and await its result
+/// over an async `oneshot` channel so Tokio worker threads are never blocked
+/// waiting on `JoinHandle::join()`.
+pub(super) async fn run_blocking<T, F>(f: F) -> Result<T, ()>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    if std::thread::Builder::new()
+        .name("maac-studio-worker".into())
+        .spawn(move || {
+            let value = f();
+            let _ = tx.send(value);
+        })
+        .is_err()
+    {
+        return Err(());
+    }
+    rx.await.map_err(|_| ())
+}
+
 fn spawn_compile(
     path: PathBuf,
     is_reload: bool,
@@ -1369,9 +1390,8 @@ fn spawn_compile(
     let target = path.clone();
     Task::perform(
         async move {
-            let handle = std::thread::spawn(move || load_and_compile(&target).map(Box::new));
-            handle
-                .join()
+            run_blocking(move || load_and_compile(&target).map(Box::new))
+                .await
                 .unwrap_or_else(|_| Err("compiler thread panicked".into()))
         },
         move |result| Message::ProjectCompiled {

@@ -218,7 +218,7 @@ impl StudioApp {
                 self.last_reload_note = Some("Freezing plugin to pure .maac PCM...".into());
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             freeze_target_to_maac(
                                 &bundle,
                                 &plan,
@@ -230,10 +230,9 @@ impl StudioApp {
                                 span,
                             )
                             .map(Box::new)
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("freeze worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("freeze worker panicked".into()))
                     },
                     move |result| Message::FreezeFinished {
                         project_gen,
@@ -322,13 +321,15 @@ impl StudioApp {
                     .unwrap_or_else(|| PathBuf::from("."));
                 Task::perform(
                     async move {
-                        rfd::FileDialog::new()
+                        rfd::AsyncFileDialog::new()
                             .set_directory(dir)
                             .add_filter(
                                 "Sample Instruments (SF2 / SFZ)",
                                 &["sf2", "SF2", "sfz", "SFZ"],
                             )
                             .pick_file()
+                            .await
+                            .map(|f| f.path().to_path_buf())
                     },
                     Message::SamplerFilePicked,
                 )

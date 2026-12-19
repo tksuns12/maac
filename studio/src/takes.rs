@@ -68,19 +68,20 @@ impl TakesSummary {
 
 /// Extract all `maac.takes/1` groups, takes, and comp regions from `bundle`'s entry source.
 pub fn extract_takes_summary(bundle: &SourceBundle) -> TakesSummary {
-    let mut out = TakesSummary::default();
     let Some(entry_src) = bundle.sources.get(&bundle.entry) else {
-        return out;
+        return TakesSummary::default();
     };
     let Ok(doc) = SourceDocument::parse(entry_src) else {
-        return out;
+        return TakesSummary::default();
     };
-    let Some(objects) = doc
-        .authored()
-        .tree()
-        .get("objects")
-        .and_then(|v| v.as_object())
-    else {
+    extract_takes_summary_from_tree(doc.authored().tree())
+}
+
+/// Extract all `maac.takes/1` groups, takes, and comp regions from an
+/// already-parsed authored entry tree.
+pub fn extract_takes_summary_from_tree(authored_tree: &Value) -> TakesSummary {
+    let mut out = TakesSummary::default();
+    let Some(objects) = authored_tree.get("objects").and_then(|v| v.as_object()) else {
         return out;
     };
 

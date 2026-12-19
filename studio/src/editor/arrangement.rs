@@ -31,18 +31,26 @@ impl PlacementInfo {
 }
 
 /// Extract all `place` blocks in the entry document grouped by target instrument `node_id`.
+#[allow(dead_code)]
 pub fn extract_placements_by_node(
     bundle: &SourceBundle,
 ) -> std::collections::BTreeMap<String, Vec<PlacementInfo>> {
-    let mut grouped: std::collections::BTreeMap<String, Vec<PlacementInfo>> =
-        std::collections::BTreeMap::new();
     let Some(entry_src) = bundle.sources.get(&bundle.entry) else {
-        return grouped;
+        return std::collections::BTreeMap::new();
     };
     let Ok(doc) = SourceDocument::parse(entry_src) else {
-        return grouped;
+        return std::collections::BTreeMap::new();
     };
-    let tree = doc.authored().tree();
+    extract_placements_by_node_from_tree(doc.authored().tree())
+}
+
+/// Extract all `place` blocks from an already-parsed authored entry tree grouped
+/// by target instrument `node_id`.
+pub fn extract_placements_by_node_from_tree(
+    tree: &serde_json::Value,
+) -> std::collections::BTreeMap<String, Vec<PlacementInfo>> {
+    let mut grouped: std::collections::BTreeMap<String, Vec<PlacementInfo>> =
+        std::collections::BTreeMap::new();
     let Some(objects) = tree.get("objects").and_then(|v| v.as_object()) else {
         return grouped;
     };

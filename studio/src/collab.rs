@@ -1134,7 +1134,7 @@ mod tests {
         // Simulate an AI edit changing pitch C3 -> D3 in hello.maac
         let before_src = proj.bundle.sources.get(&proj.bundle.entry).unwrap().clone();
         let after_src = before_src.replacen("C3", "D3", 1);
-        let mut edited_bundle = proj.bundle.clone();
+        let mut edited_bundle = (*proj.bundle).clone();
         edited_bundle
             .sources
             .insert(edited_bundle.entry.clone(), after_src.clone());

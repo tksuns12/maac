@@ -8,7 +8,9 @@ mod native_fx;
 mod tests;
 
 pub use edit::{apply_node_param_edit, apply_node_param_reset};
+#[cfg(test)]
 pub use extract::extract_mixer_nodes;
+pub use extract::extract_mixer_nodes_with_tree;
 pub use native_fx::{
     insert_native_fx_after_node, remove_native_fx_node, NativeFxPreset, NATIVE_FX_PRESETS,
 };

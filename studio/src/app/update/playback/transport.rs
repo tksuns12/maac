@@ -280,17 +280,16 @@ impl StudioApp {
                 let project_gen = self.project_gen;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let plan = if muted.is_empty() {
                                 proj.plan.clone()
                             } else {
-                                proj.plan_with_muted(&muted)?
+                                plan_with_muted_for_export(&proj, &muted)?
                             };
                             run_analysis(plan, meter, limits)
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("analysis worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("analysis worker panicked".into()))
                     },
                     move |res| Message::AnalysisFinished(project_gen, res),
                 )

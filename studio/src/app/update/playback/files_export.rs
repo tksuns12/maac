@@ -7,11 +7,13 @@ impl StudioApp {
         match message {
             Message::OpenDialog => Task::perform(
                 async {
-                    rfd::FileDialog::new()
+                    rfd::AsyncFileDialog::new()
                         .add_filter("MaaC Score / MIDI", &["maac", "mid", "midi"])
                         .add_filter("MaaC Score", &["maac"])
                         .add_filter("Standard MIDI File", &["mid", "midi"])
                         .pick_file()
+                        .await
+                        .map(|f| f.path().to_path_buf())
                 },
                 Message::FilePicked,
             ),
@@ -114,12 +116,12 @@ impl StudioApp {
                 let dir = self.project.as_ref().map(|p| p.project_root.clone());
                 Task::perform(
                     async move {
-                        let mut dlg = rfd::FileDialog::new()
+                        let mut dlg = rfd::AsyncFileDialog::new()
                             .add_filter("Standard MIDI File", &["mid", "midi"]);
                         if let Some(d) = dir {
                             dlg = dlg.set_directory(d);
                         }
-                        dlg.pick_file()
+                        dlg.pick_file().await.map(|f| f.path().to_path_buf())
                     },
                     Message::ImportMidiPicked,
                 )
@@ -129,10 +131,12 @@ impl StudioApp {
 
             Message::NewProjectDialog => Task::perform(
                 async {
-                    rfd::FileDialog::new()
+                    rfd::AsyncFileDialog::new()
                         .set_file_name("untitled.maac")
                         .add_filter("MaaC Score", &["maac"])
                         .save_file()
+                        .await
+                        .map(|f| f.path().to_path_buf())
                 },
                 Message::NewProjectPathPicked,
             ),
@@ -227,11 +231,13 @@ impl StudioApp {
                 let dir = proj.project_root.clone();
                 Task::perform(
                     async move {
-                        rfd::FileDialog::new()
+                        rfd::AsyncFileDialog::new()
                             .set_directory(dir)
                             .set_file_name(default_name)
                             .add_filter("WAV Audio", &["wav"])
                             .save_file()
+                            .await
+                            .map(|f| f.path().to_path_buf())
                     },
                     move |path| Message::ExportPathPicked { loop_only, path },
                 )
@@ -257,12 +263,12 @@ impl StudioApp {
                 ));
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let plan = if muted.is_empty() {
                                 proj.plan.clone()
                             } else {
-                                proj.plan_with_muted(&muted)?
+                                plan_with_muted_for_export(&proj, &muted)?
                             };
                             let stats = match loop_span {
                                 Some(span) => {
@@ -295,10 +301,9 @@ impl StudioApp {
                                 "Exported {name} ({}) in {secs:.1}s",
                                 format_time(stats.frames, rate)
                             ))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("export worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("export worker panicked".into()))
                     },
                     Message::ExportFinished,
                 )
@@ -315,10 +320,12 @@ impl StudioApp {
                 let dir = proj.project_root.clone();
                 Task::perform(
                     async move {
-                        rfd::FileDialog::new()
+                        rfd::AsyncFileDialog::new()
                             .set_directory(dir)
                             .set_title("Choose folder for multi-track WAV stems")
                             .pick_folder()
+                            .await
+                            .map(|f| f.path().to_path_buf())
                     },
                     move |dir| Message::ExportStemsDirPicked { loop_only, dir },
                 )
@@ -339,7 +346,7 @@ impl StudioApp {
                 ));
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let files = export_stems_to_dir(&proj, &dir, loop_span)?;
                             let secs = started.elapsed().as_secs_f64();
@@ -350,10 +357,9 @@ impl StudioApp {
                                     .map(|s| s.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| dir.display().to_string())
                             ))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("Stem export worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("Stem export worker panicked".into()))
                     },
                     Message::ExportFinished,
                 )
@@ -414,11 +420,13 @@ impl StudioApp {
                 let dir = proj.project_root.clone();
                 Task::perform(
                     async move {
-                        rfd::FileDialog::new()
+                        rfd::AsyncFileDialog::new()
                             .set_directory(dir)
                             .set_file_name(default_name)
                             .add_filter("Standard MIDI File", &["mid"])
                             .save_file()
+                            .await
+                            .map(|f| f.path().to_path_buf())
                     },
                     Message::ExportMidiPathPicked,
                 )
@@ -435,7 +443,7 @@ impl StudioApp {
                 self.last_reload_note = Some(format!("Exporting {display_name}..."));
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let summary = export_project_to_midi(&proj)?;
                             std::fs::write(&path, &summary.bytes)
                                 .map_err(|e| format!("MIDI write failed: {e}"))?;
@@ -454,10 +462,9 @@ impl StudioApp {
                                 parts.push(format!("{} §25 notices", summary.interchange_losses));
                             }
                             Ok(format!("Exported {name} ({})", parts.join(", ")))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("MIDI export worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("MIDI export worker panicked".into()))
                     },
                     Message::ExportFinished,
                 )

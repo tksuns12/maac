@@ -56,7 +56,7 @@ impl StudioApp {
                 self.edit_error = None;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, summary) = apply_node_param_edit(
                                 &bundle,
@@ -71,10 +71,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("node param edit worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("node param edit worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
@@ -118,7 +117,7 @@ impl StudioApp {
                 self.edit_error = None;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, summary) = apply_node_param_reset(
                                 &bundle,
@@ -131,10 +130,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("node param reset worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("node param reset worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
@@ -234,7 +232,7 @@ impl StudioApp {
                 self.last_reload_note = Some(format!("Pasting {count} note(s)..."));
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, _, summary) = add_notes_batch_at_score_pos(
                                 &bundle,
@@ -247,10 +245,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("paste worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("paste worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
@@ -365,7 +362,7 @@ impl StudioApp {
                 self.edit_error = None;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, summary) = add_region_to_project(
                                 &bundle,
@@ -379,10 +376,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("region add worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("region add worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
@@ -421,7 +417,7 @@ impl StudioApp {
                 self.edit_error = None;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, summary) = delete_region_from_project(
                                 &bundle,
@@ -433,10 +429,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("region delete worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("region delete worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
@@ -487,7 +482,7 @@ impl StudioApp {
                 self.last_reload_note = Some(format!("Adding {} track...", preset.label));
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, node_id, summary) = add_stdlib_track_to_project(
                                 &bundle,
@@ -499,10 +494,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), node_id, summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("add track worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("add track worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, node_id, summary)) => Message::TrackAdded {
@@ -664,7 +658,7 @@ impl StudioApp {
                 self.last_reload_note = Some(format!("Inserting {}...", preset.label()));
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, fx_id, summary) = insert_native_fx_after_node(
                                 &bundle,
@@ -677,10 +671,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), fx_id, summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("insert native FX worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("insert native FX worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, fx_id, summary)) => Message::NativeFxInserted {
@@ -787,7 +780,7 @@ impl StudioApp {
                 ));
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, _paths, summary) = add_notes_batch_at_score_pos(
                                 &bundle,
@@ -800,10 +793,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("MIDI record commit worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("MIDI record commit worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::RecordedMidiNotesApplied {

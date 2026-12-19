@@ -29,7 +29,18 @@ pub fn inspect_note_in_bundle(
     }
     let entry_src = bundle.sources.get(&bundle.entry)?;
     let doc = SourceDocument::parse(entry_src).ok()?;
-    let tree = doc.authored().tree();
+    inspect_note_in_tree(doc.authored().tree(), source_path)
+}
+
+/// Inspect an authored note/chord/hit at `source_path` inside an already-parsed
+/// authored document tree without re-parsing the `.maac` source.
+pub fn inspect_note_in_tree(
+    tree: &serde_json::Value,
+    source_path: &[String],
+) -> Option<NoteSourceInfo> {
+    if source_path.is_empty() {
+        return None;
+    }
     let obj = lookup_object(tree, source_path)?;
     let kind = obj.get("kind")?.as_str()?.to_owned();
     if kind != "note" && kind != "chord" && kind != "hit" {
@@ -160,7 +171,7 @@ pub fn apply_note_edit(
         .ok_or_else(|| "missing entry source in bundle".to_string())?;
     let mut doc =
         SourceDocument::parse(entry_src).map_err(|err| format!("{}: {}", err.code, err.message))?;
-    let info = inspect_note_in_bundle(bundle, source_path)
+    let info = inspect_note_in_tree(doc.authored().tree(), source_path)
         .ok_or_else(|| "selected note lives outside the editable entry document".to_string())?;
 
     let (ops, summary) = build_operations(doc.authored().tree(), &info, edit)?;
@@ -203,12 +214,13 @@ pub fn apply_batch_note_edit(
     let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
     let mut ops: Vec<Operation> = Vec::new();
     let mut touched = 0usize;
+    let tree = doc.authored().tree();
 
     for sp in source_paths {
         if sp.is_empty() || !seen.insert(sp.clone()) {
             continue;
         }
-        let Some(info) = inspect_note_in_bundle(bundle, sp) else {
+        let Some(info) = inspect_note_in_tree(tree, sp) else {
             continue;
         };
         let single_edit = match &edit {
@@ -1030,4 +1042,71 @@ pub fn add_hit_at_score_pos(
         new_path,
         summary,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::load_and_compile;
+    use std::path::Path;
+
+    #[test]
+    fn batch_note_edit_uses_single_parsed_tree_equivalently() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/ferry/ferry.maac");
+        let data = load_and_compile(&path).expect("compile ferry");
+        let entry_src = data
+            .bundle
+            .sources
+            .get(&data.bundle.entry)
+            .expect("entry src");
+        let doc = SourceDocument::parse(entry_src).expect("parse entry");
+
+        let mut paths: Vec<Vec<String>> = Vec::new();
+        let mut before_pitches = Vec::new();
+        for note in &data.notes {
+            if paths.contains(&note.source_path) {
+                continue;
+            }
+            let from_tree = inspect_note_in_tree(doc.authored().tree(), &note.source_path);
+            let from_bundle = inspect_note_in_bundle(&data.bundle, &note.source_path);
+            assert_eq!(
+                from_tree.as_ref().and_then(|i| i.pitch_midi),
+                from_bundle.as_ref().and_then(|i| i.pitch_midi)
+            );
+            if let Some(info) = from_tree {
+                if let Some(midi) = info.pitch_midi {
+                    paths.push(note.source_path.clone());
+                    before_pitches.push(midi);
+                    if paths.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(paths.len() >= 3, "expected multiple melodic notes in ferry");
+
+        // Include duplicate & empty paths to ensure single-parse loop deduplicates safely.
+        let mut with_dups = paths.clone();
+        with_dups.push(paths[0].clone());
+        with_dups.push(Vec::new());
+
+        let (edited, summary) = apply_batch_note_edit(
+            &data.bundle,
+            &with_dups,
+            BatchNoteEdit::ShiftPitchSemitones(2),
+            &data.limits,
+            Some(&data.plan),
+        )
+        .expect("batch transpose +2");
+        assert!(edited.compiled_plan.is_some());
+        assert!(summary.contains(&format!("Transposed {} notes", paths.len())));
+
+        let updated_doc =
+            SourceDocument::parse(&edited.bundle.sources[&edited.bundle.entry]).expect("reparse");
+        for (sp, old_midi) in paths.iter().zip(before_pitches.iter()) {
+            let after = inspect_note_in_tree(updated_doc.authored().tree(), sp)
+                .expect("note still inspectable");
+            assert_eq!(after.pitch_midi, Some(old_midi + 2));
+        }
+    }
 }

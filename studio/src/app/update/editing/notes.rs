@@ -96,7 +96,7 @@ impl StudioApp {
                 self.edit_error = None;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, new_path, summary) = add_hit_at_score_pos(
                                 &bundle,
@@ -111,10 +111,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), new_path, summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("add hit worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("add hit worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, new_source_path, summary)) => Message::HitAdded {
@@ -269,7 +268,7 @@ impl StudioApp {
                 self.edit_error = None;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, summary) = apply_curve_point_edit(
                                 &bundle,
@@ -284,10 +283,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("automation edit worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("automation edit worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
@@ -343,7 +341,7 @@ impl StudioApp {
                 self.edit_error = None;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, _idx, summary) = apply_curve_point_add(
                                 &bundle,
@@ -358,10 +356,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("automation add worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("automation add worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
@@ -412,7 +409,7 @@ impl StudioApp {
                 self.edit_error = None;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, summary) = apply_curve_point_delete(
                                 &bundle,
@@ -425,10 +422,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("automation delete worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("automation delete worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
@@ -538,7 +534,7 @@ impl StudioApp {
                 self.edit_error = None;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, summary) = apply_batch_note_edit(
                                 &bundle,
@@ -551,10 +547,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("batch edit worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("batch edit worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
@@ -597,7 +592,7 @@ impl StudioApp {
                 self.edit_error = None;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, remapped, summary) = materialize_note_placement(
                                 &bundle,
@@ -609,10 +604,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), remapped, summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("materialize worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("materialize worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, remapped_addr, summary)) => Message::MaterializedApplied {
@@ -707,7 +701,7 @@ impl StudioApp {
                 self.edit_error = None;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, new_path, summary) = add_note_at_score_pos(
                                 &bundle,
@@ -721,10 +715,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), new_path, summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("add note worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("add note worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, new_source_path, summary)) => Message::NoteAdded {
@@ -805,7 +798,7 @@ impl StudioApp {
                 self.edit_error = None;
                 Task::perform(
                     async move {
-                        let handle = std::thread::spawn(move || {
+                        run_blocking(move || {
                             let started = Instant::now();
                             let (edited, summary) = apply_note_edit(
                                 &bundle,
@@ -818,10 +811,9 @@ impl StudioApp {
                                 load_from_edited(entry_path, project_root, edited)?;
                             recompiled.compile_ms = started.elapsed().as_millis() as u64;
                             Ok((Box::new(recompiled), summary))
-                        });
-                        handle
-                            .join()
-                            .unwrap_or_else(|_| Err("note edit worker panicked".into()))
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("note edit worker panicked".into()))
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {

@@ -15,17 +15,17 @@ use maac::export::{
     FrameRange, WavFormat,
 };
 use maac::music::MeterMap;
-use maac::plan::{EventKind, PlanLimits, Region, TempoMap};
+use maac::plan::{EventKind, PlanLimits, Region};
 use maac::{parse_rational, PlanArtifact};
 use num_traits::ToPrimitive;
 
-use crate::audio_clips::{extract_audio_clips, AudioClipVisual};
-use crate::automation::{extract_automations, AutomationLane};
-use crate::editor::{extract_placements_by_node, PlacementInfo};
-use crate::harmony::{extract_harmony_summary, HarmonySummary};
-use crate::mixer::{extract_mixer_nodes, MixerNodeInfo};
-use crate::routing::{extract_routing_summary, RoutingSummary};
-use crate::takes::{extract_takes_summary, TakesSummary};
+use crate::audio_clips::{extract_audio_clips_with_tree, AudioClipVisual};
+use crate::automation::{extract_automations_with_tree, AutomationLane};
+use crate::editor::{extract_placements_by_node_from_tree, PlacementInfo};
+use crate::harmony::{extract_harmony_summary_with_tree, HarmonySummary};
+use crate::mixer::{extract_mixer_nodes_with_tree, MixerNodeInfo};
+use crate::routing::{extract_routing_summary_from_tree, RoutingSummary};
+use crate::takes::{extract_takes_summary_from_tree, TakesSummary};
 
 #[derive(Clone, Debug)]
 pub struct RegionSpan {
@@ -83,7 +83,7 @@ pub struct ProjectData {
     pub entry_path: PathBuf,
     pub project_root: PathBuf,
     pub title: String,
-    pub bundle: SourceBundle,
+    pub bundle: Arc<SourceBundle>,
     pub plan: PlanArtifact,
     pub plan_json: Option<Arc<serde_json::Value>>,
     pub limits: PlanLimits,
@@ -359,11 +359,17 @@ pub fn load_from_bundle_with_plan(
 ) -> Result<ProjectData, String> {
     let started = Instant::now();
 
-    let meter = bundle
+    // Parse the entry `.maac` document ONCE and share the authored tree across
+    // meter extraction and all 7 Studio extractors.
+    let parsed_entry = bundle
         .sources
         .get(&bundle.entry)
-        .and_then(|src| maac::parse(src).ok())
-        .and_then(|doc| meter_of(&doc));
+        .and_then(|src| maac::parse(src).ok());
+    let meter = parsed_entry.as_ref().and_then(meter_of);
+    let authored_doc = parsed_entry
+        .as_ref()
+        .and_then(|doc| maac::editing::AuthoredDocument::from_document(doc).ok());
+    let authored_tree = authored_doc.as_ref().map(|doc| doc.tree());
 
     let limits = PlanLimits::song();
     let plan = match precompiled {
@@ -499,94 +505,103 @@ pub fn load_from_bundle_with_plan(
         max_pitch = mid + 6.0;
     }
 
-    let plan_json = plan
-        .to_json_with_limits(&limits)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .map(Arc::new);
-
-    if let Some(ev_list) = plan_json
-        .as_deref()
-        .and_then(|j| j.get("events"))
-        .and_then(|v| v.as_array())
-    {
-        let mut joins: std::collections::HashMap<&str, (String, bool, Option<f32>)> =
-            std::collections::HashMap::new();
-        for ev in ev_list {
-            let Some(join) = ev.get("join").filter(|v| v.is_object()) else {
-                continue;
-            };
-            let Some(addr) = ev.get("address").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Some(from) = join.get("from").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let slur = join.get("slur").and_then(|v| v.as_bool()).unwrap_or(false);
-            let slide_s = join
-                .get("slide_seconds")
-                .and_then(|v| v.as_str())
-                .and_then(|s| parse_rational(s).ok())
-                .and_then(|r| r.to_f32())
-                .filter(|s| *s > 0.0);
-            joins.insert(addr, (from.to_owned(), slur, slide_s));
-        }
-        if !joins.is_empty() {
-            for note in &mut notes {
-                if let Some((from, slur, slide_s)) = joins.get(note.address.as_str()) {
-                    note.join_from = Some(from.clone());
-                    note.join_slur = *slur;
-                    note.join_slide_s = *slide_s;
-                }
+    let joins = plan.note_joins();
+    if !joins.is_empty() {
+        for note in &mut notes {
+            if let Some(join) = joins.get(&note.address) {
+                note.join_from = Some(join.from.clone());
+                note.join_slur = join.slur;
+                note.join_slide_s = join
+                    .slide_seconds
+                    .as_ref()
+                    .and_then(|r| r.to_f32())
+                    .filter(|s| *s > 0.0);
             }
         }
     }
 
-    let (regions, bars, mixer_nodes, automations) = match plan_json.as_deref() {
+    let checked_tempo = plan.tempo().checked().ok();
+    let tempo_bpm = plan
+        .tempo()
+        .points
+        .first()
+        .and_then(|pt| pt.bpm.to_f32())
+        .filter(|b| b.is_finite() && *b > 1.0)
+        .unwrap_or(120.0);
+
+    let plan_json = plan
+        .to_json_with_limits(&limits)
+        .ok()
+        .and_then(|bytes| parse_plan_json_lightweight(&bytes))
+        .map(Arc::new);
+
+    let (regions, bars) = extract_timeline_grid(
+        plan_json.as_deref(),
+        &plan,
+        checked_tempo.as_ref(),
+        meter.as_ref(),
+        sample_rate_hz,
+        total_frames,
+    );
+    let (mixer_nodes, automations) = match plan_json.as_deref() {
         Some(json) => {
-            let (regions, bars) =
-                extract_timeline_grid(json, &plan, meter.as_ref(), sample_rate_hz, total_frames);
-            let mixer_nodes = extract_mixer_nodes(&bundle, json, &tracks, sample_rate_hz);
-            let automations = extract_automations(
-                &bundle,
+            let mixer_nodes =
+                extract_mixer_nodes_with_tree(authored_tree, json, &tracks, sample_rate_hz);
+            let automations = extract_automations_with_tree(
+                authored_tree,
                 json,
+                checked_tempo.as_ref(),
+                Some(&output.score_start_q),
                 &tracks,
                 &mixer_nodes,
                 sample_rate_hz,
                 total_frames,
             );
-            (regions, bars, mixer_nodes, automations)
+            (mixer_nodes, automations)
         }
-        None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        None => (Vec::new(), Vec::new()),
     };
-
-    let tempo_bpm = plan_json
-        .as_deref()
-        .and_then(|j| j.pointer("/tempo/points/0/bpm"))
-        .and_then(|v| v.as_str())
-        .and_then(|s| parse_rational(s).ok())
-        .and_then(|r| r.to_f32())
-        .filter(|b| b.is_finite() && *b > 1.0)
-        .unwrap_or(120.0);
 
     let title = canonical_entry
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Untitled".into());
 
-    let track_placements = extract_placements_by_node(&bundle);
-    let audio_clips =
-        extract_audio_clips(&bundle, plan_json.as_deref(), sample_rate_hz, total_frames);
-    let routing = extract_routing_summary(&bundle);
-    let takes = extract_takes_summary(&bundle);
-    let harmony =
-        extract_harmony_summary(&bundle, plan_json.as_deref(), sample_rate_hz, total_frames);
+    let (track_placements, audio_clips, routing, takes, harmony) = match authored_tree {
+        Some(tree) => (
+            extract_placements_by_node_from_tree(tree),
+            extract_audio_clips_with_tree(
+                &bundle,
+                tree,
+                plan_json.as_deref(),
+                sample_rate_hz,
+                total_frames,
+            ),
+            extract_routing_summary_from_tree(tree),
+            extract_takes_summary_from_tree(tree),
+            extract_harmony_summary_with_tree(
+                tree,
+                None,
+                checked_tempo.as_ref(),
+                Some(&output.score_start_q),
+                sample_rate_hz,
+                total_frames,
+            ),
+        ),
+        None => (
+            BTreeMap::new(),
+            Vec::new(),
+            RoutingSummary::default(),
+            TakesSummary::default(),
+            HarmonySummary::default(),
+        ),
+    };
 
     Ok(ProjectData {
         entry_path: canonical_entry,
         project_root,
         title,
-        bundle,
+        bundle: Arc::new(bundle),
         plan,
         plan_json,
         limits,
@@ -614,20 +629,234 @@ pub fn load_from_bundle_with_plan(
     })
 }
 
+/// Stream-parse a serialized `PlanArtifact` JSON object while skipping
+/// `source_mappings` (unused in Studio) and multi-MB audio-clip `audio_assets`
+/// byte arrays. Assets genuinely referenced by `kit` nodes or `instruments`
+/// sample zones are selectively hydrated in a second pass over `bytes` so
+/// sample-instrument preview remains intact without materializing audio-clip PCM.
+fn parse_plan_json_lightweight(bytes: &[u8]) -> Option<serde_json::Value> {
+    struct MetadataMapVisitor;
+    impl<'de> serde::de::Visitor<'de> for MetadataMapVisitor {
+        type Value = (serde_json::Map<String, serde_json::Value>, bool);
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a MaaC plan JSON object")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = serde_json::Map::new();
+            let mut had_audio_assets = false;
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "audio_assets" => {
+                        let _: serde::de::IgnoredAny = map.next_value()?;
+                        had_audio_assets = true;
+                    }
+                    "source_mappings" => {
+                        let _: serde::de::IgnoredAny = map.next_value()?;
+                    }
+                    _ => {
+                        let val: serde_json::Value = map.next_value()?;
+                        out.insert(key, val);
+                    }
+                }
+            }
+            Ok((out, had_audio_assets))
+        }
+    }
+
+    struct MetadataSeed;
+    impl<'de> serde::de::DeserializeSeed<'de> for MetadataSeed {
+        type Value = (serde_json::Map<String, serde_json::Value>, bool);
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_map(MetadataMapVisitor)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let (mut map, had_audio_assets) =
+        serde::de::DeserializeSeed::deserialize(MetadataSeed, &mut de).ok()?;
+
+    if had_audio_assets {
+        let needed = collect_instrument_asset_ids(&map);
+        let assets = if needed.is_empty() {
+            Vec::new()
+        } else {
+            extract_selected_audio_assets(bytes, &needed)
+        };
+        map.insert("audio_assets".into(), serde_json::Value::Array(assets));
+    }
+
+    Some(serde_json::Value::Object(map))
+}
+
+/// Collect `audio_assets` IDs referenced by `kit` nodes or `instruments.samples`
+/// (excluding audio-clip / warp-clip nodes whose multi-MB PCM is never needed
+/// inside the lightweight plan JSON cache).
+fn collect_instrument_asset_ids(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    if let Some(nodes) = map.get("nodes").and_then(|v| v.as_array()) {
+        for node in nodes {
+            if node.pointer("/processor/kind").and_then(|v| v.as_str()) == Some("kit") {
+                if let Some(samples) = node
+                    .pointer("/processor/samples")
+                    .and_then(|v| v.as_array())
+                {
+                    for s in samples {
+                        if let Some(id) = s.get("asset").and_then(|v| v.as_str()) {
+                            ids.insert(id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(samples) = map
+        .get("instruments")
+        .and_then(|v| v.get("samples"))
+        .and_then(|v| v.as_array())
+    {
+        for s in samples {
+            if let Some(id) = s.pointer("/asset/id").and_then(|v| v.as_str()) {
+                ids.insert(id.to_owned());
+            }
+        }
+    }
+    ids
+}
+
+/// Selectively extract only `audio_assets` entries whose `id` is in `needed`,
+/// skipping all other entries' `bytes` arrays via `IgnoredAny` with zero heap
+/// allocations.
+fn extract_selected_audio_assets(bytes: &[u8], needed: &HashSet<String>) -> Vec<serde_json::Value> {
+    struct SingleAssetSeed<'a>(&'a HashSet<String>);
+    impl<'de> serde::de::DeserializeSeed<'de> for SingleAssetSeed<'_> {
+        type Value = Option<serde_json::Value>;
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct AssetVisitor<'a>(&'a HashSet<String>);
+            impl<'de> serde::de::Visitor<'de> for AssetVisitor<'_> {
+                type Value = Option<serde_json::Value>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("an audio asset object")
+                }
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut out = serde_json::Map::new();
+                    let mut keep: Option<bool> = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "id" {
+                            let id: String = map.next_value()?;
+                            let wanted = self.0.contains(&id);
+                            keep = Some(wanted);
+                            if wanted {
+                                out.insert(key, serde_json::Value::String(id));
+                            }
+                        } else if keep == Some(false) {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        } else {
+                            let val: serde_json::Value = map.next_value()?;
+                            out.insert(key, val);
+                        }
+                    }
+                    if keep == Some(true) {
+                        Ok(Some(serde_json::Value::Object(out)))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+            deserializer.deserialize_map(AssetVisitor(self.0))
+        }
+    }
+
+    struct AssetSeqSeed<'a>(&'a HashSet<String>);
+    impl<'de> serde::de::DeserializeSeed<'de> for AssetSeqSeed<'_> {
+        type Value = Vec<serde_json::Value>;
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct SeqVisitor<'a>(&'a HashSet<String>);
+            impl<'de> serde::de::Visitor<'de> for SeqVisitor<'_> {
+                type Value = Vec<serde_json::Value>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("an audio_assets array")
+                }
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    let mut out = Vec::new();
+                    while let Some(item) = seq.next_element_seed(SingleAssetSeed(self.0))? {
+                        if let Some(asset) = item {
+                            out.push(asset);
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+            deserializer.deserialize_seq(SeqVisitor(self.0))
+        }
+    }
+
+    struct TopSeed<'a>(&'a HashSet<String>);
+    impl<'de> serde::de::DeserializeSeed<'de> for TopSeed<'_> {
+        type Value = Vec<serde_json::Value>;
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct TopVisitor<'a>(&'a HashSet<String>);
+            impl<'de> serde::de::Visitor<'de> for TopVisitor<'_> {
+                type Value = Vec<serde_json::Value>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a MaaC plan JSON object")
+                }
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut found = Vec::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "audio_assets" {
+                            found = map.next_value_seed(AssetSeqSeed(self.0))?;
+                        } else {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    Ok(found)
+                }
+            }
+            deserializer.deserialize_map(TopVisitor(self.0))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    serde::de::DeserializeSeed::deserialize(TopSeed(needed), &mut de).unwrap_or_default()
+}
+
 fn extract_timeline_grid(
-    json: &serde_json::Value,
+    json: Option<&serde_json::Value>,
     plan: &PlanArtifact,
+    checked_tempo: Option<&maac::music::TempoMap>,
     meter: Option<&MeterMap>,
     sample_rate_hz: u32,
     total_frames: u64,
 ) -> (Vec<RegionSpan>, Vec<BarTick>) {
-    let Some(raw_tempo) = json.get("tempo").cloned() else {
-        return (Vec::new(), Vec::new());
-    };
-    let Ok(tempo_map) = serde_json::from_value::<TempoMap>(raw_tempo) else {
-        return (Vec::new(), Vec::new());
-    };
-    let Ok(checked_tempo) = tempo_map.checked() else {
+    let Some(checked_tempo) = checked_tempo else {
         return (Vec::new(), Vec::new());
     };
     let score_start_q = &plan.output().score_start_q;
@@ -646,7 +875,7 @@ fn extract_timeline_grid(
 
     // 1. Regions
     let mut regions_out = Vec::new();
-    if let Some(raw_regions) = json.get("regions").cloned() {
+    if let Some(raw_regions) = json.and_then(|j| j.get("regions")).cloned() {
         if let Ok(regions) = serde_json::from_value::<Vec<Region>>(raw_regions) {
             for region in regions {
                 let (Some(start_frame), Some(end_frame)) =
@@ -733,6 +962,41 @@ pub fn format_time(frames: u64, sample_rate_hz: u32) -> String {
     format!("{mins:02}:{secs:04.1}")
 }
 
+/// Build a validated muted `PlanArtifact` for WAV/stem export and analysis,
+/// re-hydrating inline audio-clip `audio_assets` from `proj.plan` on demand
+/// when the project has audio clips (since `proj.plan_json` intentionally omits
+/// multi-MB clip PCM arrays during interactive editing).
+pub fn plan_with_muted_for_export(
+    proj: &ProjectData,
+    muted_nodes: &HashSet<String>,
+) -> Result<PlanArtifact, String> {
+    if muted_nodes.is_empty() {
+        return Ok(proj.plan.clone());
+    }
+    if proj.plan.audio_clip_count() == 0 {
+        return proj.plan_with_muted(muted_nodes);
+    }
+    let raw = proj
+        .plan
+        .to_json_with_limits(&proj.limits)
+        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+    let mut full: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("failed to parse export plan: {e}"))?;
+    if let Some(events) = full.get_mut("events").and_then(|v| v.as_array_mut()) {
+        events.retain(|ev| {
+            let target_node = ev
+                .pointer("/target/node")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            !muted_nodes.contains(target_node)
+        });
+    }
+    let bytes = serde_json::to_vec(&full)
+        .map_err(|e| format!("failed to encode solo/mute export plan: {e}"))?;
+    PlanArtifact::from_json_with_limits(&bytes, &proj.limits)
+        .map_err(|e| format!("{}: {}", e.code, e.message))
+}
+
 /// Export the full master WAV (`00_master.wav`) plus one isolated stem WAV per
 /// track (`01_<track>.wav`, `02_<track>.wav`, ...) into `out_dir`, preserving
 /// each track's full synth, FX, and master chain via `plan_with_muted`.
@@ -785,7 +1049,7 @@ pub fn export_stems_to_dir(
         let stem_plan = if muted.is_empty() {
             proj.plan.clone()
         } else {
-            proj.plan_with_muted(&muted)?
+            plan_with_muted_for_export(proj, &muted)?
         };
         let safe_name: String = track
             .name
@@ -1152,5 +1416,128 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn single_parse_load_matches_standalone_extractors_and_strips_clip_assets() {
+        let ferry_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/ferry/ferry.maac");
+        let ferry = load_and_compile(&ferry_path).expect("compile ferry");
+        let pj = ferry.plan_json.as_deref().expect("plan json available");
+
+        // Compare parse-once load_from_bundle_with_plan results against the
+        // standalone &SourceBundle wrapper extractors.
+        let standalone_mixer = crate::mixer::extract_mixer_nodes(
+            &ferry.bundle,
+            pj,
+            &ferry.tracks,
+            ferry.sample_rate_hz,
+        );
+        assert_eq!(ferry.mixer_nodes.len(), standalone_mixer.len());
+        for (a, b) in ferry.mixer_nodes.iter().zip(standalone_mixer.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.editable_in_entry, b.editable_in_entry);
+            assert_eq!(a.params.len(), b.params.len());
+        }
+
+        let standalone_auto = crate::automation::extract_automations(
+            &ferry.bundle,
+            pj,
+            &ferry.tracks,
+            &ferry.mixer_nodes,
+            ferry.sample_rate_hz,
+            ferry.total_frames,
+        );
+        assert_eq!(ferry.automations.len(), standalone_auto.len());
+        for (a, b) in ferry.automations.iter().zip(standalone_auto.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.curve_id, b.curve_id);
+            assert_eq!(a.points.len(), b.points.len());
+        }
+
+        let standalone_places = crate::editor::extract_placements_by_node(&ferry.bundle);
+        assert_eq!(ferry.track_placements.len(), standalone_places.len());
+        for (node, list) in &ferry.track_placements {
+            let other = &standalone_places[node];
+            assert_eq!(list.len(), other.len());
+            for (a, b) in list.iter().zip(other.iter()) {
+                assert_eq!(a.place_id, b.place_id);
+                assert_eq!(a.at_q, b.at_q);
+                assert_eq!(a.count, b.count);
+            }
+        }
+
+        let standalone_routing = crate::routing::extract_routing_summary(&ferry.bundle);
+        assert_eq!(ferry.routing.meter_points, standalone_routing.meter_points);
+        assert_eq!(ferry.routing.tempo_points, standalone_routing.tempo_points);
+        assert_eq!(ferry.routing.send_buses, standalone_routing.send_buses);
+        assert_eq!(ferry.routing.sidechains, standalone_routing.sidechains);
+        assert_eq!(ferry.routing.modulations, standalone_routing.modulations);
+
+        // Verify harmony equivalence on lantern.maac
+        let lantern_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/lantern/lantern.maac");
+        let lantern = load_and_compile(&lantern_path).expect("compile lantern");
+        let standalone_harmony = crate::harmony::extract_harmony_summary(
+            &lantern.bundle,
+            lantern.plan_json.as_deref(),
+            lantern.sample_rate_hz,
+            lantern.total_frames,
+        );
+        assert_eq!(
+            lantern.harmony.harmonies.len(),
+            standalone_harmony.harmonies.len()
+        );
+        assert_eq!(lantern.harmony.spans.len(), standalone_harmony.spans.len());
+
+        // Verify takes equivalence on take-comp.maac
+        let takes_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/take-comp.maac");
+        let takes_proj = load_and_compile(&takes_path).expect("compile take-comp");
+        let standalone_takes = crate::takes::extract_takes_summary(&takes_proj.bundle);
+        assert_eq!(takes_proj.takes.extension_id, standalone_takes.extension_id);
+        assert_eq!(takes_proj.takes.groups.len(), standalone_takes.groups.len());
+
+        // Verify lightweight parser strips clip-only inline PCM assets and source_mappings
+        // while keeping assets referenced by `kit` or `instruments.samples`.
+        let synthetic = serde_json::json!({
+            "version": 7,
+            "output": { "sample_rate_hz": 48000, "score_start_q": "0/1", "score_end_q": "4/1", "tail_seconds": "0/1", "channels": 2, "total_frames": 96000 },
+            "tempo": { "points": [{ "q": "0/1", "bpm": "120/1", "shape": "step" }] },
+            "nodes": [
+                { "id": "clip_node", "processor": { "kind": "audio", "clip": { "asset": "huge_wav_clip", "channels": 2, "start_frame": 0, "end_frame": 48000 } } },
+                { "id": "drums", "processor": { "kind": "kit", "channels": 1, "voices": 4, "samples": [{ "key": "kick", "asset": "kit_kick" }] } }
+            ],
+            "audio_assets": [
+                { "id": "huge_wav_clip", "format": "pcm_f32le_interleaved/1", "rate_hz": 48000, "channels": 2, "frames": 4, "hash": "sha256:00", "bytes": [1, 2, 3, 4, 5, 6, 7, 8] },
+                { "id": "kit_kick", "format": "pcm_f32le_interleaved/1", "rate_hz": 48000, "channels": 1, "frames": 1, "hash": "sha256:11", "bytes": [0, 0, 0, 0] }
+            ],
+            "source_mappings": [{ "object": "n1", "path": ["p", "n1"] }],
+            "events": []
+        });
+        let raw_bytes = serde_json::to_vec(&synthetic).unwrap();
+        let parsed = parse_plan_json_lightweight(&raw_bytes).expect("lightweight parse");
+        assert!(parsed.get("source_mappings").is_none());
+        let assets = parsed["audio_assets"]
+            .as_array()
+            .expect("audio_assets array");
+        assert_eq!(assets.len(), 1, "clip-only PCM asset should be stripped");
+        assert_eq!(assets[0]["id"], "kit_kick");
+    }
+
+    #[test]
+    fn project_data_clone_shares_arc_source_bundle() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/audio-clips.maac");
+        let data = load_and_compile(&path).expect("compile audio-clips");
+        let cloned = data.clone();
+        assert!(
+            Arc::ptr_eq(&data.bundle, &cloned.bundle),
+            "ProjectData::clone must share Arc<SourceBundle> without copying PCM assets"
+        );
+        assert!(
+            Arc::ptr_eq(
+                data.plan_json.as_ref().expect("plan_json"),
+                cloned.plan_json.as_ref().expect("cloned plan_json"),
+            ),
+            "ProjectData::clone must share Arc<Value> plan_json"
+        );
     }
 }
