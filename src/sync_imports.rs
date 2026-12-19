@@ -294,7 +294,7 @@ pub fn sync_imports(
 
     let mut effective_source_hashes: BTreeMap<String, String> = BTreeMap::new();
     let mut cached_asset_hashes: BTreeMap<String, String> = BTreeMap::new();
-    let mut pending_writes: Vec<(PathBuf, String)> = Vec::new();
+    let mut pending_writes: Vec<PendingWrite<'_>> = Vec::new();
     let mut all_updates: Vec<PinUpdate> = Vec::new();
     let mut pins_checked = 0usize;
 
@@ -383,22 +383,19 @@ pub fn sync_imports(
             logical_path.clone(),
             sha256_digest(updated_source.as_bytes()),
         );
-        pending_writes.push((disk_path, updated_source));
+        pending_writes.push(PendingWrite {
+            disk_path,
+            original: entry.source.as_bytes(),
+            updated: updated_source,
+        });
         all_updates.extend(deduped_updates);
     }
 
     let files_updated = pending_writes.len();
     if !options.check_only {
-        for (disk_path, updated_source) in &pending_writes {
-            export::atomic_write(disk_path, updated_source.as_bytes(), true).map_err(
-                |failure| {
-                    one_error(
-                        DiagnosticCode::Reference,
-                        format!("cannot write `{}`: {failure}", disk_path.display()),
-                    )
-                },
-            )?;
-        }
+        commit_pending_writes_with(&pending_writes, |disk_path, bytes| {
+            export::atomic_write(disk_path, bytes, true).map_err(|failure| failure.to_string())
+        })?;
     }
 
     Ok(SyncImportsReport {
@@ -410,6 +407,54 @@ pub fn sync_imports(
         pins_updated: all_updates.len(),
         updates: all_updates,
     })
+}
+
+struct PendingWrite<'a> {
+    disk_path: PathBuf,
+    original: &'a [u8],
+    updated: String,
+}
+
+fn commit_pending_writes_with<F>(
+    writes: &[PendingWrite<'_>],
+    mut write_file: F,
+) -> Result<(), Diagnostics>
+where
+    F: FnMut(&Path, &[u8]) -> Result<(), String>,
+{
+    let mut written: Vec<usize> = Vec::with_capacity(writes.len());
+    for (idx, pending) in writes.iter().enumerate() {
+        if let Err(failure) = write_file(&pending.disk_path, pending.updated.as_bytes()) {
+            let mut rollback_failures = Vec::new();
+            for &prev_idx in written.iter().rev() {
+                let prev = &writes[prev_idx];
+                if let Err(rb_err) = write_file(&prev.disk_path, prev.original) {
+                    rollback_failures.push(format!("`{}` ({rb_err})", prev.disk_path.display()));
+                }
+            }
+            let message = if rollback_failures.is_empty() {
+                if written.is_empty() {
+                    format!("cannot write `{}`: {failure}", pending.disk_path.display())
+                } else {
+                    format!(
+                        "cannot write `{}`: {failure} (rolled back {} previously updated file{})",
+                        pending.disk_path.display(),
+                        written.len(),
+                        if written.len() == 1 { "" } else { "s" }
+                    )
+                }
+            } else {
+                format!(
+                    "cannot write `{}`: {failure} (rollback failed for {})",
+                    pending.disk_path.display(),
+                    rollback_failures.join(", ")
+                )
+            };
+            return Err(one_error(DiagnosticCode::Reference, message));
+        }
+        written.push(idx);
+    }
+    Ok(())
 }
 
 fn infer_project_root(inputs: &[(PathBuf, PathBuf)]) -> Result<PathBuf, Diagnostics> {
@@ -437,7 +482,17 @@ fn infer_project_root(inputs: &[(PathBuf, PathBuf)]) -> Result<PathBuf, Diagnost
         anchors.push(anchor);
     }
 
-    let mut common = anchors[0].clone();
+    common_project_root(&anchors)
+}
+
+fn common_project_root(anchors: &[PathBuf]) -> Result<PathBuf, Diagnostics> {
+    let Some(first) = anchors.first() else {
+        return Err(one_error(
+            DiagnosticCode::Reference,
+            "inputs do not share a common project root; pass `--project-root` explicitly",
+        ));
+    };
+    let mut common = first.clone();
     for anchor in &anchors[1..] {
         while !anchor.starts_with(&common) {
             if !common.pop() {
@@ -447,6 +502,12 @@ fn infer_project_root(inputs: &[(PathBuf, PathBuf)]) -> Result<PathBuf, Diagnost
                 ));
             }
         }
+    }
+    if common.parent().is_none() {
+        return Err(one_error(
+            DiagnosticCode::Reference,
+            "inputs do not share a common project root (inferred filesystem root); pass `--project-root` explicitly",
+        ));
     }
     Ok(common)
 }
@@ -674,4 +735,84 @@ fn contextualize(diagnostics: Diagnostics, context: &str) -> Diagnostics {
         result.push(diagnostic);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn common_project_root_rejects_filesystem_root() {
+        let err = common_project_root(&[PathBuf::from("/tmp/a"), PathBuf::from("/var/b")])
+            .expect_err("unrelated top-level directories must not infer `/`");
+        let first = err.first().expect("diagnostic");
+        assert_eq!(first.code, DiagnosticCode::Reference);
+        assert!(
+            first.message.contains("--project-root"),
+            "unexpected message: {}",
+            first.message
+        );
+
+        let err_single = common_project_root(&[PathBuf::from("/")])
+            .expect_err("bare filesystem root `/` must be rejected");
+        assert_eq!(err_single.first().unwrap().code, DiagnosticCode::Reference);
+        assert!(err_single
+            .first()
+            .unwrap()
+            .message
+            .contains("--project-root"));
+
+        let ok = common_project_root(&[
+            PathBuf::from("/tmp/project/songs/a"),
+            PathBuf::from("/tmp/project/shared"),
+        ])
+        .expect("shared subdirectory root should succeed");
+        assert_eq!(ok, PathBuf::from("/tmp/project"));
+    }
+
+    #[test]
+    fn commit_pending_writes_rolls_back_previous_files_on_mid_loop_failure() {
+        let dir = tempdir().unwrap();
+        let a_path = dir.path().join("a.maac");
+        let b_path = dir.path().join("b.maac");
+        fs::write(&a_path, "original-a").unwrap();
+        fs::write(&b_path, "original-b").unwrap();
+
+        let pending = vec![
+            PendingWrite {
+                disk_path: a_path.clone(),
+                original: b"original-a",
+                updated: "updated-a".to_owned(),
+            },
+            PendingWrite {
+                disk_path: b_path.clone(),
+                original: b"original-b",
+                updated: "updated-b".to_owned(),
+            },
+        ];
+
+        let err = commit_pending_writes_with(&pending, |path, bytes| {
+            if path == b_path {
+                return Err("simulated write error".to_owned());
+            }
+            export::atomic_write(path, bytes, true).map_err(|e| e.to_string())
+        })
+        .expect_err("second write failure must return error");
+        let first = err.first().expect("diagnostic");
+        assert_eq!(first.code, DiagnosticCode::Reference);
+        assert!(
+            first
+                .message
+                .contains("rolled back 1 previously updated file"),
+            "unexpected rollback error: {}",
+            first.message
+        );
+        assert_eq!(
+            fs::read_to_string(&a_path).unwrap(),
+            "original-a",
+            "first written file must be rolled back to original contents"
+        );
+        assert_eq!(fs::read_to_string(&b_path).unwrap(), "original-b");
+    }
 }

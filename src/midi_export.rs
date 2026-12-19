@@ -543,6 +543,7 @@ fn meter_den_to_exp(meter_den: u32) -> u8 {
         4 => 2,
         8 => 3,
         16 => 4,
+        32 => 5,
         _ => 2,
     }
 }
@@ -1025,7 +1026,11 @@ fn extract_plan_midi(
         }
     }
 
-    // Map score-clock node `level` / `gain` automations onto CC11 along active notes.
+    // Map score-clock node `level` / `gain` automations onto CC11 along active notes,
+    // restricting each lane to its own active span (`pts.first().0..=pts.last().0`)
+    // and composing with earlier lanes and per-note expression.
+    type AutoCurvePoints = Vec<(f64, f64, Interpolation)>;
+    let mut auto_lanes_by_target: BTreeMap<(usize, String), Vec<AutoCurvePoints>> = BTreeMap::new();
     for lane in plan.score_automations() {
         let port = lane.target.port.as_str();
         if port != "level" && port != "gain" {
@@ -1035,7 +1040,7 @@ fn extract_plan_midi(
             continue;
         };
         let anchor_q = lane.anchor_q.to_f64().unwrap_or(0.0);
-        let pts: Vec<(f64, f64, Interpolation)> = lane
+        let mut pts: Vec<(f64, f64, Interpolation)> = lane
             .points
             .iter()
             .filter_map(|p| Some((anchor_q + p.position.to_f64()?, p.value.to_f64()?, p.shape)))
@@ -1043,27 +1048,66 @@ fn extract_plan_midi(
         if pts.is_empty() {
             continue;
         }
-        let max_val = pts
-            .iter()
-            .map(|p| p.1.abs())
-            .fold(0.0_f64, f64::max)
-            .max(1e-6);
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        auto_lanes_by_target
+            .entry((track_idx, port.to_owned()))
+            .or_default()
+            .push(pts);
+    }
+
+    for ((track_idx, _port), mut lanes) in auto_lanes_by_target {
         let Some(track_note_idxs) = note_indices_by_track.get(&track_idx) else {
             continue;
         };
-        for &ev_idx in track_note_idxs {
-            let ev = &events[ev_idx];
-            let dur_q = (ev.end_q - ev.start_q).max(0.02);
-            let n_steps = ((dur_q / EXPR_STEP_Q).ceil() as usize).clamp(1, 256);
-            for step in 0..=n_steps {
-                let frac = (step as f64 / n_steps as f64).min(1.0);
-                let at_q = ev.start_q + frac * dur_q;
-                let val = eval_piecewise_f64(&pts, at_q).max(0.0);
-                let norm = (val / max_val).clamp(0.0, 1.0) as f32;
-                let cc11 = (0.08 + 0.92 * norm).clamp(0.08, 1.0);
-                let bucket = (at_q / EXPR_STEP_Q).round() as i64;
-                cc11_grid.insert((track_idx, bucket), cc11);
+        lanes.sort_by(|a, b| {
+            a[0].0
+                .total_cmp(&b[0].0)
+                .then_with(|| a.last().unwrap().0.total_cmp(&b.last().unwrap().0))
+        });
+        let max_val = lanes
+            .iter()
+            .flat_map(|pts| pts.iter())
+            .map(|p| p.1.abs())
+            .fold(0.0_f64, f64::max)
+            .max(1e-6);
+
+        let mut target_cc11: BTreeMap<i64, f32> = BTreeMap::new();
+        for pts in &lanes {
+            let lane_start = pts[0].0;
+            let lane_end = pts.last().unwrap().0;
+            for &ev_idx in track_note_idxs {
+                let ev = &events[ev_idx];
+                let span_start = ev.start_q.max(lane_start);
+                let span_end = ev.end_q.min(lane_end);
+                if span_end < span_start - 1e-9 {
+                    continue;
+                }
+                let span_dur = (span_end - span_start).max(0.0);
+                let n_steps = if span_dur <= 1e-9 {
+                    0
+                } else {
+                    ((span_dur / EXPR_STEP_Q).ceil() as usize).clamp(1, 256)
+                };
+                for step in 0..=n_steps {
+                    let at_q = if n_steps == 0 {
+                        span_start
+                    } else {
+                        span_start + (step as f64 / n_steps as f64) * span_dur
+                    };
+                    let val = eval_piecewise_f64(pts, at_q).max(0.0);
+                    let norm = (val / max_val).clamp(0.0, 1.0) as f32;
+                    let cc11 = (0.08 + 0.92 * norm).clamp(0.08, 1.0);
+                    let bucket = (at_q / EXPR_STEP_Q).round() as i64;
+                    target_cc11.insert(bucket, cc11);
+                }
             }
+        }
+
+        for (bucket, cc11) in target_cc11 {
+            cc11_grid
+                .entry((track_idx, bucket))
+                .and_modify(|v| *v = (*v * cc11).clamp(0.0, 1.0))
+                .or_insert(cc11);
         }
     }
 
@@ -1683,5 +1727,197 @@ place p1 { pattern = &phrase; track = &vln; at = 0q; count = 1; }
         assert!(uacc_res.bytes.windows(3).any(|w| w == [0xB0, 32, 1])); // Long
         assert!(uacc_res.bytes.windows(3).any(|w| w == [0xB0, 32, 42])); // Spiccato
         assert!(uacc_res.bytes.windows(3).any(|w| w == [0xB0, 32, 56])); // Pizzicato
+    }
+
+    #[test]
+    fn exports_meter_denominator_32_as_smf_exponent_5() {
+        assert_eq!(meter_den_to_exp(32), 5);
+        let src = r#"
+maac 1;
+project meter32 {
+  score = [0q, 2q]; rate = 48000Hz; tail = 1/2s;
+  tempo = &clock; meter = &metre; output = &mix:out;
+}
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 3, 32)]; }
+import studio { builtin = "std/studio/1.2.0"; }
+node keys { instrument = &studio.piano; }
+node mix { type = "core.sum/1"; config = { channels = 2; }; }
+connect c1 { from = &keys:out; to = &mix:in; }
+pattern p { length = 2q; note n1 { at = 0q; dur = 1q; pitch = C4; velocity = 0.8; } }
+track t { target = &keys:events; }
+place pl { pattern = &p; track = &t; at = 0q; }
+"#;
+        let (meter_num, meter_den) = read_initial_meter_from_source(src).expect("read meter");
+        assert_eq!((meter_num, meter_den), (3, 32));
+        let limits = PlanLimits::default();
+        let plan = crate::compile_bundle_artifact_with_limits(
+            &crate::SourceBundle::new("meter32.maac", src),
+            &limits,
+        )
+        .expect("compile meter32");
+        let res = export_plan_to_midi(
+            &plan,
+            &limits,
+            &MidiExportOptions {
+                title: "meter32".into(),
+                meter_num,
+                meter_den,
+                include_expression: false,
+                ..Default::default()
+            },
+        )
+        .expect("export meter32 midi");
+        assert!(
+            res.bytes
+                .windows(7)
+                .any(|w| w == [0xFF, 0x58, 0x04, 3, 5, 24, 8]),
+            "expected time signature meta event with denominator exponent 5 (3/32)"
+        );
+        let reparsed = crate::midi_import::parse_smf(&res.bytes).expect("reparse exported SMF");
+        assert_eq!((reparsed.meter_num, reparsed.meter_den), (3, 32));
+    }
+
+    #[test]
+    fn multi_lane_level_automations_preserve_earlier_lanes_and_per_note_expression() {
+        let src = r#"
+maac 1;
+project cc11_multi {
+  score = [0q, 12q]; rate = 48000Hz; tail = 1/2s;
+  tempo = &clock; meter = &metre; output = &mix:out;
+}
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+import studio { builtin = "std/studio/1.2.0"; }
+node keys { instrument = &studio.piano; params = { level = 0.8; }; }
+node mix { type = "core.sum/1"; config = { channels = 2; }; }
+connect c1 { from = &keys:out; to = &mix:in; }
+
+curve fade_in { clock = score; points = [(0q, 0.1, linear), (4q, 1.0, step)]; }
+curve fade_out { clock = score; points = [(0q, 1.0, linear), (4q, 0.1, step)]; }
+curve note_swell { clock = normalized; points = [(0, 0.25, linear), (1, 1.0, step)]; }
+
+automation lane1 { target = &keys.params.level; curve = &fade_in; at = 0q; }
+automation lane2 { target = &keys.params.level; curve = &fade_out; at = 8q; }
+
+pattern p {
+  length = 12q;
+  note n1 { at = 0q; dur = 4q; pitch = C4; velocity = 0.8; }
+  note n2 { at = 4q; dur = 4q; pitch = E4; velocity = 0.8; expression swell { kind = gain; curve = &note_swell; } }
+  note n3 { at = 8q; dur = 4q; pitch = G4; velocity = 0.8; }
+}
+track t { target = &keys:events; }
+place pl { pattern = &p; track = &t; at = 0q; }
+"#;
+        let limits = PlanLimits::song();
+        let plan = crate::compile_bundle_artifact_with_limits(
+            &crate::SourceBundle::new("cc11_multi.maac", src),
+            &limits,
+        )
+        .expect("compile cc11_multi");
+        let extracted = extract_plan_midi(&plan, &limits).expect("extract midi");
+        let cc11_points: Vec<(f64, f32)> = extracted
+            .controls
+            .iter()
+            .filter_map(|c| match c.kind {
+                MidiControlKind::Cc { cc, value } if cc == CC_EXPRESSION => Some((c.at_q, value)),
+                _ => None,
+            })
+            .collect();
+
+        // Lane 1 (0q..=4q) must rise from low (~0.17) to high (~1.0), NOT be clobbered by lane 2!
+        let early = cc11_points
+            .iter()
+            .find(|(q, _)| *q <= 0.1)
+            .expect("cc11 near 0q")
+            .1;
+        let lane1_peak = cc11_points
+            .iter()
+            .filter(|(q, _)| *q >= 3.5 && *q <= 4.0)
+            .map(|(_, v)| *v)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            early < 0.3 && lane1_peak > 0.85,
+            "lane 1 fade-in was clobbered: early={early}, lane1_peak={lane1_peak}, pts={cc11_points:?}"
+        );
+
+        // Middle note (4q..8q) lies outside both lanes' active interiors; its per-note gain swell
+        // must remain preserved (rising from ~0.25 to ~1.0).
+        let mid_start = cc11_points
+            .iter()
+            .find(|(q, _)| *q > 4.05 && *q < 4.5)
+            .expect("cc11 early in middle note")
+            .1;
+        let mid_end = cc11_points
+            .iter()
+            .filter(|(q, _)| *q >= 7.5 && *q < 7.95)
+            .map(|(_, v)| *v)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            mid_start < 0.45 && mid_end > 0.85,
+            "per-note gain expression was clobbered: mid_start={mid_start}, mid_end={mid_end}"
+        );
+
+        // Lane 2 (8q..=12q) must fall from high (~1.0) down to low (~0.17).
+        let lane2_start = cc11_points
+            .iter()
+            .find(|(q, _)| *q >= 8.0 && *q <= 8.2)
+            .expect("cc11 at start of lane 2")
+            .1;
+        let lane2_end = cc11_points
+            .iter()
+            .rev()
+            .find(|(q, _)| *q >= 11.8)
+            .expect("cc11 at end of lane 2")
+            .1;
+        assert!(
+            lane2_start > 0.85 && lane2_end < 0.3,
+            "lane 2 fade-out did not take effect: lane2_start={lane2_start}, lane2_end={lane2_end}"
+        );
+
+        // Verify overlapping per-note gain expression and score-clock level automation compose
+        // instead of overwriting per-note expression to a flat value.
+        let overlap_src = r#"
+maac 1;
+project cc11_compose {
+  score = [0q, 4q]; rate = 48000Hz; tail = 1/2s;
+  tempo = &clock; meter = &metre; output = &mix:out;
+}
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+import studio { builtin = "std/studio/1.2.0"; }
+node keys { instrument = &studio.piano; params = { level = 0.8; }; }
+node mix { type = "core.sum/1"; config = { channels = 2; }; }
+connect c1 { from = &keys:out; to = &mix:in; }
+curve flat_level { clock = score; points = [(0q, 0.5, step), (4q, 0.5, step)]; }
+curve note_ramp { clock = normalized; points = [(0, 0.2, linear), (1, 1.0, step)]; }
+automation lvl { target = &keys.params.level; curve = &flat_level; at = 0q; }
+pattern p {
+  length = 4q;
+  note n1 { at = 0q; dur = 4q; pitch = C4; velocity = 0.8; expression swell { kind = gain; curve = &note_ramp; } }
+}
+track t { target = &keys:events; }
+place pl { pattern = &p; track = &t; at = 0q; }
+"#;
+        let overlap_plan = crate::compile_bundle_artifact_with_limits(
+            &crate::SourceBundle::new("cc11_compose.maac", overlap_src),
+            &limits,
+        )
+        .expect("compile cc11_compose");
+        let overlap_extracted = extract_plan_midi(&overlap_plan, &limits).expect("extract overlap");
+        let overlap_cc11: Vec<f32> = overlap_extracted
+            .controls
+            .iter()
+            .filter_map(|c| match c.kind {
+                MidiControlKind::Cc { cc, value } if cc == CC_EXPRESSION => Some(value),
+                _ => None,
+            })
+            .collect();
+        let first_val = *overlap_cc11.first().expect("first composed cc11");
+        let last_val = *overlap_cc11.last().expect("last composed cc11");
+        assert!(
+            first_val < 0.3 && last_val > 0.85,
+            "overlapping flat automation must compose with per-note gain ramp, not overwrite it: first={first_val}, last={last_val}"
+        );
     }
 }

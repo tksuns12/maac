@@ -1310,6 +1310,18 @@ impl CommandResult {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+enum CliErrorReport {
+    Delivery {
+        delivery: crate::production_delivery::DeliveryManifest,
+    },
+    Freeze(FreezeCheckReport),
+    SyncImports {
+        sync_imports: crate::sync_imports::SyncImportsReport,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct CliError {
     pub ok: bool,
     pub code: String,
@@ -1318,10 +1330,8 @@ pub struct CliError {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub span: Option<Span>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<Box<crate::production_delivery::DeliveryManifest>>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub freeze: Option<Box<FreezeCheckReport>>,
+    report: Option<Box<CliErrorReport>>,
 }
 
 impl CliError {
@@ -1332,9 +1342,20 @@ impl CliError {
             message: message.into(),
             path: None,
             span: None,
-            delivery: None,
-            freeze: None,
+            report: None,
         }
+    }
+
+    fn set_delivery(&mut self, delivery: crate::production_delivery::DeliveryManifest) {
+        self.report = Some(Box::new(CliErrorReport::Delivery { delivery }));
+    }
+
+    fn set_freeze(&mut self, freeze: FreezeCheckReport) {
+        self.report = Some(Box::new(CliErrorReport::Freeze(freeze)));
+    }
+
+    fn set_sync_imports(&mut self, sync_imports: crate::sync_imports::SyncImportsReport) {
+        self.report = Some(Box::new(CliErrorReport::SyncImports { sync_imports }));
     }
 
     fn with_span(mut self, span: Option<Span>) -> Self {
@@ -2590,7 +2611,9 @@ fn execute_impl(
             }
             .map_err(|e| {
                 let mut result = CliError::new(e.code, e.message);
-                result.delivery = e.manifest;
+                if let Some(manifest) = e.manifest {
+                    result.set_delivery(*manifest);
+                }
                 result
             })?;
             Ok(CommandResult {
@@ -2783,7 +2806,9 @@ fn execute_impl(
                         short_pin_display(&update.new_hash),
                     ));
                 }
-                return Err(CliError::new("E_HASH", detail));
+                let mut error = CliError::new("E_HASH", detail);
+                error.set_sync_imports(report);
+                return Err(error);
             }
             let input_label = if inputs.is_empty() {
                 ".".to_owned()
@@ -3985,7 +4010,7 @@ fn execute_archive(
                             "replayed output differs from a stored node freeze",
                         )
                     };
-                    error.freeze = Some(Box::new(report));
+                    error.set_freeze(report);
                     return Err(error);
                 }
                 let mut result = CommandResult::archive(
@@ -4031,7 +4056,7 @@ fn execute_archive(
             if eligibility == "stale" {
                 let mut error =
                     CliError::new("E_FREEZE_STALE", "stored freeze is stale for this source");
-                error.freeze = Some(Box::new(report));
+                error.set_freeze(report);
                 return Err(error);
             }
             if replay == "mismatch" {
@@ -4039,7 +4064,7 @@ fn execute_archive(
                     "E_FREEZE_REPLAY",
                     "replayed output differs from the stored freeze",
                 );
-                error.freeze = Some(Box::new(report));
+                error.set_freeze(report);
                 return Err(error);
             }
             let mut result = CommandResult::archive(

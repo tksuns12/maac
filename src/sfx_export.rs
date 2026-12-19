@@ -3,6 +3,7 @@
 //! micro-pitch variations, and publishes WAV (`float32`/`pcm16`) or Ogg Vorbis
 //! (`.ogg`) files plus an optional `sfx-manifest.json`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -10,7 +11,9 @@ use num_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
 use serde::Serialize;
 
-use crate::bundle::SourceBundle;
+use crate::bundle::{
+    discover_document_references, sha256_digest, Declared, ImportReference, SourceBundle,
+};
 use crate::compiler;
 use crate::diagnostic::{Diagnostics, Span};
 use crate::dsp::DspEngine;
@@ -201,10 +204,148 @@ fn collect_seed_edits_value(value: &Value, delta: u64, edits: &mut Vec<(Span, St
 fn maybe_push_seed_edit(value: &Value, delta: u64, edits: &mut Vec<(Span, String)>) {
     if let ValueKind::Number(rat) = &value.kind {
         if rat.is_integer() {
-            let shifted = rat.to_integer() + BigInt::from(delta);
-            edits.push((value.span, shifted.to_string()));
+            let modulus = BigInt::from(u32::MAX);
+            let offset = rat.to_integer() + BigInt::from(delta) - BigInt::from(1u8);
+            let rem = ((offset % &modulus) + &modulus) % &modulus;
+            let wrapped = rem + BigInt::from(1u8);
+            edits.push((value.span, wrapped.to_string()));
         }
     }
+}
+
+/// Rewrite every integer `seed = N` field across all local `.maac` sources in
+/// `bundle` (both entry and imported local libraries), wrapping rewritten seeds
+/// safely into `1..=u32::MAX` and re-pinning in-memory local `import` hashes in
+/// bottom-up topological order so the variant bundle compiles cleanly.
+pub fn rewrite_bundle_seeds(
+    bundle: &SourceBundle,
+    delta: u64,
+) -> Result<(SourceBundle, usize), SfxExportError> {
+    let mut total_count = 0usize;
+    if delta == 0 {
+        for src in bundle.sources.values() {
+            let (_, count) = rewrite_source_seeds(src, 0)?;
+            total_count += count;
+        }
+        return Ok((bundle.clone(), total_count));
+    }
+
+    let mut rewritten_sources: BTreeMap<String, String> = BTreeMap::new();
+    for (path, src) in &bundle.sources {
+        let (rewritten, count) = rewrite_source_seeds(src, delta)?;
+        total_count += count;
+        rewritten_sources.insert(path.clone(), rewritten);
+    }
+    if total_count == 0 {
+        return Ok((bundle.clone(), 0));
+    }
+
+    if rewritten_sources.len() > 1 {
+        resync_bundle_import_hashes(&bundle.entry, &mut rewritten_sources)?;
+    }
+
+    Ok((
+        SourceBundle {
+            entry: bundle.entry.clone(),
+            sources: rewritten_sources,
+            assets: bundle.assets.clone(),
+        },
+        total_count,
+    ))
+}
+
+fn resync_bundle_import_hashes(
+    entry: &str,
+    sources: &mut BTreeMap<String, String>,
+) -> Result<(), SfxExportError> {
+    let mut imports_by_file: BTreeMap<String, Vec<(String, String, Span)>> = BTreeMap::new();
+    for (path, src) in sources.iter() {
+        let doc = parse(src).map_err(|d| SfxExportError::from_diags(&d))?;
+        let refs = discover_document_references(path, &doc, path == entry)
+            .map_err(|d| SfxExportError::from_diags(&d))?;
+        let mut local_imports = Vec::new();
+        for imp in refs.imports {
+            let ImportReference::Local(reference) = imp else {
+                continue;
+            };
+            let target = reference
+                .target_path(path)
+                .map_err(|d| SfxExportError::from_diags(&d))?;
+            if let Some(span) = reference.declared.as_ref().map(Declared::hash_span) {
+                local_imports.push((target, reference.hash, span));
+            }
+        }
+        imports_by_file.insert(path.clone(), local_imports);
+    }
+
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut visiting: BTreeSet<String> = BTreeSet::new();
+    let mut order: Vec<String> = Vec::with_capacity(sources.len());
+
+    fn visit(
+        node: &str,
+        imports_by_file: &BTreeMap<String, Vec<(String, String, Span)>>,
+        visited: &mut BTreeSet<String>,
+        visiting: &mut BTreeSet<String>,
+        order: &mut Vec<String>,
+    ) {
+        if visited.contains(node) || !visiting.insert(node.to_owned()) {
+            return;
+        }
+        if let Some(deps) = imports_by_file.get(node) {
+            for (target, _, _) in deps {
+                if imports_by_file.contains_key(target) {
+                    visit(target, imports_by_file, visited, visiting, order);
+                }
+            }
+        }
+        visiting.remove(node);
+        visited.insert(node.to_owned());
+        order.push(node.to_owned());
+    }
+
+    let keys: Vec<String> = sources.keys().cloned().collect();
+    for key in &keys {
+        visit(
+            key,
+            &imports_by_file,
+            &mut visited,
+            &mut visiting,
+            &mut order,
+        );
+    }
+
+    let mut effective_hashes: BTreeMap<String, String> = BTreeMap::new();
+    for path in order {
+        let mut edits: Vec<(Span, String)> = Vec::new();
+        if let Some(deps) = imports_by_file.get(&path) {
+            for (target, old_hash, span) in deps {
+                if let Some(actual) = effective_hashes.get(target) {
+                    if actual != old_hash {
+                        edits.push((*span, format!("\"{actual}\"")));
+                    }
+                }
+            }
+        }
+        let src = sources.get_mut(&path).expect("path came from sources keys");
+        if !edits.is_empty() {
+            edits.sort_by_key(|(span, _)| std::cmp::Reverse((span.start, span.end)));
+            let mut last_start = usize::MAX;
+            for (span, replacement) in edits {
+                if span.end <= src.len()
+                    && span.start <= span.end
+                    && span.end <= last_start
+                    && src.is_char_boundary(span.start)
+                    && src.is_char_boundary(span.end)
+                {
+                    src.replace_range(span.start..span.end, &replacement);
+                    last_start = span.start;
+                }
+            }
+        }
+        effective_hashes.insert(path, sha256_digest(src.as_bytes()));
+    }
+    Ok(())
 }
 
 /// Deterministic splitmix64 PRNG for repeatable micro-pitch variation offsets.
@@ -385,11 +526,12 @@ pub fn export_sfx_bundle(
         ));
     }
 
-    let entry_source = bundle
-        .sources
-        .get(&bundle.entry)
-        .ok_or_else(|| SfxExportError::new("E_REFERENCE", "bundle entry source is missing"))?
-        .clone();
+    if !bundle.sources.contains_key(&bundle.entry) {
+        return Err(SfxExportError::new(
+            "E_REFERENCE",
+            "bundle entry source is missing",
+        ));
+    }
 
     // Compile baseline once to validate regions and preflight destination files before rendering!
     let base_plan = compiler::compile_bundle_artifact_with_limits(bundle, limits)
@@ -410,9 +552,10 @@ pub fn export_sfx_bundle(
     };
 
     // Resolve slice list: declared regions (in score order) or whole score fallback.
-    let mut slices: Vec<(String, u64, u64)> = Vec::new();
+    let mut raw_slices: Vec<(String, String, u64, u64)> = Vec::new();
     if options.regions.is_empty() && base_view.regions.is_empty() {
-        slices.push((
+        raw_slices.push((
+            options.fallback_stem.clone(),
             sanitize_filename_stem(&options.fallback_stem),
             0,
             total_frames,
@@ -429,7 +572,12 @@ pub fn export_sfx_bundle(
                 end_f = total_frames;
             }
             if end_f > start_f {
-                slices.push((sanitize_filename_stem(&reg.id), start_f, end_f));
+                raw_slices.push((
+                    reg.id.clone(),
+                    sanitize_filename_stem(&reg.id),
+                    start_f,
+                    end_f,
+                ));
             }
         }
     } else {
@@ -448,11 +596,16 @@ pub fn export_sfx_bundle(
                 end_f = total_frames;
             }
             if end_f > start_f {
-                slices.push((sanitize_filename_stem(&reg.id), start_f, end_f));
+                raw_slices.push((
+                    reg.id.clone(),
+                    sanitize_filename_stem(&reg.id),
+                    start_f,
+                    end_f,
+                ));
             }
         }
     }
-    if slices.is_empty() {
+    if raw_slices.is_empty() {
         return Err(SfxExportError::new(
             "E_RANGE",
             "no non-empty SFX slices to export",
@@ -467,6 +620,39 @@ pub fn export_sfx_bundle(
             format!("{id}_{:02}.{ext}", variation + 1)
         }
     };
+
+    // Preflight duplicate planned output filenames unconditionally (even with --force)
+    // BEFORE creating directories or rendering/writing any audio.
+    let mut planned_files: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (orig_id, stem, _, _) in &raw_slices {
+        for v in 0..options.variations {
+            let file_name = filename_for(stem, v);
+            let key = file_name.to_ascii_lowercase();
+            if let Some((prev_id, prev_file)) =
+                planned_files.insert(key, (orig_id.clone(), file_name.clone()))
+            {
+                let message = if prev_id == *orig_id {
+                    format!(
+                        "duplicate SFX output filename `{file_name}` (region `{orig_id}` specified more than once)"
+                    )
+                } else if prev_file == file_name {
+                    format!(
+                        "duplicate SFX output filename `{file_name}`: regions `{prev_id}` and `{orig_id}` collide after filename sanitization"
+                    )
+                } else {
+                    format!(
+                        "colliding SFX output filenames `{prev_file}` and `{file_name}` from regions `{prev_id}` and `{orig_id}`"
+                    )
+                };
+                return Err(SfxExportError::new("E_USAGE", message));
+            }
+        }
+    }
+
+    let slices: Vec<(String, u64, u64)> = raw_slices
+        .into_iter()
+        .map(|(_, stem, start_f, end_f)| (stem, start_f, end_f))
+        .collect();
 
     // Preflight all destination paths BEFORE rendering any audio.
     if !options.force {
@@ -500,7 +686,7 @@ pub fn export_sfx_bundle(
         )
     })?;
 
-    let (_, rewritten_seeds) = rewrite_source_seeds(&entry_source, 0)?;
+    let (_, rewritten_seeds) = rewrite_bundle_seeds(bundle, 0)?;
     let mut clips: Vec<SfxClipReport> =
         Vec::with_capacity(slices.len() * options.variations as usize);
 
@@ -509,11 +695,7 @@ pub fn export_sfx_bundle(
             base_plan.clone()
         } else {
             let delta = u64::from(v) * u64::from(options.seed_stride.max(1));
-            let (variant_src, _) = rewrite_source_seeds(&entry_source, delta)?;
-            let mut variant_bundle = bundle.clone();
-            variant_bundle
-                .sources
-                .insert(bundle.entry.clone(), variant_src);
+            let (variant_bundle, _) = rewrite_bundle_seeds(bundle, delta)?;
             compiler::compile_bundle_artifact_with_limits(&variant_bundle, limits)
                 .map_err(|d| SfxExportError::from_diags(&d))?
         };
@@ -825,5 +1007,190 @@ vary v { seed = 42; velocity = 0.1; }
         assert_eq!(trail, 10_000 - 2_480);
         // Final sample faded cleanly to zero.
         assert_eq!(trimmed[trimmed.len() - 1], 0.0);
+    }
+
+    #[test]
+    fn wraps_u32_max_seeds_safely_into_nonzero_u32_range() {
+        let src = format!(
+            "maac 1;\nnode n {{ type = \"synth.noise/1\"; config = {{ seed = {}; }}; }}\nvary v {{ seed = 0; }}\n",
+            u32::MAX
+        );
+        let (out1, count1) = rewrite_source_seeds(&src, 1).unwrap();
+        assert_eq!(count1, 2);
+        assert!(
+            out1.contains("seed = 1;"),
+            "u32::MAX + 1 must wrap to 1, got:\n{out1}"
+        );
+
+        let (out7, _) = rewrite_source_seeds(&src, 7).unwrap();
+        assert!(
+            out7.contains("seed = 7;"),
+            "u32::MAX + 7 must wrap to 7, got:\n{out7}"
+        );
+    }
+
+    #[test]
+    fn rejects_colliding_sanitized_region_stems_and_duplicate_regions_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let colliding_src = r#"maac 1;
+project collide_sfx {
+  score = [0q, 2q]; rate = 48000Hz; tail = 1/4s;
+  tempo = &clock; meter = &metre; output = &n:out;
+}
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+node n { type = "core.noise/1"; config = { channels = 1; seed = 7; }; }
+region hit { span = [0q, 1q]; }
+region _hit { span = [1q, 2q]; }
+"#;
+        let bundle = SourceBundle::new("main.maac", colliding_src);
+        for force in [false, true] {
+            let out_dir = dir
+                .path()
+                .join(if force { "out_force" } else { "out_noforce" });
+            let err = export_sfx_bundle(
+                &bundle,
+                &SfxExportOptions {
+                    output_dir: out_dir.clone(),
+                    format: SfxFormat::Pcm16,
+                    regions: Vec::new(),
+                    variations: 1,
+                    seed_stride: 1,
+                    pitch_jitter_cents: 0.0,
+                    trim_silence: false,
+                    silence_threshold_db: -60.0,
+                    pad_ms: 10.0,
+                    manifest: false,
+                    force,
+                    fallback_stem: "sfx".into(),
+                },
+                &PlanLimits::default(),
+            )
+            .expect_err("colliding region stems must be rejected");
+            assert_eq!(err.code, "E_USAGE");
+            assert!(
+                err.message.contains("hit.wav"),
+                "expected colliding filename in message: {}",
+                err.message
+            );
+            assert!(
+                !out_dir.exists(),
+                "must not create output directory or write files on collision"
+            );
+        }
+
+        // Repeated `--region hit --region hit` must also be rejected before writing any files.
+        let dup_out = dir.path().join("dup_region");
+        let dup_err = export_sfx_bundle(
+            &bundle,
+            &SfxExportOptions {
+                output_dir: dup_out.clone(),
+                format: SfxFormat::Pcm16,
+                regions: vec!["hit".into(), "hit".into()],
+                variations: 1,
+                seed_stride: 1,
+                pitch_jitter_cents: 0.0,
+                trim_silence: false,
+                silence_threshold_db: -60.0,
+                pad_ms: 10.0,
+                manifest: false,
+                force: true,
+                fallback_stem: "sfx".into(),
+            },
+            &PlanLimits::default(),
+        )
+        .expect_err("repeated --region must be rejected");
+        assert_eq!(dup_err.code, "E_USAGE");
+        assert!(!dup_out.exists());
+    }
+
+    #[test]
+    fn rewrites_seeds_across_imported_local_maac_files_with_u32_max_wrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_src = format!(
+            r#"maac 1;
+library sfx_lib {{
+  version = "1.0.0";
+}}
+instrument burst {{
+  channels = 1;
+  voice v {{
+    channels = 1;
+    amplitude = &env;
+    output = &noise:out;
+    node env {{ type = "synth.adsr/1"; params = {{ attack = 1ms; decay = 40ms; sustain = 0; release = 10ms; }}; }}
+    node noise {{ type = "synth.noise/1"; config = {{ seed = {}; }}; }}
+  }}
+}}
+"#,
+            u32::MAX
+        );
+        let lib_hash = sha256_digest(lib_src.as_bytes());
+        let main_src = format!(
+            r#"maac 1;
+project imported_sfx {{
+  score = [0q, 1q]; rate = 48000Hz; tail = 1/8s;
+  tempo = &clock; meter = &metre; output = &inst:out;
+}}
+tempo clock {{ points = [(0q, 120bpm, step)]; }}
+meter metre {{ points = [(0q, 4, 4)]; }}
+import lib {{
+  path = "lib.maac";
+  hash = "{lib_hash}";
+}}
+node inst {{ instrument = &lib.burst; }}
+pattern p {{ length = 1q; note n1 {{ at = 0q; dur = 1/4q; pitch = C4; velocity = 0.8; }} }}
+track t {{ target = &inst:events; }}
+place pl {{ pattern = &p; track = &t; at = 0q; }}
+region hit {{ span = [0q, 1q]; }}
+"#
+        );
+
+        let mut sources = BTreeMap::new();
+        sources.insert("main.maac".into(), main_src);
+        sources.insert("lib.maac".into(), lib_src);
+        let bundle = SourceBundle {
+            entry: "main.maac".into(),
+            sources,
+            assets: BTreeMap::new(),
+        };
+
+        let out_dir = dir.path().join("out");
+        let report = export_sfx_bundle(
+            &bundle,
+            &SfxExportOptions {
+                output_dir: out_dir.clone(),
+                format: SfxFormat::Pcm16,
+                regions: Vec::new(),
+                variations: 3,
+                seed_stride: 7,
+                pitch_jitter_cents: 0.0,
+                trim_silence: false,
+                silence_threshold_db: -60.0,
+                pad_ms: 10.0,
+                manifest: false,
+                force: false,
+                fallback_stem: "sfx".into(),
+            },
+            &PlanLimits::default(),
+        )
+        .expect("imported-file seed rewrite with u32::MAX wrap must succeed");
+        assert_eq!(report.rewritten_seeds, 1);
+        assert_eq!(report.clips.len(), 3);
+        let v1 = fs::read(out_dir.join("hit_01.wav")).unwrap();
+        let v2 = fs::read(out_dir.join("hit_02.wav")).unwrap();
+        let v3 = fs::read(out_dir.join("hit_03.wav")).unwrap();
+        assert_ne!(
+            v1, v2,
+            "variation 1 and 2 must differ from rewritten imported seed"
+        );
+        assert_ne!(
+            v2, v3,
+            "variation 2 and 3 must differ from rewritten imported seed"
+        );
+        assert_ne!(
+            v1, v3,
+            "variation 1 and 3 must differ from rewritten imported seed"
+        );
     }
 }

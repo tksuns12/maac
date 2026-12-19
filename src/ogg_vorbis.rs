@@ -34,6 +34,11 @@ pub fn write_f64_buffer_to_ogg<W: Write>(
     loop_tags: bool,
     quality: f32,
 ) -> Result<u64, ExportError> {
+    if !quality.is_finite() {
+        return Err(ExportError::Wav {
+            message: format!("Ogg Vorbis quality must be finite (got {quality})"),
+        });
+    }
     let ch = usize::from(channels);
     if ch == 0 || ch > 2 || !samples.len().is_multiple_of(ch) {
         return Err(ExportError::FrameShape {
@@ -165,5 +170,25 @@ mod tests {
         let mpkts = ogg_packets(&mono_ogg).expect("demux mono ogg");
         let mcomment = parse_comment_header(&mpkts[1]).expect("parse mono comment");
         assert!(mcomment.comments.is_empty());
+    }
+
+    #[test]
+    fn rejects_non_finite_quality_values() {
+        let mono = vec![0.0_f64; 1024];
+        for bad_quality in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut out = Vec::new();
+            let err = write_f64_buffer_to_ogg(&mut out, 48_000, 1, &mono, false, bad_quality)
+                .expect_err("non-finite quality must be rejected");
+            match err {
+                ExportError::Wav { message } => {
+                    assert!(
+                        message.contains("finite"),
+                        "expected finite quality error, got: {message}"
+                    );
+                }
+                other => panic!("unexpected error variant: {other:?}"),
+            }
+            assert!(out.is_empty(), "must write zero bytes on rejected quality");
+        }
     }
 }

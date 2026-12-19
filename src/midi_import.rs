@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::Serialize;
 
+use crate::semantic::MAX_SOURCE_TEMPO_POINTS;
+use crate::syntax::MAX_IDENTIFIER_BYTES;
+
 /// Default quantization grid for imported `.maac` note times: 1/48 of a quarter
 /// note represents 1/16ths (`3/48`), 1/8ths (`6/48`), dotted values, AND
 /// 8th/16th triplets (`16/48 = 1/3`, `8/48 = 1/6`) exactly without huge fractions.
@@ -172,11 +175,17 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
     if &bytes[0..4] != b"MThd" {
         return Err("invalid MIDI header (missing `MThd`)".into());
     }
-    let header_len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    if header_len < 6 || 8 + header_len > bytes.len() {
+    let header_len_u32 = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let Some(header_end) = usize::try_from(header_len_u32)
+        .ok()
+        .and_then(|len| 8usize.checked_add(len))
+    else {
+        return Err("truncated MIDI `MThd` header".into());
+    };
+    if header_len_u32 < 6 || header_end > bytes.len() {
         return Err("truncated MIDI `MThd` header".into());
     }
-    let format = u16::from_be_bytes([bytes[8], bytes[9]]);
+    let _format = u16::from_be_bytes([bytes[8], bytes[9]]);
     let declared_tracks = u16::from_be_bytes([bytes[10], bytes[11]]) as usize;
     let raw_div = u16::from_be_bytes([bytes[12], bytes[13]]);
     let division = if raw_div & 0x8000 == 0 {
@@ -187,7 +196,7 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
         Division::Ppq(ppq)
     } else {
         let fps_i8 = ((raw_div >> 8) as u8) as i8;
-        let fps = match -fps_i8 {
+        let fps = match -i16::from(fps_i8) {
             24 => 24.0,
             25 => 25.0,
             29 => 29.97,
@@ -201,18 +210,24 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
         }
     };
 
-    let mut pos = 8 + header_len;
-    let mut raw_tracks: Vec<&[u8]> = Vec::with_capacity(declared_tracks);
-    while pos + 8 <= bytes.len() {
+    let mut pos = header_end;
+    let mut raw_tracks: Vec<&[u8]> = Vec::with_capacity(declared_tracks.min(bytes.len() / 8));
+    while let Some(chunk_hdr_end) = pos.checked_add(8) {
+        if chunk_hdr_end > bytes.len() {
+            break;
+        }
         let chunk_id = &bytes[pos..pos + 4];
-        let chunk_len = u32::from_be_bytes([
+        let chunk_len_u32 = u32::from_be_bytes([
             bytes[pos + 4],
             bytes[pos + 5],
             bytes[pos + 6],
             bytes[pos + 7],
-        ]) as usize;
-        pos += 8;
-        let end = pos.saturating_add(chunk_len).min(bytes.len());
+        ]);
+        pos = chunk_hdr_end;
+        let end = usize::try_from(chunk_len_u32)
+            .ok()
+            .and_then(|len| pos.checked_add(len))
+            .map_or(bytes.len(), |end| end.min(bytes.len()));
         if chunk_id == b"MTrk" {
             raw_tracks.push(&bytes[pos..end]);
         }
@@ -242,7 +257,7 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
     for track_bytes in raw_tracks {
         let mut cursor = 0usize;
         let mut tick = 0u64;
-        let mut running_status: u8 = 0;
+        let mut running_status: Option<u8> = None;
         let mut name: Option<String> = None;
         let mut programs: BTreeMap<u8, u8> = BTreeMap::new();
         let mut active: BTreeMap<(u8, u8), VecDeque<(u64, f32)>> = BTreeMap::new();
@@ -260,15 +275,17 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
             let peek = track_bytes[cursor];
             let status = if peek >= 0x80 {
                 cursor += 1;
-                if peek < 0xF0 {
-                    running_status = peek;
+                match peek {
+                    0x80..=0xEF => running_status = Some(peek),
+                    0xF0..=0xF7 | 0xFF => running_status = None,
+                    _ => {}
                 }
                 peek
             } else {
-                if running_status < 0x80 {
+                let Some(rs) = running_status else {
                     break;
-                }
-                running_status
+                };
+                rs
             };
 
             match status {
@@ -327,7 +344,10 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
                     let ch = status & 0x0F;
                     match msg_type {
                         0x80 | 0x90 | 0xA0 | 0xB0 | 0xE0 => {
-                            if cursor + 2 > track_bytes.len() {
+                            if cursor
+                                .checked_add(2)
+                                .is_none_or(|end| end > track_bytes.len())
+                            {
                                 break;
                             }
                             let d1 = track_bytes[cursor] & 0x7F;
@@ -341,7 +361,7 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
                                     if let Some((on_tick, vel)) = queue.pop_front() {
                                         notes.push(RawNote {
                                             on_tick,
-                                            off_tick: tick.max(on_tick + 1),
+                                            off_tick: tick.max(on_tick.saturating_add(1)),
                                             pitch: d1,
                                             velocity: vel,
                                             channel: ch,
@@ -351,7 +371,7 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
                             }
                         }
                         0xC0 | 0xD0 => {
-                            if cursor + 1 > track_bytes.len() {
+                            if cursor >= track_bytes.len() {
                                 break;
                             }
                             let d1 = track_bytes[cursor] & 0x7F;
@@ -364,8 +384,8 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
                     }
                 }
                 _ => match status {
-                    0xF1 | 0xF3 => cursor = (cursor + 1).min(track_bytes.len()),
-                    0xF2 => cursor = (cursor + 2).min(track_bytes.len()),
+                    0xF1 | 0xF3 => cursor = cursor.saturating_add(1).min(track_bytes.len()),
+                    0xF2 => cursor = cursor.saturating_add(2).min(track_bytes.len()),
                     _ => {}
                 },
             }
@@ -377,7 +397,7 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
                     Division::Ppq(ppq) => (u64::from(ppq) / 2).max(1),
                     Division::Smpte { ticks_per_sec } => (ticks_per_sec * 0.25).round() as u64,
                 };
-                let off_tick = tick.max(on_tick + fallback_dur.max(1));
+                let off_tick = tick.max(on_tick.saturating_add(fallback_dur.max(1)));
                 notes.push(RawNote {
                     on_tick,
                     off_tick,
@@ -396,7 +416,13 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
     }
 
     tempo_events.sort_by_key(|(t, _)| *t);
-    let initial_bpm = tempo_events.first().map(|(_, b)| *b).unwrap_or(120.0);
+    // Per SMF spec, the default tempo at tick 0 is 120 BPM unless overridden at tick 0.
+    let initial_bpm = tempo_events
+        .iter()
+        .take_while(|(t, _)| *t == 0)
+        .last()
+        .map(|(_, b)| *b)
+        .unwrap_or(120.0);
     let tick_to_q = |t: u64| -> f64 {
         match division {
             Division::Ppq(ppq) => t as f64 / f64::from(ppq),
@@ -407,9 +433,12 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
         }
     };
 
-    let mut tempo_changes: Vec<(f64, f64)> = Vec::new();
+    let mut tempo_changes: Vec<(f64, f64)> = vec![(0.0, initial_bpm)];
     for (t, b) in tempo_events {
-        let q = (tick_to_q(t) * subdiv).round() / subdiv;
+        let mut q = (tick_to_q(t) * subdiv).round() / subdiv;
+        if t > 0 && q <= 0.0 {
+            q = 1.0 / subdiv;
+        }
         if let Some(last) = tempo_changes.last_mut() {
             if (last.0 - q).abs() < 1e-6 {
                 last.1 = b;
@@ -421,10 +450,15 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
         }
         tempo_changes.push((q, b));
     }
-    if tempo_changes.is_empty() {
-        tempo_changes.push((0.0, initial_bpm));
-    } else if tempo_changes[0].0 > 1e-6 {
-        tempo_changes.insert(0, (0.0, initial_bpm));
+    if tempo_changes.len() > MAX_SOURCE_TEMPO_POINTS {
+        let n = tempo_changes.len();
+        let max_pts = MAX_SOURCE_TEMPO_POINTS;
+        let mut decimated = Vec::with_capacity(max_pts);
+        for i in 0..max_pts {
+            let idx = ((i as u128) * ((n - 1) as u128) / ((max_pts - 1) as u128)) as usize;
+            decimated.push(tempo_changes[idx]);
+        }
+        tempo_changes = decimated;
     }
 
     let (meter_num, meter_den) = meter.unwrap_or((4, 4));
@@ -435,8 +469,7 @@ fn parse_smf_with_subdiv(bytes: &[u8], subdiv_per_q: u16) -> Result<ParsedMidiFi
             continue;
         }
         let distinct_channels: BTreeSet<u8> = raw.notes.iter().map(|n| n.channel).collect();
-        let should_split = (format == 0 && distinct_channels.len() > 1)
-            || (distinct_channels.contains(&9) && distinct_channels.len() > 1);
+        let should_split = distinct_channels.len() > 1;
 
         if should_split {
             let mut by_ch: BTreeMap<u8, Vec<ParsedMidiNote>> = BTreeMap::new();
@@ -521,7 +554,7 @@ fn read_vlq(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
             return Some(val);
         }
     }
-    Some(val)
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -728,7 +761,9 @@ pub fn studio_drum_key_to_gm_note(key: &str) -> u8 {
     }
 }
 
-pub fn slugify_ident(raw: &str, fallback: &str) -> String {
+const MAX_SLUG_BYTES: usize = 64;
+
+fn sanitize_ident_chars(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_underscore = false;
     for c in raw.chars() {
@@ -743,17 +778,20 @@ pub fn slugify_ident(raw: &str, fallback: &str) -> String {
     while out.ends_with('_') {
         out.pop();
     }
-    if out.is_empty() || !out.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
-        out = format!("{fallback}_{out}");
-        while out.ends_with('_') {
-            out.pop();
-        }
-    }
-    if matches!(
-        out.as_str(),
-        "project"
+    out
+}
+
+fn is_maac_reserved_ident(ident: &str) -> bool {
+    matches!(
+        ident,
+        "maac"
+            | "true"
+            | "false"
+            | "project"
+            | "library"
             | "tempo"
             | "meter"
+            | "tuning"
             | "import"
             | "node"
             | "connect"
@@ -765,10 +803,65 @@ pub fn slugify_ident(raw: &str, fallback: &str) -> String {
             | "chord"
             | "region"
             | "automation"
+            | "curve"
+            | "instrument"
+            | "kit"
+            | "sample"
+            | "wavetable"
+            | "asset"
+            | "audio"
+            | "clip"
+            | "voice"
+            | "shared"
+            | "control"
+            | "articulation"
+            | "piece"
+            | "preset"
+            | "harmony"
+            | "voicing"
+            | "voicings"
+            | "groove"
+            | "vary"
+            | "vibrato"
+            | "phrase"
+            | "use"
+            | "override"
+            | "insert"
+            | "modulate"
+            | "extension"
+            | "message"
+            | "expression"
+            | "delivery"
+            | "target"
             | "clock"
             | "metre"
             | "mix"
-    ) {
+    )
+}
+
+pub fn slugify_ident(raw: &str, fallback: &str) -> String {
+    const _: () = assert!(MAX_SLUG_BYTES + 32 <= MAX_IDENTIFIER_BYTES);
+    let mut out = sanitize_ident_chars(raw);
+    if out.is_empty() || !out.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        let fb = sanitize_ident_chars(fallback);
+        let prefix = if fb.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            fb
+        } else {
+            "trk".to_owned()
+        };
+        out = if out.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}_{out}")
+        };
+    }
+    if out.len() > MAX_SLUG_BYTES {
+        out.truncate(MAX_SLUG_BYTES);
+        while out.ends_with('_') {
+            out.pop();
+        }
+    }
+    if is_maac_reserved_ident(&out) {
         out.push_str("_trk");
     }
     out
@@ -1086,5 +1179,299 @@ mod tests {
         let plan =
             compile_bundle_artifact_with_limits(&bundle, &PlanLimits::default()).expect("compile");
         assert!(plan.output().total_frames > 0);
+    }
+
+    fn make_smf(format: u16, division: u16, tracks: &[Vec<u8>]) -> Vec<u8> {
+        let mut smf = Vec::new();
+        smf.extend_from_slice(b"MThd");
+        smf.extend_from_slice(&6u32.to_be_bytes());
+        smf.extend_from_slice(&format.to_be_bytes());
+        smf.extend_from_slice(&(tracks.len() as u16).to_be_bytes());
+        smf.extend_from_slice(&division.to_be_bytes());
+        for t in tracks {
+            smf.extend_from_slice(t);
+        }
+        smf
+    }
+
+    #[test]
+    fn smpte_i8_min_division_does_not_panic() {
+        let trk = track_chunk(&[(0, &[0x90, 60, 100]), (100, &[0x80, 60, 0])]);
+        for raw_div in [0x8000u16, 0x8028u16] {
+            let smf = make_smf(1, raw_div, std::slice::from_ref(&trk));
+            let parsed =
+                parse_smf(&smf).expect("SMPTE i8::MIN division should parse without panic");
+            assert_eq!(parsed.tracks.len(), 1);
+            assert_eq!(parsed.tracks[0].notes.len(), 1);
+        }
+    }
+
+    #[test]
+    fn rejects_overflowing_header_len_and_handles_huge_chunk_len() {
+        for bad_len in [u32::MAX, u32::MAX - 7, u32::MAX - 1] {
+            let mut smf = Vec::new();
+            smf.extend_from_slice(b"MThd");
+            smf.extend_from_slice(&bad_len.to_be_bytes());
+            smf.extend_from_slice(&1u16.to_be_bytes());
+            smf.extend_from_slice(&1u16.to_be_bytes());
+            smf.extend_from_slice(&480u16.to_be_bytes());
+            let err = parse_smf(&smf).unwrap_err();
+            assert!(err.contains("truncated MIDI `MThd` header"), "got: {err}");
+        }
+
+        // Valid MThd + MTrk whose declared chunk_len is u32::MAX must clamp cleanly without wrap.
+        let mut body = Vec::new();
+        body.extend_from_slice(&[
+            0x00, 0x90, 60, 100, 0x60, 0x80, 60, 0, 0x00, 0xFF, 0x2F, 0x00,
+        ]);
+        let mut smf = Vec::new();
+        smf.extend_from_slice(b"MThd");
+        smf.extend_from_slice(&6u32.to_be_bytes());
+        smf.extend_from_slice(&1u16.to_be_bytes());
+        smf.extend_from_slice(&1u16.to_be_bytes());
+        smf.extend_from_slice(&480u16.to_be_bytes());
+        smf.extend_from_slice(b"MTrk");
+        smf.extend_from_slice(&u32::MAX.to_be_bytes());
+        smf.extend_from_slice(&body);
+        let parsed = parse_smf(&smf).expect("clamped huge MTrk len should still parse");
+        assert_eq!(parsed.tracks.len(), 1);
+        assert_eq!(parsed.tracks[0].notes.len(), 1);
+    }
+
+    #[test]
+    fn read_vlq_rejects_overlong_vlq_and_avoids_desync() {
+        let mut cursor = 0usize;
+        assert_eq!(
+            read_vlq(&[0xFF, 0xFF, 0xFF, 0x7F], &mut cursor),
+            Some(0x0FFF_FFFF)
+        );
+        assert_eq!(cursor, 4);
+
+        let mut bad_cursor = 0usize;
+        assert_eq!(
+            read_vlq(&[0x81, 0x82, 0x83, 0x84, 0x00], &mut bad_cursor),
+            None
+        );
+
+        // Track containing one valid note followed by a 5-byte VLQ and a trailing Note On
+        // must stop cleanly instead of misparsing byte 5 as a status byte.
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x00, 0x90, 60, 100]);
+        body.extend_from_slice(&[0x60, 0x80, 60, 0]);
+        body.extend_from_slice(&[
+            0x81, 0x82, 0x83, 0x84, 0x00, 0x90, 64, 100, 0x60, 0x80, 64, 0,
+        ]);
+        let mut trk = Vec::new();
+        trk.extend_from_slice(b"MTrk");
+        trk.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        trk.extend_from_slice(&body);
+        let smf = make_smf(1, 480, &[trk]);
+        let parsed = parse_smf(&smf).expect("valid prefix before invalid VLQ");
+        assert_eq!(parsed.tracks.len(), 1);
+        assert_eq!(parsed.tracks[0].notes.len(), 1);
+        assert_eq!(parsed.tracks[0].notes[0].pitch, 60);
+    }
+
+    #[test]
+    fn slugify_ident_caps_length_and_escapes_maac_keywords() {
+        let long_slug = slugify_ident(&"a".repeat(250), "piano");
+        assert!(long_slug.len() <= MAX_SLUG_BYTES);
+        assert!(long_slug.len() + "_place_9999".len() <= MAX_IDENTIFIER_BYTES);
+
+        for kw in [
+            "instrument",
+            "sample",
+            "library",
+            "voice",
+            "harmony",
+            "clip",
+            "maac",
+            "true",
+            "false",
+            "kit",
+            "asset",
+            "audio",
+            "wavetable",
+            "curve",
+            "voicing",
+            "voicings",
+            "groove",
+            "vary",
+            "vibrato",
+            "phrase",
+            "preset",
+            "piece",
+        ] {
+            let slug = slugify_ident(kw, "piano");
+            assert_ne!(slug, kw, "keyword `{kw}` must be escaped");
+            assert!(
+                slug.ends_with("_trk"),
+                "unexpected slug `{slug}` for `{kw}`"
+            );
+        }
+
+        // End-to-end compilation with keyword project/track names and >128-byte track name.
+        let long_name = "verylongtrackname_".repeat(12);
+        let mut name_meta_long = vec![0xFF, 0x03];
+        write_vlq(&mut name_meta_long, long_name.len() as u64);
+        name_meta_long.extend_from_slice(long_name.as_bytes());
+        let trk1 = track_chunk(&[
+            (
+                0,
+                &[
+                    0xFF, 0x03, 10, b'i', b'n', b's', b't', b'r', b'u', b'm', b'e', b'n', b't',
+                ],
+            ),
+            (0, &[0x90, 60, 100]),
+            (480, &[0x80, 60, 0]),
+        ]);
+        let trk2 = track_chunk(&[
+            (
+                0,
+                &[0xFF, 0x03, 7, b'h', b'a', b'r', b'm', b'o', b'n', b'y'],
+            ),
+            (0, &[0x91, 64, 100]),
+            (480, &[0x81, 64, 0]),
+        ]);
+        let trk3 = track_chunk(&[
+            (0, &name_meta_long),
+            (0, &[0x92, 67, 100]),
+            (480, &[0x82, 67, 0]),
+        ]);
+        let smf = make_smf(1, 480, &[trk1, trk2, trk3]);
+        let res =
+            midi_bytes_to_maac_source(&smf, "library").expect("import with keywords & long id");
+        let bundle = SourceBundle::new("main.maac", res.source);
+        compile_bundle_artifact_with_limits(&bundle, &PlanLimits::default())
+            .expect("emitted .maac with keywords and long track names must compile");
+    }
+
+    #[test]
+    fn late_initial_tempo_preserves_smf_default_120_bpm_at_zero() {
+        let conductor = track_chunk(&[
+            (1920, &[0xFF, 0x51, 0x03, 0x0A, 0x2C, 0x2B]), // 90 BPM starting at 4q
+        ]);
+        let notes = track_chunk(&[
+            (0, &[0x90, 60, 100]),
+            (480, &[0x80, 60, 0]),
+            (1920, &[0x90, 64, 100]),
+            (2400, &[0x80, 64, 0]),
+        ]);
+        let smf = make_smf(1, 480, &[conductor, notes]);
+        let parsed = parse_smf(&smf).expect("parse late tempo");
+        assert!((parsed.initial_bpm - 120.0).abs() < 1e-6);
+        assert_eq!(parsed.tempo_changes.len(), 2);
+        assert!((parsed.tempo_changes[0].0 - 0.0).abs() < 1e-6);
+        assert!((parsed.tempo_changes[0].1 - 120.0).abs() < 1e-6);
+        assert!((parsed.tempo_changes[1].0 - 4.0).abs() < 1e-6);
+        assert!((parsed.tempo_changes[1].1 - 90.0).abs() < 0.1);
+
+        let res = midi_bytes_to_maac_source(&smf, "late_tempo").expect("import late tempo");
+        assert!(res.source.contains("(0q, 120bpm, step), (4q, 90bpm, step)"));
+        let bundle = SourceBundle::new("main.maac", res.source);
+        compile_bundle_artifact_with_limits(&bundle, &PlanLimits::default())
+            .expect("late tempo score must compile");
+    }
+
+    #[test]
+    fn decimates_continuous_tempo_curve_to_max_source_tempo_points() {
+        let mut tempo_msgs: Vec<(u64, [u8; 6])> = Vec::new();
+        for i in 0..5_000u64 {
+            // Vary by >= 0.5 BPM each step so deduplication keeps > 4096 raw points before decimation.
+            let step = (i % 200) as f64;
+            let bpm = 60.0
+                + if (i / 200) % 2 == 0 {
+                    step
+                } else {
+                    200.0 - step
+                } * 0.5;
+            let us = (60_000_000.0 / bpm).round() as u32;
+            tempo_msgs.push((
+                i * 10, // every 1/48q at 480 TPQ
+                [
+                    0xFF,
+                    0x51,
+                    0x03,
+                    ((us >> 16) & 0xFF) as u8,
+                    ((us >> 8) & 0xFF) as u8,
+                    (us & 0xFF) as u8,
+                ],
+            ));
+        }
+        let refs: Vec<(u64, &[u8])> = tempo_msgs.iter().map(|(t, b)| (*t, b.as_slice())).collect();
+        let conductor = track_chunk(&refs);
+        let notes = track_chunk(&[(0, &[0x90, 60, 100]), (480, &[0x80, 60, 0])]);
+        let smf = make_smf(1, 480, &[conductor, notes]);
+
+        let parsed = parse_smf(&smf).expect("parse dense tempo curve");
+        assert!(parsed.tempo_changes.len() <= MAX_SOURCE_TEMPO_POINTS);
+        assert_eq!(parsed.tempo_changes.len(), MAX_SOURCE_TEMPO_POINTS);
+        assert!((parsed.tempo_changes[0].0 - 0.0).abs() < 1e-6);
+        assert!(parsed.tempo_changes.windows(2).all(|w| w[1].0 > w[0].0));
+
+        let res = midi_bytes_to_maac_source(&smf, "dense_tempo").expect("import dense tempo");
+        let bundle = SourceBundle::new("main.maac", res.source);
+        compile_bundle_artifact_with_limits(&bundle, &PlanLimits::song())
+            .expect("decimated tempo score must compile within MAX_SOURCE_TEMPO_POINTS");
+    }
+
+    #[test]
+    fn splits_format1_multichannel_non_drum_track_preserving_programs() {
+        let multi = track_chunk(&[
+            (0, &[0xFF, 0x03, 5, b'M', b'u', b'l', b't', b'i']),
+            (0, &[0xC0, 48]), // ch 0 -> strings
+            (0, &[0xC1, 33]), // ch 1 -> bass
+            (0, &[0x90, 72, 100]),
+            (480, &[0x80, 72, 0]),
+            (0, &[0x91, 40, 100]),
+            (480, &[0x81, 40, 0]),
+        ]);
+        let smf = make_smf(1, 480, &[multi]);
+        let parsed = parse_smf(&smf).expect("parse format 1 multi-channel track");
+        assert_eq!(parsed.tracks.len(), 2);
+        assert_eq!(parsed.tracks[0].channel, 0);
+        assert_eq!(parsed.tracks[0].program, Some(48));
+        assert_eq!(parsed.tracks[0].notes.len(), 1);
+        assert_eq!(parsed.tracks[0].notes[0].pitch, 72);
+        assert_eq!(parsed.tracks[1].channel, 1);
+        assert_eq!(parsed.tracks[1].program, Some(33));
+        assert_eq!(parsed.tracks[1].notes.len(), 1);
+        assert_eq!(parsed.tracks[1].notes[0].pitch, 40);
+
+        let res = midi_bytes_to_maac_source(&smf, "multi_ch").expect("import multi-channel");
+        assert_eq!(res.track_count, 2);
+        assert_eq!(res.tracks[0].instrument, "violins");
+        assert_eq!(res.tracks[1].instrument, "bass");
+        let bundle = SourceBundle::new("main.maac", res.source);
+        compile_bundle_artifact_with_limits(&bundle, &PlanLimits::default())
+            .expect("split multi-channel score must compile");
+    }
+
+    #[test]
+    fn resets_running_status_on_meta_and_sysex_events() {
+        for separator in [
+            vec![0xFF, 0x01, 0x02, b'o', b'k'], // Meta event
+            vec![0xF0, 0x02, 0x7E, 0xF7],       // SysEx F0
+            vec![0xF7, 0x02, 0x7E, 0xF7],       // SysEx F7
+        ] {
+            let mut body = Vec::new();
+            // Valid Note On + running-status Note Off (vel 0) on pitch 60.
+            body.extend_from_slice(&[0x00, 0x90, 60, 100]);
+            body.extend_from_slice(&[0x60, 60, 0]);
+            // Meta or SysEx event cancels running status per SMF spec.
+            body.push(0x00);
+            body.extend_from_slice(&separator);
+            // Bare data bytes with no status must NOT be parsed as Note On 64.
+            body.extend_from_slice(&[0x60, 64, 100, 0x60, 64, 0, 0x00, 0xFF, 0x2F, 0x00]);
+            let mut trk = Vec::new();
+            trk.extend_from_slice(b"MTrk");
+            trk.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            trk.extend_from_slice(&body);
+            let smf = make_smf(1, 480, &[trk]);
+            let parsed = parse_smf(&smf).expect("parse track with running status reset");
+            assert_eq!(parsed.tracks.len(), 1);
+            assert_eq!(parsed.tracks[0].notes.len(), 1);
+            assert_eq!(parsed.tracks[0].notes[0].pitch, 60);
+        }
     }
 }

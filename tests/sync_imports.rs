@@ -123,7 +123,7 @@ place p_bells { pattern = &winter_chimes; track = &tr_bells; at = 0q; }
     fs::write(&morning_path, morning_src).unwrap();
     fs::write(&winter_path, winter_src).unwrap();
 
-    // 1. --check fails with E_HASH and modifies zero files.
+    // 1. --check fails with E_HASH, emits machine-readable sync_imports report, and modifies zero files.
     let check_stale = run_maac(&[
         "--json",
         "sync-imports",
@@ -132,7 +132,20 @@ place p_bells { pattern = &winter_chimes; track = &tr_bells; at = 0q; }
     ]);
     assert!(!check_stale.status.success());
     let stale_json: Value = serde_json::from_slice(&check_stale.stdout).unwrap();
+    assert_eq!(stale_json["ok"], false);
     assert_eq!(stale_json["code"], "E_HASH");
+    assert_eq!(stale_json["sync_imports"]["check_only"], true);
+    assert_eq!(stale_json["sync_imports"]["files_scanned"], 3);
+    assert_eq!(stale_json["sync_imports"]["files_updated"], 2);
+    assert_eq!(stale_json["sync_imports"]["pins_checked"], 2);
+    assert_eq!(stale_json["sync_imports"]["pins_updated"], 2);
+    let stale_updates = stale_json["sync_imports"]["updates"]
+        .as_array()
+        .expect("check --json must include structured updates list");
+    assert_eq!(stale_updates.len(), 2);
+    assert!(stale_updates
+        .iter()
+        .all(|u| u["kind"] == "import" && u["target"] == "shared/town_theme.maac"));
     assert_eq!(fs::read_to_string(&morning_path).unwrap(), morning_src);
     assert_eq!(fs::read_to_string(&winter_path).unwrap(), winter_src);
 
@@ -563,4 +576,17 @@ audio c {{ asset = &take; at = 0q; source = [0frame, 4frame]; mode = rate; track
             String::from_utf8_lossy(&chk.stderr)
         );
     }
+}
+
+#[test]
+fn sync_imports_rejects_inferred_filesystem_root() {
+    let res = run_maac(&["--json", "sync-imports", "/"]);
+    assert!(!res.status.success());
+    let json: Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(json["code"], "E_REFERENCE");
+    assert!(
+        json["message"].as_str().unwrap().contains("--project-root"),
+        "expected --project-root hint, got: {}",
+        json["message"]
+    );
 }
