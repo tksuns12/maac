@@ -12,8 +12,9 @@ mod view_mixer;
 mod view_sidebar;
 mod view_workspace;
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -96,7 +97,7 @@ use crate::sampler_import::sfz::parse_sfz;
 use crate::takes::{
     add_pcm_take_to_group, promote_clip_to_take_group, select_take_for_region, split_comp_region,
 };
-use crate::timeline::{track_color, ScaleGuide, TimelineAction, TimelineView};
+use crate::timeline::{track_color, ScaleGuide, TimelineAction, TimelineCache, TimelineView};
 use crate::updater::{
     auto_check_enabled, check_for_updates, download_and_schedule_update, open_release_url,
     UpdateCheckOutcome, UpdateInfo, UpdateStatus, CURRENT_VERSION, RELEASES_PAGE_PREFIX,
@@ -138,8 +139,10 @@ pub struct StudioApp {
 
     // Direct editing & transactional history
     selected_note_address: Option<String>,
+    selected_note_idx: Cell<Option<usize>>,
     selected_notes: HashSet<String>,
     selected_hit_address: Option<String>,
+    selected_hit_idx: Cell<Option<usize>>,
     selected_note_info: Option<NoteSourceInfo>,
     velocity_draft: Option<f32>,
 
@@ -177,6 +180,7 @@ pub struct StudioApp {
     cached_highlight: Option<SourceHighlight>,
     cached_unsaved_diff: DiffSummary,
     cached_changed_lines: HashSet<usize>,
+    cached_code_view: view_code::CachedCodeView,
     external_change: Option<ExternalChange>,
 
     // AI + Human Live Collaboration (Chat, Review Pins, Shared Focus, Audio Telemetry, A/B)
@@ -218,6 +222,7 @@ pub struct StudioApp {
     zoom: f32,
     scroll: f32,
     peaks: (f32, f32),
+    timeline_cache: TimelineCache,
 
     // Export
     exporting: bool,
@@ -253,6 +258,7 @@ pub struct StudioApp {
     analysis: Option<AnalysisSummary>,
     analysis_error: Option<String>,
     recent_projects: Vec<RecentProject>,
+    recent_exists_cache: RefCell<HashMap<PathBuf, bool>>,
     show_recent_picker: bool,
     drag_hover_path: Option<PathBuf>,
     show_audio_devices: bool,
@@ -285,6 +291,13 @@ impl StudioApp {
         )));
         let preview_service =
             TrackPreviewService::new(audio.preview_handle(), Arc::clone(&host_rack));
+        let recent_projects = load_recent_projects();
+        let recent_exists_cache = RefCell::new(
+            recent_projects
+                .iter()
+                .map(|entry| (entry.path.clone(), entry.path.is_file()))
+                .collect(),
+        );
         let mut app = Self {
             audio,
             project: None,
@@ -300,8 +313,10 @@ impl StudioApp {
             compile_error: None,
             last_reload_note: None,
             selected_note_address: None,
+            selected_note_idx: Cell::new(None),
             selected_notes: HashSet::new(),
             selected_hit_address: None,
+            selected_hit_idx: Cell::new(None),
             selected_note_info: None,
             velocity_draft: None,
             show_automation: true,
@@ -331,6 +346,7 @@ impl StudioApp {
             cached_highlight: None,
             cached_unsaved_diff: DiffSummary::default(),
             cached_changed_lines: HashSet::new(),
+            cached_code_view: view_code::CachedCodeView::default(),
             external_change: None,
             show_collab: true,
             sidebar_tab: SidebarTab::Ai,
@@ -368,6 +384,7 @@ impl StudioApp {
             zoom: 1.0,
             scroll: 0.0,
             peaks: (0.0, 0.0),
+            timeline_cache: TimelineCache::new(),
             exporting: false,
             audition_mode: AuditionMode::TrackTimbre,
             preview_service,
@@ -396,7 +413,8 @@ impl StudioApp {
             analyzing: false,
             analysis: None,
             analysis_error: None,
-            recent_projects: load_recent_projects(),
+            recent_projects,
+            recent_exists_cache,
             show_recent_picker: false,
             drag_hover_path: None,
             show_audio_devices: false,
@@ -440,6 +458,86 @@ impl StudioApp {
         }
         let task = Task::batch(startup_tasks);
         (app, task)
+    }
+
+    pub(super) const ACTIVE_TICK_INTERVAL: Duration = Duration::from_millis(16);
+    pub(super) const IDLE_TICK_INTERVAL: Duration = Duration::from_millis(200);
+
+    pub(super) fn has_open_plugin_ui(&self) -> bool {
+        self.plugin_slots.iter().any(|s| s.native_ui_open)
+    }
+
+    /// Adaptive `Tick` cadence: run at 60 Hz (`16 ms`) only when actively
+    /// playing, recording, animating count-in, receiving live MIDI input, or
+    /// pumping an open native plugin UI window; drop to `200 ms` when idle.
+    pub(super) fn tick_interval(&self) -> Duration {
+        let active = self.audio.is_playing()
+            || self.mic_recorder.is_some()
+            || self.midi_record_mode != MidiRecordMode::Off
+            || self.count_in.is_some()
+            || self.has_open_plugin_ui()
+            || self.midi.connected_port_name().is_some();
+        if active {
+            Self::ACTIVE_TICK_INTERVAL
+        } else {
+            Self::IDLE_TICK_INTERVAL
+        }
+    }
+
+    /// Cached file-existence check for recent-project entries so `view()` does
+    /// not issue repeated `stat()` syscalls at 60 Hz.
+    pub(super) fn recent_entry_exists(&self, path: &Path) -> bool {
+        if let Some(&exists) = self.recent_exists_cache.borrow().get(path) {
+            return exists;
+        }
+        let exists = path.is_file();
+        let mut cache = self.recent_exists_cache.borrow_mut();
+        if cache.len() >= 64 {
+            let active: HashSet<&Path> = self
+                .recent_projects
+                .iter()
+                .map(|e| e.path.as_path())
+                .collect();
+            cache.retain(|p, _| active.contains(p.as_path()));
+        }
+        cache.insert(path.to_path_buf(), exists);
+        exists
+    }
+
+    /// O(1) self-validating cached lookup for the currently selected note.
+    pub(super) fn selected_note<'a>(
+        &self,
+        proj: &'a ProjectData,
+    ) -> Option<&'a crate::project::RollNote> {
+        let addr = self.selected_note_address.as_deref()?;
+        if let Some(idx) = self.selected_note_idx.get() {
+            if let Some(note) = proj.notes.get(idx) {
+                if note.address == addr {
+                    return Some(note);
+                }
+            }
+        }
+        let found = proj.notes.iter().position(|n| n.address == addr);
+        self.selected_note_idx.set(found);
+        found.map(|idx| &proj.notes[idx])
+    }
+
+    /// O(1) self-validating cached lookup for the currently selected drum hit.
+    pub(super) fn selected_hit<'a>(
+        &self,
+        proj: &'a ProjectData,
+    ) -> Option<&'a crate::project::RollHit> {
+        let addr = self.selected_hit_address.as_deref()?;
+        if let Some(idx) = self.selected_hit_idx.get() {
+            if let Some(hit) = proj.hits.get(idx) {
+                if hit.address == addr {
+                    return Some(hit);
+                }
+            }
+        }
+        let found = proj.hits.iter().position(|h| h.address == addr);
+        self.selected_hit_idx.set(found);
+        found.map(|idx| &proj.hits[idx])
     }
 
     fn is_dirty(&self) -> bool {
@@ -500,7 +598,13 @@ impl StudioApp {
             }
         }
         if let Some(hit_addr) = self.selected_hit_address.as_deref() {
-            if let Some(hit) = proj.hits.iter().find(|h| h.address == hit_addr) {
+            if let Some((idx, hit)) = proj
+                .hits
+                .iter()
+                .enumerate()
+                .find(|(_, h)| h.address == hit_addr)
+            {
+                self.selected_hit_idx.set(Some(idx));
                 let info = inspect_note_in_bundle(&proj.bundle, &hit.source_path);
                 self.velocity_draft = info
                     .as_ref()
@@ -511,15 +615,25 @@ impl StudioApp {
                 return;
             } else {
                 self.selected_hit_address = None;
+                self.selected_hit_idx.set(None);
             }
+        } else {
+            self.selected_hit_idx.set(None);
         }
         let Some(addr) = self.selected_note_address.as_deref() else {
+            self.selected_note_idx.set(None);
             self.selected_note_info = None;
             self.velocity_draft = None;
             self.refresh_code_cache();
             return;
         };
-        if let Some(note) = proj.notes.iter().find(|n| n.address == addr) {
+        if let Some((idx, note)) = proj
+            .notes
+            .iter()
+            .enumerate()
+            .find(|(_, n)| n.address == addr)
+        {
+            self.selected_note_idx.set(Some(idx));
             let info = inspect_note_in_bundle(&proj.bundle, &note.source_path);
             self.velocity_draft = info
                 .as_ref()
@@ -528,6 +642,7 @@ impl StudioApp {
             self.selected_note_info = info;
         } else {
             self.selected_note_address = None;
+            self.selected_note_idx.set(None);
             self.selected_note_info = None;
             self.velocity_draft = None;
         }
@@ -539,12 +654,14 @@ impl StudioApp {
             self.cached_highlight = None;
             self.cached_unsaved_diff = DiffSummary::default();
             self.cached_changed_lines.clear();
+            self.cached_code_view = view_code::CachedCodeView::default();
             return;
         };
         let Some(current) = proj.bundle.sources.get(&proj.bundle.entry) else {
             self.cached_highlight = None;
             self.cached_unsaved_diff = DiffSummary::default();
             self.cached_changed_lines.clear();
+            self.cached_code_view = view_code::CachedCodeView::default();
             return;
         };
 
@@ -580,6 +697,12 @@ impl StudioApp {
             self.cached_unsaved_diff = DiffSummary::default();
             self.cached_changed_lines.clear();
         }
+        self.cached_code_view = view_code::CachedCodeView::build(
+            current,
+            self.cached_highlight.as_ref(),
+            &self.cached_changed_lines,
+            self.code_focused_only,
+        );
     }
 
     fn begin_open_project(&mut self, path: PathBuf) -> Task<Message> {
@@ -742,11 +865,19 @@ impl StudioApp {
     }
 
     fn audible_track_flags(&self, proj: &ProjectData) -> Vec<bool> {
-        let muted = self.effective_muted_nodes(proj);
-        proj.tracks
-            .iter()
-            .map(|t| !muted.contains(&t.name))
-            .collect()
+        if !self.solo_tracks.is_empty() {
+            proj.tracks
+                .iter()
+                .map(|t| self.solo_tracks.contains(&t.name))
+                .collect()
+        } else if self.muted_tracks.is_empty() {
+            vec![true; proj.tracks.len()]
+        } else {
+            proj.tracks
+                .iter()
+                .map(|t| !self.muted_tracks.contains(&t.name))
+                .collect()
+        }
     }
 
     fn apply_live_mutes(&self) {

@@ -172,17 +172,9 @@ impl StudioApp {
         // Direct note / chord / hit / automation selection inspector.
         if self.selected_notes.len() > 1 {
             col = col.push(self.view_batch_notes_inspector(proj));
-        } else if let Some(note) = self
-            .selected_note_address
-            .as_deref()
-            .and_then(|addr| proj.notes.iter().find(|n| n.address == addr))
-        {
+        } else if let Some(note) = self.selected_note(proj) {
             col = col.push(self.view_single_note_inspector(proj, note));
-        } else if let Some(hit) = self
-            .selected_hit_address
-            .as_deref()
-            .and_then(|addr| proj.hits.iter().find(|h| h.address == addr))
-        {
+        } else if let Some(hit) = self.selected_hit(proj) {
             col = col.push(self.view_drum_hit_inspector(proj, hit));
         } else if let Some((lane_idx, point_idx)) = self.selected_auto_point {
             if let Some(lane) = proj.automations.get(lane_idx) {

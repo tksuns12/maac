@@ -83,7 +83,7 @@ impl StudioApp {
         );
         for entry in self.recent_projects.iter().take(6) {
             let is_current = current_path == Some(entry.path.as_path());
-            let label = if entry.path.is_file() {
+            let label = if self.recent_entry_exists(&entry.path) {
                 entry.title.clone()
             } else {
                 format!("{} (missing)", entry.title)
@@ -822,7 +822,7 @@ impl StudioApp {
                 .align_y(Alignment::Center),
             );
             for entry in self.recent_projects.iter().take(5) {
-                let exists = entry.path.is_file();
+                let exists = self.recent_entry_exists(&entry.path);
                 let parent_str = display_short_parent(&entry.path);
                 let title = if exists {
                     entry.title.clone()
@@ -1282,26 +1282,14 @@ impl StudioApp {
             self.view_mixer_console(proj)
         } else {
             let selected_source_path = self
-                .selected_note_address
-                .as_deref()
-                .and_then(|addr| {
-                    proj.notes
-                        .iter()
-                        .find(|n| n.address == addr)
-                        .map(|n| n.source_path.as_slice())
-                })
-                .or_else(|| {
-                    self.selected_hit_address.as_deref().and_then(|addr| {
-                        proj.hits
-                            .iter()
-                            .find(|h| h.address == addr)
-                            .map(|h| h.source_path.as_slice())
-                    })
-                });
+                .selected_note(proj)
+                .map(|n| n.source_path.as_slice())
+                .or_else(|| self.selected_hit(proj).map(|h| h.source_path.as_slice()));
 
             Element::from(
                 canvas(TimelineView {
                     project: proj,
+                    cache: &self.timeline_cache,
                     visible_tracks: &self.visible_tracks,
                     audible_tracks,
                     selected_notes: &self.selected_notes,

@@ -8,6 +8,8 @@
 use std::f64::consts::TAU;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, SampleRate, Stream, StreamConfig};
@@ -17,6 +19,229 @@ const SCRATCH_FRAMES: usize = 4_096;
 const PREVIEW_QUEUE_CAP: usize = 64;
 const MAX_PREVIEW_VOICES: usize = 16;
 const MAX_CLIP_VOICES: usize = 8;
+const RETIRE_QUEUE_CAP: usize = 64;
+const LOCAL_RETIRE_CAP: usize = 32;
+
+/// Heap-owned `Arc` payloads retired by the real-time audio callback so their
+/// final reference count decrement and deallocation happen off the RT thread.
+#[allow(dead_code)]
+enum RetiredArc {
+    ClipSamples(Arc<Vec<[f64; 2]>>),
+    MetronomeBeats(Arc<Vec<MetronomeBeat>>),
+}
+
+struct RetireQueue {
+    buf: [Option<RetiredArc>; RETIRE_QUEUE_CAP],
+    len: usize,
+}
+
+impl RetireQueue {
+    fn new() -> Self {
+        Self {
+            buf: std::array::from_fn(|_| None),
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, item: RetiredArc) -> Result<(), RetiredArc> {
+        if self.len >= RETIRE_QUEUE_CAP {
+            return Err(item);
+        }
+        self.buf[self.len] = Some(item);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn take_all(&mut self, out: &mut [Option<RetiredArc>; RETIRE_QUEUE_CAP]) -> usize {
+        let count = self.len;
+        for i in 0..count {
+            out[i] = self.buf[i].take();
+        }
+        self.len = 0;
+        count
+    }
+}
+
+/// Callback-local bounded staging buffer so retiring an `Arc` never needs a
+/// lock inline and survives occasional `try_lock` contention without dropping
+/// on the real-time audio thread.
+struct PendingRetire {
+    buf: [Option<RetiredArc>; LOCAL_RETIRE_CAP],
+    len: usize,
+}
+
+impl PendingRetire {
+    fn new() -> Self {
+        Self {
+            buf: std::array::from_fn(|_| None),
+            len: 0,
+        }
+    }
+
+    fn push_clip(&mut self, samples: Arc<Vec<[f64; 2]>>) {
+        self.push(RetiredArc::ClipSamples(samples));
+    }
+
+    fn push_beats(&mut self, beats: Arc<Vec<MetronomeBeat>>) {
+        self.push(RetiredArc::MetronomeBeats(beats));
+    }
+
+    fn push(&mut self, item: RetiredArc) {
+        if self.len < LOCAL_RETIRE_CAP {
+            self.buf[self.len] = Some(item);
+            self.len += 1;
+        }
+        // Only if the local staging queue is completely saturated does `item`
+        // fall out of scope here.
+    }
+
+    fn flush_into(&mut self, state: &AudioState) {
+        if self.len == 0 {
+            return;
+        }
+        let Ok(mut q) = state.retire_queue.try_lock() else {
+            return;
+        };
+        let mut moved = 0usize;
+        let mut pushed_any = false;
+        while moved < self.len {
+            let Some(item) = self.buf[moved].take() else {
+                moved += 1;
+                continue;
+            };
+            match q.push(item) {
+                Ok(()) => {
+                    moved += 1;
+                    pushed_any = true;
+                }
+                Err(returned) => {
+                    self.buf[moved] = Some(returned);
+                    break;
+                }
+            }
+        }
+        if pushed_any {
+            state.has_retired.store(true, Ordering::Release);
+        }
+        if moved > 0 {
+            let remaining = self.len - moved;
+            for i in 0..remaining {
+                self.buf[i] = self.buf[moved + i].take();
+            }
+            self.len = remaining;
+        }
+    }
+}
+
+/// Lock-free, allocation-free SPSC ring buffer for real-time audio capture.
+///
+/// Uses `AtomicU32` bit-patterns guarded by Release/Acquire `write`/`read`
+/// cursors so the `cpal` input callback never locks or allocates and no
+/// `unsafe` code is required.
+struct SpscF32Ring {
+    slots: Box<[AtomicU32]>,
+    mask: usize,
+    write: AtomicUsize,
+    read: AtomicUsize,
+    dropped: AtomicU64,
+}
+
+impl SpscF32Ring {
+    fn new(min_capacity: usize) -> Self {
+        let cap = min_capacity.max(2).next_power_of_two();
+        let slots: Vec<AtomicU32> = (0..cap).map(|_| AtomicU32::new(0)).collect();
+        Self {
+            slots: slots.into_boxed_slice(),
+            mask: cap - 1,
+            write: AtomicUsize::new(0),
+            read: AtomicUsize::new(0),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Convert and push interleaved input samples directly into the ring while
+    /// tracking the block peak. Keeps channel alignment intact on rare overrun
+    /// by clamping writes to whole frames (`channels` multiples).
+    fn push_mapped_and_peak<T: Copy>(
+        &self,
+        data: &[T],
+        channels: usize,
+        mut to_f32: impl FnMut(T) -> f32,
+    ) -> (usize, f32) {
+        let ch = channels.max(1);
+        let w = self.write.load(Ordering::Relaxed);
+        let r = self.read.load(Ordering::Acquire);
+        let used = w.wrapping_sub(r);
+        let free = self.slots.len().saturating_sub(used);
+        let max_samples = (free / ch) * ch;
+        let whole_input = (data.len() / ch) * ch;
+        let to_write = whole_input.min(max_samples);
+
+        let mut peak = 0.0_f32;
+        for (i, &raw) in data.iter().enumerate() {
+            let v = to_f32(raw);
+            let a = v.abs();
+            if a.is_finite() && a > peak {
+                peak = a;
+            }
+            if i < to_write {
+                self.slots[w.wrapping_add(i) & self.mask].store(v.to_bits(), Ordering::Relaxed);
+            }
+        }
+        if to_write > 0 {
+            self.write
+                .store(w.wrapping_add(to_write), Ordering::Release);
+        }
+        if whole_input > to_write {
+            self.dropped
+                .fetch_add((whole_input - to_write) as u64, Ordering::Relaxed);
+        }
+        (to_write, peak.min(1.0))
+    }
+
+    fn drain_into(&self, dst: &mut Vec<f32>) -> usize {
+        let r = self.read.load(Ordering::Relaxed);
+        let w = self.write.load(Ordering::Acquire);
+        let avail = w.wrapping_sub(r).min(self.slots.len());
+        if avail == 0 {
+            return 0;
+        }
+        dst.reserve(avail);
+        for i in 0..avail {
+            let bits = self.slots[r.wrapping_add(i) & self.mask].load(Ordering::Relaxed);
+            dst.push(f32::from_bits(bits));
+        }
+        self.read.store(r.wrapping_add(avail), Ordering::Release);
+        avail
+    }
+
+    #[cfg(test)]
+    fn dropped_samples(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+trait AudioSource {
+    fn channels(&self) -> usize;
+    fn read(&self, out: &mut [f64]) -> usize;
+}
+
+impl AudioSource for Playback {
+    #[inline]
+    fn channels(&self) -> usize {
+        Playback::channels(self)
+    }
+
+    #[inline]
+    fn read(&self, out: &mut [f64]) -> usize {
+        Playback::read(self, out)
+    }
+}
 
 /// A pre-rendered stereo audio clip (e.g. a real MaaC track note, drum hit,
 /// or hosted plugin preview) played inside the audio callback with zero allocs.
@@ -148,8 +373,9 @@ impl PreviewClipPlayer {
         self.voices.iter().any(|v| v.active)
     }
 
-    fn trigger(&mut self, clip: PreviewClip, tag: u8, sustained: bool) {
+    fn trigger(&mut self, clip: PreviewClip, tag: u8, sustained: bool, retire: &mut PendingRetire) {
         if clip.samples.is_empty() {
+            retire.push_clip(clip.samples);
             return;
         }
         self.seq = self.seq.wrapping_add(1);
@@ -171,6 +397,9 @@ impl PreviewClipPlayer {
                 .unwrap_or(0)
         });
 
+        if let Some(old_samples) = self.voices[slot].samples.take() {
+            retire.push_clip(old_samples);
+        }
         self.voices[slot] = ClipVoice {
             active: true,
             tag,
@@ -200,7 +429,7 @@ impl PreviewClipPlayer {
         }
     }
 
-    fn next_frame(&mut self) -> [f64; 2] {
+    fn next_frame(&mut self, retire: &mut PendingRetire) -> [f64; 2] {
         let mut sum_l = 0.0_f64;
         let mut sum_r = 0.0_f64;
         for v in &mut self.voices {
@@ -214,14 +443,18 @@ impl PreviewClipPlayer {
             let idx = v.pos as usize;
             if idx >= buf.len() {
                 v.active = false;
-                v.samples = None;
+                if let Some(old_samples) = v.samples.take() {
+                    retire.push_clip(old_samples);
+                }
                 continue;
             }
             if v.releasing {
                 v.env *= self.release_mul;
                 if v.env < 1e-4 {
                     v.active = false;
-                    v.samples = None;
+                    if let Some(old_samples) = v.samples.take() {
+                        retire.push_clip(old_samples);
+                    }
                     continue;
                 }
             }
@@ -467,6 +700,8 @@ struct AudioState {
     playback: Mutex<Option<Arc<Playback>>>,
     preview_queue: Mutex<PreviewQueue>,
     has_preview_cmds: AtomicBool,
+    retire_queue: Mutex<RetireQueue>,
+    has_retired: AtomicBool,
     midi_direct_synth: AtomicBool,
     playing: AtomicBool,
     gain_bits: AtomicU32,
@@ -483,6 +718,59 @@ struct AudioState {
     current_audio_frame: AtomicU64,
     loop_start: AtomicU64,
     loop_end: AtomicU64,
+}
+
+impl AudioState {
+    fn new(preferred_rate: u32) -> Self {
+        Self {
+            playback: Mutex::new(None),
+            preview_queue: Mutex::new(PreviewQueue::new()),
+            has_preview_cmds: AtomicBool::new(false),
+            retire_queue: Mutex::new(RetireQueue::new()),
+            has_retired: AtomicBool::new(false),
+            midi_direct_synth: AtomicBool::new(false),
+            playing: AtomicBool::new(false),
+            gain_bits: AtomicU32::new(0.85_f32.to_bits()),
+            peak_left_bits: AtomicU32::new(0.0_f32.to_bits()),
+            peak_right_bits: AtomicU32::new(0.0_f32.to_bits()),
+            plan_rate: AtomicU32::new(preferred_rate.max(1)),
+            plan_channels: AtomicUsize::new(2),
+            metronome_enabled: AtomicBool::new(false),
+            metronome_beats: Mutex::new(Arc::new(Vec::new())),
+            metronome_beats_gen: AtomicU64::new(0),
+            transport_sync_frame: AtomicU64::new(0),
+            transport_sync_gen: AtomicU64::new(0),
+            current_audio_frame: AtomicU64::new(0),
+            loop_start: AtomicU64::new(0),
+            loop_end: AtomicU64::new(0),
+        }
+    }
+
+    /// Drop any `Arc`s retired by the real-time audio callback on a non-RT thread
+    /// and strictly outside the retire queue mutex.
+    fn drain_retired(&self) {
+        if !self.has_retired.load(Ordering::Acquire) {
+            return;
+        }
+        let mut local: [Option<RetiredArc>; RETIRE_QUEUE_CAP] = std::array::from_fn(|_| None);
+        if let Ok(mut q) = self.retire_queue.lock() {
+            q.take_all(&mut local);
+            self.has_retired.store(false, Ordering::Release);
+        }
+        drop(local);
+    }
+
+    fn sync_transport(&self, frame: u64, loop_range: Option<(u64, u64)>) {
+        let (ls, le) = loop_range.unwrap_or((0, 0));
+        self.loop_start.store(ls, Ordering::Release);
+        self.loop_end.store(le, Ordering::Release);
+        self.transport_sync_frame.store(frame, Ordering::Release);
+        // Bump generation BEFORE publishing `current_audio_frame` so an
+        // in-flight callback sees the generation change and does not clobber
+        // the seek target with its stale `local_frame`.
+        self.transport_sync_gen.fetch_add(1, Ordering::AcqRel);
+        self.current_audio_frame.store(frame, Ordering::Release);
+    }
 }
 
 #[derive(Clone)]
@@ -509,6 +797,7 @@ impl PreviewHandle {
 
     /// Trigger a pre-rendered stereo audio clip (real track timbre / drum hit / plugin).
     pub fn play_clip(&self, clip: PreviewClip, tag: u8, sustained: bool) {
+        self.state.drain_retired();
         self.push_preview_cmd(PreviewCmd::PlayClip {
             clip,
             tag,
@@ -601,26 +890,7 @@ impl AudioEngine {
     }
 
     pub fn new(preferred_rate: u32) -> Self {
-        let state = Arc::new(AudioState {
-            playback: Mutex::new(None),
-            preview_queue: Mutex::new(PreviewQueue::new()),
-            has_preview_cmds: AtomicBool::new(false),
-            midi_direct_synth: AtomicBool::new(false),
-            playing: AtomicBool::new(false),
-            gain_bits: AtomicU32::new(0.85_f32.to_bits()),
-            peak_left_bits: AtomicU32::new(0.0_f32.to_bits()),
-            peak_right_bits: AtomicU32::new(0.0_f32.to_bits()),
-            plan_rate: AtomicU32::new(preferred_rate.max(1)),
-            plan_channels: AtomicUsize::new(2),
-            metronome_enabled: AtomicBool::new(false),
-            metronome_beats: Mutex::new(Arc::new(Vec::new())),
-            metronome_beats_gen: AtomicU64::new(0),
-            transport_sync_frame: AtomicU64::new(0),
-            transport_sync_gen: AtomicU64::new(0),
-            current_audio_frame: AtomicU64::new(0),
-            loop_start: AtomicU64::new(0),
-            loop_end: AtomicU64::new(0),
-        });
+        let state = Arc::new(AudioState::new(preferred_rate));
 
         match open_stream_on(Arc::clone(&state), preferred_rate, None) {
             Ok((stream, label, rate, channels)) => Self {
@@ -704,27 +974,19 @@ impl AudioEngine {
     }
 
     pub fn set_metronome_beats(&self, beats: Vec<MetronomeBeat>) {
-        if let Ok(mut guard) = self.state.metronome_beats.lock() {
-            *guard = Arc::new(beats);
+        let prev = self.state.metronome_beats.lock().ok().map(|mut guard| {
+            let old = std::mem::replace(&mut *guard, Arc::new(beats));
             self.state
                 .metronome_beats_gen
                 .fetch_add(1, Ordering::Release);
-        }
+            old
+        });
+        drop(prev);
+        self.state.drain_retired();
     }
 
     pub fn sync_transport(&self, frame: u64, loop_range: Option<(u64, u64)>) {
-        let (ls, le) = loop_range.unwrap_or((0, 0));
-        self.state.loop_start.store(ls, Ordering::Release);
-        self.state.loop_end.store(le, Ordering::Release);
-        self.state
-            .transport_sync_frame
-            .store(frame, Ordering::Release);
-        self.state
-            .current_audio_frame
-            .store(frame, Ordering::Release);
-        self.state
-            .transport_sync_gen
-            .fetch_add(1, Ordering::Release);
+        self.state.sync_transport(frame, loop_range);
     }
 
     pub fn set_loop_bounds(&self, loop_range: Option<(u64, u64)>) {
@@ -738,9 +1000,14 @@ impl AudioEngine {
         self.state
             .plan_channels
             .store(channels.max(1), Ordering::Release);
-        if let Ok(mut guard) = self.state.playback.lock() {
-            *guard = playback;
-        }
+        let prev = self
+            .state
+            .playback
+            .lock()
+            .ok()
+            .and_then(|mut guard| std::mem::replace(&mut *guard, playback));
+        drop(prev);
+        self.state.drain_retired();
     }
 
     pub fn set_playing(&self, playing: bool) {
@@ -771,6 +1038,7 @@ impl AudioEngine {
     }
 
     pub fn peaks(&self) -> (f32, f32) {
+        self.state.drain_retired();
         let left = f32::from_bits(self.state.peak_left_bits.load(Ordering::Relaxed));
         let right = f32::from_bits(self.state.peak_right_bits.load(Ordering::Relaxed));
         (left, right)
@@ -854,16 +1122,7 @@ fn open_stream_on(
             device
                 .build_output_stream(
                     &config,
-                    move |data: &mut [i16], _| {
-                        let len = data.len().min(tmp.len());
-                        runner.fill_f32(&mut tmp[..len]);
-                        for (dst, &src) in data[..len].iter_mut().zip(&tmp[..len]) {
-                            *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                        }
-                        if len < data.len() {
-                            data[len..].fill(0);
-                        }
-                    },
+                    move |data: &mut [i16], _| runner.fill_i16(data, &mut tmp),
                     err_fn,
                     None,
                 )
@@ -926,12 +1185,17 @@ impl RecordedAudio {
 }
 
 /// Live microphone / line-in audio recorder backed by `cpal` input streams.
+///
+/// The real-time `cpal` input callback converts samples inline into a lock-free
+/// [`SpscF32Ring`] with zero locks or allocations; a dedicated non-RT background
+/// thread drains the ring into the capture buffer.
 pub struct AudioInputRecorder {
-    _stream: Stream,
+    _stream: Option<Stream>,
+    stop_flag: Arc<AtomicBool>,
+    drain_thread: Option<JoinHandle<Vec<f32>>>,
     device_name: String,
     sample_rate: u32,
     channels: u16,
-    samples: Arc<Mutex<Vec<f32>>>,
     peak_bits: Arc<AtomicU32>,
     frames: Arc<AtomicU64>,
 }
@@ -975,11 +1239,16 @@ impl AudioInputRecorder {
         let config: StreamConfig = chosen.into();
         let sample_rate = config.sample_rate.0.max(1);
         let channels = config.channels.max(1);
+        let ch_usize = usize::from(channels);
 
-        // Pre-allocate ~30s of capture buffer to avoid reallocations while recording.
-        let samples = Arc::new(Mutex::new(Vec::<f32>::with_capacity(
-            sample_rate as usize * usize::from(channels) * 30,
-        )));
+        // ~2s lock-free SPSC ring (power-of-two, at least 65,536 samples) keeps
+        // the real-time callback allocation-free and wait-free even under jitter.
+        let ring_min = (sample_rate as usize)
+            .saturating_mul(ch_usize)
+            .saturating_mul(2)
+            .max(65_536);
+        let ring = Arc::new(SpscF32Ring::new(ring_min));
+        let stop_flag = Arc::new(AtomicBool::new(false));
         let peak_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
         let frames = Arc::new(AtomicU64::new(0));
 
@@ -987,28 +1256,19 @@ impl AudioInputRecorder {
             eprintln!("[maac-studio] audio input stream error: {err}");
         };
 
-        let ch_usize = usize::from(channels);
         let stream = match fmt {
             SampleFormat::F32 => {
-                let buf = Arc::clone(&samples);
+                let ring_tx = Arc::clone(&ring);
                 let pk = Arc::clone(&peak_bits);
                 let fr = Arc::clone(&frames);
                 device
                     .build_input_stream(
                         &config,
                         move |data: &[f32], _| {
-                            let mut peak = 0.0_f32;
-                            for &s in data {
-                                let a = s.abs();
-                                if a.is_finite() && a > peak {
-                                    peak = a;
-                                }
-                            }
-                            pk.store(peak.min(1.0).to_bits(), Ordering::Relaxed);
-                            if let Ok(mut guard) = buf.lock() {
-                                guard.extend_from_slice(data);
-                            }
-                            fr.fetch_add((data.len() / ch_usize) as u64, Ordering::Relaxed);
+                            let (written, peak) =
+                                ring_tx.push_mapped_and_peak(data, ch_usize, |s| s);
+                            pk.store(peak.to_bits(), Ordering::Relaxed);
+                            fr.fetch_add((written / ch_usize) as u64, Ordering::Relaxed);
                         },
                         err_fn,
                         None,
@@ -1016,27 +1276,19 @@ impl AudioInputRecorder {
                     .map_err(|e| format!("failed to build f32 input stream: {e}"))?
             }
             SampleFormat::I16 => {
-                let buf = Arc::clone(&samples);
+                let ring_tx = Arc::clone(&ring);
                 let pk = Arc::clone(&peak_bits);
                 let fr = Arc::clone(&frames);
                 device
                     .build_input_stream(
                         &config,
                         move |data: &[i16], _| {
-                            let mut peak = 0.0_f32;
-                            let converted: Vec<f32> = data
-                                .iter()
-                                .map(|&s| {
-                                    let v = s as f32 / i16::MAX as f32;
-                                    peak = peak.max(v.abs());
-                                    v
-                                })
-                                .collect();
-                            pk.store(peak.min(1.0).to_bits(), Ordering::Relaxed);
-                            if let Ok(mut guard) = buf.lock() {
-                                guard.extend_from_slice(&converted);
-                            }
-                            fr.fetch_add((data.len() / ch_usize) as u64, Ordering::Relaxed);
+                            let (written, peak) =
+                                ring_tx.push_mapped_and_peak(data, ch_usize, |s| {
+                                    s as f32 / i16::MAX as f32
+                                });
+                            pk.store(peak.to_bits(), Ordering::Relaxed);
+                            fr.fetch_add((written / ch_usize) as u64, Ordering::Relaxed);
                         },
                         err_fn,
                         None,
@@ -1044,27 +1296,19 @@ impl AudioInputRecorder {
                     .map_err(|e| format!("failed to build i16 input stream: {e}"))?
             }
             SampleFormat::U16 => {
-                let buf = Arc::clone(&samples);
+                let ring_tx = Arc::clone(&ring);
                 let pk = Arc::clone(&peak_bits);
                 let fr = Arc::clone(&frames);
                 device
                     .build_input_stream(
                         &config,
                         move |data: &[u16], _| {
-                            let mut peak = 0.0_f32;
-                            let converted: Vec<f32> = data
-                                .iter()
-                                .map(|&s| {
-                                    let v = (s as f32 / u16::MAX as f32) * 2.0 - 1.0;
-                                    peak = peak.max(v.abs());
-                                    v
-                                })
-                                .collect();
-                            pk.store(peak.min(1.0).to_bits(), Ordering::Relaxed);
-                            if let Ok(mut guard) = buf.lock() {
-                                guard.extend_from_slice(&converted);
-                            }
-                            fr.fetch_add((data.len() / ch_usize) as u64, Ordering::Relaxed);
+                            let (written, peak) =
+                                ring_tx.push_mapped_and_peak(data, ch_usize, |s| {
+                                    (s as f32 / u16::MAX as f32) * 2.0 - 1.0
+                                });
+                            pk.store(peak.to_bits(), Ordering::Relaxed);
+                            fr.fetch_add((written / ch_usize) as u64, Ordering::Relaxed);
                         },
                         err_fn,
                         None,
@@ -1074,16 +1318,40 @@ impl AudioInputRecorder {
             other => return Err(format!("unsupported audio input format: {other:?}")),
         };
 
-        stream
-            .play()
-            .map_err(|e| format!("failed to start audio input stream: {e}"))?;
+        // Pre-allocate ~30s on the non-RT drain thread so capture growth stays off RT.
+        let initial_cap = (sample_rate as usize)
+            .saturating_mul(ch_usize)
+            .saturating_mul(30);
+        let ring_rx = Arc::clone(&ring);
+        let stop_rx = Arc::clone(&stop_flag);
+        let drain_thread = std::thread::Builder::new()
+            .name("maac-audio-rec-drain".into())
+            .spawn(move || {
+                let mut captured = Vec::<f32>::with_capacity(initial_cap);
+                while !stop_rx.load(Ordering::Acquire) {
+                    if ring_rx.drain_into(&mut captured) == 0 {
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                }
+                ring_rx.drain_into(&mut captured);
+                captured
+            })
+            .map_err(|e| format!("failed to spawn audio recorder drain thread: {e}"))?;
+
+        if let Err(err) = stream.play() {
+            drop(stream);
+            stop_flag.store(true, Ordering::Release);
+            let _ = drain_thread.join();
+            return Err(format!("failed to start audio input stream: {err}"));
+        }
 
         Ok(Self {
-            _stream: stream,
+            _stream: Some(stream),
+            stop_flag,
+            drain_thread: Some(drain_thread),
             device_name: label,
             sample_rate,
             channels,
-            samples,
             peak_bits,
             frames,
         })
@@ -1105,31 +1373,36 @@ impl AudioInputRecorder {
         self.frames.load(Ordering::Relaxed)
     }
 
-    pub fn stop(self) -> RecordedAudio {
-        let Self {
-            _stream,
-            device_name,
-            sample_rate,
-            channels,
-            samples,
-            ..
-        } = self;
-        drop(_stream);
-        let captured = samples
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
+    pub fn stop(mut self) -> RecordedAudio {
+        // Stop and drop the RT stream BEFORE signaling the drain thread so the
+        // final drain captures every pushed sample without racing the callback.
+        drop(self._stream.take());
+        self.stop_flag.store(true, Ordering::Release);
+        let captured = self
+            .drain_thread
+            .take()
+            .and_then(|h| h.join().ok())
             .unwrap_or_default();
         RecordedAudio {
-            device_name,
-            sample_rate,
-            channels,
+            device_name: std::mem::take(&mut self.device_name),
+            sample_rate: self.sample_rate,
+            channels: self.channels,
             samples: captured,
         }
     }
 }
 
-struct CallbackRunner {
-    state: Arc<AudioState>,
+impl Drop for AudioInputRecorder {
+    fn drop(&mut self) {
+        drop(self._stream.take());
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.drain_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct CallbackCore {
     dev_rate: u32,
     dev_channels: usize,
     scratch: Vec<f64>,
@@ -1139,6 +1412,7 @@ struct CallbackRunner {
     metronome_beats: Arc<Vec<MetronomeBeat>>,
     metronome_beats_gen: u64,
     metronome_cursor: usize,
+    pending_retire: PendingRetire,
     local_frame: u64,
     seen_sync_gen: u64,
     // Smooth 5 ms de-click envelope on play/pause transitions.
@@ -1152,31 +1426,39 @@ struct CallbackRunner {
     curr_r: f64,
 }
 
+struct CallbackRunner {
+    state: Arc<AudioState>,
+    core: CallbackCore,
+}
+
 impl CallbackRunner {
     fn new(state: Arc<AudioState>, dev_rate: u32, dev_channels: usize) -> Self {
         let rate = dev_rate.max(1);
         let fade_frames = ((rate as f64) * 0.005).max(1.0);
         Self {
             state,
-            dev_rate: rate,
-            dev_channels: dev_channels.max(1),
-            // Pre-allocated for up to 8 channels * SCRATCH_FRAMES: zero allocs in callback.
-            scratch: vec![0.0; SCRATCH_FRAMES * 8],
-            preview: PreviewSynth::new(rate),
-            clips: PreviewClipPlayer::new(rate),
-            metronome: MetronomeSynth::new(rate),
-            metronome_beats: Arc::new(Vec::new()),
-            metronome_beats_gen: 0,
-            metronome_cursor: 0,
-            local_frame: 0,
-            seen_sync_gen: 0,
-            env: 0.0,
-            env_step: 1.0 / fade_frames,
-            frac_pos: 1.0,
-            prev_l: 0.0,
-            prev_r: 0.0,
-            curr_l: 0.0,
-            curr_r: 0.0,
+            core: CallbackCore {
+                dev_rate: rate,
+                dev_channels: dev_channels.max(1),
+                // Pre-allocated for up to 8 channels * SCRATCH_FRAMES: zero allocs in callback.
+                scratch: vec![0.0; SCRATCH_FRAMES * 8],
+                preview: PreviewSynth::new(rate),
+                clips: PreviewClipPlayer::new(rate),
+                metronome: MetronomeSynth::new(rate),
+                metronome_beats: Arc::new(Vec::new()),
+                metronome_beats_gen: 0,
+                metronome_cursor: 0,
+                pending_retire: PendingRetire::new(),
+                local_frame: 0,
+                seen_sync_gen: 0,
+                env: 0.0,
+                env_step: 1.0 / fade_frames,
+                frac_pos: 1.0,
+                prev_l: 0.0,
+                prev_r: 0.0,
+                curr_l: 0.0,
+                curr_r: 0.0,
+            },
         }
     }
 
@@ -1192,21 +1474,26 @@ impl CallbackRunner {
                         tag,
                         sustained,
                     } => {
-                        self.clips.trigger(clip, tag, sustained);
+                        self.core.clips.trigger(
+                            clip,
+                            tag,
+                            sustained,
+                            &mut self.core.pending_retire,
+                        );
                     }
                     PreviewCmd::MetronomeClick { accent } => {
-                        self.metronome.trigger(accent);
+                        self.core.metronome.trigger(accent);
                     }
                     PreviewCmd::NoteOff { midi } => {
-                        self.preview.apply_cmd(PreviewCmd::NoteOff { midi });
-                        self.clips.note_off(midi);
+                        self.core.preview.apply_cmd(PreviewCmd::NoteOff { midi });
+                        self.core.clips.note_off(midi);
                     }
                     PreviewCmd::AllNotesOff => {
-                        self.preview.apply_cmd(PreviewCmd::AllNotesOff);
-                        self.clips.all_notes_off();
+                        self.core.preview.apply_cmd(PreviewCmd::AllNotesOff);
+                        self.core.clips.all_notes_off();
                     }
                     other => {
-                        self.preview.apply_cmd(other);
+                        self.core.preview.apply_cmd(other);
                     }
                 }
             }
@@ -1216,25 +1503,153 @@ impl CallbackRunner {
 
     fn sync_metronome_state(&mut self) {
         let beats_gen = self.state.metronome_beats_gen.load(Ordering::Acquire);
-        if beats_gen != self.metronome_beats_gen {
+        if beats_gen != self.core.metronome_beats_gen {
             if let Ok(guard) = self.state.metronome_beats.try_lock() {
-                self.metronome_beats = Arc::clone(&guard);
-                self.metronome_beats_gen = beats_gen;
-                self.metronome_cursor = self
+                let old = std::mem::replace(&mut self.core.metronome_beats, Arc::clone(&guard));
+                self.core.pending_retire.push_beats(old);
+                self.core.metronome_beats_gen = beats_gen;
+                self.core.metronome_cursor = self
+                    .core
                     .metronome_beats
-                    .partition_point(|b| b.frame < self.local_frame);
+                    .partition_point(|b| b.frame < self.core.local_frame);
             }
         }
         let sync_gen = self.state.transport_sync_gen.load(Ordering::Acquire);
-        if sync_gen != self.seen_sync_gen {
-            self.local_frame = self.state.transport_sync_frame.load(Ordering::Acquire);
-            self.seen_sync_gen = sync_gen;
-            self.metronome_cursor = self
+        if sync_gen != self.core.seen_sync_gen {
+            self.core.local_frame = self.state.transport_sync_frame.load(Ordering::Acquire);
+            self.core.seen_sync_gen = sync_gen;
+            self.core.metronome_cursor = self
+                .core
                 .metronome_beats
-                .partition_point(|b| b.frame < self.local_frame);
+                .partition_point(|b| b.frame < self.core.local_frame);
         }
     }
 
+    fn fill_i16(&mut self, data: &mut [i16], tmp: &mut [f32]) {
+        let dev_ch = self.core.dev_channels.max(1);
+        let chunk_samples = (tmp.len() / dev_ch) * dev_ch;
+        if chunk_samples == 0 {
+            data.fill(0);
+            return;
+        }
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let remaining = data.len() - offset;
+            let whole = (remaining.min(chunk_samples) / dev_ch) * dev_ch;
+            if whole == 0 {
+                data[offset..].fill(0);
+                break;
+            }
+            self.fill_f32(&mut tmp[..whole]);
+            for (dst, &src) in data[offset..offset + whole].iter_mut().zip(&tmp[..whole]) {
+                *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            }
+            offset += whole;
+        }
+    }
+
+    fn fill_f32(&mut self, out: &mut [f32]) {
+        self.drain_preview_cmds();
+        self.sync_metronome_state();
+
+        let want_play = self.state.playing.load(Ordering::Acquire);
+        let metronome_on = self.state.metronome_enabled.load(Ordering::Acquire);
+        let overlay_active = self.core.preview.is_active()
+            || self.core.clips.is_active()
+            || self.core.metronome.is_active();
+        if !want_play && self.core.env <= 0.0 && !overlay_active {
+            out.fill(0.0);
+            self.core.pending_retire.flush_into(&self.state);
+            return;
+        }
+
+        let gain = f32::from_bits(self.state.gain_bits.load(Ordering::Relaxed)) as f64;
+        let loop_start = self.state.loop_start.load(Ordering::Acquire);
+        let loop_end = self.state.loop_end.load(Ordering::Acquire);
+        let dev_ch = self.core.dev_channels;
+        let out_frames = out.len() / dev_ch;
+
+        let mut peak_l = 0.0_f32;
+        let mut peak_r = 0.0_f32;
+
+        // 1. Render main transport playback if running or fading out.
+        let mut rendered_transport = false;
+        if want_play || self.core.env > 0.0 {
+            if let Ok(guard) = self.state.playback.try_lock() {
+                if let Some(playback) = guard.as_ref() {
+                    rendered_transport = true;
+                    let plan_rate = self.state.plan_rate.load(Ordering::Acquire).max(1);
+                    let (pl, pr) = self.core.render_source(
+                        &self.state,
+                        playback.as_ref(),
+                        out,
+                        plan_rate,
+                        want_play,
+                        metronome_on,
+                        gain,
+                        loop_start,
+                        loop_end,
+                    );
+                    peak_l = pl;
+                    peak_r = pr;
+                } else {
+                    self.core.env = 0.0;
+                }
+            }
+        }
+
+        // 2. If transport is stopped/unavailable, still render preview voices & clips cleanly.
+        if !rendered_transport {
+            if overlay_active {
+                for f in 0..out_frames {
+                    let ov = CallbackCore::next_overlay_frame(
+                        &mut self.core.preview,
+                        &mut self.core.clips,
+                        &mut self.core.pending_retire,
+                        &mut self.core.metronome,
+                        gain,
+                        false,
+                        false,
+                    );
+                    let lf = ov[0].clamp(-1.0, 1.0) as f32;
+                    let rf = ov[1].clamp(-1.0, 1.0) as f32;
+                    peak_l = peak_l.max(lf.abs());
+                    peak_r = peak_r.max(rf.abs());
+                    let dst = f * dev_ch;
+                    if dev_ch == 1 {
+                        out[dst] = 0.5 * (lf + rf);
+                    } else {
+                        out[dst] = lf;
+                        out[dst + 1] = rf;
+                        for extra in 2..dev_ch {
+                            out[dst + extra] = 0.0;
+                        }
+                    }
+                }
+            } else {
+                out.fill(0.0);
+                self.core.pending_retire.flush_into(&self.state);
+                return;
+            }
+        }
+
+        self.core.pending_retire.flush_into(&self.state);
+
+        // Smooth decay toward new peaks for readable metering.
+        let prev_pl = f32::from_bits(self.state.peak_left_bits.load(Ordering::Relaxed));
+        let prev_pr = f32::from_bits(self.state.peak_right_bits.load(Ordering::Relaxed));
+        let next_pl = peak_l.max(prev_pl * 0.88);
+        let next_pr = peak_r.max(prev_pr * 0.88);
+        self.state
+            .peak_left_bits
+            .store(next_pl.to_bits(), Ordering::Relaxed);
+        self.state
+            .peak_right_bits
+            .store(next_pr.to_bits(), Ordering::Relaxed);
+    }
+}
+
+impl CallbackCore {
     #[inline]
     fn advance_plan_frame(
         metronome: &mut MetronomeSynth,
@@ -1268,6 +1683,7 @@ impl CallbackRunner {
     fn next_overlay_frame(
         preview: &mut PreviewSynth,
         clips: &mut PreviewClipPlayer,
+        retire: &mut PendingRetire,
         metronome: &mut MetronomeSynth,
         gain: f64,
         want_play: bool,
@@ -1281,7 +1697,7 @@ impl CallbackRunner {
             r += s;
         }
         if clips.is_active() {
-            let c = clips.next_frame();
+            let c = clips.next_frame(retire);
             l += c[0] * gain;
             r += c[1] * gain;
         }
@@ -1293,179 +1709,76 @@ impl CallbackRunner {
         [l, r]
     }
 
-    fn fill_f32(&mut self, out: &mut [f32]) {
-        self.drain_preview_cmds();
-        self.sync_metronome_state();
-
-        let want_play = self.state.playing.load(Ordering::Acquire);
-        let metronome_on = self.state.metronome_enabled.load(Ordering::Acquire);
-        let overlay_active =
-            self.preview.is_active() || self.clips.is_active() || self.metronome.is_active();
-        if !want_play && self.env <= 0.0 && !overlay_active {
-            out.fill(0.0);
-            return;
-        }
-
-        let gain = f32::from_bits(self.state.gain_bits.load(Ordering::Relaxed)) as f64;
-        let loop_start = self.state.loop_start.load(Ordering::Acquire);
-        let loop_end = self.state.loop_end.load(Ordering::Acquire);
+    #[allow(clippy::too_many_arguments)]
+    fn render_source<S: AudioSource>(
+        &mut self,
+        state: &AudioState,
+        source: &S,
+        out: &mut [f32],
+        plan_rate: u32,
+        want_play: bool,
+        metronome_on: bool,
+        gain: f64,
+        loop_start: u64,
+        loop_end: u64,
+    ) -> (f32, f32) {
         let dev_ch = self.dev_channels;
         let out_frames = out.len() / dev_ch;
+        let plan_ch = source.channels().max(1);
+        if plan_ch > self.scratch.len() {
+            out.fill(0.0);
+            return (0.0, 0.0);
+        }
 
         let mut peak_l = 0.0_f32;
         let mut peak_r = 0.0_f32;
 
-        // 1. Render main transport playback if running or fading out.
-        let mut rendered_transport = false;
-        if want_play || self.env > 0.0 {
-            if let Ok(guard) = self.state.playback.try_lock() {
-                if let Some(playback) = guard.as_ref() {
-                    rendered_transport = true;
-                    let plan_rate = self.state.plan_rate.load(Ordering::Acquire).max(1);
-                    let plan_ch = playback.channels().max(1);
-
-                    if plan_rate == self.dev_rate {
-                        // Fast 1:1 path (e.g. 48 kHz -> 48 kHz).
-                        let mut offset = 0usize;
-                        while offset < out_frames {
-                            let max_chunk = (self.scratch.len() / plan_ch).min(out_frames - offset);
-                            let slice = &mut self.scratch[..max_chunk * plan_ch];
-                            let _got = playback.read(slice);
-                            for f in 0..max_chunk {
-                                self.env = if want_play {
-                                    (self.env + self.env_step).min(1.0)
-                                } else {
-                                    (self.env - self.env_step).max(0.0)
-                                };
-                                if want_play {
-                                    Self::advance_plan_frame(
-                                        &mut self.metronome,
-                                        &self.metronome_beats,
-                                        &mut self.metronome_cursor,
-                                        &mut self.local_frame,
-                                        metronome_on,
-                                        loop_start,
-                                        loop_end,
-                                    );
-                                }
-                                let eff_gain = gain * self.env;
-                                let base = f * plan_ch;
-                                let l = slice[base] * eff_gain;
-                                let r = if plan_ch >= 2 {
-                                    slice[base + 1] * eff_gain
-                                } else {
-                                    l
-                                };
-                                let ov = Self::next_overlay_frame(
-                                    &mut self.preview,
-                                    &mut self.clips,
-                                    &mut self.metronome,
-                                    gain,
-                                    want_play,
-                                    metronome_on,
-                                );
-                                let lf = (l + ov[0]).clamp(-1.0, 1.0) as f32;
-                                let rf = (r + ov[1]).clamp(-1.0, 1.0) as f32;
-                                peak_l = peak_l.max(lf.abs());
-                                peak_r = peak_r.max(rf.abs());
-                                let dst = (offset + f) * dev_ch;
-                                if dev_ch == 1 {
-                                    out[dst] = 0.5 * (lf + rf);
-                                } else {
-                                    out[dst] = lf;
-                                    out[dst + 1] = rf;
-                                    for extra in 2..dev_ch {
-                                        out[dst + extra] = 0.0;
-                                    }
-                                }
-                            }
-                            offset += max_chunk;
-                        }
+        if plan_rate == self.dev_rate {
+            // Fast 1:1 path (e.g. 48 kHz -> 48 kHz).
+            let mut offset = 0usize;
+            while offset < out_frames {
+                let max_chunk = (self.scratch.len() / plan_ch).min(out_frames - offset);
+                let slice = &mut self.scratch[..max_chunk * plan_ch];
+                let _got = source.read(slice);
+                for f in 0..max_chunk {
+                    self.env = if want_play {
+                        (self.env + self.env_step).min(1.0)
                     } else {
-                        // Linear resampling path when device rate differs from plan rate.
-                        let ratio = plan_rate as f64 / self.dev_rate as f64;
-                        let one_frame_len = plan_ch.min(self.scratch.len());
-                        for f in 0..out_frames {
-                            while self.frac_pos >= 1.0 {
-                                self.frac_pos -= 1.0;
-                                self.prev_l = self.curr_l;
-                                self.prev_r = self.curr_r;
-                                let slice = &mut self.scratch[..one_frame_len];
-                                let _ = playback.read(slice);
-                                self.curr_l = slice[0];
-                                self.curr_r = if plan_ch >= 2 { slice[1] } else { slice[0] };
-                                if want_play {
-                                    Self::advance_plan_frame(
-                                        &mut self.metronome,
-                                        &self.metronome_beats,
-                                        &mut self.metronome_cursor,
-                                        &mut self.local_frame,
-                                        metronome_on,
-                                        loop_start,
-                                        loop_end,
-                                    );
-                                }
-                            }
-                            self.env = if want_play {
-                                (self.env + self.env_step).min(1.0)
-                            } else {
-                                (self.env - self.env_step).max(0.0)
-                            };
-                            let eff_gain = gain * self.env;
-                            let t = self.frac_pos;
-                            let l = (self.prev_l + (self.curr_l - self.prev_l) * t) * eff_gain;
-                            let r = (self.prev_r + (self.curr_r - self.prev_r) * t) * eff_gain;
-                            let ov = Self::next_overlay_frame(
-                                &mut self.preview,
-                                &mut self.clips,
-                                &mut self.metronome,
-                                gain,
-                                want_play,
-                                metronome_on,
-                            );
-                            let lf = (l + ov[0]).clamp(-1.0, 1.0) as f32;
-                            let rf = (r + ov[1]).clamp(-1.0, 1.0) as f32;
-                            self.frac_pos += ratio;
-                            peak_l = peak_l.max(lf.abs());
-                            peak_r = peak_r.max(rf.abs());
-                            let dst = f * dev_ch;
-                            if dev_ch == 1 {
-                                out[dst] = 0.5 * (lf + rf);
-                            } else {
-                                out[dst] = lf;
-                                out[dst + 1] = rf;
-                                for extra in 2..dev_ch {
-                                    out[dst + extra] = 0.0;
-                                }
-                            }
-                        }
+                        (self.env - self.env_step).max(0.0)
+                    };
+                    if want_play {
+                        Self::advance_plan_frame(
+                            &mut self.metronome,
+                            &self.metronome_beats,
+                            &mut self.metronome_cursor,
+                            &mut self.local_frame,
+                            metronome_on,
+                            loop_start,
+                            loop_end,
+                        );
                     }
-                    self.state
-                        .current_audio_frame
-                        .store(self.local_frame, Ordering::Release);
-                } else {
-                    self.env = 0.0;
-                }
-            }
-        }
-
-        // 2. If transport is stopped/unavailable, still render preview voices & clips cleanly.
-        if !rendered_transport {
-            if overlay_active {
-                for f in 0..out_frames {
+                    let eff_gain = gain * self.env;
+                    let base = f * plan_ch;
+                    let l = slice[base] * eff_gain;
+                    let r = if plan_ch >= 2 {
+                        slice[base + 1] * eff_gain
+                    } else {
+                        l
+                    };
                     let ov = Self::next_overlay_frame(
                         &mut self.preview,
                         &mut self.clips,
+                        &mut self.pending_retire,
                         &mut self.metronome,
                         gain,
-                        false,
-                        false,
+                        want_play,
+                        metronome_on,
                     );
-                    let lf = ov[0].clamp(-1.0, 1.0) as f32;
-                    let rf = ov[1].clamp(-1.0, 1.0) as f32;
+                    let lf = (l + ov[0]).clamp(-1.0, 1.0) as f32;
+                    let rf = (r + ov[1]).clamp(-1.0, 1.0) as f32;
                     peak_l = peak_l.max(lf.abs());
                     peak_r = peak_r.max(rf.abs());
-                    let dst = f * dev_ch;
+                    let dst = (offset + f) * dev_ch;
                     if dev_ch == 1 {
                         out[dst] = 0.5 * (lf + rf);
                     } else {
@@ -1476,23 +1789,184 @@ impl CallbackRunner {
                         }
                     }
                 }
-            } else {
-                out.fill(0.0);
-                return;
+                offset += max_chunk;
+            }
+        } else {
+            // Chunked linear resampling path when device rate differs from plan rate:
+            // computes the exact number of source frames consumed by each output
+            // chunk and reads them in a SINGLE `source.read(...)` call per chunk.
+            let ratio = plan_rate as f64 / self.dev_rate as f64;
+            let max_src = (self.scratch.len() / plan_ch).max(1);
+            let mut offset = 0usize;
+            while offset < out_frames {
+                let remaining_out = out_frames - offset;
+                let mut sim_pos = self.frac_pos;
+                let mut needed = 0usize;
+                let mut chunk_out = 0usize;
+                while chunk_out < remaining_out {
+                    let mut step_needed = 0usize;
+                    let mut next_pos = sim_pos;
+                    while next_pos >= 1.0 {
+                        next_pos -= 1.0;
+                        step_needed += 1;
+                    }
+                    if needed + step_needed > max_src {
+                        break;
+                    }
+                    needed += step_needed;
+                    sim_pos = next_pos + ratio;
+                    chunk_out += 1;
+                }
+
+                if chunk_out == 0 {
+                    // Pathological extreme ratio (> max_src source frames for a single
+                    // output frame): drain in max_src-sized chunks, then emit 1 frame.
+                    let mut total_steps = 0usize;
+                    let mut next_pos = self.frac_pos;
+                    while next_pos >= 1.0 {
+                        next_pos -= 1.0;
+                        total_steps += 1;
+                    }
+                    let mut left = total_steps;
+                    while left > 0 {
+                        let batch = left.min(max_src);
+                        let _ = source.read(&mut self.scratch[..batch * plan_ch]);
+                        for s in 0..batch {
+                            self.prev_l = self.curr_l;
+                            self.prev_r = self.curr_r;
+                            let base = s * plan_ch;
+                            self.curr_l = self.scratch[base];
+                            self.curr_r = if plan_ch >= 2 {
+                                self.scratch[base + 1]
+                            } else {
+                                self.scratch[base]
+                            };
+                            if want_play {
+                                Self::advance_plan_frame(
+                                    &mut self.metronome,
+                                    &self.metronome_beats,
+                                    &mut self.metronome_cursor,
+                                    &mut self.local_frame,
+                                    metronome_on,
+                                    loop_start,
+                                    loop_end,
+                                );
+                            }
+                        }
+                        left -= batch;
+                    }
+                    self.frac_pos = next_pos;
+                    self.env = if want_play {
+                        (self.env + self.env_step).min(1.0)
+                    } else {
+                        (self.env - self.env_step).max(0.0)
+                    };
+                    let eff_gain = gain * self.env;
+                    let t = self.frac_pos;
+                    let l = (self.prev_l + (self.curr_l - self.prev_l) * t) * eff_gain;
+                    let r = (self.prev_r + (self.curr_r - self.prev_r) * t) * eff_gain;
+                    let ov = Self::next_overlay_frame(
+                        &mut self.preview,
+                        &mut self.clips,
+                        &mut self.pending_retire,
+                        &mut self.metronome,
+                        gain,
+                        want_play,
+                        metronome_on,
+                    );
+                    let lf = (l + ov[0]).clamp(-1.0, 1.0) as f32;
+                    let rf = (r + ov[1]).clamp(-1.0, 1.0) as f32;
+                    self.frac_pos += ratio;
+                    peak_l = peak_l.max(lf.abs());
+                    peak_r = peak_r.max(rf.abs());
+                    let dst = offset * dev_ch;
+                    if dev_ch == 1 {
+                        out[dst] = 0.5 * (lf + rf);
+                    } else {
+                        out[dst] = lf;
+                        out[dst + 1] = rf;
+                        for extra in 2..dev_ch {
+                            out[dst + extra] = 0.0;
+                        }
+                    }
+                    offset += 1;
+                    continue;
+                }
+
+                if needed > 0 {
+                    let _ = source.read(&mut self.scratch[..needed * plan_ch]);
+                }
+                let mut src_idx = 0usize;
+                for f in 0..chunk_out {
+                    while self.frac_pos >= 1.0 {
+                        self.frac_pos -= 1.0;
+                        self.prev_l = self.curr_l;
+                        self.prev_r = self.curr_r;
+                        let base = src_idx * plan_ch;
+                        self.curr_l = self.scratch[base];
+                        self.curr_r = if plan_ch >= 2 {
+                            self.scratch[base + 1]
+                        } else {
+                            self.scratch[base]
+                        };
+                        src_idx += 1;
+                        if want_play {
+                            Self::advance_plan_frame(
+                                &mut self.metronome,
+                                &self.metronome_beats,
+                                &mut self.metronome_cursor,
+                                &mut self.local_frame,
+                                metronome_on,
+                                loop_start,
+                                loop_end,
+                            );
+                        }
+                    }
+                    self.env = if want_play {
+                        (self.env + self.env_step).min(1.0)
+                    } else {
+                        (self.env - self.env_step).max(0.0)
+                    };
+                    let eff_gain = gain * self.env;
+                    let t = self.frac_pos;
+                    let l = (self.prev_l + (self.curr_l - self.prev_l) * t) * eff_gain;
+                    let r = (self.prev_r + (self.curr_r - self.prev_r) * t) * eff_gain;
+                    let ov = Self::next_overlay_frame(
+                        &mut self.preview,
+                        &mut self.clips,
+                        &mut self.pending_retire,
+                        &mut self.metronome,
+                        gain,
+                        want_play,
+                        metronome_on,
+                    );
+                    let lf = (l + ov[0]).clamp(-1.0, 1.0) as f32;
+                    let rf = (r + ov[1]).clamp(-1.0, 1.0) as f32;
+                    self.frac_pos += ratio;
+                    peak_l = peak_l.max(lf.abs());
+                    peak_r = peak_r.max(rf.abs());
+                    let dst = (offset + f) * dev_ch;
+                    if dev_ch == 1 {
+                        out[dst] = 0.5 * (lf + rf);
+                    } else {
+                        out[dst] = lf;
+                        out[dst + 1] = rf;
+                        for extra in 2..dev_ch {
+                            out[dst + extra] = 0.0;
+                        }
+                    }
+                }
+                debug_assert_eq!(src_idx, needed);
+                offset += chunk_out;
             }
         }
 
-        // Smooth decay toward new peaks for readable metering.
-        let prev_pl = f32::from_bits(self.state.peak_left_bits.load(Ordering::Relaxed));
-        let prev_pr = f32::from_bits(self.state.peak_right_bits.load(Ordering::Relaxed));
-        let next_pl = peak_l.max(prev_pl * 0.88);
-        let next_pr = peak_r.max(prev_pr * 0.88);
-        self.state
-            .peak_left_bits
-            .store(next_pl.to_bits(), Ordering::Relaxed);
-        self.state
-            .peak_right_bits
-            .store(next_pr.to_bits(), Ordering::Relaxed);
+        if state.transport_sync_gen.load(Ordering::Acquire) == self.seen_sync_gen {
+            state
+                .current_audio_frame
+                .store(self.local_frame, Ordering::Release);
+        }
+        (peak_l, peak_r)
     }
 }
 
@@ -1561,6 +2035,7 @@ mod tests {
     #[test]
     fn preview_clip_player_plays_stereo_clips_and_releases_on_note_off() {
         let mut player = PreviewClipPlayer::new(48_000);
+        let mut retire = PendingRetire::new();
         assert!(!player.is_active());
         let samples = Arc::new(vec![[0.5, -0.4]; 24_000]);
         player.trigger(
@@ -1570,14 +2045,15 @@ mod tests {
             },
             64,
             true,
+            &mut retire,
         );
         assert!(player.is_active());
-        let f0 = player.next_frame();
+        let f0 = player.next_frame(&mut retire);
         assert!((f0[0] - 0.5).abs() < 1e-6 && (f0[1] + 0.4).abs() < 1e-6);
 
         player.note_off(64);
         for _ in 0..24_000 {
-            let frame = player.next_frame();
+            let frame = player.next_frame(&mut retire);
             assert!(frame[0].is_finite() && frame[1].is_finite());
         }
         assert!(
@@ -1630,5 +2106,360 @@ mod tests {
         assert_eq!(down.len(), 2);
         assert!((down[0] - 0.4).abs() < 1e-6);
         assert!(down[1].abs() < 1e-6);
+    }
+
+    struct CountingSineSource {
+        channels: usize,
+        sample_rate: f64,
+        freq_hz: f64,
+        cursor: AtomicU64,
+        reads: AtomicUsize,
+    }
+
+    impl CountingSineSource {
+        fn new(channels: usize, sample_rate: u32, freq_hz: f64) -> Self {
+            Self {
+                channels,
+                sample_rate: f64::from(sample_rate),
+                freq_hz,
+                cursor: AtomicU64::new(0),
+                reads: AtomicUsize::new(0),
+            }
+        }
+
+        fn read_calls(&self) -> usize {
+            self.reads.load(Ordering::Relaxed)
+        }
+    }
+
+    impl AudioSource for CountingSineSource {
+        fn channels(&self) -> usize {
+            self.channels
+        }
+
+        fn read(&self, out: &mut [f64]) -> usize {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let frames = out.len() / self.channels;
+            let start = self.cursor.fetch_add(frames as u64, Ordering::Relaxed);
+            for f in 0..frames {
+                let t = (start + f as u64) as f64 / self.sample_rate;
+                let s = (TAU * self.freq_hz * t).sin() * 0.5;
+                let base = f * self.channels;
+                out[base] = s;
+                if self.channels >= 2 {
+                    out[base + 1] = -s;
+                }
+            }
+            frames
+        }
+    }
+
+    fn verify_resampling_continuity(plan_rate: u32, dev_rate: u32) {
+        let state = Arc::new(AudioState::new(plan_rate));
+        state.playing.store(true, Ordering::Release);
+        let mut runner = CallbackRunner::new(Arc::clone(&state), dev_rate, 2);
+        // Bypass the initial 5 ms fade-in so we directly check steady-state waveform continuity.
+        runner.core.env = 1.0;
+
+        let freq = 440.0_f64;
+        let src = CountingSineSource::new(2, plan_rate, freq);
+        let block_frames = 512usize;
+        let blocks = 12usize;
+        let mut all_left = Vec::with_capacity(block_frames * blocks);
+        let mut block = vec![0.0_f32; block_frames * 2];
+
+        for _ in 0..blocks {
+            runner
+                .core
+                .render_source(&state, &src, &mut block, plan_rate, true, false, 1.0, 0, 0);
+            for f in 0..block_frames {
+                let l = block[f * 2];
+                let r = block[f * 2 + 1];
+                assert!(l.is_finite() && r.is_finite());
+                assert!((l + r).abs() < 1e-5, "expected opposite-polarity stereo");
+                all_left.push(l);
+            }
+        }
+
+        // Critical perf invariant: strictly ONE chunk read per output block (not 44k-48k/sec!).
+        assert_eq!(
+            src.read_calls(),
+            blocks,
+            "expected exactly 1 source.read() call per block for {plan_rate} -> {dev_rate}, got {}",
+            src.read_calls()
+        );
+
+        // Verify waveform is audible and smooth across every sample including block boundaries.
+        let max_expected_step = (TAU * freq / f64::from(dev_rate) * 0.5) as f32 * 1.35;
+        let mut max_step = 0.0_f32;
+        let mut peak = 0.0_f32;
+        // Skip first 2 samples while initial prev_l=0 primes to curr_l.
+        for w in all_left[2..].windows(2) {
+            peak = peak.max(w[1].abs());
+            max_step = max_step.max((w[1] - w[0]).abs());
+        }
+        assert!(
+            peak > 0.45,
+            "expected audible sine peak for {plan_rate} -> {dev_rate}, got {peak}"
+        );
+        assert!(
+            max_step <= max_expected_step,
+            "detected click/discontinuity for {plan_rate} -> {dev_rate}: max_step={max_step} > {max_expected_step}"
+        );
+    }
+
+    #[test]
+    fn chunked_resampler_44100_to_48000_single_read_per_block_and_smooth_continuity() {
+        verify_resampling_continuity(44_100, 48_000);
+    }
+
+    #[test]
+    fn chunked_resampler_48000_to_44100_single_read_per_block_and_smooth_continuity() {
+        verify_resampling_continuity(48_000, 44_100);
+    }
+
+    #[test]
+    fn chunked_resampler_large_block_chunks_cleanly_to_scratch_capacity() {
+        let state = Arc::new(AudioState::new(48_000));
+        state.playing.store(true, Ordering::Release);
+        let mut runner = CallbackRunner::new(Arc::clone(&state), 44_100, 2);
+        runner.core.env = 1.0;
+        // Shrink scratch to force multi-chunking inside a single render_source call.
+        runner.core.scratch.resize(256 * 2, 0.0);
+
+        let src = CountingSineSource::new(2, 48_000, 330.0);
+        let mut out = vec![0.0_f32; 1_024 * 2];
+        runner
+            .core
+            .render_source(&state, &src, &mut out, 48_000, true, false, 1.0, 0, 0);
+
+        // ~1115 source frames / 256 per scratch chunk = 5 reads (not 1,115!).
+        assert!(
+            src.read_calls() <= 6,
+            "expected chunked reads, got {}",
+            src.read_calls()
+        );
+        let tail_peak = out[out.len() - 64..]
+            .iter()
+            .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        assert!(tail_peak > 0.1, "expected continuous non-zero tail");
+    }
+
+    #[test]
+    fn i16_output_chunks_above_1024_frames_without_truncating_tail() {
+        let state = Arc::new(AudioState::new(48_000));
+        // Queue a sustained preview note so fill_f32 produces non-zero audio for > 2,500 frames.
+        let handle = PreviewHandle {
+            state: Arc::clone(&state),
+        };
+        handle.midi_note_on(69, 0.9);
+
+        let mut runner = CallbackRunner::new(Arc::clone(&state), 48_000, 2);
+        // Use a small tmp buffer (256 stereo frames) while filling 2,500 stereo frames (> 1024).
+        let mut tmp = vec![0.0_f32; 256 * 2];
+        let mut out = vec![0_i16; 2_500 * 2];
+        runner.fill_i16(&mut out, &mut tmp);
+
+        let first_half_peak = out[..2_048]
+            .iter()
+            .fold(0_i32, |acc, &s| acc.max(i32::from(s).abs()));
+        let tail_peak = out[4_000..]
+            .iter()
+            .fold(0_i32, |acc, &s| acc.max(i32::from(s).abs()));
+        assert!(first_half_peak > 500, "expected audible first half");
+        assert!(
+            tail_peak > 500,
+            "expected non-zero i16 audio past frame 2000 (no truncation/zero-fill), got {tail_peak}"
+        );
+    }
+
+    struct SeekingSource {
+        state: Arc<AudioState>,
+        seek_target: u64,
+        fired: AtomicBool,
+    }
+
+    impl AudioSource for SeekingSource {
+        fn channels(&self) -> usize {
+            2
+        }
+
+        fn read(&self, out: &mut [f64]) -> usize {
+            if !self.fired.swap(true, Ordering::AcqRel) {
+                // Simulate UI thread seeking while the audio callback is mid-render.
+                self.state.sync_transport(self.seek_target, None);
+            }
+            out.fill(0.1);
+            out.len() / 2
+        }
+    }
+
+    #[test]
+    fn seek_generation_race_prevents_stale_callback_overwriting_audio_frame() {
+        let state = Arc::new(AudioState::new(48_000));
+        state.playing.store(true, Ordering::Release);
+        state.sync_transport(1_000, None);
+
+        let mut runner = CallbackRunner::new(Arc::clone(&state), 48_000, 2);
+        runner.sync_metronome_state();
+        assert_eq!(runner.core.local_frame, 1_000);
+
+        let src = SeekingSource {
+            state: Arc::clone(&state),
+            seek_target: 50_000,
+            fired: AtomicBool::new(false),
+        };
+        let mut block = vec![0.0_f32; 256 * 2];
+        runner
+            .core
+            .render_source(&state, &src, &mut block, 48_000, true, false, 1.0, 0, 0);
+
+        // Stale pre-seek local_frame (1_256) MUST NOT overwrite the mid-callback seek (50_000).
+        assert_eq!(
+            state.current_audio_frame.load(Ordering::Acquire),
+            50_000,
+            "stale callback clobbered concurrent seek target"
+        );
+
+        // Next callback observes the new generation and advances cleanly from 50_000.
+        runner.sync_metronome_state();
+        assert_eq!(runner.core.local_frame, 50_000);
+        runner
+            .core
+            .render_source(&state, &src, &mut block, 48_000, true, false, 1.0, 0, 0);
+        assert_eq!(state.current_audio_frame.load(Ordering::Acquire), 50_256);
+    }
+
+    #[test]
+    fn retired_clip_and_metronome_arcs_drop_off_rt_thread() {
+        let state = Arc::new(AudioState::new(48_000));
+        let mut runner = CallbackRunner::new(Arc::clone(&state), 48_000, 2);
+
+        // 1. Seed initial metronome beats, let callback clone them, then swap beats off-RT.
+        let initial_beats = Arc::new(vec![MetronomeBeat {
+            frame: 0,
+            accent: true,
+        }]);
+        let beats_weak = Arc::downgrade(&initial_beats);
+        {
+            let mut g = state.metronome_beats.lock().unwrap();
+            *g = initial_beats;
+            state.metronome_beats_gen.fetch_add(1, Ordering::Release);
+        }
+        let mut out = vec![0.0_f32; 64 * 2];
+        runner.fill_f32(&mut out);
+        // Replace beats on the non-RT side so the callback holds the sole remaining Arc.
+        {
+            let mut g = state.metronome_beats.lock().unwrap();
+            *g = Arc::new(Vec::new());
+            state.metronome_beats_gen.fetch_add(1, Ordering::Release);
+        }
+        assert_eq!(beats_weak.strong_count(), 1);
+
+        // 2. Push a short 8-frame clip so the callback holds the sole remaining Arc and exhausts it.
+        let clip_samples = Arc::new(vec![[0.25, -0.25]; 8]);
+        let clip_weak = Arc::downgrade(&clip_samples);
+        let handle = PreviewHandle {
+            state: Arc::clone(&state),
+        };
+        handle.play_clip(
+            PreviewClip {
+                sample_rate: 48_000,
+                samples: clip_samples,
+            },
+            60,
+            false,
+        );
+
+        // Run RT callback: swaps metronome_beats AND finishes the 8-frame clip.
+        runner.fill_f32(&mut out);
+
+        // Neither Arc was dropped on the RT thread — both sit safely in the retire queue.
+        assert_eq!(
+            beats_weak.strong_count(),
+            1,
+            "metronome beats Arc must not drop on RT callback thread"
+        );
+        assert_eq!(
+            clip_weak.strong_count(),
+            1,
+            "clip samples Arc must not drop on RT callback thread"
+        );
+
+        // Draining off-RT drops both Arcs cleanly.
+        state.drain_retired();
+        assert_eq!(beats_weak.strong_count(), 0);
+        assert_eq!(clip_weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn spsc_recorder_ring_streams_formats_and_preserves_frame_alignment() {
+        // 1. Exact wraparound & concurrent producer/consumer transfer.
+        let ring = Arc::new(SpscF32Ring::new(128));
+        assert_eq!(ring.capacity(), 128);
+
+        let ring_tx = Arc::clone(&ring);
+        let total_frames = 4_000usize;
+        let producer = std::thread::spawn(move || {
+            let mut sent = 0usize;
+            while sent < total_frames {
+                let batch = (total_frames - sent).min(37);
+                let mut chunk = Vec::with_capacity(batch * 2);
+                for i in 0..batch {
+                    let idx = (sent + i) as f32;
+                    chunk.push(idx / 10_000.0);
+                    chunk.push(-idx / 10_000.0);
+                }
+                let (written, _peak) = ring_tx.push_mapped_and_peak(&chunk, 2, |s| s);
+                sent += written / 2;
+                if written < chunk.len() {
+                    std::thread::yield_now();
+                }
+            }
+        });
+
+        let mut drained = Vec::with_capacity(total_frames * 2);
+        while drained.len() < total_frames * 2 {
+            if ring.drain_into(&mut drained) == 0 {
+                std::thread::yield_now();
+            }
+        }
+        producer.join().unwrap();
+        assert_eq!(drained.len(), total_frames * 2);
+        for f in 0..total_frames {
+            let expected = f as f32 / 10_000.0;
+            assert!((drained[f * 2] - expected).abs() < 1e-6);
+            assert!((drained[f * 2 + 1] + expected).abs() < 1e-6);
+        }
+
+        // 2. Inline I16 & U16 conversion + peak metering without allocation.
+        let fmt_ring = SpscF32Ring::new(16);
+        let i16_in = [0_i16, i16::MAX, -i16::MAX, i16::MAX / 2];
+        let (w_i16, pk_i16) =
+            fmt_ring.push_mapped_and_peak(&i16_in, 2, |s| s as f32 / i16::MAX as f32);
+        assert_eq!(w_i16, 4);
+        assert!((pk_i16 - 1.0).abs() < 1e-4);
+
+        let u16_in = [u16::MIN, u16::MAX];
+        let (w_u16, pk_u16) =
+            fmt_ring.push_mapped_and_peak(&u16_in, 2, |s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0);
+        assert_eq!(w_u16, 2);
+        assert!((pk_u16 - 1.0).abs() < 1e-4);
+
+        let mut converted = Vec::new();
+        fmt_ring.drain_into(&mut converted);
+        assert_eq!(converted.len(), 6);
+        assert!((converted[1] - 1.0).abs() < 1e-4);
+        assert!((converted[2] + 1.0).abs() < 1e-4);
+        assert!((converted[4] + 1.0).abs() < 1e-4);
+        assert!((converted[5] - 1.0).abs() < 1e-4);
+
+        // 3. Overrun preserves stereo frame alignment (never writes a half-frame).
+        let tiny = SpscF32Ring::new(4); // 4 samples = 2 stereo frames
+        let six_samples = [0.1_f32, -0.1, 0.2, -0.2, 0.3, -0.3];
+        let (written, _) = tiny.push_mapped_and_peak(&six_samples, 2, |s| s);
+        assert_eq!(written, 4);
+        assert_eq!(written % 2, 0);
+        assert_eq!(tiny.dropped_samples(), 2);
     }
 }

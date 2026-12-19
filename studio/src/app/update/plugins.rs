@@ -51,13 +51,43 @@ impl StudioApp {
             }
 
             Message::AddPluginSlot { target, descriptor } => {
-                let res = {
-                    let mut rack = self
+                // Instantiate and activate the plugin completely outside `host_rack.lock()`
+                // so slow DLL / AU / VST3 COM initialization never blocks audio rendering.
+                let (sample_rate, max_block_frames) = {
+                    let rack = self
                         .host_rack
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    rack.add_slot(target, &descriptor)
+                    rack.format()
                 };
+                let res =
+                    crate::plugins::instantiate_plugin(&descriptor, sample_rate, max_block_frames)
+                        .and_then(|mut instance| {
+                            let (cur_rate, cur_block) = {
+                                let rack = self
+                                    .host_rack
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                rack.format()
+                            };
+                            if (cur_rate - sample_rate).abs() >= 1e-6
+                                || cur_block != max_block_frames
+                            {
+                                instance.activate(cur_rate, cur_block)?;
+                            }
+                            let (slot_id, replaced) = {
+                                let mut rack = self
+                                    .host_rack
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                rack.insert_instance(target, instance)
+                            };
+                            if let Some(mut old) = replaced {
+                                old.close_native_ui();
+                                drop(old);
+                            }
+                            Ok(slot_id)
+                        });
                 match res {
                     Ok(slot_id) => {
                         self.plugin_picker = None;
@@ -82,7 +112,10 @@ impl StudioApp {
 
             Message::SelectPluginSlot(slot_id) => {
                 self.selected_plugin_slot = slot_id;
-                if slot_id.is_some() {
+                if let Some(id) = slot_id {
+                    if let Ok(rack) = self.host_rack.try_lock() {
+                        rack.sync_slot_params(&mut self.plugin_slots, id);
+                    }
                     self.show_sidebar = true;
                     self.sidebar_tab = SidebarTab::Inspect;
                     self.show_collab = false;

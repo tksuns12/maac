@@ -690,8 +690,6 @@ impl PluginInstance for Vst3Instance {
                         let _ = self.plugin.resize_editor(w, h);
                     }
                 }
-                // Keep Studio's sidebar sliders synchronized while the native window is open.
-                return true;
             }
         }
         changed

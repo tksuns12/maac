@@ -1,10 +1,10 @@
-//! Global iced event subscriptions (16 ms tick, keyboard shortcuts, musical typing, file drag-and-drop).
+//! Global iced event subscriptions (adaptive tick, keyboard shortcuts, musical typing, file drag-and-drop).
 
 use super::*;
 
 impl StudioApp {
     pub fn subscription(&self) -> Subscription<Message> {
-        let tick = iced::time::every(Duration::from_millis(16)).map(|_| Message::Tick);
+        let tick = iced::time::every(self.tick_interval()).map(|_| Message::Tick);
         let text_input_open =
             self.show_collab || self.plugin_picker.is_some() || self.bpm_edit_draft.is_some();
         let keys = if text_input_open {
@@ -220,5 +220,101 @@ impl StudioApp {
             _ => None,
         });
         Subscription::batch([tick, keys, file_drop])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::{
+        PluginDescriptor, PluginFormat, PluginKind, PluginSlotSummary, SlotTarget,
+    };
+
+    #[test]
+    fn adaptive_tick_interval_idles_when_stopped_and_accelerates_when_active() {
+        let (mut app, _) = StudioApp::new(None);
+        // Welcome / idle state drops to low-CPU idle cadence (200 ms).
+        assert_eq!(app.tick_interval(), StudioApp::IDLE_TICK_INTERVAL);
+
+        // Active playback runs at 60 Hz (16 ms).
+        app.audio.set_playing(true);
+        assert_eq!(app.tick_interval(), StudioApp::ACTIVE_TICK_INTERVAL);
+        app.audio.set_playing(false);
+        assert_eq!(app.tick_interval(), StudioApp::IDLE_TICK_INTERVAL);
+
+        // Active count-in runs at 60 Hz.
+        app.count_in = Some(CountInState {
+            beats_fired: 1,
+            beats_total: 4,
+            next_beat_at: Instant::now(),
+            beat_duration: Duration::from_millis(500),
+        });
+        assert_eq!(app.tick_interval(), StudioApp::ACTIVE_TICK_INTERVAL);
+        app.count_in = None;
+        assert_eq!(app.tick_interval(), StudioApp::IDLE_TICK_INTERVAL);
+
+        // Active MIDI record mode runs at 60 Hz.
+        app.midi_record_mode = MidiRecordMode::Live;
+        assert_eq!(app.tick_interval(), StudioApp::ACTIVE_TICK_INTERVAL);
+        app.midi_record_mode = MidiRecordMode::Off;
+        assert_eq!(app.tick_interval(), StudioApp::IDLE_TICK_INTERVAL);
+
+        // Open native plugin UI window runs at 60 Hz, returning to idle once closed.
+        app.plugin_slots.push(PluginSlotSummary {
+            slot_id: 1,
+            target: SlotTarget::MasterInsert,
+            descriptor: PluginDescriptor {
+                id: "test".into(),
+                name: "Test".into(),
+                vendor: "Test".into(),
+                format: PluginFormat::Vst3,
+                kind: PluginKind::Effect,
+                path: None,
+            },
+            bypassed: false,
+            has_native_ui: true,
+            native_ui_open: true,
+            params: Vec::new(),
+            param_values: Vec::new(),
+        });
+        assert_eq!(app.tick_interval(), StudioApp::ACTIVE_TICK_INTERVAL);
+        app.plugin_slots[0].native_ui_open = false;
+        assert_eq!(app.tick_interval(), StudioApp::IDLE_TICK_INTERVAL);
+    }
+
+    #[test]
+    fn recent_exists_cache_and_selected_note_index_lookup_work_accurately() {
+        let (mut app, _) = StudioApp::new(None);
+        let dir =
+            std::env::temp_dir().join(format!("maac-studio-recent-cache-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let existing = dir.join("exists.maac");
+        std::fs::write(&existing, "// test\n").unwrap();
+        let missing = dir.join("missing.maac");
+
+        assert!(app.recent_entry_exists(&existing));
+        assert!(!app.recent_entry_exists(&missing));
+        // Deleting on disk still serves the cached value without re-stat'ing inside view().
+        let _ = std::fs::remove_file(&existing);
+        assert!(app.recent_entry_exists(&existing));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Verify O(1) self-validating selected_note lookup stays accurate across index changes.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/hello.maac");
+        let proj = load_and_compile(&path).expect("compile hello");
+        if let Some(note) = proj.notes.last() {
+            let target_addr = note.address.clone();
+            app.selected_note_address = Some(target_addr.clone());
+            // First lookup resolves and caches index; second hits cached index directly.
+            assert_eq!(
+                app.selected_note(&proj).map(|n| n.address.as_str()),
+                Some(target_addr.as_str())
+            );
+            assert!(app.selected_note_idx.get().is_some());
+            assert_eq!(
+                app.selected_note(&proj).map(|n| n.address.as_str()),
+                Some(target_addr.as_str())
+            );
+        }
     }
 }

@@ -269,19 +269,27 @@ impl HostRack {
         }
     }
 
-    /// Add (or replace, for `TrackInstrument`) a hosted plugin slot and return its `slot_id`.
-    pub fn add_slot(&mut self, target: SlotTarget, desc: &PluginDescriptor) -> Result<u64, String> {
-        let instance = instantiate_plugin(desc, self.sample_rate, self.max_block_frames)?;
+    pub fn format(&self) -> (f64, usize) {
+        (self.sample_rate, self.max_block_frames)
+    }
+
+    /// Insert an already-instantiated plugin (replacing any existing
+    /// `TrackInstrument` for the same node) and return `(slot_id, replaced)`.
+    ///
+    /// Callers can instantiate the plugin and drop any `replaced` instance
+    /// outside the `HostRack` mutex so plugin DLL/COM init never stalls audio.
+    pub fn insert_instance(
+        &mut self,
+        target: SlotTarget,
+        instance: Box<dyn PluginInstance>,
+    ) -> (u64, Option<Box<dyn PluginInstance>>) {
+        let mut replaced = None;
         if let SlotTarget::TrackInstrument(ref node_id) = target {
-            for slot in &mut self.slots {
-                if matches!(&slot.target, SlotTarget::TrackInstrument(existing) if existing == node_id)
-                {
-                    slot.instance.close_native_ui();
-                }
+            if let Some(pos) = self.slots.iter().position(|s| {
+                matches!(&s.target, SlotTarget::TrackInstrument(existing) if existing == node_id)
+            }) {
+                replaced = Some(self.slots.remove(pos).instance);
             }
-            self.slots.retain(|s| {
-                !matches!(&s.target, SlotTarget::TrackInstrument(existing) if existing == node_id)
-            });
         }
         let slot_id = self.next_slot_id;
         self.next_slot_id += 1;
@@ -291,6 +299,16 @@ impl HostRack {
             bypassed: false,
             instance,
         });
+        (slot_id, replaced)
+    }
+
+    /// Add (or replace, for `TrackInstrument`) a hosted plugin slot and return its `slot_id`.
+    pub fn add_slot(&mut self, target: SlotTarget, desc: &PluginDescriptor) -> Result<u64, String> {
+        let instance = instantiate_plugin(desc, self.sample_rate, self.max_block_frames)?;
+        let (slot_id, mut replaced) = self.insert_instance(target, instance);
+        if let Some(old) = replaced.as_mut() {
+            old.close_native_ui();
+        }
         Ok(slot_id)
     }
 
@@ -340,6 +358,7 @@ impl HostRack {
 
     /// Main-thread UI pump: dispatches CLAP `on_main_thread`, resizes, and
     /// detects closed floating windows. Returns `(any_ui_open, state_changed)`.
+    #[allow(dead_code)]
     pub fn poll_main_thread(&mut self) -> (bool, bool) {
         let mut any_open = false;
         let mut changed = false;
@@ -353,6 +372,72 @@ impl HostRack {
             }
         }
         (any_open, changed)
+    }
+
+    /// Pump main-thread plugin callbacks and selectively refresh `summaries`
+    /// in place without rebuilding the full rack summary or querying untouched
+    /// slots over COM/AU/CLAP.
+    ///
+    /// Parameter values are queried ONLY for slots that reported dirty edits
+    /// (`polled == true`), or for the currently inspected slot when its native
+    /// UI is open and `periodic_sync` is true. Returns `any_ui_open`.
+    pub fn poll_and_sync_summaries(
+        &mut self,
+        summaries: &mut Vec<PluginSlotSummary>,
+        inspected_slot: Option<u64>,
+        periodic_sync: bool,
+    ) -> bool {
+        let mut any_open = false;
+        let mut structure_mismatch = summaries.len() != self.slots.len();
+
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let polled = slot.instance.poll_main_thread();
+            let now_open = slot.instance.is_native_ui_open();
+            any_open |= now_open;
+
+            if structure_mismatch {
+                continue;
+            }
+            let Some(summary) = summaries.get_mut(idx) else {
+                structure_mismatch = true;
+                continue;
+            };
+            if summary.slot_id != slot.slot_id {
+                structure_mismatch = true;
+                continue;
+            }
+            summary.native_ui_open = now_open;
+            let is_inspected = inspected_slot == Some(slot.slot_id);
+            if polled || (periodic_sync && now_open && is_inspected) {
+                for (param_id, val) in &mut summary.param_values {
+                    if let Some(v) = slot.instance.get_param(*param_id) {
+                        *val = v;
+                    }
+                }
+            }
+        }
+
+        if structure_mismatch {
+            *summaries = self.summaries();
+        }
+        any_open
+    }
+
+    /// Refresh parameter values in place for a single slot summary (e.g. when
+    /// switching the inspected slot in the sidebar).
+    pub fn sync_slot_params(&self, summaries: &mut [PluginSlotSummary], slot_id: u64) {
+        let Some(slot) = self.slots.iter().find(|s| s.slot_id == slot_id) else {
+            return;
+        };
+        let Some(summary) = summaries.iter_mut().find(|s| s.slot_id == slot_id) else {
+            return;
+        };
+        summary.native_ui_open = slot.instance.is_native_ui_open();
+        for (param_id, val) in &mut summary.param_values {
+            if let Some(v) = slot.instance.get_param(*param_id) {
+                *val = v;
+            }
+        }
     }
 
     pub fn set_bypassed(&mut self, slot_id: u64, bypassed: bool) {
@@ -1083,5 +1168,116 @@ mod tests {
                 .expect("restore MaaC Listen VST3 state");
             inst2.reset();
         }
+    }
+
+    struct CountingPollPlugin {
+        inner: MockPlugin,
+        dirty_next_poll: bool,
+        get_param_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PluginInstance for CountingPollPlugin {
+        fn descriptor(&self) -> &PluginDescriptor {
+            self.inner.descriptor()
+        }
+        fn activate(&mut self, sr: f64, block: usize) -> Result<(), String> {
+            self.inner.activate(sr, block)
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn params(&self) -> &[PluginParamDescriptor] {
+            self.inner.params()
+        }
+        fn get_param(&self, param_id: u32) -> Option<f32> {
+            self.get_param_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.get_param(param_id)
+        }
+        fn set_param(&mut self, param_id: u32, value: f32) {
+            self.inner.set_param(param_id, value);
+        }
+        fn process_instrument(
+            &mut self,
+            ctx: HostBlockContext,
+            events: &[HostNoteEvent],
+            channels: usize,
+            out: &mut [f64],
+        ) {
+            self.inner.process_instrument(ctx, events, channels, out);
+        }
+        fn process_effect(&mut self, ctx: HostBlockContext, channels: usize, io: &mut [f64]) {
+            self.inner.process_effect(ctx, channels, io);
+        }
+        fn save_state(&self) -> Result<Vec<u8>, String> {
+            self.inner.save_state()
+        }
+        fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+            self.inner.load_state(bytes)
+        }
+        fn has_native_ui(&self) -> bool {
+            true
+        }
+        fn is_native_ui_open(&self) -> bool {
+            self.inner.is_native_ui_open()
+        }
+        fn open_native_ui(&mut self, title: &str) -> Result<(), String> {
+            self.inner.open_native_ui(title)
+        }
+        fn close_native_ui(&mut self) {
+            self.inner.close_native_ui();
+        }
+        fn poll_main_thread(&mut self) -> bool {
+            std::mem::take(&mut self.dirty_next_poll)
+        }
+    }
+
+    #[test]
+    fn poll_and_sync_summaries_avoids_polling_untouched_slots_and_respects_throttle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let mut p_a = CountingPollPlugin {
+            inner: MockPlugin::new("a", PluginKind::Effect, 0.5),
+            dirty_next_poll: false,
+            get_param_calls: Arc::clone(&calls_a),
+        };
+        let p_b = CountingPollPlugin {
+            inner: MockPlugin::new("b", PluginKind::Effect, 1.0),
+            dirty_next_poll: false,
+            get_param_calls: Arc::clone(&calls_b),
+        };
+        p_a.open_native_ui("A").unwrap();
+
+        let mut rack = HostRack::new(48_000.0, 512);
+        let (slot_a, replaced_a) = rack.insert_instance(SlotTarget::MasterInsert, Box::new(p_a));
+        let (slot_b, replaced_b) = rack.insert_instance(SlotTarget::MasterInsert, Box::new(p_b));
+        assert!(replaced_a.is_none() && replaced_b.is_none());
+
+        let mut summaries = rack.summaries();
+        calls_a.store(0, Ordering::Relaxed);
+        calls_b.store(0, Ordering::Relaxed);
+
+        // Non-periodic tick with open UI and no dirty edits: ZERO get_param queries!
+        let any_open = rack.poll_and_sync_summaries(&mut summaries, Some(slot_a), false);
+        assert!(any_open);
+        assert_eq!(calls_a.load(Ordering::Relaxed), 0);
+        assert_eq!(calls_b.load(Ordering::Relaxed), 0);
+
+        // Periodic tick with slot_a open & inspected: queries ONLY slot_a, never untouched slot_b.
+        rack.set_param(slot_a, 1, 1.25);
+        let any_open = rack.poll_and_sync_summaries(&mut summaries, Some(slot_a), true);
+        assert!(any_open);
+        assert_eq!(calls_a.load(Ordering::Relaxed), 1);
+        assert_eq!(calls_b.load(Ordering::Relaxed), 0);
+        assert_eq!(summaries[0].param_values[0], (1, 1.25));
+
+        // Selecting slot_b syncs just slot_b's params.
+        rack.set_param(slot_b, 1, 0.75);
+        rack.sync_slot_params(&mut summaries, slot_b);
+        assert_eq!(calls_b.load(Ordering::Relaxed), 1);
+        assert_eq!(summaries[1].param_values[0], (1, 0.75));
     }
 }

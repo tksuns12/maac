@@ -1,10 +1,42 @@
 //! Live `.maac` source viewer and unsaved/external diff panel.
 
+use std::fmt::Write as _;
+
 use iced::widget::column;
 
 use super::*;
 
-pub(super) fn focused_line_window(
+const MAX_LINES_PER_BLOCK: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CodeBlockKind {
+    Plain,
+    Comment,
+    Highlighted,
+    Changed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CodeBlock {
+    pub(super) kind: CodeBlockKind,
+    pub(super) text: String,
+}
+
+/// Pre-formatted, style-coalesced representation of the live `.maac` source
+/// built inside `refresh_code_cache()` so 60 Hz `view()` frames borrow static
+/// `&str` blocks with zero `format!()` allocations and ~60x fewer widgets.
+#[derive(Clone, Debug, Default)]
+pub(super) struct CachedCodeView {
+    source_ptr: usize,
+    source_len: usize,
+    pub(super) leading_hidden_note: Option<String>,
+    pub(super) trailing_hidden_note: Option<String>,
+    pub(super) blocks: Vec<CodeBlock>,
+}
+
+/// Safely compute the `[start_idx, end_idx)` 0-based slice range for `LiveCode`,
+/// clamping cleanly for empty files or highlight ranges pointing past EOF.
+pub(super) fn code_view_window(
     total_lines: usize,
     highlight: Option<&SourceHighlight>,
     focused_only: bool,
@@ -20,6 +52,130 @@ pub(super) fn focused_line_window(
     }
 }
 
+#[cfg(test)]
+pub(super) use code_view_window as focused_line_window;
+
+impl CachedCodeView {
+    pub(super) fn build(
+        src: &str,
+        highlight: Option<&SourceHighlight>,
+        changed_lines: &HashSet<usize>,
+        focused_only: bool,
+    ) -> Self {
+        let all_lines: Vec<&str> = src.lines().collect();
+        let total_lines = all_lines.len();
+        let (start_idx, end_idx) = code_view_window(total_lines, highlight, focused_only);
+
+        let leading_hidden_note = (start_idx > 0).then(|| {
+            format!(
+                "  … {} earlier lines hidden (click Focused to view Full File)",
+                start_idx
+            )
+        });
+        let trailing_hidden_note = (end_idx < total_lines)
+            .then(|| format!("  … {} following lines hidden", total_lines - end_idx));
+
+        let mut blocks: Vec<CodeBlock> = Vec::new();
+        let mut cur_kind: Option<CodeBlockKind> = None;
+        let mut cur_buf = String::new();
+        let mut cur_lines = 0usize;
+
+        for (idx, line) in all_lines[start_idx..end_idx].iter().enumerate() {
+            let line_no = start_idx + idx + 1;
+            let is_hl =
+                highlight.is_some_and(|hl| line_no >= hl.start_line && line_no <= hl.end_line);
+            let is_changed = changed_lines.contains(&line_no);
+            let kind = if is_hl {
+                CodeBlockKind::Highlighted
+            } else if is_changed {
+                CodeBlockKind::Changed
+            } else if line.trim_start().starts_with("//") {
+                CodeBlockKind::Comment
+            } else {
+                CodeBlockKind::Plain
+            };
+            let marker = if is_hl {
+                '▶'
+            } else if is_changed {
+                '+'
+            } else {
+                ' '
+            };
+
+            if cur_kind != Some(kind) || cur_lines >= MAX_LINES_PER_BLOCK {
+                if let Some(prev_kind) = cur_kind.take() {
+                    blocks.push(CodeBlock {
+                        kind: prev_kind,
+                        text: std::mem::take(&mut cur_buf),
+                    });
+                }
+                cur_kind = Some(kind);
+                cur_lines = 0;
+            } else {
+                cur_buf.push('\n');
+            }
+            let _ = write!(&mut cur_buf, "{line_no:>4} {marker} {line}");
+            cur_lines += 1;
+        }
+        if let Some(prev_kind) = cur_kind {
+            blocks.push(CodeBlock {
+                kind: prev_kind,
+                text: cur_buf,
+            });
+        }
+
+        Self {
+            source_ptr: src.as_ptr() as usize,
+            source_len: src.len(),
+            leading_hidden_note,
+            trailing_hidden_note,
+            blocks,
+        }
+    }
+
+    fn matches_source(&self, src: &str) -> bool {
+        self.source_ptr == src.as_ptr() as usize && self.source_len == src.len()
+    }
+}
+
+fn render_code_block<'a>(kind: CodeBlockKind, content: &'a str) -> Element<'a, Message> {
+    match kind {
+        CodeBlockKind::Highlighted => container(
+            text(content)
+                .size(11.5)
+                .font(Font::MONOSPACE)
+                .color(Color::WHITE),
+        )
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.22, 0.50, 0.86, 0.28))),
+            ..Default::default()
+        })
+        .into(),
+        CodeBlockKind::Changed => container(
+            text(content)
+                .size(11.5)
+                .font(Font::MONOSPACE)
+                .color(Color::from_rgb(0.84, 0.96, 0.88)),
+        )
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.14, 0.48, 0.26, 0.20))),
+            ..Default::default()
+        })
+        .into(),
+        CodeBlockKind::Comment => text(content)
+            .size(11.5)
+            .font(Font::MONOSPACE)
+            .color(Color::from_rgb(0.48, 0.56, 0.66))
+            .into(),
+        CodeBlockKind::Plain => text(content)
+            .size(11.5)
+            .font(Font::MONOSPACE)
+            .color(Color::from_rgb(0.84, 0.88, 0.94))
+            .into(),
+    }
+}
 impl StudioApp {
     pub(super) fn view_code_panel<'a>(&'a self, proj: &'a ProjectData) -> Element<'a, Message> {
         let dirty = self.is_dirty();
@@ -158,68 +314,52 @@ impl StudioApp {
                     .get(&proj.bundle.entry)
                     .map(String::as_str)
                     .unwrap_or("");
-                let all_lines: Vec<&str> = src.lines().collect();
-                let (start_idx, end_idx) = focused_line_window(
-                    all_lines.len(),
-                    self.cached_highlight.as_ref(),
-                    self.code_focused_only,
-                );
-
                 let mut lines_col = Column::new().spacing(1).padding([6, 10]);
-                if start_idx > 0 {
-                    lines_col = lines_col.push(
-                        text(format!(
-                            "  … {} earlier lines hidden (click Focused to view Full File)",
-                            start_idx
-                        ))
-                        .size(10.5)
-                        .font(Font::MONOSPACE)
-                        .color(Color::from_rgb(0.46, 0.52, 0.62)),
+
+                if self.cached_code_view.matches_source(src) {
+                    if let Some(note) = &self.cached_code_view.leading_hidden_note {
+                        lines_col = lines_col.push(
+                            text(note.as_str())
+                                .size(10.5)
+                                .font(Font::MONOSPACE)
+                                .color(Color::from_rgb(0.46, 0.52, 0.62)),
+                        );
+                    }
+                    for block in &self.cached_code_view.blocks {
+                        lines_col = lines_col.push(render_code_block(block.kind, block.text.as_str()));
+                    }
+                    if let Some(note) = &self.cached_code_view.trailing_hidden_note {
+                        lines_col = lines_col.push(
+                            text(note.as_str())
+                                .size(10.5)
+                                .font(Font::MONOSPACE)
+                                .color(Color::from_rgb(0.46, 0.52, 0.62)),
+                        );
+                    }
+                } else {
+                    let fallback = CachedCodeView::build(
+                        src,
+                        self.cached_highlight.as_ref(),
+                        &self.cached_changed_lines,
+                        self.code_focused_only,
                     );
-                }
-
-                for (idx, line) in all_lines[start_idx..end_idx].iter().enumerate() {
-                    let line_no = start_idx + idx + 1;
-                    let is_hl = self
-                        .cached_highlight
-                        .as_ref()
-                        .is_some_and(|hl| line_no >= hl.start_line && line_no <= hl.end_line);
-                    let is_changed = self.cached_changed_lines.contains(&line_no);
-                    let marker = if is_hl {
-                        "▶"
-                    } else if is_changed {
-                        "+"
-                    } else {
-                        " "
-                    };
-                    let marker_color = if is_hl {
-                        Color::from_rgb(0.45, 0.84, 1.0)
-                    } else if is_changed {
-                        Color::from_rgb(0.42, 0.88, 0.58)
-                    } else {
-                        Color::from_rgb(0.40, 0.46, 0.56)
-                    };
-                    let text_color = if line.trim_start().starts_with("//") {
-                        Color::from_rgb(0.48, 0.56, 0.66)
-                    } else if is_hl {
-                        Color::WHITE
-                    } else {
-                        Color::from_rgb(0.84, 0.88, 0.94)
-                    };
-
-                    let line_row = row![
-                        text(format!("{line_no:>4} {marker} "))
-                            .size(11.5)
-                            .font(Font::MONOSPACE)
-                            .color(marker_color),
-                        text(*line)
-                            .size(11.5)
-                            .font(Font::MONOSPACE)
-                            .color(text_color),
-                    ];
-
-                    let styled: Element<'a, Message> = if is_hl {
-                        container(line_row)
+                    if let Some(note) = fallback.leading_hidden_note {
+                        lines_col = lines_col.push(
+                            text(note)
+                                .size(10.5)
+                                .font(Font::MONOSPACE)
+                                .color(Color::from_rgb(0.46, 0.52, 0.62)),
+                        );
+                    }
+                    for block in fallback.blocks {
+                        let content = block.text;
+                        let elem: Element<'a, Message> = match block.kind {
+                            CodeBlockKind::Highlighted => container(
+                                text(content)
+                                    .size(11.5)
+                                    .font(Font::MONOSPACE)
+                                    .color(Color::WHITE),
+                            )
                             .width(Length::Fill)
                             .style(|_| container::Style {
                                 background: Some(Background::Color(Color::from_rgba(
@@ -227,9 +367,13 @@ impl StudioApp {
                                 ))),
                                 ..Default::default()
                             })
-                            .into()
-                    } else if is_changed {
-                        container(line_row)
+                            .into(),
+                            CodeBlockKind::Changed => container(
+                                text(content)
+                                    .size(11.5)
+                                    .font(Font::MONOSPACE)
+                                    .color(Color::from_rgb(0.84, 0.96, 0.88)),
+                            )
                             .width(Length::Fill)
                             .style(|_| container::Style {
                                 background: Some(Background::Color(Color::from_rgba(
@@ -237,23 +381,28 @@ impl StudioApp {
                                 ))),
                                 ..Default::default()
                             })
-                            .into()
-                    } else {
-                        line_row.into()
-                    };
-                    lines_col = lines_col.push(styled);
-                }
-
-                if end_idx < all_lines.len() {
-                    lines_col = lines_col.push(
-                        text(format!(
-                            "  … {} following lines hidden",
-                            all_lines.len() - end_idx
-                        ))
-                        .size(10.5)
-                        .font(Font::MONOSPACE)
-                        .color(Color::from_rgb(0.46, 0.52, 0.62)),
-                    );
+                            .into(),
+                            CodeBlockKind::Comment => text(content)
+                                .size(11.5)
+                                .font(Font::MONOSPACE)
+                                .color(Color::from_rgb(0.48, 0.56, 0.66))
+                                .into(),
+                            CodeBlockKind::Plain => text(content)
+                                .size(11.5)
+                                .font(Font::MONOSPACE)
+                                .color(Color::from_rgb(0.84, 0.88, 0.94))
+                                .into(),
+                        };
+                        lines_col = lines_col.push(elem);
+                    }
+                    if let Some(note) = fallback.trailing_hidden_note {
+                        lines_col = lines_col.push(
+                            text(note)
+                                .size(10.5)
+                                .font(Font::MONOSPACE)
+                                .color(Color::from_rgb(0.46, 0.52, 0.62)),
+                        );
+                    }
                 }
 
                 scrollable(lines_col)
@@ -376,5 +525,72 @@ impl StudioApp {
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_view_window_clamps_safely_for_empty_and_shrunk_files() {
+        let hl_past_eof = SourceHighlight {
+            start_line: 200,
+            end_line: 210,
+            label: "note".into(),
+        };
+        // Empty file never panics or produces out-of-bounds indices.
+        assert_eq!(code_view_window(0, Some(&hl_past_eof), true), (0, 0));
+        assert_eq!(code_view_window(0, None, false), (0, 0));
+
+        // Shrunk 5-line file with highlight pointing at lines 200..210 clamps cleanly to [0, 5).
+        let (s, e) = code_view_window(5, Some(&hl_past_eof), true);
+        assert!(s <= e && e <= 5, "got invalid window ({s}, {e})");
+
+        // Focused window on large file shows surrounding context only.
+        let hl_mid = SourceHighlight {
+            start_line: 100,
+            end_line: 104,
+            label: "pattern".into(),
+        };
+        assert_eq!(code_view_window(500, Some(&hl_mid), true), (86, 118));
+        assert_eq!(code_view_window(500, Some(&hl_mid), false), (0, 500));
+    }
+
+    #[test]
+    fn cached_code_view_coalesces_large_files_into_compact_blocks() {
+        let mut src = String::new();
+        for i in 1..=300 {
+            src.push_str(&format!("note n{i} = C4;\n"));
+        }
+        let hl = SourceHighlight {
+            start_line: 150,
+            end_line: 152,
+            label: "n150".into(),
+        };
+        let changed = HashSet::from([155usize]);
+
+        let full = CachedCodeView::build(&src, Some(&hl), &changed, false);
+        assert!(full.leading_hidden_note.is_none());
+        assert!(full.trailing_hidden_note.is_none());
+        // 300 lines coalesced into ~8 blocks instead of 300 separate rows!
+        assert!(
+            full.blocks.len() < 15,
+            "expected compact coalesced blocks, got {}",
+            full.blocks.len()
+        );
+        assert!(full
+            .blocks
+            .iter()
+            .any(|b| b.kind == CodeBlockKind::Highlighted && b.text.contains("150 ▶")));
+        assert!(full
+            .blocks
+            .iter()
+            .any(|b| b.kind == CodeBlockKind::Changed && b.text.contains("155 +")));
+
+        // Focused mode hides lines before and after the context window.
+        let focused = CachedCodeView::build(&src, Some(&hl), &changed, true);
+        assert!(focused.leading_hidden_note.is_some());
+        assert!(focused.trailing_hidden_note.is_some());
     }
 }

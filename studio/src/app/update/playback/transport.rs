@@ -219,6 +219,7 @@ impl StudioApp {
 
             Message::ToggleCodeFocused => {
                 self.code_focused_only = !self.code_focused_only;
+                self.refresh_code_cache();
                 Task::none()
             }
 
@@ -889,19 +890,19 @@ impl StudioApp {
                 }
 
                 // 1b. Pump hosted plugin main-thread callbacks & floating Cocoa UI windows.
-                let poll_res = self
-                    .host_rack
-                    .try_lock()
-                    .ok()
-                    .map(|mut rack| rack.poll_main_thread());
-                if let Some((any_ui_open, changed)) = poll_res {
-                    if changed {
-                        self.refresh_plugin_slots();
-                    } else if any_ui_open {
+                if !self.plugin_slots.is_empty() {
+                    let periodic_sync = self.plugin_ui_sync_tick.is_multiple_of(6);
+                    let any_ui_open = self.host_rack.try_lock().ok().map(|mut rack| {
+                        rack.poll_and_sync_summaries(
+                            &mut self.plugin_slots,
+                            self.selected_plugin_slot,
+                            periodic_sync,
+                        )
+                    });
+                    if any_ui_open == Some(true) {
                         self.plugin_ui_sync_tick = self.plugin_ui_sync_tick.wrapping_add(1);
-                        if self.plugin_ui_sync_tick.is_multiple_of(6) {
-                            self.refresh_plugin_slots();
-                        }
+                    } else if any_ui_open == Some(false) {
+                        self.plugin_ui_sync_tick = 0;
                     }
                 }
 
