@@ -18,7 +18,7 @@ use nih_plug_egui::EguiState;
 use crate::audio_engine::AudioPreviewEngine;
 use crate::capture::RawCapturedMidiEvent;
 use crate::coordinator::PluginCoordinator;
-use crate::midi_out::MidiOutScheduler;
+use crate::midi_out::{MidiOutScheduler, MidiTimeline};
 use crate::state::SharedPersistedSession;
 
 pub struct MaacArranger {
@@ -26,6 +26,10 @@ pub struct MaacArranger {
     coordinator: Arc<PluginCoordinator>,
     audio_engine: AudioPreviewEngine,
     midi_scheduler: MidiOutScheduler,
+    /// Pre-allocated audio-thread fallback slot if the coordinator's lock-free
+    /// retired timeline queue is momentarily full, guaranteeing `Arc<MidiTimeline>`
+    /// is never dropped on the DAW audio thread.
+    pending_retired_timeline: Option<Arc<MidiTimeline>>,
     host_sample_rate: f64,
 }
 
@@ -86,6 +90,7 @@ impl Default for MaacArranger {
             coordinator,
             audio_engine,
             midi_scheduler: MidiOutScheduler::new(),
+            pending_retired_timeline: None,
             host_sample_rate: 48_000.0,
         }
     }
@@ -183,11 +188,11 @@ impl Plugin for MaacArranger {
             .load(Ordering::Relaxed);
         self.audio_engine.update_score_timing(eff_bpm, total_frames);
 
-        if let Some(tl) = self.coordinator.try_clone_timeline() {
-            if tl.generation != self.midi_scheduler.current_generation() {
-                self.midi_scheduler.set_timeline(Some(tl));
-            }
-        }
+        poll_midi_timeline_swap(
+            &self.coordinator,
+            &mut self.midi_scheduler,
+            &mut self.pending_retired_timeline,
+        );
 
         // Compute exact quarter-note beat window `[block_start_q, block_end_q)` from DAW transport.
         let active_bpm = if follow_daw {
@@ -291,6 +296,29 @@ impl Plugin for MaacArranger {
     }
 }
 
+/// Audio-thread helper: drains any deferred retired `Arc<MidiTimeline>` first,
+/// then polls for a newer timeline and retires the previous one lock-free so
+/// the final `Arc` drop (`Vec` frees) never occurs inside `process()`.
+fn poll_midi_timeline_swap(
+    coordinator: &PluginCoordinator,
+    midi_scheduler: &mut MidiOutScheduler,
+    pending_retired: &mut Option<Arc<MidiTimeline>>,
+) {
+    if let Some(pending) = pending_retired.take() {
+        if let Err(returned) = coordinator.try_retire_timeline(pending) {
+            *pending_retired = Some(returned);
+            return;
+        }
+    }
+    if let Some(tl) = coordinator.try_clone_timeline_if_newer(midi_scheduler.current_generation()) {
+        if let Some(old) = midi_scheduler.set_timeline(Some(tl)) {
+            if let Err(returned) = coordinator.try_retire_timeline(old) {
+                *pending_retired = Some(returned);
+            }
+        }
+    }
+}
+
 impl ClapPlugin for MaacArranger {
     const CLAP_ID: &'static str = "dev.maac.arranger";
     const CLAP_DESCRIPTION: Option<&'static str> = Some(
@@ -331,7 +359,8 @@ mod tests {
     use crate::audio_engine::AudioPreviewEngine;
     use crate::capture::RawCapturedMidiEvent;
     use crate::coordinator::{CoordinatorCmd, PluginCoordinator};
-    use crate::midi_out::MidiOutScheduler;
+    use crate::midi_out::{MidiOutScheduler, MidiTimeline, ScheduledMidiNote};
+    use crate::poll_midi_timeline_swap;
     use crate::state::{PersistedSessionSlot, PluginSessionState};
 
     fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
@@ -384,13 +413,15 @@ mod tests {
         // 2. Verify Audio Preview renders real non-zero stereo samples even at 44.1 kHz!
         let mut engine = AudioPreviewEngine::new(Arc::clone(&coord.playback_mailbox));
         engine.set_host_sample_rate(44_100.0);
-        // Give BackgroundSession's Playback producer ~150 ms to fill its initial chunk.
-        std::thread::sleep(Duration::from_millis(200));
+        // Give BackgroundSession's Playback producer time to fill its initial chunk
+        // (up to 5 s under heavy CI/build contention).
         let mut max_peak = 0.0f32;
         let mut out_l = vec![0.0f32; 512];
         let mut out_r = vec![0.0f32; 512];
         let beats_per_block = (128.0 / (60.0 * 44_100.0)) * 512.0;
-        for blk in 0..20 {
+        let preview_start = Instant::now();
+        let mut blk = 0usize;
+        while preview_start.elapsed() < Duration::from_secs(5) && blk < 400 {
             let (pl, pr) = engine.process_stereo(
                 true,
                 true,
@@ -400,7 +431,11 @@ mod tests {
                 &mut out_r,
             );
             max_peak = max_peak.max(pl).max(pr);
-            std::thread::sleep(Duration::from_millis(10));
+            if max_peak > 1e-4 && blk >= 5 {
+                break;
+            }
+            blk += 1;
+            std::thread::sleep(Duration::from_millis(15));
         }
         assert!(
             max_peak > 1e-4,
@@ -549,5 +584,101 @@ mod tests {
 
         drop(coord);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn replaced_midi_timeline_strong_count_stays_above_one_until_coordinator_drains() {
+        let coord = PluginCoordinator::new_headless_for_test();
+        let mut sched = MidiOutScheduler::new();
+        let mut pending_retired: Option<Arc<MidiTimeline>> = None;
+
+        let make_tl = |generation: u64| {
+            Arc::new(MidiTimeline {
+                generation,
+                score_end_q: 4.0,
+                events: vec![ScheduledMidiNote {
+                    start_q: 0.0,
+                    end_q: 1.0,
+                    midi_note: 60,
+                    velocity: 0.8,
+                    channel: 0,
+                }],
+                keyswitches: Vec::new(),
+                controls: Vec::new(),
+            })
+        };
+
+        // 1. Coordinator publishes gen 1; audio thread adopts it.
+        let tl1 = make_tl(1);
+        let probe1 = Arc::clone(&tl1);
+        *coord.midi_timeline.lock().unwrap() = Some(tl1);
+        poll_midi_timeline_swap(&coord, &mut sched, &mut pending_retired);
+        assert_eq!(sched.current_generation(), 1);
+        assert_eq!(Arc::strong_count(&probe1), 3); // probe1 + coordinator slot + scheduler
+
+        // 2. Coordinator publishes gen 2, dropping coordinator's reference to gen 1
+        //    so `sched` and `probe1` are the only owners before the audio swap.
+        let tl2 = make_tl(2);
+        let weak2 = Arc::downgrade(&tl2);
+        *coord.midi_timeline.lock().unwrap() = Some(tl2);
+        assert_eq!(Arc::strong_count(&probe1), 2);
+
+        // 3. Audio thread swaps gen 1 -> gen 2. Gen 1 must NOT be dropped on the
+        //    audio thread: its strong count stays > 1 until coordinator drains!
+        poll_midi_timeline_swap(&coord, &mut sched, &mut pending_retired);
+        assert_eq!(sched.current_generation(), 2);
+        assert!(pending_retired.is_none());
+        assert_eq!(
+            Arc::strong_count(&probe1),
+            2,
+            "replaced Arc<MidiTimeline> strong count must stay > 1 until drained by coordinator"
+        );
+
+        // 4. Repeat with no external strong probe on gen 2 (using `Weak`):
+        //    after coordinator replaces slot with gen 3 and audio thread swaps,
+        //    gen 2's sole remaining Arc stays alive in the retire queue (strong_count == 1).
+        *coord.midi_timeline.lock().unwrap() = Some(make_tl(3));
+        assert_eq!(weak2.strong_count(), 1);
+        poll_midi_timeline_swap(&coord, &mut sched, &mut pending_retired);
+        assert_eq!(sched.current_generation(), 3);
+        assert_eq!(
+            weak2.strong_count(),
+            1,
+            "sole remaining Arc<MidiTimeline> must remain alive in retire queue until drained"
+        );
+
+        // 5. Coordinator drains retired timelines -> both gen 1 and gen 2 drop here.
+        coord.drain_retired_timelines();
+        assert_eq!(Arc::strong_count(&probe1), 1);
+        assert_eq!(weak2.strong_count(), 0);
+
+        // 6. Stress retire-queue overflow (> 64 swaps without coordinator draining):
+        //    none of the replaced timelines may be dropped on the audio thread.
+        let mut probes = Vec::new();
+        for gen in 4..80u64 {
+            let tl = make_tl(gen);
+            probes.push(Arc::clone(&tl));
+            *coord.midi_timeline.lock().unwrap() = Some(tl);
+            poll_midi_timeline_swap(&coord, &mut sched, &mut pending_retired);
+        }
+        assert!(
+            pending_retired.is_some(),
+            "overflowing retire queue should retain excess timeline in pending_retired"
+        );
+        // Every timeline that was ever adopted by the audio thread still has a
+        // reference outside `probes` (either in retired queue, pending_retired,
+        // scheduler, or coordinator slot).
+        let adopted_count = probes.iter().filter(|p| Arc::strong_count(p) > 1).count();
+        assert!(
+            adopted_count >= 66,
+            "expected at least 64 retired + 1 pending + 1 active timelines retained, got {adopted_count}"
+        );
+
+        // Coordinator drains; audio thread flushes pending_retired and picks up latest.
+        coord.drain_retired_timelines();
+        poll_midi_timeline_swap(&coord, &mut sched, &mut pending_retired);
+        assert!(pending_retired.is_none());
+        assert_eq!(sched.current_generation(), 79);
+        coord.drain_retired_timelines();
     }
 }

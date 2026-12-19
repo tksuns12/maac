@@ -1,17 +1,19 @@
 //! Zero-allocation live DAW MIDI input capture (`Capture MIDI -> melody`).
 //!
 //! The audio thread stamps incoming `NoteOn` / `NoteOff` events with exact host
-//! quarter-note beat positions into a pre-allocated ring buffer using non-blocking
-//! `try_lock`. The coordinator/GUI thread drains the ring, pairs NoteOn/NoteOff
-//! into [`CapturedMidiNote`]s, and writes them into the `.maac` file via
-//! Protocol-2 when capture stops.
+//! quarter-note beat positions into a pre-allocated lock-free ring buffer.
+//! The coordinator/GUI thread drains the ring concurrently without blocking or
+//! contending with the audio thread, pairs NoteOn/NoteOff into
+//! [`CapturedMidiNote`]s, and writes them into the `.maac` file via Protocol-2
+//! when capture stops.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 use maac_workbench::score::CapturedMidiNote;
 
-const CAPTURE_RING_CAP: usize = 2048;
+use crate::audio_engine::BoundedQueue;
+
+const CAPTURE_RING_CAP: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RawCapturedMidiEvent {
@@ -21,60 +23,12 @@ pub struct RawCapturedMidiEvent {
     pub is_note_on: bool,
 }
 
-struct RingState {
-    buf: [RawCapturedMidiEvent; CAPTURE_RING_CAP],
-    head: usize,
-    tail: usize,
-    len: usize,
-}
-
-impl RingState {
-    fn new() -> Self {
-        Self {
-            buf: [RawCapturedMidiEvent {
-                beat_q: 0.0,
-                note: 0,
-                velocity: 0.0,
-                is_note_on: false,
-            }; CAPTURE_RING_CAP],
-            head: 0,
-            tail: 0,
-            len: 0,
-        }
-    }
-
-    fn push(&mut self, ev: RawCapturedMidiEvent) {
-        if self.len == CAPTURE_RING_CAP {
-            self.head = (self.head + 1) % CAPTURE_RING_CAP;
-            self.len -= 1;
-        }
-        self.buf[self.tail] = ev;
-        self.tail = (self.tail + 1) % CAPTURE_RING_CAP;
-        self.len += 1;
-    }
-
-    fn pop(&mut self) -> Option<RawCapturedMidiEvent> {
-        if self.len == 0 {
-            return None;
-        }
-        let ev = self.buf[self.head];
-        self.head = (self.head + 1) % CAPTURE_RING_CAP;
-        self.len -= 1;
-        Some(ev)
-    }
-
-    fn clear(&mut self) {
-        self.head = 0;
-        self.tail = 0;
-        self.len = 0;
-    }
-}
-
-/// Shared lock-free-friendly capture ring between audio thread and coordinator.
+/// Shared lock-free capture ring between audio thread and coordinator.
 pub struct MidiCaptureBridge {
     armed: AtomicBool,
     captured_note_ons: AtomicUsize,
-    ring: Mutex<RingState>,
+    dropped_events: AtomicUsize,
+    ring: BoundedQueue<RawCapturedMidiEvent>,
 }
 
 impl Default for MidiCaptureBridge {
@@ -88,7 +42,8 @@ impl MidiCaptureBridge {
         Self {
             armed: AtomicBool::new(false),
             captured_note_ons: AtomicUsize::new(0),
-            ring: Mutex::new(RingState::new()),
+            dropped_events: AtomicUsize::new(0),
+            ring: BoundedQueue::new(CAPTURE_RING_CAP),
         }
     }
 
@@ -97,10 +52,10 @@ impl MidiCaptureBridge {
     }
 
     pub fn start(&self) {
-        if let Ok(mut r) = self.ring.lock() {
-            r.clear();
-        }
+        self.armed.store(false, Ordering::Release);
+        while self.ring.pop().is_some() {}
         self.captured_note_ons.store(0, Ordering::Release);
+        self.dropped_events.store(0, Ordering::Release);
         self.armed.store(true, Ordering::Release);
     }
 
@@ -112,25 +67,29 @@ impl MidiCaptureBridge {
         self.captured_note_ons.load(Ordering::Relaxed)
     }
 
-    /// Called from the audio thread (`process()`). Never allocates and never blocks.
+    pub fn dropped_event_count(&self) -> usize {
+        self.dropped_events.load(Ordering::Relaxed)
+    }
+
+    /// Called from the audio thread (`process()`). Lock-free, never allocates,
+    /// and never drops events due to concurrent coordinator drains.
     pub fn push_from_audio(&self, ev: RawCapturedMidiEvent) {
-        if !self.armed.load(Ordering::Relaxed) {
+        if !self.armed.load(Ordering::Acquire) {
             return;
         }
-        if let Ok(mut r) = self.ring.try_lock() {
-            r.push(ev);
+        if self.ring.push(ev).is_ok() {
             if ev.is_note_on {
                 self.captured_note_ons.fetch_add(1, Ordering::Relaxed);
             }
+        } else {
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Drain all queued raw events into `out` from the coordinator/GUI thread.
     pub fn drain_into(&self, out: &mut Vec<RawCapturedMidiEvent>) {
-        if let Ok(mut r) = self.ring.lock() {
-            while let Some(ev) = r.pop() {
-                out.push(ev);
-            }
+        while let Some(ev) = self.ring.pop() {
+            out.push(ev);
         }
     }
 }
@@ -256,5 +215,90 @@ mod tests {
         assert!((notes[0].dur_q - 1.0).abs() < 1e-6);
         assert_eq!(notes[1].midi, 64);
         assert!(notes[1].dur_q >= 0.25);
+    }
+
+    #[test]
+    fn lock_free_capture_bridge_never_drops_under_concurrent_stress() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        const NOTE_PAIRS: usize = 10_000;
+        const TOTAL_EVENTS: usize = NOTE_PAIRS * 2;
+
+        let bridge = Arc::new(MidiCaptureBridge::new());
+        bridge.start();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let consumer_bridge = Arc::clone(&bridge);
+        let consumer_done = Arc::clone(&done);
+        let consumer_count = Arc::clone(&consumed);
+        let consumer = std::thread::spawn(move || {
+            let mut received = Vec::with_capacity(TOTAL_EVENTS);
+            loop {
+                let prev = received.len();
+                consumer_bridge.drain_into(&mut received);
+                if received.len() != prev {
+                    consumer_count.store(received.len(), Ordering::Release);
+                }
+                if consumer_done.load(Ordering::Acquire) {
+                    consumer_bridge.drain_into(&mut received);
+                    consumer_count.store(received.len(), Ordering::Release);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            received
+        });
+
+        for i in 0..NOTE_PAIRS {
+            let sent = i * 2;
+            while sent.saturating_sub(consumed.load(Ordering::Acquire)) >= CAPTURE_RING_CAP / 2 {
+                std::thread::yield_now();
+            }
+            let note = 48 + (i % 36) as u8;
+            let start_q = i as f64 * 0.5;
+            bridge.push_from_audio(RawCapturedMidiEvent {
+                beat_q: start_q,
+                note,
+                velocity: 0.85,
+                is_note_on: true,
+            });
+            bridge.push_from_audio(RawCapturedMidiEvent {
+                beat_q: start_q + 0.25,
+                note,
+                velocity: 0.0,
+                is_note_on: false,
+            });
+        }
+        bridge.stop();
+        done.store(true, Ordering::Release);
+
+        let received = consumer.join().unwrap();
+        assert_eq!(
+            bridge.dropped_event_count(),
+            0,
+            "lock-free capture ring must not drop events under concurrent drain"
+        );
+        assert_eq!(bridge.live_note_on_count(), NOTE_PAIRS);
+        assert_eq!(received.len(), TOTAL_EVENTS);
+
+        for i in 0..NOTE_PAIRS {
+            let on = received[i * 2];
+            let off = received[i * 2 + 1];
+            let expected_note = 48 + (i % 36) as u8;
+            let expected_beat = i as f64 * 0.5;
+            assert!(on.is_note_on);
+            assert_eq!(on.note, expected_note);
+            assert!((on.beat_q - expected_beat).abs() < 1e-9);
+            assert!(!off.is_note_on);
+            assert_eq!(off.note, expected_note);
+            assert!((off.beat_q - (expected_beat + 0.25)).abs() < 1e-9);
+        }
+
+        let mut asm = CaptureAssembler::default();
+        asm.feed(&received);
+        let notes = asm.finish();
+        assert_eq!(notes.len(), NOTE_PAIRS);
     }
 }

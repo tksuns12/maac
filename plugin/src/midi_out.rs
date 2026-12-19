@@ -229,12 +229,17 @@ impl MidiOutScheduler {
         }
     }
 
-    /// Replace the active timeline on the audio thread. Any currently sounding
+    /// Replace the active timeline on the audio thread, returning the previous
+    /// timeline so the caller can retire it off the audio thread instead of
+    /// freeing its `Vec` allocations inside `process()`. Any currently sounding
     /// notes are NOT dropped abruptly unless `flush` is requested; instead they
     /// retain their scheduled `active_end_q` so live A/B or AI reloads never
     /// produce stuck notes or choppy cutoffs.
-    pub fn set_timeline(&mut self, timeline: Option<Arc<MidiTimeline>>) {
-        self.timeline = timeline;
+    pub fn set_timeline(
+        &mut self,
+        timeline: Option<Arc<MidiTimeline>>,
+    ) -> Option<Arc<MidiTimeline>> {
+        std::mem::replace(&mut self.timeline, timeline)
     }
 
     pub fn current_generation(&self) -> u64 {

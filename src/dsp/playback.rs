@@ -35,7 +35,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -158,16 +158,15 @@ pub struct PlaybackStatus {
     pub last_error: Option<String>,
 }
 
-/// How many spent buffers the ring keeps: twice the chunks the lead holds, and
-/// some more. The ring holds about `lead / chunk` chunks and each finished one
-/// goes to `spent`, so this is out of reach unless the chunks are short (the
-/// last one of a song, say) or the producer is not taking buffers back for a
-/// long time; only then does `read` free one.
+/// How many spent buffers the ring keeps: four times the chunks the lead holds,
+/// plus headroom. The ring holds about `lead / chunk` chunks and each finished
+/// or seek-cleared chunk goes back to `spent`, so `read` and `seek` never free
+/// `Vec<f64>` buffers on an audio thread in normal operation.
 fn spent_buffers(lead_frames: u64, chunk_frames: u64) -> usize {
     usize::try_from(lead_frames / chunk_frames.max(1))
         .unwrap_or(usize::MAX / 4)
-        .saturating_mul(2)
-        .saturating_add(16)
+        .saturating_mul(4)
+        .saturating_add(32)
         .min(1 << 16)
 }
 
@@ -382,9 +381,30 @@ impl Playback {
     /// part of one is set to silence) and return how many were ready. The rest of
     /// `out` is set to silence. Never renders.
     pub fn read(&self, out: &mut [f64]) -> usize {
+        self.read_locked(locked(&self.play.ring), out)
+    }
+
+    /// Non-blocking variant of [`Self::read`] for real-time audio callbacks.
+    ///
+    /// Acquires the ring with `try_lock`. Returns `Some(frames_read)` when the
+    /// lock was immediately available (identical semantics and bit-exact samples
+    /// to [`Self::read`]), or `None` without blocking if the producer currently
+    /// holds the ring lock (filling `out` with silence).
+    pub fn try_read(&self, out: &mut [f64]) -> Option<usize> {
+        let ring = match self.play.ring.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                out.fill(0.0);
+                return None;
+            }
+        };
+        Some(self.read_locked(ring, out))
+    }
+
+    fn read_locked(&self, mut ring: MutexGuard<'_, Ring>, out: &mut [f64]) -> usize {
         let channels = self.play.channels;
         let want = out.len() / channels;
-        let mut ring = locked(&self.play.ring);
         let mut got = 0usize;
         while got < want {
             let (done, take, next_frame) = {
@@ -425,12 +445,35 @@ impl Playback {
         got
     }
 
-    /// Move the playhead. What was ready is dropped, and reads return nothing
-    /// until the producer has rendered from the new place. A frame at or past
-    /// the end of the plan ends the playback.
+    /// Move the playhead. Buffered chunk storage is recycled back to the
+    /// producer (so seeking on an audio thread does not free `Vec<f64>` buffers),
+    /// and reads return nothing until the producer has rendered from the new
+    /// place. A frame at or past the end of the plan ends the playback.
     pub fn seek(&self, frame: u64) {
-        let mut ring = locked(&self.play.ring);
-        ring.chunks.clear();
+        self.seek_locked(locked(&self.play.ring), frame);
+    }
+
+    /// Non-blocking variant of [`Self::seek`] for real-time audio callbacks.
+    ///
+    /// Returns `true` if the seek was applied immediately (recycling buffered
+    /// chunk storage into `spent`), or `false` without blocking if the ring
+    /// lock was momentarily contended.
+    pub fn try_seek(&self, frame: u64) -> bool {
+        let ring = match self.play.ring.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        self.seek_locked(ring, frame);
+        true
+    }
+
+    fn seek_locked(&self, mut ring: MutexGuard<'_, Ring>, frame: u64) {
+        while let Some(chunk) = ring.chunks.pop_front() {
+            if ring.spent.len() < ring.spent.capacity() {
+                ring.spent.push(chunk.samples);
+            }
+        }
         ring.read_frame = frame;
         ring.buffered = 0;
         ring.epoch += 1;
@@ -2383,5 +2426,179 @@ fn catch_up(
                 }
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::bundle::SourceBundle;
+    use crate::compiler::compile_bundle_artifact_with_limits;
+    use crate::dsp::{BackgroundSession, DspEngine, SessionPolicy};
+    use crate::plan::PlanLimits;
+
+    fn tiny_plan() -> (PlanArtifact, PlanLimits) {
+        let src = r#"maac 1;
+project p { score = [0q, 4q]; rate = 48000Hz; tail = 0s; tempo = &clock; meter = &metre; output = &lead:out; requires = ["maac.production/1"]; }
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+node lead { instrument = &tone; config = { voices = 2; }; }
+track lead_tr { target = &lead:events; }
+pattern mel {
+  length = 4q;
+  note n1 { at = 0q; dur = 2q; pitch = C4; velocity = 8/10; }
+  note n2 { at = 2q; dur = 2q; pitch = G4; velocity = 8/10; }
+}
+place mel_at { pattern = &mel; track = &lead_tr; at = 0q; }
+instrument tone {
+  channels = 1;
+  voice v {
+    channels = 1; amplitude = &amp; output = &osc:out;
+    node amp { type = "synth.adsr/1"; params = { release = 100ms; }; }
+    node osc { type = "synth.sine/1"; params = { level = 2/10; }; }
+  }
+}
+"#;
+        let limits = PlanLimits::song();
+        let bundle = SourceBundle::new("playback_unit.maac", src.to_string());
+        let plan = compile_bundle_artifact_with_limits(&bundle, &limits).unwrap();
+        (plan, limits)
+    }
+
+    #[test]
+    fn seek_recycles_chunk_buffers_into_spent_rather_than_dropping() {
+        let (plan, limits) = tiny_plan();
+        let total = plan.output().total_frames;
+        let bg =
+            BackgroundSession::new_with(&plan, &limits, SessionPolicy::new(4_800), false).unwrap();
+        let play = bg
+            .play(
+                0,
+                PlaybackConfig {
+                    lead_frames: 4_096,
+                    chunk_frames: 512,
+                    preview_preroll_frames: 0,
+                    approximate_start: false,
+                    render_threads: Some(1),
+                    ..PlaybackConfig::default()
+                },
+            )
+            .unwrap();
+
+        let started = Instant::now();
+        while play.status().buffered_frames < 4_096 {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "producer stalled"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Snapshot exact heap buffer pointers currently queued in `ring.chunks`.
+        let (chunk_ptrs, before_spent_len) = {
+            let ring = locked(&play.play.ring);
+            assert!(
+                ring.chunks.len() >= 4,
+                "expected multiple buffered chunks, got {}",
+                ring.chunks.len()
+            );
+            let ptrs: Vec<usize> = ring
+                .chunks
+                .iter()
+                .map(|c| c.samples.as_ptr() as usize)
+                .collect();
+            (ptrs, ring.spent.len())
+        };
+
+        // Seeking to `total` empties `ring.chunks` and ends at EOF so the
+        // producer does not immediately pop the recycled buffers back out.
+        play.seek(total);
+
+        let ring = locked(&play.play.ring);
+        assert!(ring.chunks.is_empty(), "seek must clear queued chunks");
+        assert!(
+            ring.spent.len() >= before_spent_len + chunk_ptrs.len(),
+            "seek must recycle all {} chunks into ring.spent (before={}, after={})",
+            chunk_ptrs.len(),
+            before_spent_len,
+            ring.spent.len()
+        );
+        let spent_ptrs: HashSet<usize> =
+            ring.spent.iter().map(|buf| buf.as_ptr() as usize).collect();
+        for ptr in &chunk_ptrs {
+            assert!(
+                spent_ptrs.contains(ptr),
+                "chunk Vec buffer {ptr:#x} was dropped instead of recycled into ring.spent"
+            );
+        }
+    }
+
+    #[test]
+    fn try_read_and_try_seek_are_non_blocking_and_bit_identical() {
+        let (plan, limits) = tiny_plan();
+        let bg =
+            BackgroundSession::new_with(&plan, &limits, SessionPolicy::new(4_800), false).unwrap();
+        let play = bg
+            .play(
+                0,
+                PlaybackConfig {
+                    lead_frames: 4_096,
+                    chunk_frames: 512,
+                    preview_preroll_frames: 0,
+                    approximate_start: false,
+                    render_threads: Some(1),
+                    ..PlaybackConfig::default()
+                },
+            )
+            .unwrap();
+
+        let started = Instant::now();
+        while play.status().buffered_frames < 1_024 {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "producer stalled"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // While the ring mutex is held, `try_read` and `try_seek` must return
+        // immediately without blocking and `try_read` must zero the output slice.
+        let mut out = vec![1.0; 256 * play.channels()];
+        {
+            let _held = locked(&play.play.ring);
+            assert!(play.try_read(&mut out).is_none());
+            assert!(out.iter().all(|&s| s == 0.0));
+            assert!(!play.try_seek(512));
+        }
+
+        // Once uncontended, `try_read` must produce bit-identical f64 samples.
+        let mut expected = Vec::new();
+        DspEngine::new_artifact_with_limits(&plan, &limits)
+            .unwrap()
+            .render_chunk(RenderSpan { start: 0, end: 512 }, |frame| {
+                expected.extend_from_slice(frame);
+                Ok(())
+            })
+            .unwrap();
+
+        let mut got_all = Vec::with_capacity(expected.len());
+        let mut scratch = vec![0.0; 128 * play.channels()];
+        let read_start = Instant::now();
+        while got_all.len() < expected.len() {
+            assert!(read_start.elapsed() < Duration::from_secs(10));
+            if let Some(n) = play.try_read(&mut scratch) {
+                got_all.extend_from_slice(&scratch[..n * play.channels()]);
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let got_bits: Vec<u64> = got_all.iter().map(|s| s.to_bits()).collect();
+        let exp_bits: Vec<u64> = expected.iter().map(|s| s.to_bits()).collect();
+        assert_eq!(got_bits, exp_bits);
+
+        // `try_seek` succeeds when uncontended and recycles buffered chunks.
+        assert!(play.try_seek(0));
     }
 }

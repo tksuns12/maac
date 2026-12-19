@@ -33,7 +33,7 @@ use maac_workbench::score::{
 };
 use maac_workbench::watcher::ProjectWatcher;
 
-use crate::audio_engine::{PlaybackHandle, PlaybackMailbox};
+use crate::audio_engine::{BoundedQueue, PlaybackHandle, PlaybackMailbox};
 use crate::capture::{CaptureAssembler, MidiCaptureBridge, RawCapturedMidiEvent};
 use crate::midi_out::MidiTimeline;
 use crate::state::{PersistedSessionSlot, PluginSessionState};
@@ -223,11 +223,14 @@ impl SharedAudioMetrics {
     }
 }
 
+const RETIRED_TIMELINE_CAP: usize = 64;
+
 pub struct PluginCoordinator {
     cmd_tx: Sender<CoordinatorCmd>,
     pub metrics: Arc<SharedAudioMetrics>,
     pub playback_mailbox: Arc<PlaybackMailbox>,
     pub midi_timeline: Arc<Mutex<Option<Arc<MidiTimeline>>>>,
+    retired_timelines: Arc<BoundedQueue<Arc<MidiTimeline>>>,
     pub capture_bridge: Arc<MidiCaptureBridge>,
     ui_snapshot: Arc<Mutex<UiSnapshot>>,
     /// Kept in sync with the active `CompiledScore` so UI MIDI drag-out works synchronously.
@@ -247,6 +250,7 @@ impl PluginCoordinator {
         let metrics = Arc::new(SharedAudioMetrics::default());
         let playback_mailbox = Arc::new(PlaybackMailbox::new());
         let midi_timeline = Arc::new(Mutex::new(None));
+        let retired_timelines = Arc::new(BoundedQueue::new(RETIRED_TIMELINE_CAP));
         let capture_bridge = Arc::new(MidiCaptureBridge::new());
         let ui_snapshot = Arc::new(Mutex::new(UiSnapshot::default()));
         let active_score_for_export = Arc::new(Mutex::new(None));
@@ -256,6 +260,7 @@ impl PluginCoordinator {
             metrics: Arc::clone(&metrics),
             playback_mailbox: Arc::clone(&playback_mailbox),
             midi_timeline: Arc::clone(&midi_timeline),
+            retired_timelines: Arc::clone(&retired_timelines),
             capture_bridge: Arc::clone(&capture_bridge),
             ui_snapshot: Arc::clone(&ui_snapshot),
             active_score_for_export: Arc::clone(&active_score_for_export),
@@ -265,6 +270,7 @@ impl PluginCoordinator {
         let w_metrics = Arc::clone(&metrics);
         let w_mailbox = Arc::clone(&playback_mailbox);
         let w_timeline = Arc::clone(&midi_timeline);
+        let w_retired_timelines = Arc::clone(&retired_timelines);
         let w_capture = Arc::clone(&capture_bridge);
         let w_ui = Arc::clone(&ui_snapshot);
         let w_export = Arc::clone(&active_score_for_export);
@@ -274,7 +280,15 @@ impl PluginCoordinator {
             .name("maac-arranger-coord".into())
             .spawn(move || {
                 let mut runner = WorkerState::new(
-                    cmd_rx, w_metrics, w_mailbox, w_timeline, w_capture, w_ui, w_export, w_persist,
+                    cmd_rx,
+                    w_metrics,
+                    w_mailbox,
+                    w_timeline,
+                    w_retired_timelines,
+                    w_capture,
+                    w_ui,
+                    w_export,
+                    w_persist,
                 );
                 runner.run();
             })
@@ -315,6 +329,52 @@ impl PluginCoordinator {
             .try_lock()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    /// Audio thread non-blocking poll of latest `MidiTimeline`, cloning only
+    /// when the published generation differs from `current_generation`.
+    pub fn try_clone_timeline_if_newer(
+        &self,
+        current_generation: u64,
+    ) -> Option<Arc<MidiTimeline>> {
+        self.midi_timeline.try_lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|tl| tl.generation != current_generation)
+                .cloned()
+        })
+    }
+
+    /// Audio thread non-blocking handoff of a replaced `Arc<MidiTimeline>` so
+    /// its heap allocations are freed on the coordinator thread, never inside
+    /// `process()`.
+    pub fn try_retire_timeline(&self, old: Arc<MidiTimeline>) -> Result<(), Arc<MidiTimeline>> {
+        self.retired_timelines.push(old)
+    }
+
+    /// Coordinator thread drops any `Arc<MidiTimeline>` retired by the audio thread.
+    pub fn drain_retired_timelines(&self) {
+        while let Some(old) = self.retired_timelines.pop() {
+            drop(old);
+        }
+    }
+
+    /// Headless coordinator without a background poll thread so unit tests can
+    /// deterministically verify retirement before and after draining.
+    #[cfg(test)]
+    pub(crate) fn new_headless_for_test() -> Arc<Self> {
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        Arc::new(Self {
+            cmd_tx,
+            metrics: Arc::new(SharedAudioMetrics::default()),
+            playback_mailbox: Arc::new(PlaybackMailbox::new()),
+            midi_timeline: Arc::new(Mutex::new(None)),
+            retired_timelines: Arc::new(BoundedQueue::new(RETIRED_TIMELINE_CAP)),
+            capture_bridge: Arc::new(MidiCaptureBridge::new()),
+            ui_snapshot: Arc::new(Mutex::new(UiSnapshot::default())),
+            active_score_for_export: Arc::new(Mutex::new(None)),
+            worker: Mutex::new(None),
+        })
     }
 
     /// Synchronously export either one track (`Some(track_name)`) or the entire
@@ -383,6 +443,7 @@ struct WorkerState {
     metrics: Arc<SharedAudioMetrics>,
     playback_mailbox: Arc<PlaybackMailbox>,
     midi_timeline: Arc<Mutex<Option<Arc<MidiTimeline>>>>,
+    retired_timelines: Arc<BoundedQueue<Arc<MidiTimeline>>>,
     capture_bridge: Arc<MidiCaptureBridge>,
     ui_snapshot: Arc<Mutex<UiSnapshot>>,
     active_score_for_export: Arc<Mutex<Option<CompiledScore>>>,
@@ -425,6 +486,7 @@ impl WorkerState {
         metrics: Arc<SharedAudioMetrics>,
         playback_mailbox: Arc<PlaybackMailbox>,
         midi_timeline: Arc<Mutex<Option<Arc<MidiTimeline>>>>,
+        retired_timelines: Arc<BoundedQueue<Arc<MidiTimeline>>>,
         capture_bridge: Arc<MidiCaptureBridge>,
         ui_snapshot: Arc<Mutex<UiSnapshot>>,
         active_score_for_export: Arc<Mutex<Option<CompiledScore>>>,
@@ -439,6 +501,7 @@ impl WorkerState {
             metrics,
             playback_mailbox,
             midi_timeline,
+            retired_timelines,
             capture_bridge,
             ui_snapshot,
             active_score_for_export,
@@ -488,8 +551,10 @@ impl WorkerState {
                 self.handle_cmd(cmd);
             }
 
-            // Drop any `Playback` objects retired by the audio thread safely here.
+            // Drop any `Playback` and `Arc<MidiTimeline>` objects retired by
+            // the audio thread safely here on the coordinator thread.
             self.playback_mailbox.drain_retired();
+            self.drain_retired_timelines();
 
             // Detect host DAW `load_state` calls (whether before or after `initialize()`).
             let host_gen = self.persist_slot.host_load_generation();
@@ -1273,11 +1338,10 @@ impl WorkerState {
             }
         }
 
-        // Publish updated lock-free MIDI timeline.
+        // Publish updated lock-free MIDI timeline (dropping any superseded ref
+        // outside the mutex and draining audio-thread retirements).
         let timeline = Arc::new(MidiTimeline::build(&score, &self.session_state, gen));
-        if let Ok(mut slot) = self.midi_timeline.lock() {
-            *slot = Some(timeline);
-        }
+        self.publish_timeline(timeline);
 
         if let Ok(mut export_slot) = self.active_score_for_export.lock() {
             *export_slot = Some(score.clone());
@@ -1301,9 +1365,7 @@ impl WorkerState {
                 &self.session_state,
                 self.generation,
             ));
-            if let Ok(mut slot) = self.midi_timeline.lock() {
-                *slot = Some(timeline);
-            }
+            self.publish_timeline(timeline);
             // Rebuild `Playback` with updated live muted nodes (takes <2 ms and
             // seamlessly hands off to audio thread on the next block!).
             if let Some(session) = &self.bg_session {
@@ -1329,6 +1391,22 @@ impl WorkerState {
             }
         }
         self.persist_session_state();
+    }
+
+    fn publish_timeline(&self, timeline: Arc<MidiTimeline>) {
+        let old = self
+            .midi_timeline
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.replace(timeline));
+        drop(old);
+        self.drain_retired_timelines();
+    }
+
+    fn drain_retired_timelines(&self) {
+        while let Some(old) = self.retired_timelines.pop() {
+            drop(old);
+        }
     }
 
     fn persist_session_state(&self) {
