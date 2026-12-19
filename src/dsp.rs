@@ -352,6 +352,19 @@ struct NodeReplacement<'a> {
     fill: &'a mut NodeReplacementFill<'a>,
 }
 
+struct RenderStage {
+    audio_nodes: Vec<usize>,
+    delay_nodes: Vec<usize>,
+    insert_target: Option<usize>,
+}
+
+struct StagedSchedule {
+    cut_delays: Vec<usize>,
+    cut_delay_inserts: Vec<usize>,
+    max_sub_block: usize,
+    stages: Vec<RenderStage>,
+}
+
 impl<'a> DspEngine<'a> {
     /// Validate and prepare a plan.  No render state is accepted from a
     /// previous invocation.
@@ -2020,22 +2033,28 @@ impl<'a> DspEngine<'a> {
             }
         }
 
-        // 2. Check whether any per-node insert effects are active on a delay-free graph.
-        let has_delays = self.nodes.iter().any(|n| n.delay.is_some());
-        let insert_nodes: Vec<usize> = if has_delays {
-            Vec::new()
-        } else {
-            self.topo_order
-                .iter()
-                .copied()
-                .filter(|&idx| host.has_node_insert(&self.nodes[idx].id))
-                .collect()
-        };
+        // 2. Check whether any per-node insert effects are active (including on delay nodes).
+        let insert_nodes: Vec<usize> = self
+            .topo_order
+            .iter()
+            .copied()
+            .chain(
+                self.nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, n)| n.delay.is_some().then_some(idx)),
+            )
+            .filter(|&idx| host.has_node_insert(&self.nodes[idx].id))
+            .collect();
 
         self.checkpoint_rule = CheckpointRule::At(vec![span.end]);
         self.checkpoints.clear();
 
         let mut chunk_out = Vec::with_capacity(frames * self.channels);
+        // Staged chunk execution: split the audio graph into causal stages around
+        // hooked insert nodes (sub-blocking only when a short delay feeds back across
+        // an insert) so external inserts run inline without breaking LFOs, events,
+        // delays, or preview carried notes.
         let result = if insert_nodes.is_empty() {
             // Fast path: reuse render_ports_inner + NodeReplacement directly.
             let output_port = self.plan.output.output.clone();
@@ -2066,8 +2085,6 @@ impl<'a> DspEngine<'a> {
                 },
             )
         } else {
-            // Staged chunk execution: split topo_order after each hooked insert node so
-            // external insert effects run once per 512-frame chunk inline in the graph.
             self.render_staged_chunk_with_host(
                 span,
                 ctx,
@@ -2105,6 +2122,310 @@ impl<'a> DspEngine<'a> {
         Ok(())
     }
 
+    /// Build a causal staged schedule for `render_staged_chunk_with_host`.
+    ///
+    /// Delay nodes that are themselves inserted, have `delay.frames >= frames`,
+    /// or lie on a feedback cycle crossing a host insert are cut across the
+    /// sub-block: pre-read from delay history before stage 0 and committed after
+    /// the last stage, capping the sub-block size at the minimum cut delay length.
+    /// All remaining non-delay nodes and uncut delays are grouped by strongly
+    /// connected component in topological order and split immediately after each
+    /// non-delay insert node, keeping feedback loops that do not cross an insert
+    /// intact within a single stage with zero sub-blocking.
+    fn build_staged_schedule(&self, insert_nodes: &[usize], frames: usize) -> StagedSchedule {
+        let n = self.nodes.len();
+        let mut is_insert = vec![false; n];
+        for &idx in insert_nodes {
+            is_insert[idx] = true;
+        }
+        let mut is_delay = vec![false; n];
+        let mut delay_nodes = Vec::new();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if node.delay.is_some() {
+                is_delay[idx] = true;
+                delay_nodes.push(idx);
+            }
+        }
+
+        // 1. Cut delays that have host inserts or >= chunk length (zero sub-block cost).
+        let mut is_cut = vec![false; n];
+        for &d in &delay_nodes {
+            let d_frames = self.nodes[d]
+                .delay
+                .as_ref()
+                .expect("delay state exists")
+                .frames;
+            if is_insert[d] || d_frames >= frames {
+                is_cut[d] = true;
+            }
+        }
+
+        // 2. Break any remaining directed cycle containing a non-delay insert node
+        //    by cutting the largest-delay node on such a cycle first.
+        let non_delay_inserts: Vec<usize> = insert_nodes
+            .iter()
+            .copied()
+            .filter(|&idx| !is_delay[idx])
+            .collect();
+        if !non_delay_inserts.is_empty() && delay_nodes.iter().any(|&d| !is_cut[d]) {
+            let mut adj = vec![Vec::new(); n];
+            let mut rev = vec![Vec::new(); n];
+            let mut fwd = vec![false; n];
+            let mut bwd = vec![false; n];
+            let mut stack = Vec::new();
+            loop {
+                for list in &mut adj {
+                    list.clear();
+                }
+                for list in &mut rev {
+                    list.clear();
+                }
+                for c in &self.connections {
+                    if is_cut[c.from] || is_cut[c.to] {
+                        continue;
+                    }
+                    adj[c.from].push(c.to);
+                    rev[c.to].push(c.from);
+                }
+                let mut best_delay: Option<(usize, usize)> = None;
+                for &ins in &non_delay_inserts {
+                    fwd.fill(false);
+                    stack.clear();
+                    fwd[ins] = true;
+                    stack.push(ins);
+                    while let Some(u) = stack.pop() {
+                        for &v in &adj[u] {
+                            if !fwd[v] {
+                                fwd[v] = true;
+                                stack.push(v);
+                            }
+                        }
+                    }
+                    bwd.fill(false);
+                    stack.clear();
+                    bwd[ins] = true;
+                    stack.push(ins);
+                    while let Some(u) = stack.pop() {
+                        for &v in &rev[u] {
+                            if !bwd[v] {
+                                bwd[v] = true;
+                                stack.push(v);
+                            }
+                        }
+                    }
+                    for &d in &delay_nodes {
+                        if !is_cut[d] && fwd[d] && bwd[d] {
+                            let d_frames = self.nodes[d]
+                                .delay
+                                .as_ref()
+                                .expect("delay state exists")
+                                .frames;
+                            let replace = match best_delay {
+                                None => true,
+                                Some((best_frames, best_idx)) => {
+                                    d_frames > best_frames
+                                        || (d_frames == best_frames && d < best_idx)
+                                }
+                            };
+                            if replace {
+                                best_delay = Some((d_frames, d));
+                            }
+                        }
+                    }
+                }
+                match best_delay {
+                    Some((_, d)) => is_cut[d] = true,
+                    None => break,
+                }
+            }
+        }
+
+        let cut_delays: Vec<usize> = delay_nodes.iter().copied().filter(|&d| is_cut[d]).collect();
+        let cut_delay_inserts: Vec<usize> = cut_delays
+            .iter()
+            .copied()
+            .filter(|&d| is_insert[d])
+            .collect();
+        let max_sub_block = cut_delays
+            .iter()
+            .map(|&d| {
+                self.nodes[d]
+                    .delay
+                    .as_ref()
+                    .expect("delay state exists")
+                    .frames
+            })
+            .fold(frames, usize::min)
+            .max(1);
+
+        // 3. Build remaining audio graph (non-delay nodes + uncut delays) and
+        //    compute SCCs via iterative Kosaraju so each non-delay insert is a
+        //    singleton SCC and uncut feedback loops stay in a single SCC.
+        let mut in_rem = vec![false; n];
+        let mut topo_rank = vec![usize::MAX; n];
+        let mut rem_nodes = Vec::with_capacity(self.topo_order.len() + delay_nodes.len());
+        for (rank, &idx) in self.topo_order.iter().enumerate() {
+            in_rem[idx] = true;
+            topo_rank[idx] = rank;
+            rem_nodes.push(idx);
+        }
+        for &d in &delay_nodes {
+            if !is_cut[d] {
+                in_rem[d] = true;
+                topo_rank[d] = self.topo_order.len() + d;
+                rem_nodes.push(d);
+            }
+        }
+
+        let mut adj = vec![Vec::new(); n];
+        let mut rev = vec![Vec::new(); n];
+        for c in &self.connections {
+            if in_rem[c.from] && in_rem[c.to] {
+                adj[c.from].push(c.to);
+                rev[c.to].push(c.from);
+            }
+        }
+
+        let mut visited = vec![false; n];
+        let mut finish_order = Vec::with_capacity(rem_nodes.len());
+        let mut dfs_stack: Vec<(usize, usize)> = Vec::new();
+        for &start in &rem_nodes {
+            if visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            dfs_stack.push((start, 0));
+            while let Some((u, next_edge)) = dfs_stack.last_mut() {
+                let u = *u;
+                if *next_edge < adj[u].len() {
+                    let v = adj[u][*next_edge];
+                    *next_edge += 1;
+                    if !visited[v] {
+                        visited[v] = true;
+                        dfs_stack.push((v, 0));
+                    }
+                } else {
+                    dfs_stack.pop();
+                    finish_order.push(u);
+                }
+            }
+        }
+
+        let mut comp_of = vec![usize::MAX; n];
+        let mut comps: Vec<Vec<usize>> = Vec::new();
+        let mut stack = Vec::new();
+        for &start in finish_order.iter().rev() {
+            if comp_of[start] != usize::MAX {
+                continue;
+            }
+            let cid = comps.len();
+            let mut members = Vec::new();
+            comp_of[start] = cid;
+            stack.push(start);
+            while let Some(u) = stack.pop() {
+                members.push(u);
+                for &v in &rev[u] {
+                    if comp_of[v] == usize::MAX {
+                        comp_of[v] = cid;
+                        stack.push(v);
+                    }
+                }
+            }
+            comps.push(members);
+        }
+
+        // 4. Deterministically topologically sort the condensation DAG, breaking
+        //    ties by each component's earliest `topo_order` position.
+        let num_comps = comps.len();
+        let mut comp_adj = vec![Vec::new(); num_comps];
+        for &u in &rem_nodes {
+            let cu = comp_of[u];
+            for &v in &adj[u] {
+                let cv = comp_of[v];
+                if cu != cv {
+                    comp_adj[cu].push(cv);
+                }
+            }
+        }
+        let mut comp_indeg = vec![0usize; num_comps];
+        for edges in &mut comp_adj {
+            edges.sort_unstable();
+            edges.dedup();
+            for &cv in edges.iter() {
+                comp_indeg[cv] += 1;
+            }
+        }
+        let comp_rank: Vec<usize> = comps
+            .iter()
+            .map(|members| {
+                members
+                    .iter()
+                    .map(|&idx| topo_rank[idx])
+                    .min()
+                    .unwrap_or(usize::MAX)
+            })
+            .collect();
+        let mut ready: BTreeSet<(usize, usize)> = (0..num_comps)
+            .filter(|&c| comp_indeg[c] == 0)
+            .map(|c| (comp_rank[c], c))
+            .collect();
+        let mut scc_order = Vec::with_capacity(num_comps);
+        while let Some((_, c)) = ready.pop_first() {
+            scc_order.push(c);
+            for &next in &comp_adj[c] {
+                comp_indeg[next] -= 1;
+                if comp_indeg[next] == 0 {
+                    ready.insert((comp_rank[next], next));
+                }
+            }
+        }
+        debug_assert_eq!(scc_order.len(), num_comps);
+
+        // 5. Partition SCCs into stages ending right after each non-delay insert.
+        let mut stages = Vec::new();
+        let mut current_audio = Vec::new();
+        let mut current_delays = Vec::new();
+        for cid in scc_order {
+            let mut comp_insert = None;
+            for &idx in &comps[cid] {
+                if is_delay[idx] {
+                    current_delays.push(idx);
+                } else {
+                    current_audio.push(idx);
+                    if is_insert[idx] {
+                        debug_assert_eq!(comps[cid].len(), 1);
+                        comp_insert = Some(idx);
+                    }
+                }
+            }
+            if let Some(target) = comp_insert {
+                current_audio.sort_by_key(|&idx| topo_rank[idx]);
+                current_delays.sort_unstable();
+                stages.push(RenderStage {
+                    audio_nodes: std::mem::take(&mut current_audio),
+                    delay_nodes: std::mem::take(&mut current_delays),
+                    insert_target: Some(target),
+                });
+            }
+        }
+        if !current_audio.is_empty() || !current_delays.is_empty() {
+            current_audio.sort_by_key(|&idx| topo_rank[idx]);
+            current_delays.sort_unstable();
+            stages.push(RenderStage {
+                audio_nodes: current_audio,
+                delay_nodes: current_delays,
+                insert_target: None,
+            });
+        }
+
+        StagedSchedule {
+            cut_delays,
+            cut_delay_inserts,
+            max_sub_block,
+            stages,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_staged_chunk_with_host(
         &mut self,
@@ -2140,7 +2461,10 @@ impl<'a> DspEngine<'a> {
         let preview = preview_origin.is_some();
         let origin = preview_origin.unwrap_or(0);
 
-        let mut carried: Vec<usize> = if preview && first {
+        // Compute carried notes across every preview chunk so chunk 2+ keeps
+        // recognizing carried note-offs and joined continuations; only the first
+        // preview chunk restarts them.
+        let mut carried: Vec<usize> = if preview {
             self.events
                 .iter()
                 .enumerate()
@@ -2155,6 +2479,9 @@ impl<'a> DspEngine<'a> {
             Vec::new()
         };
         let carried_set: HashSet<usize> = carried.iter().copied().collect();
+        if !first {
+            carried.clear();
+        }
         let unstarted: HashSet<(usize, String)> = if preview {
             self.events
                 .iter()
@@ -2184,76 +2511,109 @@ impl<'a> DspEngine<'a> {
             .get(&self.plan.output.output.node)
             .ok_or_else(|| RenderError::RenderState("output node does not exist".into()))?;
 
-        // Partition `topo_order` into contiguous stages ending right after each hooked insert node.
-        let mut stages: Vec<(Vec<usize>, Option<usize>)> = Vec::new();
-        let mut current = Vec::new();
-        for &node_index in &self.topo_order {
-            current.push(node_index);
-            if insert_nodes.contains(&node_index) {
-                stages.push((std::mem::take(&mut current), Some(node_index)));
+        let schedule = self.build_staged_schedule(insert_nodes, frames);
+        let max_sub = schedule.max_sub_block;
+
+        let mut audio_node_stage: Vec<Option<usize>> = vec![None; self.nodes.len()];
+        for (stage_idx, stage) in schedule.stages.iter().enumerate() {
+            for &node_index in &stage.audio_nodes {
+                audio_node_stage[node_index] = Some(stage_idx);
             }
         }
-        if !current.is_empty() {
-            stages.push((current, None));
-        }
 
-        // Per-node chunk buffers storing outputs across stage boundaries.
+        let control_count = if self.plan.version == 7 {
+            self.control_order.len()
+        } else {
+            0
+        };
+        let mut control_slots: Vec<Option<usize>> = vec![None; self.nodes.len()];
+        if control_count > 0 {
+            for (pos, &node_index) in self.control_order.iter().enumerate() {
+                control_slots[node_index] = Some(pos);
+            }
+        }
+        let mut control_values = vec![0.0_f64; max_sub * control_count];
+
+        // Per-node sub-block buffers storing outputs across stage boundaries.
         let mut node_bufs: Vec<Vec<f64>> = self
             .nodes
             .iter()
-            .map(|n| vec![0.0_f64; frames * n.output.len()])
+            .map(|n| vec![0.0_f64; max_sub * n.output.len()])
             .collect();
         let mut kit_piece_bufs: Vec<Vec<Vec<f64>>> = self
             .nodes
             .iter()
             .map(|n| match &n.kit_instrument {
                 Some(kit) => (0..kit.piece_count())
-                    .map(|_| vec![0.0_f64; frames * n.output.len()])
+                    .map(|_| vec![0.0_f64; max_sub * n.output.len()])
                     .collect(),
                 None => Vec::new(),
             })
             .collect();
-        let mut produced_nodes: Vec<usize> = Vec::new();
+        let mut produced_nodes: Vec<usize> = Vec::with_capacity(self.nodes.len());
 
-        for (stage_idx, (stage_nodes, insert_target)) in stages.iter().enumerate() {
-            for t in 0..frames {
-                let frame_index = span.start + t as u64;
-                self.evaluate_parameters(frame_index)?;
-                if stage_idx == 0 {
-                    if let Some(events) = self.off_events.get(&frame_index).cloned() {
-                        for event_index in events {
-                            let event = &self.events[event_index];
-                            if preview
-                                && event.on_frame < origin
-                                && !carried_set.contains(&event_index)
-                            {
-                                continue;
-                            }
-                            self.release_event(event_index, frame_index)?;
-                        }
+        let mut sub_offset = 0usize;
+        while sub_offset < frames {
+            let sub_frames = (frames - sub_offset).min(max_sub);
+            let sub_start = span.start + sub_offset as u64;
+            let sub_ctx = if sub_frames == frames {
+                ctx
+            } else {
+                HostBlockContext {
+                    start_frame: sub_start,
+                    frames: sub_frames,
+                    sample_rate_hz: self.rate,
+                    tempo_bpm: self.bpm_at(sub_start),
+                }
+            };
+
+            // 1. Evaluate all v7 control nodes (core.lfo/1, core.constant/1)
+            //    EXACTLY ONCE per frame for this sub-block, independent of stage count.
+            if control_count > 0 {
+                for t in 0..sub_frames {
+                    let frame_index = sub_start + t as u64;
+                    self.evaluate_control_nodes_at(
+                        frame_index,
+                        &mut control_values[t * control_count..(t + 1) * control_count],
+                    )?;
+                }
+            }
+
+            // 2. Pre-read cut delay nodes from their ring history (valid because
+            //    sub_frames <= delay.frames for every cut delay) and apply any
+            //    insert directly attached to a delay node.
+            produced_nodes.clear();
+            for &d in &schedule.cut_delays {
+                let delay = self.nodes[d].delay.as_ref().expect("delay state exists");
+                let ch = delay.channels;
+                let buf = &mut node_bufs[d];
+                for t in 0..sub_frames {
+                    let slot = (delay.cursor + t) % delay.frames;
+                    let offset = slot * ch;
+                    buf[t * ch..(t + 1) * ch].copy_from_slice(&delay.history[offset..offset + ch]);
+                }
+            }
+            for &d in &schedule.cut_delay_inserts {
+                let ch = self.nodes[d].output.len();
+                let id = self.nodes[d].id.clone();
+                host.process_node_insert(&id, sub_ctx, ch, &mut node_bufs[d][..sub_frames * ch]);
+                for sample in &mut node_bufs[d][..sub_frames * ch] {
+                    if !sample.is_finite() {
+                        *sample = 0.0;
                     }
-                    for node in &mut self.nodes {
-                        node.prune_finished_voices(frame_index, self.rate)?;
-                    }
-                    if frame_index == span.start {
-                        for event_index in std::mem::take(&mut carried) {
-                            self.start_event(event_index, frame_index, true)?;
-                        }
-                    }
-                    if let Some(events) = self.on_events.get(&frame_index).cloned() {
-                        for event_index in events {
-                            let event = &self.events[event_index];
-                            let predecessor_missing = event.join.as_ref().is_some_and(|join| {
-                                unstarted.contains(&(event.node, join.from.clone()))
-                            });
-                            self.start_event(event_index, frame_index, predecessor_missing)?;
-                        }
-                    }
-                    if self.threads > 1 {
-                        self.prefill_instruments(frame_index)?;
-                    }
-                } else {
-                    // Populate upstream node outputs at frame `t` from previous stages' buffers.
+                }
+            }
+            produced_nodes.extend_from_slice(&schedule.cut_delays);
+
+            // 3. Execute each stage frame-by-frame, dispatching parameters, events,
+            //    pruning, prefill, processing, and uncut delays ONLY for this stage.
+            for (stage_idx, stage) in schedule.stages.iter().enumerate() {
+                for t in 0..sub_frames {
+                    let chunk_t = sub_offset + t;
+                    let frame_index = sub_start + t as u64;
+
+                    // Populate upstream node outputs at frame `t` from earlier stages
+                    // and pre-read cut delays.
                     for &prev_idx in &produced_nodes {
                         let ch = self.nodes[prev_idx].output.len();
                         self.nodes[prev_idx]
@@ -2265,42 +2625,214 @@ impl<'a> DspEngine<'a> {
                             }
                         }
                     }
-                }
 
-                for &node_index in stage_nodes {
-                    if let Some(pos) = override_indices.iter().position(|&idx| idx == node_index) {
-                        let ch = self.nodes[node_index].output.len();
-                        self.nodes[node_index]
-                            .output
-                            .copy_from_slice(&override_buffers[pos][t * ch..(t + 1) * ch]);
+                    // Read uncut delays belonging to this stage before processing nodes.
+                    for &d in &stage.delay_nodes {
+                        let output = self.nodes[d]
+                            .delay
+                            .as_ref()
+                            .expect("delay state exists")
+                            .read();
+                        let ch = self.nodes[d].output.len();
+                        self.nodes[d].output.copy_from_slice(&output[..ch]);
+                        node_bufs[d][t * ch..(t + 1) * ch].copy_from_slice(&output[..ch]);
+                    }
+
+                    // Evaluate parameters only for audio nodes in this stage.
+                    let frame_controls = if control_count > 0 {
+                        &control_values[t * control_count..(t + 1) * control_count]
                     } else {
-                        self.process_node(node_index, frame_index)?;
+                        &[]
+                    };
+                    for &node_index in &stage.audio_nodes {
+                        self.evaluate_audio_node_parameters(
+                            node_index,
+                            frame_index,
+                            &control_slots,
+                            frame_controls,
+                        )?;
                     }
-                    if self.has_live_mutes {
-                        self.apply_live_mute_gain(node_index);
-                    }
-                    let ch = self.nodes[node_index].output.len();
-                    node_bufs[node_index][t * ch..(t + 1) * ch]
-                        .copy_from_slice(&self.nodes[node_index].output);
-                    if let Some(kit) = &self.nodes[node_index].kit_instrument {
-                        for (p, buf) in kit_piece_bufs[node_index].iter_mut().enumerate() {
-                            buf[t * ch..(t + 1) * ch].copy_from_slice(kit.piece_output(p));
+
+                    // Score events & voice pruning scoped strictly to this stage's nodes.
+                    if let Some(events) = self.off_events.get(&frame_index).cloned() {
+                        for event_index in events {
+                            let event = &self.events[event_index];
+                            if audio_node_stage[event.node] != Some(stage_idx) {
+                                continue;
+                            }
+                            if preview
+                                && event.on_frame < origin
+                                && !carried_set.contains(&event_index)
+                            {
+                                continue;
+                            }
+                            self.release_event(event_index, frame_index)?;
                         }
                     }
+                    for &node_index in &stage.audio_nodes {
+                        self.nodes[node_index].prune_finished_voices(frame_index, self.rate)?;
+                    }
+                    if frame_index == span.start && !carried.is_empty() {
+                        for &event_index in &carried {
+                            if audio_node_stage[self.events[event_index].node] == Some(stage_idx) {
+                                self.start_event(event_index, frame_index, true)?;
+                            }
+                        }
+                    }
+                    if let Some(events) = self.on_events.get(&frame_index).cloned() {
+                        for event_index in events {
+                            let event = &self.events[event_index];
+                            if audio_node_stage[event.node] != Some(stage_idx) {
+                                continue;
+                            }
+                            let predecessor_missing = event.join.as_ref().is_some_and(|join| {
+                                unstarted.contains(&(event.node, join.from.clone()))
+                            });
+                            self.start_event(event_index, frame_index, predecessor_missing)?;
+                        }
+                    }
+                    if self.threads > 1 {
+                        self.prefill_instruments_for(
+                            frame_index,
+                            &stage.audio_nodes,
+                            override_indices,
+                        )?;
+                    }
+
+                    for &node_index in &stage.audio_nodes {
+                        if let Some(pos) =
+                            override_indices.iter().position(|&idx| idx == node_index)
+                        {
+                            let ch = self.nodes[node_index].output.len();
+                            self.nodes[node_index].output.copy_from_slice(
+                                &override_buffers[pos][chunk_t * ch..(chunk_t + 1) * ch],
+                            );
+                        } else {
+                            self.process_node(node_index, frame_index)?;
+                        }
+                        if self.has_live_mutes {
+                            self.apply_live_mute_gain(node_index);
+                        }
+                        let ch = self.nodes[node_index].output.len();
+                        node_bufs[node_index][t * ch..(t + 1) * ch]
+                            .copy_from_slice(&self.nodes[node_index].output);
+                        if let Some(kit) = &self.nodes[node_index].kit_instrument {
+                            for (p, buf) in kit_piece_bufs[node_index].iter_mut().enumerate() {
+                                buf[t * ch..(t + 1) * ch].copy_from_slice(kit.piece_output(p));
+                            }
+                        }
+                    }
+
+                    // Stage and commit uncut delays in this stage after its audio nodes.
+                    for &d in &stage.delay_nodes {
+                        let channels = self.nodes[d]
+                            .delay
+                            .as_ref()
+                            .expect("delay state exists")
+                            .channels;
+                        let connection = &self.connections[self.incoming[d][0]];
+                        let mut input = [0.0; 2];
+                        input[..channels].copy_from_slice(
+                            &self.nodes[connection.from].port_output(connection.from_piece)
+                                [..channels],
+                        );
+                        self.nodes[d]
+                            .delay
+                            .as_mut()
+                            .expect("delay state exists")
+                            .stage(&input[..channels])?;
+                    }
+                    for &d in &stage.delay_nodes {
+                        self.nodes[d]
+                            .delay
+                            .as_mut()
+                            .expect("delay state exists")
+                            .commit();
+                    }
+                }
+
+                if let Some(target_idx) = stage.insert_target {
+                    let ch = self.nodes[target_idx].output.len();
+                    let id = self.nodes[target_idx].id.clone();
+                    host.process_node_insert(
+                        &id,
+                        sub_ctx,
+                        ch,
+                        &mut node_bufs[target_idx][..sub_frames * ch],
+                    );
+                    for sample in &mut node_bufs[target_idx][..sub_frames * ch] {
+                        if !sample.is_finite() {
+                            *sample = 0.0;
+                        }
+                    }
+                    self.nodes[target_idx].output.copy_from_slice(
+                        &node_bufs[target_idx][(sub_frames - 1) * ch..sub_frames * ch],
+                    );
+                }
+                produced_nodes.extend_from_slice(&stage.audio_nodes);
+                produced_nodes.extend_from_slice(&stage.delay_nodes);
+            }
+
+            // 4. Commit all cut delays in chronological frame order from their
+            //    upstream buffers (including post-insert outputs).
+            if !schedule.cut_delays.is_empty() {
+                for t in 0..sub_frames {
+                    for &d in &schedule.cut_delays {
+                        let channels = self.nodes[d]
+                            .delay
+                            .as_ref()
+                            .expect("delay state exists")
+                            .channels;
+                        let connection = &self.connections[self.incoming[d][0]];
+                        let from_ch = self.nodes[connection.from].output.len();
+                        let src_slice = match connection.from_piece {
+                            Some(piece) => {
+                                &kit_piece_bufs[connection.from][piece]
+                                    [t * from_ch..t * from_ch + channels]
+                            }
+                            None => {
+                                &node_bufs[connection.from][t * from_ch..t * from_ch + channels]
+                            }
+                        };
+                        let mut input = [0.0; 2];
+                        input[..channels].copy_from_slice(src_slice);
+                        self.nodes[d]
+                            .delay
+                            .as_mut()
+                            .expect("delay state exists")
+                            .stage(&input[..channels])?;
+                    }
+                    for &d in &schedule.cut_delays {
+                        self.nodes[d]
+                            .delay
+                            .as_mut()
+                            .expect("delay state exists")
+                            .commit();
+                    }
+                }
+                for &d in &schedule.cut_delays {
+                    let ch = self.nodes[d].output.len();
+                    self.nodes[d]
+                        .output
+                        .copy_from_slice(&node_bufs[d][(sub_frames - 1) * ch..sub_frames * ch]);
                 }
             }
 
-            if let Some(target_idx) = insert_target {
-                let ch = self.nodes[*target_idx].output.len();
-                let id = self.nodes[*target_idx].id.clone();
-                host.process_node_insert(&id, ctx, ch, &mut node_bufs[*target_idx]);
-                for sample in &mut node_bufs[*target_idx] {
-                    if !sample.is_finite() {
-                        *sample = 0.0;
-                    }
+            let out_slice = if let Some(piece) = self.output_piece {
+                &kit_piece_bufs[output_node][piece][..sub_frames * self.channels]
+            } else {
+                &node_bufs[output_node][..sub_frames * self.channels]
+            };
+            for (t, frame_slice) in out_slice.chunks_exact(self.channels).enumerate() {
+                if frame_slice.iter().any(|sample| !sample.is_finite()) {
+                    return Err(RenderError::Nonfinite(format!(
+                        "nonfinite output at frame {}",
+                        sub_start + t as u64
+                    )));
                 }
             }
-            produced_nodes.extend_from_slice(stage_nodes);
+            chunk_out.extend_from_slice(out_slice);
+            sub_offset += sub_frames;
         }
 
         if self.has_live_mutes
@@ -2311,11 +2843,6 @@ impl<'a> DspEngine<'a> {
         }
         if self.resume_frame == Some(RESUME_SPENT) {
             self.resume_frame = None;
-        }
-        if let Some(piece) = self.output_piece {
-            chunk_out.extend_from_slice(&kit_piece_bufs[output_node][piece]);
-        } else {
-            chunk_out.extend_from_slice(&node_bufs[output_node]);
         }
         Ok(())
     }
@@ -2581,6 +3108,193 @@ impl<'a> DspEngine<'a> {
         Ok(())
     }
 
+    /// Evaluate all v7 control nodes (`control_order`) once at `frame` and
+    /// write their outputs into `out` (aligned with `self.control_order`).
+    fn evaluate_control_nodes_at(&mut self, frame: u64, out: &mut [f64]) -> Result<()> {
+        for pos in 0..self.control_order.len() {
+            let index = self.control_order[pos];
+            {
+                let node = &mut self.nodes[index];
+                for (name, value) in &node.base_params {
+                    *node
+                        .current_params
+                        .get_mut(name)
+                        .expect("prepared base parameter exists") = *value;
+                }
+                for (name, lane) in &node.automations {
+                    let value = lane.lane.value_at(frame, &self.tempo)?;
+                    if !value.is_finite() {
+                        return Err(RenderError::Nonfinite(
+                            "control automation is nonfinite".into(),
+                        ));
+                    }
+                    *node.current_params.get_mut(name).ok_or_else(|| {
+                        RenderError::RenderState("automation parameter missing".into())
+                    })? = value;
+                }
+            }
+            self.apply_modulations(index)?;
+            let node = &mut self.nodes[index];
+            node.validate_modulated_parameters(self.rate)?;
+            node.control_value = match node.control.as_ref() {
+                Some(ControlRuntime::Lfo(lfo)) => lfo.value_at(frame)?,
+                Some(ControlRuntime::Constant) => node.current_param("value"),
+                None => return Err(RenderError::RenderState("control state missing".into())),
+            };
+            if !node.control_value.is_finite() {
+                return Err(RenderError::Nonfinite("control output is nonfinite".into()));
+            }
+            out[pos] = node.control_value;
+        }
+        Ok(())
+    }
+
+    /// Evaluate parameters for a single non-control audio node at `frame`,
+    /// reading pre-evaluated v7 control outputs from `control_values`.
+    fn evaluate_audio_node_parameters(
+        &mut self,
+        index: usize,
+        frame: u64,
+        control_slots: &[Option<usize>],
+        control_values: &[f64],
+    ) -> Result<()> {
+        if (self.fixed_parameters[index] && self.parameters_settled[index])
+            || frame < self.parameters_valid_until[index]
+        {
+            return Ok(());
+        }
+        if self.plan.version == 7 {
+            {
+                let node = &mut self.nodes[index];
+                for (name, value) in &node.base_params {
+                    *node
+                        .current_params
+                        .get_mut(name)
+                        .expect("prepared base parameter exists") = *value;
+                }
+                for (name, lane) in &node.automations {
+                    let value = lane.lane.value_at(frame, &self.tempo)?;
+                    if !value.is_finite() {
+                        return Err(RenderError::Nonfinite(
+                            "control automation is nonfinite".into(),
+                        ));
+                    }
+                    *node.current_params.get_mut(name).ok_or_else(|| {
+                        RenderError::RenderState("automation parameter missing".into())
+                    })? = value;
+                }
+            }
+            self.parameters_settled[index] = true;
+            for &edge_index in &self.incoming_modulations[index] {
+                let edge = &self.modulations[edge_index];
+                let slot = control_slots[edge.from].ok_or_else(|| {
+                    RenderError::RenderState("modulation source is not a control node".into())
+                })?;
+                let product = edge.amount * control_values[slot];
+                if !product.is_finite() {
+                    return Err(RenderError::Nonfinite(format!(
+                        "modulation {} product is nonfinite",
+                        edge.id
+                    )));
+                }
+                let target = self.nodes[edge.to]
+                    .current_params
+                    .get_mut(&edge.parameter)
+                    .ok_or_else(|| {
+                        RenderError::RenderState("modulation parameter missing".into())
+                    })?;
+                let sum = *target + product;
+                if !sum.is_finite() {
+                    return Err(RenderError::Nonfinite(format!(
+                        "modulation {} sum is nonfinite",
+                        edge.id
+                    )));
+                }
+                *target = sum;
+            }
+            let node = &mut self.nodes[index];
+            node.validate_modulated_parameters(self.rate)?;
+            if let Some(instrument) = &mut node.instrument {
+                instrument
+                    .update_controls(&node.current_params)
+                    .map_err(|_| {
+                        crate::plan::err(
+                            "E_RANGE",
+                            "modulations.target",
+                            "instrument control is outside its declared range",
+                        )
+                    })?;
+            }
+            if let Some(kit) = &mut node.kit_instrument {
+                kit.update_controls(&node.current_params).map_err(|_| {
+                    crate::plan::err(
+                        "E_RANGE",
+                        "modulations.target",
+                        "kit control is outside its declared range",
+                    )
+                })?;
+            }
+            if let Some(effect) = &mut node.effect {
+                effect.update_controls(&node.current_params).map_err(|_| {
+                    crate::plan::err(
+                        "E_RANGE",
+                        "modulations.target",
+                        "effect control is outside its declared range",
+                    )
+                })?;
+            }
+            self.parameters_valid_until[index] = if self.incoming_modulations[index].is_empty() {
+                self.nodes[index]
+                    .automations
+                    .values()
+                    .map(|lane| lane.lane.stable_until(frame, self.tempo.score_end_frame))
+                    .min()
+                    .unwrap_or(u64::MAX)
+            } else {
+                0
+            };
+        } else {
+            let node = &mut self.nodes[index];
+            for (name, lane) in &node.automations {
+                let value = lane.lane.value_at(frame, &self.tempo)?;
+                if !value.is_finite() {
+                    return Err(RenderError::Nonfinite(format!(
+                        "automation {} on {} produced a nonfinite value",
+                        lane.id, node.id
+                    )));
+                }
+                match node.current_params.get_mut(name) {
+                    Some(current) => *current = value,
+                    None => {
+                        node.current_params.insert(name.clone(), value);
+                    }
+                }
+            }
+            node.validate_current_parameters(self.rate)?;
+            if let Some(instrument) = &mut node.instrument {
+                instrument.update_controls(&node.current_params)?;
+            }
+            if let Some(kit) = &mut node.kit_instrument {
+                kit.update_controls(&node.current_params)?;
+            }
+            if let Some(effect) = &mut node.effect {
+                effect.update_controls(&node.current_params)?;
+            }
+            self.parameters_settled[index] = true;
+            self.parameters_valid_until[index] =
+                if self.incoming_modulations[index].is_empty() && node.control.is_none() {
+                    node.automations
+                        .values()
+                        .map(|lane| lane.lane.stable_until(frame, self.tempo.score_end_frame))
+                        .min()
+                        .unwrap_or(u64::MAX)
+                } else {
+                    0
+                };
+        }
+        Ok(())
+    }
+
     /// Start an event at `frame`. A joined note continues its voice, unless
     /// it is `carried` into a render range, where the note it joins never
     /// started: then it starts its own voice for the rest of the line.
@@ -2841,6 +3555,38 @@ impl<'a> DspEngine<'a> {
             }
             work.push((node_index, self.block_horizon(node_index, frame)));
         }
+        self.run_prefill_batch(frame, work)
+    }
+
+    fn prefill_instruments_for(
+        &mut self,
+        frame: u64,
+        nodes: &[usize],
+        skip: &[usize],
+    ) -> Result<()> {
+        let mut work = Vec::new();
+        for &node_index in nodes {
+            if skip.contains(&node_index) {
+                continue;
+            }
+            let node = &self.nodes[node_index];
+            let Some(runtime) = &node.instrument else {
+                continue;
+            };
+            if node.effect.is_some()
+                || node.matrix.is_some()
+                || !self.incoming_modulations[node_index].is_empty()
+                || node.control.is_some()
+                || !runtime.needs_refill(frame)
+            {
+                continue;
+            }
+            work.push((node_index, self.block_horizon(node_index, frame)));
+        }
+        self.run_prefill_batch(frame, work)
+    }
+
+    fn run_prefill_batch(&mut self, frame: u64, work: Vec<(usize, u64)>) -> Result<()> {
         if work.len() < 2 {
             return Ok(());
         }
