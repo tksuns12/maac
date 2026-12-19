@@ -10,10 +10,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use maac::analyze::meter_of;
 use maac::bundle::{sha256_digest, SourceBundle};
 use maac::editing::{Operation, SourceDocument, Transaction};
-use maac::plan::PlanLimits;
-use maac::PlanArtifact;
+use maac::music::{MeterMap, TempoPoint as ExactTempoPoint, TempoShape};
+use maac::plan::{Interpolation, PlanLimits};
+use maac::tempo::RampTempoMap;
+use maac::{parse_rational, PlanArtifact, Rational};
+use num_traits::ToPrimitive;
 use serde_json::{json, Value};
 
 use crate::project::{build_edit_context, EditedBundle};
@@ -462,12 +466,6 @@ pub fn import_pcm_as_audio_clip(
     let slug = slugify_clip_ident(label, "clip");
     let rel_path = format!("audio/{slug}_{short_hash}.pcm");
     let full_path = project_root.join(&rel_path);
-    if let Some(parent) = full_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-    }
-    std::fs::write(&full_path, &pcm_bytes)
-        .map_err(|e| format!("failed to write {}: {e}", full_path.display()))?;
 
     let mut staged = bundle.clone();
     staged.assets.insert(rel_path.clone(), pcm_bytes);
@@ -551,6 +549,22 @@ pub fn import_pcm_as_audio_clip(
         .map_err(|err| format!("{}: {}", err.code, err.message))?;
     let compiled_plan = ctx.take_compiled_artifact(doc.authored());
 
+    // Transaction validated & compiled cleanly: now write `.pcm` to disk so
+    // failed transactions never leave orphan `.pcm` files behind.
+    if let Some(bytes) = staged.assets.get(&rel_path) {
+        if let Some(parent) = full_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        let existed = full_path.exists();
+        if let Err(e) = std::fs::write(&full_path, bytes) {
+            if !existed {
+                let _ = std::fs::remove_file(&full_path);
+            }
+            return Err(format!("failed to write {}: {e}", full_path.display()));
+        }
+    }
+
     staged
         .sources
         .insert(staged.entry.clone(), doc.source().to_owned());
@@ -608,8 +622,16 @@ pub fn apply_audio_clip_edit(
 
     let (ops, summary) = match edit {
         AudioClipEdit::ShiftAtSeconds(delta_s) => {
-            let cur_s = read_at_seconds(clip_obj).unwrap_or(0.0);
-            let next_ms = ((cur_s + delta_s).max(0.0) * 1000.0).round() as i64;
+            let meter = maac::parse(entry_src).ok().and_then(|d| meter_of(&d));
+            let tempo_map = resolve_tempo_map(&objects, base_plan, meter.as_ref());
+            let min_s = base_plan
+                .zip(tempo_map.as_ref())
+                .and_then(|(plan, tm)| tm.seconds_at(&plan.output().score_start_q).ok())
+                .and_then(|tv| tv.approximate_seconds().ok())
+                .unwrap_or(0.0);
+            let cur_s =
+                read_at_seconds(clip_obj, tempo_map.as_ref(), meter.as_ref()).unwrap_or(min_s);
+            let next_ms = ((cur_s + delta_s).max(min_s) * 1000.0).round() as i64;
             let op = set_at_ms_op(clip_id, next_ms);
             (
                 vec![op],
@@ -825,14 +847,101 @@ fn set_or_clear_fade_op(clip_id: &str, field_name: &str, ms: u32, has_field: boo
     }
 }
 
-fn read_at_seconds(clip_obj: &Value) -> Option<f64> {
+fn read_exact_rational(v: &Value) -> Option<Rational> {
+    let n = v.get("n")?.as_str()?;
+    let d = v.get("d")?.as_str()?;
+    parse_rational(&format!("{n}/{d}")).ok()
+}
+
+fn read_bar_q(v: &Value, meter: Option<&MeterMap>) -> Option<Rational> {
+    if v.get("t").and_then(Value::as_str) != Some("call")
+        || v.get("fn").and_then(Value::as_str) != Some("bar")
+    {
+        return None;
+    }
+    let args = v.get("args")?.as_array()?;
+    let bar = read_exact_rational(args.first()?)?.to_integer().to_i64()?;
+    let beat = read_exact_rational(args.get(1)?)?;
+    meter?.bar_to_q(bar, &beat).ok()
+}
+
+fn resolve_tempo_map(
+    objects: &serde_json::Map<String, Value>,
+    base_plan: Option<&PlanArtifact>,
+    meter: Option<&MeterMap>,
+) -> Option<RampTempoMap> {
+    if let Some(plan) = base_plan {
+        let points: Vec<ExactTempoPoint> = plan
+            .tempo()
+            .points
+            .iter()
+            .map(|p| {
+                let shape = match p.shape {
+                    Interpolation::Linear => TempoShape::Linear,
+                    Interpolation::Step | Interpolation::Exponential => TempoShape::Step,
+                };
+                ExactTempoPoint::new(p.q.clone(), p.bpm.clone(), shape)
+            })
+            .collect();
+        if let Ok(map) = RampTempoMap::new(points) {
+            return Some(map);
+        }
+    }
+
+    let tempo_id = objects
+        .values()
+        .find(|o| o.get("kind").and_then(Value::as_str) == Some("project"))
+        .and_then(|p| p.pointer("/fields/tempo/path/0"))
+        .and_then(Value::as_str)?;
+    let tempo_obj = objects.get(tempo_id)?;
+    let raw_points = tempo_obj.pointer("/fields/points/items")?.as_array()?;
+    let mut points = Vec::with_capacity(raw_points.len());
+    for pt in raw_points {
+        let items = pt.get("items")?.as_array()?;
+        let pos_val = items.first()?;
+        let q = if pos_val.get("u").and_then(Value::as_str) == Some("q") {
+            read_exact_rational(pos_val)?
+        } else {
+            read_bar_q(pos_val, meter)?
+        };
+        let bpm = read_exact_rational(items.get(1)?)?;
+        let shape = match items
+            .get(2)
+            .and_then(|s| s.get("v"))
+            .and_then(Value::as_str)
+        {
+            Some("linear") => TempoShape::Linear,
+            _ => TempoShape::Step,
+        };
+        points.push(ExactTempoPoint::new(q, bpm, shape));
+    }
+    RampTempoMap::new(points).ok()
+}
+
+fn read_at_seconds(
+    clip_obj: &Value,
+    tempo_map: Option<&RampTempoMap>,
+    meter: Option<&MeterMap>,
+) -> Option<f64> {
     let at = clip_obj.pointer("/fields/at")?;
+    if at.get("t").and_then(Value::as_str) == Some("call") {
+        let q = read_bar_q(at, meter)?;
+        return tempo_map
+            .and_then(|tm| tm.seconds_at(&q).ok())
+            .and_then(|tv| tv.approximate_seconds().ok());
+    }
     let unit = at.get("u")?.as_str()?;
-    let val = read_rat_f64(at)?;
     match unit {
-        "s" => Some(val),
-        "ms" => Some(val / 1000.0),
-        "q" => Some(val * 0.5),
+        "s" => read_rat_f64(at),
+        "ms" => read_rat_f64(at).map(|val| val / 1000.0),
+        "q" => {
+            if let (Some(tm), Some(q)) = (tempo_map, read_exact_rational(at)) {
+                if let Ok(secs) = tm.seconds_at(&q).and_then(|tv| tv.approximate_seconds()) {
+                    return Some(secs);
+                }
+            }
+            read_rat_f64(at).map(|val| val * 0.5)
+        }
         _ => None,
     }
 }
@@ -1357,5 +1466,203 @@ mod tests {
             hits_after > hits_before,
             "expected global waveform peak cache hit ({hits_before} -> {hits_after})"
         );
+    }
+
+    #[test]
+    fn shift_at_seconds_respects_90_and_150_bpm_for_quarter_note_clips() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let kick_bytes =
+            std::fs::read(repo_root.join("examples/sounds/core-kit/kick.pcm")).expect("kick.pcm");
+        let kick_hash = sha256_digest(&kick_bytes);
+
+        let make_song = |bpm: u32, at_expr: &str| {
+            let src = format!(
+                r#"
+maac 1;
+project tempo_shift {{
+  score = [0q, 16q]; rate = 48000Hz; tail = 1s;
+  tempo = &clock; meter = &metre; output = &mix:out;
+}}
+tempo clock {{ points = [(0q, {bpm}bpm, step)]; }}
+meter metre {{ points = [(0q, 4, 4)]; }}
+asset kick_sample {{
+  kind = audio;
+  path = "kick.pcm";
+  hash = "{kick_hash}";
+  format = "pcm_f32le_interleaved/1";
+  rate = 24000Hz; channels = 1; frames = 4800;
+}}
+audio hit {{
+  asset = &kick_sample;
+  at = {at_expr};
+  source = [0frame, 4800frame];
+  mode = rate;
+}}
+node mix {{ type = "core.sum/1"; config = {{ channels = 1; }}; }}
+connect c1 {{ from = &hit:out; to = &mix:in; }}
+"#
+            );
+            let mut bundle = SourceBundle::new("tempo_shift.maac", src);
+            bundle.assets.insert("kick.pcm".into(), kick_bytes.clone());
+            crate::project::load_from_bundle(
+                repo_root.join("tempo_shift.maac"),
+                repo_root.clone(),
+                bundle,
+            )
+            .expect("compile tempo_shift")
+        };
+
+        // 90 BPM: 4q = 4 * 60 / 90 = 2.6667s (128_000 frames @ 48 kHz).
+        // Shifting +0.5s must land at ~3.167s (~152_016 frames), NOT 2.500s (120 BPM jump)!
+        let proj_90 = make_song(90, "4q");
+        let (edited_90, _) = apply_audio_clip_edit(
+            &proj_90.bundle,
+            "hit",
+            AudioClipEdit::ShiftAtSeconds(0.5),
+            &proj_90.limits,
+            Some(&proj_90.plan),
+        )
+        .expect("shift 90bpm clip with plan");
+        let reloaded_90 = load_from_edited(
+            proj_90.entry_path.clone(),
+            proj_90.project_root.clone(),
+            edited_90,
+        )
+        .expect("reload 90bpm");
+        let clips_90 = extract_audio_clips(
+            &reloaded_90.bundle,
+            reloaded_90.plan_json.as_deref(),
+            reloaded_90.sample_rate_hz,
+            reloaded_90.total_frames,
+        );
+        let expected_90 = ((8.0_f64 / 3.0 + 0.5) * 48_000.0).round() as u64;
+        assert!(
+            clips_90[0].start_frame.abs_diff(expected_90) <= 48,
+            "90 BPM shifted start_frame={}, expected ~{expected_90}",
+            clips_90[0].start_frame
+        );
+
+        // Also verify `base_plan = None` parses the project tempo map directly from source!
+        let (edited_90_no_plan, _) = apply_audio_clip_edit(
+            &proj_90.bundle,
+            "hit",
+            AudioClipEdit::ShiftAtSeconds(0.5),
+            &proj_90.limits,
+            None,
+        )
+        .expect("shift 90bpm clip without base_plan");
+        let reloaded_90_np = load_from_edited(
+            proj_90.entry_path.clone(),
+            proj_90.project_root.clone(),
+            edited_90_no_plan,
+        )
+        .expect("reload 90bpm no plan");
+        let clips_90_np = extract_audio_clips(
+            &reloaded_90_np.bundle,
+            reloaded_90_np.plan_json.as_deref(),
+            reloaded_90_np.sample_rate_hz,
+            reloaded_90_np.total_frames,
+        );
+        assert!(
+            clips_90_np[0].start_frame.abs_diff(expected_90) <= 48,
+            "90 BPM (no base_plan) shifted start_frame={}, expected ~{expected_90}",
+            clips_90_np[0].start_frame
+        );
+
+        // 150 BPM: 4q = 4 * 60 / 150 = 1.600s (76_800 frames @ 48 kHz).
+        // Shifting +0.5s must land at exactly 2.100s (100_800 frames).
+        let proj_150 = make_song(150, "4q");
+        let (edited_150, _) = apply_audio_clip_edit(
+            &proj_150.bundle,
+            "hit",
+            AudioClipEdit::ShiftAtSeconds(0.5),
+            &proj_150.limits,
+            Some(&proj_150.plan),
+        )
+        .expect("shift 150bpm clip");
+        let reloaded_150 = load_from_edited(
+            proj_150.entry_path.clone(),
+            proj_150.project_root.clone(),
+            edited_150,
+        )
+        .expect("reload 150bpm");
+        let clips_150 = extract_audio_clips(
+            &reloaded_150.bundle,
+            reloaded_150.plan_json.as_deref(),
+            reloaded_150.sample_rate_hz,
+            reloaded_150.total_frames,
+        );
+        assert_eq!(
+            clips_150[0].start_frame, 100_800,
+            "150 BPM 4q + 0.5s must be 2.1s = 100_800 frames"
+        );
+
+        // Bar-positioned clip (`bar(2, 1)` = 4q in 4/4) at 90 BPM also shifts accurately.
+        let proj_bar = make_song(90, "bar(2, 1)");
+        let (edited_bar, _) = apply_audio_clip_edit(
+            &proj_bar.bundle,
+            "hit",
+            AudioClipEdit::ShiftAtSeconds(0.5),
+            &proj_bar.limits,
+            Some(&proj_bar.plan),
+        )
+        .expect("shift bar(2,1) clip");
+        let reloaded_bar = load_from_edited(
+            proj_bar.entry_path.clone(),
+            proj_bar.project_root.clone(),
+            edited_bar,
+        )
+        .expect("reload bar(2,1)");
+        let clips_bar = extract_audio_clips(
+            &reloaded_bar.bundle,
+            reloaded_bar.plan_json.as_deref(),
+            reloaded_bar.sample_rate_hz,
+            reloaded_bar.total_frames,
+        );
+        assert!(
+            clips_bar[0].start_frame.abs_diff(expected_90) <= 48,
+            "bar(2,1) @ 90 BPM shifted start_frame={}, expected ~{expected_90}",
+            clips_bar[0].start_frame
+        );
+    }
+
+    #[test]
+    fn failed_import_transaction_leaves_zero_orphan_pcm_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "maac-studio-audio-clip-orphan-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let hello_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/hello.maac");
+        let proj = load_and_compile(&hello_path).expect("compile hello");
+        let samples: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+
+        // Placing the clip far beyond `project.score` triggers `E_INTERVAL` during `doc.apply`.
+        let res = import_pcm_as_audio_clip(
+            &proj.bundle,
+            &dir,
+            "orphan_check",
+            48_000,
+            1,
+            &samples,
+            proj.total_frames.saturating_add(480_000),
+            proj.sample_rate_hz,
+            &proj.limits,
+            Some(&proj.plan),
+        );
+        assert!(res.is_err(), "import past project score end must fail");
+        let audio_dir = dir.join("audio");
+        let orphan_count = if audio_dir.exists() {
+            std::fs::read_dir(&audio_dir).unwrap().count()
+        } else {
+            0
+        };
+        assert_eq!(
+            orphan_count, 0,
+            "failed audio clip import must leave zero orphan .pcm files on disk"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

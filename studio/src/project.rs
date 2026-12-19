@@ -238,16 +238,30 @@ impl ProjectData {
         }
     }
 
-    /// Build a validated `PlanArtifact` with events for `muted_nodes` removed so
-    /// solo/mute plays through the exact synth, effect, and master chain.
+    /// Build a validated `PlanArtifact` with events and audio clip nodes for
+    /// `muted_nodes` silenced so solo/mute plays through the exact synth,
+    /// effect, and master chain without leaking muted audio clips.
+    ///
+    /// When the project contains audio clips, re-hydrates inline clip
+    /// `audio_assets` from `self.plan` on demand since `self.plan_json`
+    /// intentionally strips clip-only PCM arrays during interactive editing.
     pub fn plan_with_muted(&self, muted_nodes: &HashSet<String>) -> Result<PlanArtifact, String> {
         if muted_nodes.is_empty() {
             return Ok(self.plan.clone());
         }
-        let Some(base) = self.plan_json.as_ref() else {
-            return Err("plan JSON cache is unavailable".into());
+        let mut cloned = if self.plan.audio_clip_count() > 0 {
+            let raw = self
+                .plan
+                .to_json_with_limits(&self.limits)
+                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+            serde_json::from_slice(&raw)
+                .map_err(|e| format!("failed to parse full plan for solo/mute: {e}"))?
+        } else {
+            let Some(base) = self.plan_json.as_ref() else {
+                return Err("plan JSON cache is unavailable".into());
+            };
+            (**base).clone()
         };
-        let mut cloned = (**base).clone();
         if let Some(events) = cloned.get_mut("events").and_then(|v| v.as_array_mut()) {
             events.retain(|ev| {
                 let target_node = ev
@@ -257,6 +271,136 @@ impl ProjectData {
                 !muted_nodes.contains(target_node)
             });
         }
+
+        // Map authored `track <id> { target = &<node>:...; }` declarations so
+        // audio clips attached to a muted track's target node are also silenced.
+        let mut track_targets: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if let Some(entry_src) = self.bundle.sources.get(&self.bundle.entry) {
+            if let Ok(doc) = maac::editing::SourceDocument::parse(entry_src) {
+                if let Some(objects) = doc
+                    .authored()
+                    .tree()
+                    .get("objects")
+                    .and_then(|v| v.as_object())
+                {
+                    for (obj_id, obj_val) in objects {
+                        if obj_val.get("kind").and_then(|k| k.as_str()) == Some("track") {
+                            if let Some(target_node) = obj_val
+                                .pointer("/fields/target/path/0")
+                                .and_then(|v| v.as_str())
+                            {
+                                track_targets.insert(obj_id.clone(), target_node.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also associate `frozen_<node>` clips with `<node>` when a frozen clip
+        // predates explicit `track = &...` metadata.
+        let frozen_prefixes: Vec<String> = muted_nodes
+            .iter()
+            .map(|name| {
+                let mut clean: String = name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                if clean.is_empty() || clean.as_bytes()[0].is_ascii_digit() {
+                    clean.insert(0, 'n');
+                }
+                format!("frozen_{clean}")
+            })
+            .collect();
+        let matches_frozen = |id: &str| -> bool {
+            frozen_prefixes.iter().any(|prefix| {
+                id == prefix
+                    || id
+                        .strip_prefix(prefix.as_str())
+                        .and_then(|rest| rest.strip_prefix('_'))
+                        .is_some_and(|suf| {
+                            suf == "frozen"
+                                || (!suf.is_empty() && suf.chars().all(|c| c.is_ascii_digit()))
+                        })
+            })
+        };
+        let is_clip_muted = |node_id: &str, clip: &serde_json::Value| -> bool {
+            if muted_nodes.contains(node_id) || matches_frozen(node_id) {
+                return true;
+            }
+            if clip
+                .pointer("/source/object")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| muted_nodes.contains(s) || matches_frozen(s))
+            {
+                return true;
+            }
+            if let Some(track_id) = clip.get("track").and_then(|v| v.as_str()) {
+                if muted_nodes.contains(track_id)
+                    || track_targets
+                        .get(track_id)
+                        .is_some_and(|target| muted_nodes.contains(target))
+                {
+                    return true;
+                }
+            }
+            false
+        };
+
+        if let Some(nodes) = cloned.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+            for node in nodes {
+                let node_id = node
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let Some(proc_obj) = node.get_mut("processor").and_then(|v| v.as_object_mut())
+                else {
+                    continue;
+                };
+                match proc_obj.get("kind").and_then(|v| v.as_str()) {
+                    Some("audio" | "warp_rate") => {
+                        if let Some(clip) = proc_obj.get_mut("clip") {
+                            if is_clip_muted(&node_id, clip) {
+                                if let Some(clip_obj) = clip.as_object_mut() {
+                                    clip_obj.insert(
+                                        "gain".into(),
+                                        serde_json::Value::String("0/1".into()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Some("clips") => {
+                        if let Some(entries) =
+                            proc_obj.get_mut("clips").and_then(|v| v.as_array_mut())
+                        {
+                            for entry in entries {
+                                if let Some(clip) = entry.get_mut("clip") {
+                                    if is_clip_muted(&node_id, clip) {
+                                        if let Some(clip_obj) = clip.as_object_mut() {
+                                            clip_obj.insert(
+                                                "gain".into(),
+                                                serde_json::Value::String("0/1".into()),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let bytes = serde_json::to_vec(&cloned)
             .map_err(|e| format!("failed to encode solo/mute plan: {e}"))?;
         PlanArtifact::from_json_with_limits(&bytes, &self.limits)
@@ -964,37 +1108,12 @@ pub fn format_time(frames: u64, sample_rate_hz: u32) -> String {
 
 /// Build a validated muted `PlanArtifact` for WAV/stem export and analysis,
 /// re-hydrating inline audio-clip `audio_assets` from `proj.plan` on demand
-/// when the project has audio clips (since `proj.plan_json` intentionally omits
-/// multi-MB clip PCM arrays during interactive editing).
+/// when the project has audio clips and silencing muted audio clips.
 pub fn plan_with_muted_for_export(
     proj: &ProjectData,
     muted_nodes: &HashSet<String>,
 ) -> Result<PlanArtifact, String> {
-    if muted_nodes.is_empty() {
-        return Ok(proj.plan.clone());
-    }
-    if proj.plan.audio_clip_count() == 0 {
-        return proj.plan_with_muted(muted_nodes);
-    }
-    let raw = proj
-        .plan
-        .to_json_with_limits(&proj.limits)
-        .map_err(|e| format!("{}: {}", e.code, e.message))?;
-    let mut full: serde_json::Value =
-        serde_json::from_slice(&raw).map_err(|e| format!("failed to parse export plan: {e}"))?;
-    if let Some(events) = full.get_mut("events").and_then(|v| v.as_array_mut()) {
-        events.retain(|ev| {
-            let target_node = ev
-                .pointer("/target/node")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            !muted_nodes.contains(target_node)
-        });
-    }
-    let bytes = serde_json::to_vec(&full)
-        .map_err(|e| format!("failed to encode solo/mute export plan: {e}"))?;
-    PlanArtifact::from_json_with_limits(&bytes, &proj.limits)
-        .map_err(|e| format!("{}: {}", e.code, e.message))
+    proj.plan_with_muted(muted_nodes)
 }
 
 /// Export the full master WAV (`00_master.wav`) plus one isolated stem WAV per
@@ -1538,6 +1657,179 @@ mod tests {
                 cloned.plan_json.as_ref().expect("cloned plan_json"),
             ),
             "ProjectData::clone must share Arc<Value> plan_json"
+        );
+    }
+
+    #[test]
+    fn plan_with_muted_silences_muted_audio_clips_without_muting_own_stem() {
+        let render_peak = |plan: &PlanArtifact, limits: &PlanLimits, span: RenderSpan| -> f64 {
+            let mut engine =
+                maac::dsp::DspEngine::new_artifact_with_limits(plan, limits).expect("init engine");
+            let mut peak = 0.0_f64;
+            engine
+                .render_span(span, |frame| {
+                    for &s in frame {
+                        peak = peak.max(s.abs());
+                    }
+                    Ok(())
+                })
+                .expect("render span");
+            peak
+        };
+
+        // 1. `examples/audio-clips.maac` has clips `forward` (0s), `backward` (1s),
+        //    `slow_slice` (2s) on track `arranged`, plus `kit` (2q, 6q) and `tone` (6q..7q).
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/audio-clips.maac");
+        let data = load_and_compile(&path).expect("compile audio-clips.maac");
+        let forward_window = RenderSpan {
+            start: 0,
+            end: 9_600,
+        };
+        let backward_window = RenderSpan {
+            start: 48_000,
+            end: 57_600,
+        };
+        let tone_window = RenderSpan {
+            start: 144_000,
+            end: 168_000,
+        };
+
+        // Muting `kit` and `arranged` (the audio clips' track) must yield ZERO bleed
+        // from audio clips during `0..9600`, while `tone` remains audible at `6q..7q`.
+        let muted_clips: HashSet<String> = ["kit".to_owned(), "arranged".to_owned()]
+            .into_iter()
+            .collect();
+        let tone_stem = data
+            .plan_with_muted(&muted_clips)
+            .expect("tone stem plan with muted audio clips");
+        assert_eq!(
+            render_peak(&tone_stem, &data.limits, forward_window),
+            0.0,
+            "muted audio clips must not bleed into tone stem"
+        );
+        assert!(
+            render_peak(&tone_stem, &data.limits, tone_window) > 1e-3,
+            "unmuted tone track must remain audible"
+        );
+
+        // Soloing the audio clips' track (`muted = {kit, tone}`) keeps `forward` audible
+        // while silencing `tone`.
+        let muted_synths: HashSet<String> =
+            ["kit".to_owned(), "tone".to_owned()].into_iter().collect();
+        let clips_stem = data
+            .plan_with_muted(&muted_synths)
+            .expect("audio clips own stem");
+        assert!(
+            render_peak(&clips_stem, &data.limits, forward_window) > 1e-3,
+            "unmuted audio clip must remain audible in its own stem"
+        );
+        assert_eq!(
+            render_peak(&clips_stem, &data.limits, tone_window),
+            0.0,
+            "muted tone track must be silent in audio clips stem"
+        );
+
+        // Muting one specific clip node ID (`backward`) silences `backward` while keeping `forward`.
+        let muted_one_clip: HashSet<String> = [
+            "kit".to_owned(),
+            "tone".to_owned(),
+            "backward".to_owned(),
+            "slow_slice".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+        let forward_only = data
+            .plan_with_muted(&muted_one_clip)
+            .expect("forward-only stem");
+        assert!(
+            render_peak(&forward_only, &data.limits, forward_window) > 1e-3,
+            "unmuted `forward` clip must remain audible"
+        );
+        assert_eq!(
+            render_peak(&forward_only, &data.limits, backward_window),
+            0.0,
+            "muted `backward` clip must produce zero bleed"
+        );
+
+        // 2. Track-owned / frozen audio clip: muting the owning instrument node (`piano`)
+        //    must silence `frozen_piano` (zero bleed into `drums` stem), while muting `drums`
+        //    keeps `frozen_piano` audible in `piano`'s stem.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let kick_bytes =
+            std::fs::read(repo_root.join("examples/sounds/core-kit/kick.pcm")).expect("kick.pcm");
+        let kick_hash = maac::bundle::sha256_digest(&kick_bytes);
+        let frozen_src = format!(
+            r#"
+maac 1;
+project stem_freeze_test {{
+  score = [0q, 4q]; rate = 48000Hz; tail = 0s;
+  tempo = &clock; meter = &metre; output = &mix:out;
+}}
+tempo clock {{ points = [(0q, 120bpm, step)]; }}
+meter metre {{ points = [(0q, 4, 4)]; }}
+asset frozen_piano_pcm {{
+  kind = audio;
+  path = "kick.pcm";
+  hash = "{kick_hash}";
+  format = "pcm_f32le_interleaved/1";
+  rate = 24000Hz; channels = 1; frames = 4800;
+}}
+node piano {{ type = "core.sine/1"; }}
+node drums {{ type = "core.sine/1"; }}
+audio frozen_piano {{
+  asset = &frozen_piano_pcm;
+  at = 0s;
+  source = [0frame, 4800frame];
+  mode = rate;
+  track = &keys;
+}}
+node mix {{ type = "core.sum/1"; config = {{ channels = 1; }}; }}
+connect c1 {{ from = &frozen_piano:out; to = &mix:in; }}
+connect c2 {{ from = &drums:out; to = &mix:in; }}
+track keys {{ target = &piano:events; }}
+track kit {{ target = &drums:events; }}
+pattern p1 {{ length = 4q; note n1 {{ at = 0q; dur = 1q; pitch = C4; velocity = 0.7; }} }}
+pattern p2 {{ length = 4q; note n2 {{ at = 2q; dur = 1q; pitch = G4; velocity = 0.7; }} }}
+place pl1 {{ pattern = &p1; track = &keys; at = 0q; }}
+place pl2 {{ pattern = &p2; track = &kit; at = 0q; }}
+"#
+        );
+        let mut bundle = SourceBundle::new("stem_freeze.maac", frozen_src);
+        bundle.assets.insert("kick.pcm".into(), kick_bytes);
+        let frozen_proj = load_from_bundle(
+            repo_root.join("stem_freeze.maac"),
+            repo_root.to_path_buf(),
+            bundle,
+        )
+        .expect("compile frozen stem test");
+
+        // Drums stem (`muted = {"piano"}`): `frozen_piano` at 0..9600 must be completely silent,
+        // while `drums` at 2q (48_000..72_000) stays audible.
+        let drums_stem = frozen_proj
+            .plan_with_muted(&HashSet::from(["piano".to_owned()]))
+            .expect("drums stem");
+        assert_eq!(
+            render_peak(&drums_stem, &frozen_proj.limits, forward_window),
+            0.0,
+            "frozen_piano must not bleed into drums stem when piano is muted"
+        );
+        assert!(
+            render_peak(&drums_stem, &frozen_proj.limits, backward_window) > 1e-3,
+            "drums must stay audible in drums stem"
+        );
+
+        // Piano stem (`muted = {"drums"}`): `frozen_piano` must stay audible in piano's own stem!
+        let piano_stem = frozen_proj
+            .plan_with_muted(&HashSet::from(["drums".to_owned()]))
+            .expect("piano stem");
+        assert!(
+            render_peak(&piano_stem, &frozen_proj.limits, forward_window) > 1e-3,
+            "frozen_piano must remain audible in piano's own stem"
+        );
+        assert_eq!(
+            render_peak(&piano_stem, &frozen_proj.limits, backward_window),
+            0.0,
+            "drums must be silent in piano stem"
         );
     }
 }

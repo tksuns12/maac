@@ -779,12 +779,6 @@ pub fn add_pcm_take_to_group(
     let slug = sanitize_id(label_hint);
     let rel_path = format!("audio/{slug}_{short_hash}.pcm");
     let abs_path = project_root.join(&rel_path);
-    if let Some(parent) = abs_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-    }
-    std::fs::write(&abs_path, &pcm_bytes)
-        .map_err(|e| format!("failed to write {}: {e}", abs_path.display()))?;
 
     let mut next_bundle = bundle.clone();
     next_bundle.assets.insert(rel_path.clone(), pcm_bytes);
@@ -864,6 +858,23 @@ pub fn add_pcm_take_to_group(
         base_plan,
         format!("Added take `{take_name}` to `{group_name}`"),
     )?;
+
+    // Transaction validated & compiled cleanly: now write `.pcm` to disk so
+    // failed transactions never leave orphan `.pcm` files behind.
+    if let Some(bytes) = edited.bundle.assets.get(&rel_path) {
+        if let Some(parent) = abs_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        let existed = abs_path.exists();
+        if let Err(e) = std::fs::write(&abs_path, bytes) {
+            if !existed {
+                let _ = std::fs::remove_file(&abs_path);
+            }
+            return Err(format!("failed to write {}: {e}", abs_path.display()));
+        }
+    }
+
     Ok((edited, abs_path, take_name, summary))
 }
 
@@ -1175,6 +1186,76 @@ mod tests {
         assert_eq!(
             s4.clip_badge(&clip_id),
             Some((group_name.as_str(), take2.as_str()))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_add_take_transaction_leaves_zero_orphan_pcm_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "maac-studio-takes-orphan-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let hello_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/hello.maac");
+        let proj = load_and_compile(&hello_path).expect("compile hello");
+
+        let pcm_a: Vec<f32> = (0..4_800)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.4)
+            .collect();
+        let pcm_b: Vec<f32> = (0..4_800)
+            .map(|i| ((i as f32) * 0.09).sin() * 0.5)
+            .collect();
+
+        let (e1, _, clip_id, _) = import_pcm_as_audio_clip(
+            &proj.bundle,
+            &dir,
+            "vox_a",
+            48_000,
+            1,
+            &pcm_a,
+            0,
+            proj.sample_rate_hz,
+            &proj.limits,
+            Some(&proj.plan),
+        )
+        .expect("import initial clip");
+        let p1 = load_from_edited(proj.entry_path.clone(), dir.clone(), e1).expect("reload");
+        let (e2, group_name, _) =
+            promote_clip_to_take_group(&p1.bundle, &clip_id, &p1.limits, Some(&p1.plan))
+                .expect("promote clip");
+
+        // Fresh empty directory for the failing second take so we can assert zero writes.
+        let fail_dir = dir.join("fail_root");
+        std::fs::create_dir_all(&fail_dir).expect("mkdir fail_root");
+        let mut broken_bundle = e2.bundle.clone();
+        // Drop existing audio assets so compile validation inside `apply_ops` fails.
+        broken_bundle.assets.clear();
+
+        let res = add_pcm_take_to_group(
+            &broken_bundle,
+            &fail_dir,
+            &group_name,
+            "vox_fail",
+            48_000,
+            1,
+            &pcm_b,
+            &p1.limits,
+            None,
+        );
+        assert!(res.is_err(), "broken bundle take addition must fail");
+        let audio_dir = fail_dir.join("audio");
+        let orphan_count = if audio_dir.exists() {
+            std::fs::read_dir(&audio_dir).unwrap().count()
+        } else {
+            0
+        };
+        assert_eq!(
+            orphan_count, 0,
+            "failed take transaction must leave zero orphan .pcm files on disk"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
