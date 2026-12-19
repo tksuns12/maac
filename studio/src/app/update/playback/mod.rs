@@ -13,7 +13,7 @@ impl StudioApp {
             + Send
             + 'static,
     {
-        if self.editing {
+        if self.is_edit_blocked() {
             return Task::none();
         }
         let Some(proj) = self.project.clone() else {
@@ -22,6 +22,7 @@ impl StudioApp {
         let Some(prev_source) = proj.bundle.sources.get(&proj.bundle.entry).cloned() else {
             return Task::none();
         };
+        let project_gen = self.project_gen;
         self.editing = true;
         self.edit_error = None;
         Task::perform(
@@ -37,16 +38,19 @@ impl StudioApp {
                 });
                 match handle.join() {
                     Ok(Ok((data, summary))) => Message::RoutingEditApplied {
+                        project_gen,
                         prev_source,
                         summary,
                         result: Ok(data),
                     },
                     Ok(Err(err)) => Message::RoutingEditApplied {
+                        project_gen,
                         prev_source,
                         summary: String::new(),
                         result: Err(err),
                     },
                     Err(_) => Message::RoutingEditApplied {
+                        project_gen,
                         prev_source,
                         summary: String::new(),
                         result: Err("Routing edit worker panicked".into()),

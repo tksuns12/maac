@@ -43,6 +43,9 @@ impl StudioApp {
     }
 
     pub(super) fn spawn_bpm_update(&mut self, target_bpm: f32) -> Task<Message> {
+        if self.is_edit_blocked() {
+            return Task::none();
+        }
         let Some(proj) = &self.project else {
             return Task::none();
         };
@@ -54,6 +57,7 @@ impl StudioApp {
         let entry_path = proj.entry_path.clone();
         let project_root = proj.project_root.clone();
         let limits = proj.limits;
+        let project_gen = self.project_gen;
         self.editing = true;
         self.edit_error = None;
         Task::perform(
@@ -72,11 +76,13 @@ impl StudioApp {
             },
             move |res| match res {
                 Ok((data, summary)) => Message::NoteEditApplied {
+                    project_gen,
                     prev_source: prev_source.clone(),
                     summary,
                     result: Ok(data),
                 },
                 Err(err) => Message::NoteEditApplied {
+                    project_gen,
                     prev_source: prev_source.clone(),
                     summary: String::new(),
                     result: Err(err),
@@ -99,7 +105,7 @@ impl StudioApp {
             + Send
             + 'static,
     {
-        if self.editing {
+        if self.is_edit_blocked() {
             return Task::none();
         }
         let Some(proj) = &self.project else {
@@ -113,6 +119,7 @@ impl StudioApp {
         let entry_path = proj.entry_path.clone();
         let project_root = proj.project_root.clone();
         let limits = proj.limits;
+        let project_gen = self.project_gen;
         self.editing = true;
         self.edit_error = None;
         self.last_reload_note = Some(status_note);
@@ -131,11 +138,13 @@ impl StudioApp {
             },
             move |res| match res {
                 Ok((data, summary)) => Message::NoteEditApplied {
+                    project_gen,
                     prev_source: prev_source.clone(),
                     summary,
                     result: Ok(data),
                 },
                 Err(err) => Message::NoteEditApplied {
+                    project_gen,
                     prev_source: prev_source.clone(),
                     summary: String::new(),
                     result: Err(err),

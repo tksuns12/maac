@@ -21,7 +21,7 @@ impl StudioApp {
                 node_id,
                 param_name,
             } => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(value) = self
@@ -51,6 +51,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 Task::perform(
@@ -77,11 +78,13 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary: String::new(),
                             result: Err(err),
@@ -94,7 +97,7 @@ impl StudioApp {
                 node_id,
                 param_name,
             } => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -110,6 +113,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 Task::perform(
@@ -134,11 +138,13 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary: String::new(),
                             result: Err(err),
@@ -192,7 +198,7 @@ impl StudioApp {
             }
 
             Message::PasteNotesAtPlayhead => {
-                if self.editing || self.note_clipboard.is_empty() {
+                if self.note_clipboard.is_empty() || self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -222,6 +228,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 self.last_reload_note = Some(format!("Pasting {count} note(s)..."));
@@ -247,11 +254,13 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary: summary.replace("Recorded", "Pasted"),
                             result: Ok(data),
                         },
                         Err(err) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary: String::new(),
                             result: Err(err),
@@ -261,7 +270,7 @@ impl StudioApp {
             }
 
             Message::QuantizeSelectedNotes => {
-                if self.editing || self.selected_notes.is_empty() {
+                if self.selected_notes.is_empty() || self.is_edit_blocked() {
                     return Task::none();
                 }
                 let subdiv = match self.quantize_grid {
@@ -275,7 +284,7 @@ impl StudioApp {
             }
 
             Message::StepBpm(delta) => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -321,7 +330,7 @@ impl StudioApp {
             }
 
             Message::AddRegionFromLoop => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -351,6 +360,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 Task::perform(
@@ -376,11 +386,13 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary: String::new(),
                             result: Err(err),
@@ -390,7 +402,7 @@ impl StudioApp {
             }
 
             Message::DeleteRegion(region_id) => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -404,6 +416,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 Task::perform(
@@ -427,11 +440,13 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary: String::new(),
                             result: Err(err),
@@ -451,7 +466,7 @@ impl StudioApp {
             }
 
             Message::AddStdlibTrack(preset) => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -465,6 +480,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.show_track_picker = false;
                 self.editing = true;
                 self.edit_error = None;
@@ -490,6 +506,7 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, node_id, summary)) => Message::TrackAdded {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             node_id,
                             preset,
@@ -497,6 +514,7 @@ impl StudioApp {
                             result: Ok(data),
                         },
                         Err(err) => Message::TrackAdded {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             node_id: String::new(),
                             preset,
@@ -508,12 +526,16 @@ impl StudioApp {
             }
 
             Message::TrackAdded {
+                project_gen,
                 prev_source,
                 node_id,
                 preset,
                 summary,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.editing = false;
                 match result {
                     Ok(data) => {
@@ -621,7 +643,7 @@ impl StudioApp {
                 after_node_id,
                 preset,
             } => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -635,6 +657,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.native_fx_picker_target = None;
                 self.editing = true;
                 self.edit_error = None;
@@ -661,12 +684,14 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, fx_id, summary)) => Message::NativeFxInserted {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             fx_id,
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::NativeFxInserted {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             fx_id: String::new(),
                             summary: String::new(),
@@ -677,11 +702,15 @@ impl StudioApp {
             }
 
             Message::NativeFxInserted {
+                project_gen,
                 prev_source,
                 fx_id,
                 summary,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.editing = false;
                 match result {
                     Ok(data) => {
@@ -714,7 +743,7 @@ impl StudioApp {
             Message::CommitRecordedMidiNotes => {
                 let recorded = self.live_recorder.flush(self.playhead_frame);
                 self.live_recorded_preview.clear();
-                if recorded.is_empty() || self.editing {
+                if recorded.is_empty() || self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -749,6 +778,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 self.last_reload_note = Some(format!(
@@ -777,11 +807,13 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::RecordedMidiNotesApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::RecordedMidiNotesApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary: String::new(),
                             result: Err(err),
@@ -791,10 +823,14 @@ impl StudioApp {
             }
 
             Message::RecordedMidiNotesApplied {
+                project_gen,
                 prev_source,
                 summary,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.editing = false;
                 match result {
                     Ok(data) => {

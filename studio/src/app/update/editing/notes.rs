@@ -55,7 +55,7 @@ impl StudioApp {
             }
 
             Message::AddHitAt { frame, velocity } => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -91,6 +91,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 Task::perform(
@@ -117,12 +118,14 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, new_source_path, summary)) => Message::HitAdded {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             new_source_path,
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::HitAdded {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             new_source_path: Vec::new(),
                             summary: String::new(),
@@ -133,11 +136,15 @@ impl StudioApp {
             }
 
             Message::HitAdded {
+                project_gen,
                 prev_source,
                 new_source_path,
                 summary,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.editing = false;
                 match result {
                     Ok(data) => {
@@ -235,7 +242,7 @@ impl StudioApp {
                 value,
                 shape,
             } => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -257,6 +264,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 Task::perform(
@@ -283,11 +291,13 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary: String::new(),
                             result: Err(err),
@@ -301,7 +311,7 @@ impl StudioApp {
                 frame,
                 value,
             } => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -328,6 +338,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 Task::perform(
@@ -354,11 +365,13 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary: String::new(),
                             result: Err(err),
@@ -371,7 +384,7 @@ impl StudioApp {
                 lane_idx,
                 point_idx,
             } => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -392,6 +405,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.selected_auto_point = None;
                 self.auto_value_draft = None;
                 self.editing = true;
@@ -418,11 +432,13 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary: String::new(),
                             result: Err(err),
@@ -494,7 +510,7 @@ impl StudioApp {
             }
 
             Message::ApplyBatchNoteEdit(edit) => {
-                if self.editing || self.selected_notes.is_empty() {
+                if self.selected_notes.is_empty() || self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -517,6 +533,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 Task::perform(
@@ -541,11 +558,13 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary: String::new(),
                             result: Err(err),
@@ -555,7 +574,7 @@ impl StudioApp {
             }
 
             Message::MaterializeSelectedNote => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let target_addr = self
@@ -573,6 +592,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 Task::perform(
@@ -596,12 +616,14 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, remapped_addr, summary)) => Message::MaterializedApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             remapped_addr,
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::MaterializedApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             remapped_addr: None,
                             summary: String::new(),
@@ -612,11 +634,15 @@ impl StudioApp {
             }
 
             Message::MaterializedApplied {
+                project_gen,
                 prev_source,
                 remapped_addr,
                 summary,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.editing = false;
                 match result {
                     Ok(data) => {
@@ -650,7 +676,7 @@ impl StudioApp {
             }
 
             Message::AddNoteAt { frame, midi_pitch } => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -676,6 +702,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 Task::perform(
@@ -701,12 +728,14 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, new_source_path, summary)) => Message::NoteAdded {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             new_source_path,
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::NoteAdded {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             new_source_path: Vec::new(),
                             summary: String::new(),
@@ -717,11 +746,15 @@ impl StudioApp {
             }
 
             Message::NoteAdded {
+                project_gen,
                 prev_source,
                 new_source_path,
                 summary,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.editing = false;
                 match result {
                     Ok(data) => {
@@ -753,7 +786,7 @@ impl StudioApp {
             }
 
             Message::ApplyNoteEdit { source_path, edit } => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -767,6 +800,7 @@ impl StudioApp {
                 let entry_path = proj.entry_path.clone();
                 let project_root = proj.project_root.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 Task::perform(
@@ -791,11 +825,13 @@ impl StudioApp {
                     },
                     move |res| match res {
                         Ok((data, summary)) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary,
                             result: Ok(data),
                         },
                         Err(err) => Message::NoteEditApplied {
+                            project_gen,
                             prev_source: prev_source.clone(),
                             summary: String::new(),
                             result: Err(err),
@@ -805,10 +841,14 @@ impl StudioApp {
             }
 
             Message::NoteEditApplied {
+                project_gen,
                 prev_source,
                 summary,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.editing = false;
                 match result {
                     Ok(data) => {
@@ -833,40 +873,62 @@ impl StudioApp {
             }
 
             Message::Undo => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
-                let Some(target_src) = self.undo_stack.pop() else {
+                // Peek first; only pop once `HistoryRestored` succeeds so errors never drop history.
+                let Some(target_src) = self.undo_stack.last().cloned() else {
                     return Task::none();
                 };
-                self.spawn_history_restore(true, target_src)
+                self.spawn_history_restore(HistoryRestoreKind::Undo, target_src, None)
             }
 
             Message::Redo => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
-                let Some(target_src) = self.redo_stack.pop() else {
+                // Peek first; only pop once `HistoryRestored` succeeds so errors never drop history.
+                let Some(target_src) = self.redo_stack.last().cloned() else {
                     return Task::none();
                 };
-                self.spawn_history_restore(false, target_src)
+                self.spawn_history_restore(HistoryRestoreKind::Redo, target_src, None)
             }
 
             Message::HistoryRestored {
-                is_undo,
+                project_gen,
+                kind,
                 prev_source,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.editing = false;
                 match result {
                     Ok(data) => {
-                        if is_undo {
-                            self.redo_stack.push(prev_source);
-                        } else {
-                            self.undo_stack.push(prev_source);
-                        }
+                        let label = match kind {
+                            HistoryRestoreKind::Undo => {
+                                let _ = self.undo_stack.pop();
+                                self.redo_stack.push(prev_source);
+                                "Undo"
+                            }
+                            HistoryRestoreKind::Redo => {
+                                let _ = self.redo_stack.pop();
+                                self.undo_stack.push(prev_source);
+                                "Redo"
+                            }
+                            HistoryRestoreKind::DiscardUnsaved => {
+                                self.redo_stack.push(prev_source);
+                                "Discarded unsaved edits"
+                            }
+                            HistoryRestoreKind::RevertExternal => {
+                                self.external_change = None;
+                                self.code_tab = CodeTab::UnsavedDiff;
+                                self.redo_stack.push(prev_source);
+                                "Reverted external edit"
+                            }
+                        };
                         self.edit_error = None;
-                        let label = if is_undo { "Undo" } else { "Redo" };
                         let ms = data.compile_ms;
                         return self.apply_in_memory_project(*data, format!("{label} ({ms} ms)"));
                     }
@@ -878,6 +940,11 @@ impl StudioApp {
             }
 
             Message::SaveToDisk => {
+                if self.agent_running {
+                    self.last_reload_note =
+                        Some("Wait for AI co-producer turn to finish before saving".into());
+                    return Task::none();
+                }
                 let Some(proj) = &self.project else {
                     return Task::none();
                 };
@@ -897,6 +964,7 @@ impl StudioApp {
                         self.saved_source = Some(saved);
                         self.last_self_save = Some(Instant::now());
                         self.pending_watch_at = None;
+                        self.pending_external_reload = false;
                         self.edit_error = rack_err;
                         self.last_reload_note = Some(format!("Saved {title}"));
                         self.refresh_code_cache();
@@ -969,7 +1037,7 @@ impl StudioApp {
             }
 
             Message::DiscardUnsavedEdits => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(saved) = self.saved_source.clone() else {
@@ -979,18 +1047,21 @@ impl StudioApp {
                     return Task::none();
                 }
                 // Treat discard as a restorable state (pushes discarded state onto redo_stack).
-                self.spawn_history_restore(true, saved)
+                self.spawn_history_restore(HistoryRestoreKind::DiscardUnsaved, saved, None)
             }
 
             Message::RevertExternalEdit => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
-                let Some(ext) = self.external_change.take() else {
+                let Some(ext) = self.external_change.clone() else {
                     return Task::none();
                 };
-                self.code_tab = CodeTab::UnsavedDiff;
-                self.spawn_history_restore(true, ext.prev_source)
+                self.spawn_history_restore(
+                    HistoryRestoreKind::RevertExternal,
+                    ext.prev_source,
+                    Some(ext.prev_files),
+                )
             }
 
             Message::DismissExternalChange => {

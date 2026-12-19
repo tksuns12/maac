@@ -306,16 +306,18 @@ pub fn import_pcm_as_audio_clip(
     let max_samples = MAX_INLINE_PCM_BYTES / 4;
     if pcm.len() > max_samples {
         // First downsample toward 16 kHz to preserve full clip duration when possible.
-        let ch = usize::from(bus_channels);
-        let src_frames = pcm.len() / ch;
-        let max_frames = max_samples / ch;
-        let desired_rate = ((f64::from(rate) * (max_frames as f64 / src_frames as f64)).floor()
-            as u32)
-            .clamp(16_000, rate);
-        if desired_rate < rate {
-            pcm = resample_interleaved_linear(&pcm, ch, rate, desired_rate);
-            rate = desired_rate;
-            note_suffix.push_str(&format!(" (resampled to {rate} Hz)"));
+        let ch = usize::from(bus_channels).max(1);
+        if rate > 16_000 {
+            let src_frames = pcm.len() / ch;
+            let max_frames = max_samples / ch;
+            let desired_rate = ((f64::from(rate) * (max_frames as f64 / src_frames.max(1) as f64))
+                .floor() as u32)
+                .clamp(16_000, rate);
+            if desired_rate < rate {
+                pcm = resample_interleaved_linear(&pcm, ch, rate, desired_rate);
+                rate = desired_rate;
+                note_suffix.push_str(&format!(" (resampled to {rate} Hz)"));
+            }
         }
         if pcm.len() > max_samples {
             let trimmed_frames = max_samples / ch;
@@ -1109,5 +1111,64 @@ mod tests {
         assert!(final_clips.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_long_low_rate_wavs_without_panicking() {
+        let hello_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/hello.maac");
+        let proj = load_and_compile(&hello_path).expect("compile hello");
+        let max_samples = MAX_INLINE_PCM_BYTES / 4;
+
+        for low_rate in [8_000_u32, 11_025_u32] {
+            let dir = std::env::temp_dir().join(format!(
+                "maac-studio-low-rate-{low_rate}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+
+            // Exceed `MAX_INLINE_PCM_BYTES / 4` mono samples so the inline budget guard runs.
+            let samples: Vec<f32> = (0..(max_samples + 40_000))
+                .map(|i| ((i as f32) * 0.01).sin() * 0.4)
+                .collect();
+
+            let (edited, pcm_path, clip_id, summary) = import_pcm_as_audio_clip(
+                &proj.bundle,
+                &dir,
+                &format!("low_rate_{low_rate}"),
+                low_rate,
+                1,
+                &samples,
+                0,
+                proj.sample_rate_hz,
+                &proj.limits,
+                Some(&proj.plan),
+            )
+            .unwrap_or_else(|e| panic!("import {low_rate} Hz WAV failed: {e}"));
+
+            assert!(pcm_path.is_file());
+            assert!(
+                summary.contains("trimmed"),
+                "expected trim note for {low_rate} Hz: {summary}"
+            );
+            assert!(
+                !summary.contains("resampled"),
+                "should not upsample/resample {low_rate} Hz: {summary}"
+            );
+
+            let reloaded = load_from_edited(proj.entry_path.clone(), dir.clone(), edited)
+                .expect("reload low-rate audio clip");
+            let clips = extract_audio_clips(
+                &reloaded.bundle,
+                reloaded.plan_json.as_deref(),
+                reloaded.sample_rate_hz,
+                reloaded.total_frames,
+            );
+            assert_eq!(clips.len(), 1);
+            assert_eq!(clips[0].id, clip_id);
+            assert_eq!(clips[0].asset_rate, low_rate);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

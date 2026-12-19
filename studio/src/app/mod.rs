@@ -12,7 +12,7 @@ mod view_mixer;
 mod view_sidebar;
 mod view_workspace;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,8 +41,9 @@ use crate::code_view::{
     SourceHighlight,
 };
 use crate::collab::{
-    build_agent_prompt, copy_to_clipboard, detect_local_agents, diff_projects_for_highlight,
-    load_collab_file, measure_region_audio, run_agent_turn, save_collab_file, AbComparison, AbSide,
+    build_agent_prompt, compute_bundle_diff, copy_to_clipboard, detect_local_agents,
+    diff_projects_for_highlight, load_collab_file, measure_region_audio, revert_ab_files_to_disk,
+    run_agent_turn, save_collab_file, write_bundle_sources_to_disk, AbComparison, AbSide,
     AgentKind, AudioRegionSnapshot, ChatMessage, ChatRole, CollabFile, DetectedAgent, PinAuthor,
     ReviewPin, SharedFocusContext,
 };
@@ -109,7 +110,7 @@ const PLAYBACK_CHUNK_FRAMES: u64 = 512; // ~10.7 ms @ 48 kHz
 const SELF_SAVE_SUPPRESS: Duration = Duration::from_millis(700);
 const CHECKPOINT_SECONDS: u64 = 4;
 
-pub use message::{CodeTab, Message, SidebarTab};
+pub use message::{CodeTab, HistoryRestoreKind, Message, SidebarTab};
 use message::{CopiedNote, CountInState, ExternalChange};
 use styles::{
     accent_button_style, card_style, chrome_bar_style, ghost_button_style, lcd_display_style,
@@ -128,7 +129,9 @@ pub struct StudioApp {
 
     auto_watch: bool,
     pending_watch_at: Option<Instant>,
+    pending_external_reload: bool,
     last_self_save: Option<Instant>,
+    project_gen: u64,
     compiling: bool,
     compile_error: Option<String>,
     last_reload_note: Option<String>,
@@ -282,7 +285,7 @@ impl StudioApp {
         )));
         let preview_service =
             TrackPreviewService::new(audio.preview_handle(), Arc::clone(&host_rack));
-        let app = Self {
+        let mut app = Self {
             audio,
             project: None,
             session: None,
@@ -290,7 +293,9 @@ impl StudioApp {
             watcher: None,
             auto_watch: true,
             pending_watch_at: None,
+            pending_external_reload: false,
             last_self_save: None,
+            project_gen: 0,
             compiling: false,
             compile_error: None,
             last_reload_note: None,
@@ -426,7 +431,11 @@ impl StudioApp {
                 DroppedFileKind::MidiFile => {
                     startup_tasks.push(Task::done(Message::FileDropped(path)));
                 }
-                _ => startup_tasks.push(spawn_compile(path, false)),
+                _ => {
+                    app.project_gen = app.project_gen.wrapping_add(1);
+                    app.compiling = true;
+                    startup_tasks.push(spawn_compile(path, false, false, app.project_gen));
+                }
             }
         }
         let task = Task::batch(startup_tasks);
@@ -573,7 +582,38 @@ impl StudioApp {
         }
     }
 
-    fn spawn_history_restore(&mut self, is_undo: bool, target_source: String) -> Task<Message> {
+    fn begin_open_project(&mut self, path: PathBuf) -> Task<Message> {
+        self.project_gen = self.project_gen.wrapping_add(1);
+        self.compiling = true;
+        self.compile_error = None;
+        self.editing = false;
+        self.freezing = false;
+        self.agent_running = false;
+        self.analyzing = false;
+        self.audio_snapshot_busy = false;
+        self.pending_watch_at = None;
+        self.pending_external_reload = false;
+        spawn_compile(path, false, false, self.project_gen)
+    }
+
+    fn is_edit_blocked(&mut self) -> bool {
+        if self.editing {
+            return true;
+        }
+        if self.agent_running {
+            self.last_reload_note =
+                Some("Wait for AI co-producer turn to finish before editing".into());
+            return true;
+        }
+        false
+    }
+
+    fn spawn_history_restore(
+        &mut self,
+        kind: HistoryRestoreKind,
+        target_source: String,
+        target_files: Option<BTreeMap<String, String>>,
+    ) -> Task<Message> {
         let Some(proj) = &self.project else {
             return Task::none();
         };
@@ -581,9 +621,15 @@ impl StudioApp {
             return Task::none();
         };
         let mut bundle = proj.bundle.clone();
+        if let Some(files) = target_files {
+            if !files.is_empty() {
+                bundle.sources = files;
+            }
+        }
         bundle.sources.insert(bundle.entry.clone(), target_source);
         let entry_path = proj.entry_path.clone();
         let project_root = proj.project_root.clone();
+        let project_gen = self.project_gen;
         self.editing = true;
         self.edit_error = None;
         Task::perform(
@@ -596,7 +642,8 @@ impl StudioApp {
                     .unwrap_or_else(|_| Err("history restore worker panicked".into()))
             },
             move |result| Message::HistoryRestored {
-                is_undo,
+                project_gen,
+                kind,
                 prev_source: prev_source.clone(),
                 result,
             },
@@ -759,6 +806,9 @@ impl StudioApp {
         sf2_preset: Option<(u16, u16)>,
         target_track: Option<String>,
     ) -> Task<Message> {
+        if self.is_edit_blocked() {
+            return Task::none();
+        }
         let Some(proj) = &self.project else {
             return Task::none();
         };
@@ -770,6 +820,7 @@ impl StudioApp {
         let entry_path = proj.entry_path.clone();
         let project_root = proj.project_root.clone();
         let limits = proj.limits;
+        let project_gen = self.project_gen;
         self.editing = true;
         self.edit_error = None;
         self.last_reload_note = Some("Importing SF2/SFZ instrument into MaaC library...".into());
@@ -815,11 +866,13 @@ impl StudioApp {
             },
             move |res| match res {
                 Ok((data, summary)) => Message::SamplerImported {
+                    project_gen,
                     prev_source: prev_source.clone(),
                     summary,
                     result: Ok(data),
                 },
                 Err(err) => Message::SamplerImported {
+                    project_gen,
                     prev_source: prev_source.clone(),
                     summary: String::new(),
                     result: Err(err),
@@ -828,7 +881,27 @@ impl StudioApp {
         )
     }
 
-    fn apply_compiled_project(&mut self, data: ProjectData, is_reload: bool) -> Task<Message> {
+    fn apply_compiled_project(
+        &mut self,
+        data: ProjectData,
+        is_reload: bool,
+        force_reload: bool,
+    ) -> Task<Message> {
+        if is_reload && !force_reload {
+            if self.agent_running {
+                return Task::none();
+            }
+            if self.is_dirty() {
+                self.pending_external_reload = true;
+                self.last_reload_note = Some(
+                    "External disk change detected — unsaved edits preserved (Save or Reload from disk)"
+                        .into(),
+                );
+                return Task::none();
+            }
+        }
+        self.pending_external_reload = false;
+
         if !is_reload {
             record_recent_project(&mut self.recent_projects, data.entry_path.clone());
             self.show_recent_picker = false;
@@ -847,30 +920,40 @@ impl StudioApp {
         if is_reload && same_format && self.session.is_some() {
             self.param_drafts.clear();
             let prev_saved = self.saved_source.clone();
-            let source_changed = prev_saved != disk_source;
-            if let (Some(before), Some(after)) = (prev_saved, disk_source.as_deref()) {
-                if before != after {
-                    let diff = compute_line_diff(&before, after, 2);
-                    if !diff.is_empty() {
-                        if let Some(prev_proj) = self.project.clone() {
-                            let highlight =
-                                diff_projects_for_highlight(&prev_proj, &data, &before, after);
-                            self.ab_comparison = Some(AbComparison {
-                                label: "External / AI Edit".into(),
-                                before_source: before.clone(),
-                                before_project: prev_proj,
-                                after_source: after.to_owned(),
-                                after_project: data.clone(),
-                                active_side: AbSide::After,
-                                highlight,
-                            });
-                        }
-                        self.external_change = Some(ExternalChange {
-                            prev_source: before,
-                            diff,
-                        });
-                    }
+            let mut prev_files = self
+                .project
+                .as_ref()
+                .map(|p| p.bundle.sources.clone())
+                .unwrap_or_default();
+            if let Some(before) = prev_saved.clone() {
+                prev_files.insert(data.bundle.entry.clone(), before);
+            }
+            let after_files = data.bundle.sources.clone();
+            let diff = compute_bundle_diff(&data.bundle.entry, &prev_files, &after_files, 2);
+            let source_changed = prev_saved != disk_source || !diff.is_empty();
+            if !diff.is_empty() {
+                let before_entry = prev_saved.clone().unwrap_or_default();
+                let after_entry = disk_source.clone().unwrap_or_default();
+                if let Some(prev_proj) = self.project.clone() {
+                    let highlight =
+                        diff_projects_for_highlight(&prev_proj, &data, &before_entry, &after_entry);
+                    self.ab_comparison = Some(AbComparison {
+                        label: "External / AI Edit".into(),
+                        before_source: before_entry.clone(),
+                        before_files: prev_files.clone(),
+                        before_project: prev_proj,
+                        after_source: after_entry,
+                        after_files,
+                        after_project: data.clone(),
+                        active_side: AbSide::After,
+                        highlight,
+                    });
                 }
+                self.external_change = Some(ExternalChange {
+                    prev_source: before_entry,
+                    prev_files,
+                    diff,
+                });
             }
             self.saved_source = disk_source;
             if source_changed {
@@ -896,7 +979,16 @@ impl StudioApp {
             return Task::none();
         }
 
-        // Fresh project open (or audio format changed): rebuild session, watcher, playback.
+        // Fresh project open (or audio format changed): invalidate any in-flight tasks and
+        // rebuild session, watcher, playback.
+        self.project_gen = self.project_gen.wrapping_add(1);
+        self.editing = false;
+        self.freezing = false;
+        self.agent_running = false;
+        self.analyzing = false;
+        self.pending_watch_at = None;
+        self.pending_external_reload = false;
+
         let was_playing = self.audio.is_playing();
         self.audio.set_playing(false);
         self.audio
@@ -1137,7 +1229,12 @@ impl Drop for StudioApp {
     }
 }
 
-fn spawn_compile(path: PathBuf, is_reload: bool) -> Task<Message> {
+fn spawn_compile(
+    path: PathBuf,
+    is_reload: bool,
+    force_reload: bool,
+    project_gen: u64,
+) -> Task<Message> {
     let target = path.clone();
     Task::perform(
         async move {
@@ -1149,6 +1246,8 @@ fn spawn_compile(path: PathBuf, is_reload: bool) -> Task<Message> {
         move |result| Message::ProjectCompiled {
             path: path.clone(),
             is_reload,
+            force_reload,
+            project_gen,
             result,
         },
     )

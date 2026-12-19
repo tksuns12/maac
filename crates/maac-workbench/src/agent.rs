@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 /// Default bounded timeout for a single non-interactive local CLI agent turn.
 pub const DEFAULT_CLI_AGENT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Alias kept for callers referencing `DEFAULT_AGENT_TIMEOUT`.
+pub const DEFAULT_AGENT_TIMEOUT: Duration = DEFAULT_CLI_AGENT_TIMEOUT;
 
 /// Supported local CLI agent backends auto-detected on the user's machine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,12 +104,20 @@ pub fn run_cli_agent_prompt(
     working_dir: &Path,
     prompt: &str,
 ) -> Result<(String, u64), String> {
-    let started = Instant::now();
+    run_cli_agent_prompt_with_timeout(agent, working_dir, prompt, DEFAULT_AGENT_TIMEOUT)
+}
+
+/// Run one non-interactive prompt turn against a local agent CLI with an
+/// explicit timeout, writing `prompt` on a background thread while concurrently
+/// draining stdout/stderr to avoid stdin/stdout pipe deadlocks on large prompts.
+pub fn run_cli_agent_prompt_with_timeout(
+    agent: &DetectedAgent,
+    working_dir: &Path,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<(String, u64), String> {
     let mut cmd = Command::new(&agent.path);
-    cmd.current_dir(working_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.current_dir(working_dir);
 
     match agent.kind {
         AgentKind::Claude => {
@@ -124,31 +134,98 @@ pub fn run_cli_agent_prompt(
         }
     }
 
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
-            "failed to launch {} ({}): {e}",
-            agent.kind.label(),
-            agent.path.display()
-        )
-    })?;
+    run_command_with_stdin_and_timeout(
+        cmd,
+        agent.kind.label(),
+        &agent.path.display().to_string(),
+        prompt,
+        timeout,
+    )
+}
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes());
+fn run_command_with_stdin_and_timeout(
+    mut cmd: Command,
+    label: &str,
+    binary_display: &str,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<(String, u64), String> {
+    let started = Instant::now();
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch {label} ({binary_display}): {e}"))?;
+
+    let stdin_handle = child.stdin.take().map(|mut stdin| {
+        let payload = prompt.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+            let _ = stdin.flush();
+            drop(stdin);
+        })
+    });
+
+    let stdout_handle = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = started + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{label} timed out after {:.1}s",
+                        timeout.as_secs_f64()
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{label} execution failed: {e}"));
+            }
+        }
+    };
+
+    if let Some(handle) = stdin_handle {
+        let _ = handle.join();
     }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("{} execution failed: {e}", agent.kind.label()))?;
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
 
-    if !output.status.success() && stdout.is_empty() {
+    if !status.success() && stdout.is_empty() {
         return Err(format!(
-            "{} exited with {}: {}",
-            agent.kind.label(),
-            output.status,
+            "{label} exited with {status}: {}",
             if stderr.is_empty() {
                 "no error output"
             } else {
@@ -162,7 +239,7 @@ pub fn run_cli_agent_prompt(
     } else if !stderr.is_empty() {
         stderr
     } else {
-        format!("{} completed.", agent.kind.label())
+        format!("{label} completed.")
     };
     Ok((reply_text, elapsed_ms))
 }
@@ -544,5 +621,51 @@ mod tests {
         assert!(pre_cancelled.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_stdin_and_stdout_pipe_does_not_deadlock() {
+        // 256 KiB exceeds the 64 KiB OS pipe buffer on both macOS and Linux;
+        // `/bin/cat` echoes stdin directly to stdout, which would deadlock if
+        // stdin were written synchronously before draining stdout.
+        let large_prompt = "maac-prompt-line-0123456789abcdef\n".repeat(8_000);
+        assert!(large_prompt.len() > 256 * 1024);
+
+        let cmd = Command::new("/bin/cat");
+        let (reply, _elapsed_ms) = run_command_with_stdin_and_timeout(
+            cmd,
+            "CatTest",
+            "/bin/cat",
+            &large_prompt,
+            Duration::from_secs(10),
+        )
+        .expect("large prompt roundtrip should not deadlock");
+        assert_eq!(reply.len(), large_prompt.trim().len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_agent_subprocess_is_killed_on_timeout() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec sleep 30"]);
+        let started = Instant::now();
+        let err = run_command_with_stdin_and_timeout(
+            cmd,
+            "HangTest",
+            "/bin/sh",
+            "hello",
+            Duration::from_millis(150),
+        )
+        .expect_err("hung subprocess should time out");
+        assert!(
+            err.contains("timed out"),
+            "expected timeout message, got: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

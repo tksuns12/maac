@@ -1,5 +1,6 @@
 //! Application message enum and small UI state structs for MaaC Studio.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -36,7 +37,16 @@ pub enum SidebarTab {
 #[derive(Clone, Debug)]
 pub(super) struct ExternalChange {
     pub(super) prev_source: String,
+    pub(super) prev_files: BTreeMap<String, String>,
     pub(super) diff: DiffSummary,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryRestoreKind {
+    Undo,
+    Redo,
+    DiscardUnsaved,
+    RevertExternal,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -71,6 +81,8 @@ pub enum Message {
     ProjectCompiled {
         path: PathBuf,
         is_reload: bool,
+        force_reload: bool,
+        project_gen: u64,
         result: Result<Box<ProjectData>, String>,
     },
     TogglePlay,
@@ -97,6 +109,7 @@ pub enum Message {
     ApplyBatchNoteEdit(BatchNoteEdit),
     MaterializeSelectedNote,
     MaterializedApplied {
+        project_gen: u64,
         prev_source: String,
         remapped_addr: Option<String>,
         summary: String,
@@ -107,6 +120,7 @@ pub enum Message {
         midi_pitch: i32,
     },
     NoteAdded {
+        project_gen: u64,
         prev_source: String,
         new_source_path: Vec<String>,
         summary: String,
@@ -118,6 +132,7 @@ pub enum Message {
         velocity: f32,
     },
     HitAdded {
+        project_gen: u64,
         prev_source: String,
         new_source_path: Vec<String>,
         summary: String,
@@ -149,6 +164,7 @@ pub enum Message {
     VelocitySliderChanged(f32),
     CommitVelocity,
     NoteEditApplied {
+        project_gen: u64,
         prev_source: String,
         summary: String,
         result: Result<Box<ProjectData>, String>,
@@ -156,7 +172,8 @@ pub enum Message {
     Undo,
     Redo,
     HistoryRestored {
-        is_undo: bool,
+        project_gen: u64,
+        kind: HistoryRestoreKind,
         prev_source: String,
         result: Result<Box<ProjectData>, String>,
     },
@@ -213,6 +230,7 @@ pub enum Message {
     },
     FreezePluginTarget(SlotTarget),
     FreezeFinished {
+        project_gen: u64,
         prev_source: String,
         target: SlotTarget,
         result: Result<Box<FreezeOutcome>, String>,
@@ -226,6 +244,7 @@ pub enum Message {
     },
     CloseSf2Picker,
     SamplerImported {
+        project_gen: u64,
         prev_source: String,
         summary: String,
         result: Result<Box<ProjectData>, String>,
@@ -236,6 +255,7 @@ pub enum Message {
     DiscardUnsavedEdits,
     RevertExternalEdit,
     DismissExternalChange,
+    DismissPendingExternalReload,
     // AI + Human Live Collaboration
     ToggleCollabPanel,
     SelectSidebarTab(SidebarTab),
@@ -247,11 +267,12 @@ pub enum Message {
     DeleteReviewPin(u64),
     JumpToReviewPin(u64),
     RefreshAudioSnapshot,
-    AudioSnapshotReady(Result<AudioRegionSnapshot, String>),
+    AudioSnapshotReady(u64, Result<AudioRegionSnapshot, String>),
     CopyCollabContext,
     CollabPromptChanged(String),
     SendCollabPrompt(Option<String>),
     AgentTurnFinished {
+        project_gen: u64,
         before_source: String,
         before_project: Box<ProjectData>,
         prompt_label: String,
@@ -293,6 +314,7 @@ pub enum Message {
     ImportWavPicked(Option<PathBuf>),
     ToggleMicRecord,
     AudioClipImported {
+        project_gen: u64,
         prev_source: String,
         clip_id: String,
         summary: String,
@@ -303,6 +325,7 @@ pub enum Message {
         edit: AudioClipEdit,
     },
     AudioClipEdited {
+        project_gen: u64,
         prev_source: String,
         clear_selection: bool,
         summary: String,
@@ -373,6 +396,7 @@ pub enum Message {
     },
     CreateStarterHarmony,
     RoutingEditApplied {
+        project_gen: u64,
         prev_source: String,
         summary: String,
         result: Result<Box<ProjectData>, String>,
@@ -383,7 +407,7 @@ pub enum Message {
     ImportMidiPicked(Option<PathBuf>),
     ExportFinished(Result<String, String>),
     RunAnalysis,
-    AnalysisFinished(Result<AnalysisSummary, String>),
+    AnalysisFinished(u64, Result<AnalysisSummary, String>),
     ToggleSidebar,
     ToggleDawTools,
     TogglePinsDrawer,
@@ -406,6 +430,7 @@ pub enum Message {
     ToggleTrackPicker,
     AddStdlibTrack(StdlibInstrumentPreset),
     TrackAdded {
+        project_gen: u64,
         prev_source: String,
         node_id: String,
         preset: StdlibInstrumentPreset,
@@ -434,6 +459,7 @@ pub enum Message {
         preset: NativeFxPreset,
     },
     NativeFxInserted {
+        project_gen: u64,
         prev_source: String,
         fx_id: String,
         summary: String,
@@ -446,6 +472,7 @@ pub enum Message {
     CycleQuantizeGrid,
     CommitRecordedMidiNotes,
     RecordedMidiNotesApplied {
+        project_gen: u64,
         prev_source: String,
         summary: String,
         result: Result<Box<ProjectData>, String>,

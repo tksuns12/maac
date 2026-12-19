@@ -4,6 +4,22 @@ use iced::widget::column;
 
 use super::*;
 
+pub(super) fn focused_line_window(
+    total_lines: usize,
+    highlight: Option<&SourceHighlight>,
+    focused_only: bool,
+) -> (usize, usize) {
+    match (highlight, focused_only) {
+        (Some(hl), true) => {
+            let s = hl.start_line.saturating_sub(13).max(1);
+            let e = hl.end_line.saturating_add(14).min(total_lines);
+            let start_idx = s.saturating_sub(1).min(e);
+            (start_idx, e)
+        }
+        _ => (0, total_lines),
+    }
+}
+
 impl StudioApp {
     pub(super) fn view_code_panel<'a>(&'a self, proj: &'a ProjectData) -> Element<'a, Message> {
         let dirty = self.is_dirty();
@@ -82,7 +98,10 @@ impl StudioApp {
                             .style(|t, s| {
                                 accent_button_style(Color::from_rgb(0.72, 0.24, 0.28), t, s)
                             })
-                            .on_press_maybe((!self.editing).then_some(Message::RevertExternalEdit)),
+                            .on_press_maybe(
+                                (!self.editing && !self.agent_running)
+                                    .then_some(Message::RevertExternalEdit),
+                            ),
                     )
                     .push(
                         button(text("Keep").size(11))
@@ -90,6 +109,16 @@ impl StudioApp {
                             .style(studio_button_style)
                             .on_press(Message::DismissExternalChange),
                     );
+            } else if self.pending_external_reload {
+                header = header.push(
+                    button(text("Reload from Disk").size(11))
+                        .padding([3, 8])
+                        .style(|t, s| accent_button_style(ACCENT_AMBER, t, s))
+                        .on_press_maybe(
+                            (!self.compiling && !self.agent_running)
+                                .then_some(Message::RecompileNow),
+                        ),
+                );
             }
         } else if dirty {
             header = header
@@ -97,13 +126,16 @@ impl StudioApp {
                     button(text("Discard").size(11))
                         .padding([3, 8])
                         .style(studio_button_style)
-                        .on_press_maybe((!self.editing).then_some(Message::DiscardUnsavedEdits)),
+                        .on_press_maybe(
+                            (!self.editing && !self.agent_running)
+                                .then_some(Message::DiscardUnsavedEdits),
+                        ),
                 )
                 .push(
                     button(text("Save* (⌘S)").size(11))
                         .padding([3, 8])
                         .style(|t, s| accent_button_style(Color::from_rgb(0.84, 0.54, 0.16), t, s))
-                        .on_press(Message::SaveToDisk),
+                        .on_press_maybe((!self.agent_running).then_some(Message::SaveToDisk)),
                 );
         }
 
@@ -127,14 +159,11 @@ impl StudioApp {
                     .map(String::as_str)
                     .unwrap_or("");
                 let all_lines: Vec<&str> = src.lines().collect();
-                let (start_idx, end_idx) = match (&self.cached_highlight, self.code_focused_only) {
-                    (Some(hl), true) => {
-                        let s = hl.start_line.saturating_sub(13).max(1);
-                        let e = (hl.end_line + 14).min(all_lines.len().max(1));
-                        (s - 1, e)
-                    }
-                    _ => (0, all_lines.len()),
-                };
+                let (start_idx, end_idx) = focused_line_window(
+                    all_lines.len(),
+                    self.cached_highlight.as_ref(),
+                    self.code_focused_only,
+                );
 
                 let mut lines_col = Column::new().spacing(1).padding([6, 10]);
                 if start_idx > 0 {
@@ -241,6 +270,15 @@ impl StudioApp {
                     &ext.diff,
                     "External reload matched previous content.",
                 ),
+                None if self.pending_external_reload => container(
+                    text("External disk change detected while you have unsaved Studio edits. Save (⌘S) to overwrite disk or click Reload from Disk to discard unsaved edits and load the disk version.")
+                        .size(11.5)
+                        .color(ACCENT_AMBER),
+                )
+                .padding(14)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
                 None => container(
                     text("No external / AI file edits detected yet. With Watch enabled, edits saved by an AI agent or external editor appear here.")
                         .size(11.5)

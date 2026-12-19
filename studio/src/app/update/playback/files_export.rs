@@ -22,9 +22,7 @@ impl StudioApp {
                 if is_midi {
                     return self.import_midi_file(path);
                 }
-                self.compiling = true;
-                self.compile_error = None;
-                spawn_compile(path, false)
+                self.begin_open_project(path)
             }
             Message::FilePicked(None) => Task::none(),
 
@@ -47,9 +45,7 @@ impl StudioApp {
                     return Task::none();
                 }
                 self.show_recent_picker = false;
-                self.compiling = true;
-                self.compile_error = None;
-                spawn_compile(path, false)
+                self.begin_open_project(path)
             }
             Message::RemoveRecentProject(path) => {
                 remove_recent_project(&mut self.recent_projects, &path);
@@ -76,9 +72,7 @@ impl StudioApp {
                 match classify_dropped_file(&path) {
                     DroppedFileKind::MaacScore => {
                         self.show_recent_picker = false;
-                        self.compiling = true;
-                        self.compile_error = None;
-                        spawn_compile(path, false)
+                        self.begin_open_project(path)
                     }
                     DroppedFileKind::MidiFile => {
                         self.show_recent_picker = false;
@@ -151,11 +145,9 @@ impl StudioApp {
                 let source = create_starter_project_source(&stem);
                 match std::fs::write(&path, source) {
                     Ok(()) => {
-                        self.compiling = true;
-                        self.compile_error = None;
                         self.last_reload_note =
                             Some(format!("Created starter project {}", path.display()));
-                        spawn_compile(path, false)
+                        self.begin_open_project(path)
                     }
                     Err(err) => {
                         self.compile_error =
@@ -171,9 +163,21 @@ impl StudioApp {
 
             Message::RecompileNow => {
                 if let Some(proj) = &self.project {
+                    if self.agent_running {
+                        self.last_reload_note =
+                            Some("Wait for AI co-producer turn to finish before reloading".into());
+                        return Task::none();
+                    }
                     if !self.compiling {
                         self.compiling = true;
-                        return spawn_compile(proj.entry_path.clone(), true);
+                        self.pending_watch_at = None;
+                        self.pending_external_reload = false;
+                        return spawn_compile(
+                            proj.entry_path.clone(),
+                            true,
+                            true,
+                            self.project_gen,
+                        );
                     }
                 }
                 Task::none()
@@ -182,13 +186,18 @@ impl StudioApp {
             Message::ProjectCompiled {
                 path,
                 is_reload,
+                force_reload,
+                project_gen,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.compiling = false;
                 match result {
                     Ok(data) => {
                         self.compile_error = None;
-                        return self.apply_compiled_project(*data, is_reload);
+                        return self.apply_compiled_project(*data, is_reload, force_reload);
                     }
                     Err(err) => {
                         self.compile_error =
@@ -514,8 +523,6 @@ impl StudioApp {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| out_path.display().to_string());
-        self.compiling = true;
-        self.compile_error = None;
         self.last_reload_note = Some(format!(
             "Imported MIDI → {out_name} ({} trk, {} notes, {:.0} BPM, {}/{})",
             imported.track_count,
@@ -524,6 +531,6 @@ impl StudioApp {
             imported.meter.0,
             imported.meter.1
         ));
-        spawn_compile(out_path, false)
+        self.begin_open_project(out_path)
     }
 }

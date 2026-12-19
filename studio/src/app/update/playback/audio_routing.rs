@@ -33,7 +33,7 @@ impl StudioApp {
             }
 
             Message::ImportWavPicked(Some(wav_path)) => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = self.project.clone() else {
@@ -47,6 +47,7 @@ impl StudioApp {
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "wav_clip".into());
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 self.last_reload_note = Some(format!("Importing WAV {label}..."));
@@ -75,18 +76,21 @@ impl StudioApp {
                         });
                         match handle.join() {
                             Ok(Ok((recompiled, clip_id, summary))) => Message::AudioClipImported {
+                                project_gen,
                                 prev_source,
                                 clip_id,
                                 summary,
                                 result: Ok(recompiled),
                             },
                             Ok(Err(err)) => Message::AudioClipImported {
+                                project_gen,
                                 prev_source,
                                 clip_id: String::new(),
                                 summary: String::new(),
                                 result: Err(err),
                             },
                             Err(_) => Message::AudioClipImported {
+                                project_gen,
                                 prev_source,
                                 clip_id: String::new(),
                                 summary: String::new(),
@@ -107,6 +111,9 @@ impl StudioApp {
                         self.last_reload_note = Some("Mic recording empty — discarded".into());
                         return Task::none();
                     }
+                    if self.is_edit_blocked() {
+                        return Task::none();
+                    }
                     let Some(proj) = self.project.clone() else {
                         return Task::none();
                     };
@@ -116,6 +123,7 @@ impl StudioApp {
                     };
                     let at_frame = self.mic_rec_start_frame;
                     let target_take_group = self.mic_target_take_group.take();
+                    let project_gen = self.project_gen;
                     self.editing = true;
                     self.edit_error = None;
                     self.last_reload_note = Some(format!(
@@ -165,6 +173,7 @@ impl StudioApp {
                             match handle.join() {
                                 Ok(Ok((recompiled, clip_id, summary))) => {
                                     Message::AudioClipImported {
+                                        project_gen,
                                         prev_source,
                                         clip_id,
                                         summary,
@@ -172,12 +181,14 @@ impl StudioApp {
                                     }
                                 }
                                 Ok(Err(err)) => Message::AudioClipImported {
+                                    project_gen,
                                     prev_source,
                                     clip_id: String::new(),
                                     summary: String::new(),
                                     result: Err(err),
                                 },
                                 Err(_) => Message::AudioClipImported {
+                                    project_gen,
                                     prev_source,
                                     clip_id: String::new(),
                                     summary: String::new(),
@@ -189,6 +200,9 @@ impl StudioApp {
                     );
                 }
 
+                if self.is_edit_blocked() {
+                    return Task::none();
+                }
                 let Some(proj) = &self.project else {
                     return Task::none();
                 };
@@ -217,11 +231,15 @@ impl StudioApp {
             }
 
             Message::AudioClipImported {
+                project_gen,
                 prev_source,
                 clip_id,
                 summary,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.editing = false;
                 match result {
                     Ok(data) => {
@@ -243,7 +261,7 @@ impl StudioApp {
             }
 
             Message::EditAudioClip { clip_id, edit } => {
-                if self.editing {
+                if self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = self.project.clone() else {
@@ -253,6 +271,7 @@ impl StudioApp {
                     return Task::none();
                 };
                 let clear_selection = matches!(edit, AudioClipEdit::Delete);
+                let project_gen = self.project_gen;
                 self.editing = true;
                 self.edit_error = None;
                 Task::perform(
@@ -274,18 +293,21 @@ impl StudioApp {
                         });
                         match handle.join() {
                             Ok(Ok((recompiled, summary))) => Message::AudioClipEdited {
+                                project_gen,
                                 prev_source,
                                 clear_selection,
                                 summary,
                                 result: Ok(recompiled),
                             },
                             Ok(Err(err)) => Message::AudioClipEdited {
+                                project_gen,
                                 prev_source,
                                 clear_selection,
                                 summary: String::new(),
                                 result: Err(err),
                             },
                             Err(_) => Message::AudioClipEdited {
+                                project_gen,
                                 prev_source,
                                 clear_selection,
                                 summary: String::new(),
@@ -298,11 +320,15 @@ impl StudioApp {
             }
 
             Message::AudioClipEdited {
+                project_gen,
                 prev_source,
                 clear_selection,
                 summary,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.editing = false;
                 match result {
                     Ok(data) => {
@@ -576,10 +602,14 @@ impl StudioApp {
                     .map(|(ed, _, summary)| (ed, summary))
             }),
             Message::RoutingEditApplied {
+                project_gen,
                 prev_source,
                 summary,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.editing = false;
                 match result {
                     Ok(data) => {

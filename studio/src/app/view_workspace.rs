@@ -1343,6 +1343,47 @@ impl StudioApp {
             left_col = left_col.push(tools_bar);
         }
 
+        if self.pending_external_reload {
+            let banner = container(
+                row![
+                    text("⚠ EXTERNAL CHANGE").size(10.5).color(ACCENT_AMBER),
+                    text("File changed on disk — unsaved Studio edits preserved.")
+                        .size(11.0)
+                        .color(TEXT_PRIMARY),
+                    space::horizontal(),
+                    button(text("Reload from Disk").size(10.5))
+                        .padding([3, 9])
+                        .style(|t, s| accent_button_style(ACCENT_AMBER, t, s))
+                        .on_press_maybe(
+                            (!self.compiling && !self.agent_running)
+                                .then_some(Message::RecompileNow),
+                        ),
+                    button(text("Save Over Disk (⌘S)").size(10.5))
+                        .padding([3, 9])
+                        .style(studio_button_style)
+                        .on_press_maybe((!self.agent_running).then_some(Message::SaveToDisk)),
+                    button(text("Keep Unsaved").size(10.5))
+                        .padding([3, 8])
+                        .style(|t, s| ghost_button_style(false, None, t, s))
+                        .on_press(Message::DismissPendingExternalReload),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .padding([5, 12]),
+            )
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.145, 0.110, 0.055))),
+                border: Border {
+                    color: Color::from_rgba(0.92, 0.64, 0.22, 0.45),
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            });
+            left_col = left_col.push(banner);
+        }
+
         if let Some(ab) = &self.ab_comparison {
             left_col = left_col.push(self.view_ab_banner(proj, ab));
         }

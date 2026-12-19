@@ -158,10 +158,6 @@ impl StudioApp {
                 self.sidebar_tab = SidebarTab::Ai;
                 self.show_collab = true;
                 self.show_pins_drawer = true;
-                self.playhead_frame = pin.frame;
-                if let Some(pb) = &self.playback {
-                    pb.seek(pin.frame);
-                }
                 if let Some(end) = pin.end_frame {
                     if end > pin.frame + 256 {
                         self.apply_loop(Some(RenderSpan {
@@ -170,6 +166,7 @@ impl StudioApp {
                         }));
                     }
                 }
+                self.seek_to(pin.frame);
                 self.last_reload_note =
                     Some(format!("Jumped to Pin #{} ({})", pin.id, pin.bar_label));
                 Task::none()
@@ -185,6 +182,7 @@ impl StudioApp {
                 self.audio_snapshot_busy = true;
                 let lr = self.loop_range;
                 let ph = self.playhead_frame;
+                let project_gen = self.project_gen;
                 Task::perform(
                     async move {
                         let handle =
@@ -193,11 +191,14 @@ impl StudioApp {
                             .join()
                             .unwrap_or_else(|_| Err("audio snapshot worker panicked".into()))
                     },
-                    Message::AudioSnapshotReady,
+                    move |res| Message::AudioSnapshotReady(project_gen, res),
                 )
             }
 
-            Message::AudioSnapshotReady(result) => {
+            Message::AudioSnapshotReady(project_gen, result) => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.audio_snapshot_busy = false;
                 match result {
                     Ok(snap) => {
@@ -257,7 +258,7 @@ impl StudioApp {
             }
 
             Message::SendCollabPrompt(preset) => {
-                if self.agent_running || self.editing {
+                if self.agent_running || self.editing || self.freezing {
                     return Task::none();
                 }
                 let instruction = match preset {
@@ -325,6 +326,8 @@ impl StudioApp {
 
                 // Suppress file watcher while our in-app agent is editing so we handle A/B cleanly.
                 self.last_self_save = Some(Instant::now());
+                self.pending_watch_at = None;
+                let project_gen = self.project_gen;
                 let before_src_clone = before_source.clone();
                 let before_proj_box = Box::new(proj.clone());
                 Task::perform(
@@ -337,6 +340,7 @@ impl StudioApp {
                             .unwrap_or_else(|_| Err("agent runner thread panicked".into()))
                     },
                     move |result| Message::AgentTurnFinished {
+                        project_gen,
                         before_source: before_source.clone(),
                         before_project: before_proj_box.clone(),
                         prompt_label: prompt_label.clone(),
@@ -346,14 +350,22 @@ impl StudioApp {
             }
 
             Message::AgentTurnFinished {
+                project_gen,
                 before_source,
                 before_project,
                 prompt_label,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.agent_running = false;
                 self.last_self_save = Some(Instant::now());
                 self.pending_watch_at = None;
+                self.pending_external_reload = false;
+                if let Some(watcher) = &self.watcher {
+                    let _ = watcher.poll_latest();
+                }
                 match result {
                     Ok(outcome) => {
                         for pid in &outcome.resolved_pins {
@@ -363,6 +375,13 @@ impl StudioApp {
                         }
                         if let Some(err) = outcome.compile_error {
                             self.edit_error = Some(format!("Agent edit compile error: {err}"));
+                            if !outcome.diff.is_empty() {
+                                self.external_change = Some(ExternalChange {
+                                    prev_source: before_source,
+                                    prev_files: outcome.before_files,
+                                    diff: outcome.diff,
+                                });
+                            }
                             self.collab_chat.push(ChatMessage {
                                 role: ChatRole::Agent,
                                 text: outcome.reply_text,
@@ -389,10 +408,15 @@ impl StudioApp {
                                 )),
                             });
 
-                            let diff = compute_line_diff(&before_source, &after_source, 2);
+                            let diff = if !outcome.diff.is_empty() {
+                                outcome.diff
+                            } else {
+                                compute_line_diff(&before_source, &after_source, 2)
+                            };
                             if !diff.is_empty() {
                                 self.external_change = Some(ExternalChange {
                                     prev_source: before_source.clone(),
+                                    prev_files: outcome.before_files.clone(),
                                     diff,
                                 });
                             }
@@ -400,8 +424,10 @@ impl StudioApp {
                             let ab = AbComparison {
                                 label: prompt_label,
                                 before_source,
+                                before_files: outcome.before_files,
                                 before_project: *before_project,
                                 after_source: after_source.clone(),
+                                after_files: outcome.after_files,
                                 after_project: after_project.clone(),
                                 active_side: AbSide::After,
                                 highlight,
@@ -412,10 +438,7 @@ impl StudioApp {
                             if self.auto_loop_ai_edit {
                                 if let Some(span) = jump_span {
                                     self.apply_loop(Some(span));
-                                    self.playhead_frame = span.start;
-                                    if let Some(pb) = &self.playback {
-                                        pb.seek(span.start);
-                                    }
+                                    self.seek_to(span.start);
                                 }
                             }
                             self.last_reload_note =
@@ -423,6 +446,8 @@ impl StudioApp {
                             self.persist_collab_file();
                             return self.update(Message::RefreshAudioSnapshot);
                         } else {
+                            self.saved_source = Some(before_source);
+                            self.refresh_code_cache();
                             self.collab_chat.push(ChatMessage {
                                 role: ChatRole::Agent,
                                 text: outcome.reply_text,
@@ -449,6 +474,9 @@ impl StudioApp {
             }
 
             Message::SwitchAbSide(side) => {
+                if self.agent_running {
+                    return Task::none();
+                }
                 let target_proj = if let Some(ab) = &mut self.ab_comparison {
                     if ab.active_side == side {
                         return Task::none();
@@ -478,41 +506,61 @@ impl StudioApp {
                     .and_then(|ab| ab.highlight.bounding_span)
                 {
                     self.apply_loop(Some(span));
-                    self.playhead_frame = span.start;
-                    if let Some(pb) = &self.playback {
-                        pb.seek(span.start);
-                    }
+                    self.seek_to(span.start);
                     self.last_reload_note = Some("Looped AI-edited section".into());
                 }
                 Task::none()
             }
 
             Message::AcceptAiEdit => {
+                if self.agent_running {
+                    return Task::none();
+                }
                 let Some(ab) = self.ab_comparison.take() else {
                     return Task::none();
                 };
+                if let Err(err) = write_bundle_sources_to_disk(&ab.after_project, &ab.after_files) {
+                    self.ab_comparison = Some(ab);
+                    self.edit_error = Some(format!("Failed to write AI edit: {err}"));
+                    self.last_reload_note = Some(format!("Accept AI edit failed: {err}"));
+                    return Task::none();
+                }
                 self.undo_stack.push(ab.before_source);
                 self.redo_stack.clear();
                 self.saved_source = Some(ab.after_source.clone());
                 self.external_change = None;
+                self.edit_error = None;
                 self.last_self_save = Some(Instant::now());
-                let _ = std::fs::write(&ab.after_project.entry_path, &ab.after_source);
+                self.pending_watch_at = None;
+                self.pending_external_reload = false;
                 if ab.active_side != AbSide::After {
                     self.apply_ab_project(ab.after_project);
+                } else {
+                    self.refresh_code_cache();
                 }
                 self.last_reload_note = Some("Accepted AI edit (Cmd+Z still undoes)".into());
                 Task::none()
             }
 
             Message::RejectAiEdit => {
+                if self.agent_running {
+                    return Task::none();
+                }
                 let Some(ab) = self.ab_comparison.take() else {
                     return Task::none();
                 };
+                if let Err(err) = revert_ab_files_to_disk(&ab) {
+                    self.ab_comparison = Some(ab);
+                    self.edit_error = Some(format!("Failed to revert AI edit: {err}"));
+                    self.last_reload_note = Some(format!("Reject AI edit failed: {err}"));
+                    return Task::none();
+                }
                 self.last_self_save = Some(Instant::now());
                 self.pending_watch_at = None;
-                let _ = std::fs::write(&ab.before_project.entry_path, &ab.before_source);
+                self.pending_external_reload = false;
                 self.saved_source = Some(ab.before_source);
                 self.external_change = None;
+                self.edit_error = None;
                 self.apply_ab_project(ab.before_project);
                 self.last_reload_note = Some("Reverted to A: Before AI Edit".into());
                 Task::none()

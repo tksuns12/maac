@@ -116,6 +116,16 @@ impl StudioApp {
             Message::ToggleWatch(on) => {
                 self.auto_watch = on;
                 self.pending_watch_at = None;
+                if !on {
+                    self.pending_external_reload = false;
+                }
+                Task::none()
+            }
+
+            Message::DismissPendingExternalReload => {
+                self.pending_external_reload = false;
+                self.pending_watch_at = None;
+                self.last_reload_note = Some("Kept unsaved Studio edits".into());
                 Task::none()
             }
 
@@ -266,6 +276,7 @@ impl StudioApp {
                 let muted = self.effective_muted_nodes(&proj);
                 let meter = proj.meter.clone();
                 let limits = proj.limits;
+                let project_gen = self.project_gen;
                 Task::perform(
                     async move {
                         let handle = std::thread::spawn(move || {
@@ -280,11 +291,14 @@ impl StudioApp {
                             .join()
                             .unwrap_or_else(|_| Err("analysis worker panicked".into()))
                     },
-                    Message::AnalysisFinished,
+                    move |res| Message::AnalysisFinished(project_gen, res),
                 )
             }
 
-            Message::AnalysisFinished(res) => {
+            Message::AnalysisFinished(project_gen, res) => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.analyzing = false;
                 match res {
                     Ok(summary) => {
@@ -416,7 +430,7 @@ impl StudioApp {
                         self.live_recorder
                             .on_note_on(midi, velocity, self.playhead_frame);
                     }
-                    MidiRecordMode::Step if !self.editing => {
+                    MidiRecordMode::Step if !self.editing && !self.agent_running => {
                         if let Some(proj) = &self.project {
                             let insert_frame = self.playhead_frame;
                             let step_frames = proj
@@ -848,7 +862,7 @@ impl StudioApp {
                     return self.update(Message::CommitRecordedMidiNotes);
                 }
                 if let Some(midi) = midi_step_note {
-                    if !self.editing {
+                    if !self.editing && !self.agent_running {
                         if let Some(proj) = &self.project {
                             let insert_frame = self.playhead_frame;
                             let step_frames = proj
@@ -904,11 +918,12 @@ impl StudioApp {
                     }
                 }
 
-                // 3. Poll project file watcher (debounced, suppressing our own saves).
+                // 3. Poll project file watcher (debounced, suppressing our own saves and AI turns).
                 if self.auto_watch {
-                    let suppress = self
-                        .last_self_save
-                        .is_some_and(|t| t.elapsed() < SELF_SAVE_SUPPRESS);
+                    let suppress = self.agent_running
+                        || self
+                            .last_self_save
+                            .is_some_and(|t| t.elapsed() < SELF_SAVE_SUPPRESS);
                     if let Some(watcher) = &self.watcher {
                         if let Some(at) = watcher.poll_latest() {
                             if !suppress {
@@ -918,12 +933,38 @@ impl StudioApp {
                     }
                     if suppress {
                         self.pending_watch_at = None;
-                    } else if let Some(at) = self.pending_watch_at {
-                        if at.elapsed() >= WATCH_DEBOUNCE && !self.compiling && !self.editing {
+                    } else if !self.compiling && !self.editing {
+                        let ready_from_watch = self
+                            .pending_watch_at
+                            .is_some_and(|at| at.elapsed() >= WATCH_DEBOUNCE);
+                        if ready_from_watch {
                             self.pending_watch_at = None;
+                            if self.is_dirty() {
+                                self.pending_external_reload = true;
+                                self.last_reload_note = Some(
+                                    "External disk change detected — save or click Reload from Disk to discard unsaved edits"
+                                        .into(),
+                                );
+                            } else if let Some(proj) = &self.project {
+                                self.compiling = true;
+                                self.pending_external_reload = false;
+                                return spawn_compile(
+                                    proj.entry_path.clone(),
+                                    true,
+                                    false,
+                                    self.project_gen,
+                                );
+                            }
+                        } else if self.pending_external_reload && !self.is_dirty() {
                             if let Some(proj) = &self.project {
                                 self.compiling = true;
-                                return spawn_compile(proj.entry_path.clone(), true);
+                                self.pending_external_reload = false;
+                                return spawn_compile(
+                                    proj.entry_path.clone(),
+                                    true,
+                                    false,
+                                    self.project_gen,
+                                );
                             }
                         }
                     }

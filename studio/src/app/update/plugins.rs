@@ -158,7 +158,7 @@ impl StudioApp {
             }
 
             Message::FreezePluginTarget(target) => {
-                if self.freezing || self.editing {
+                if self.freezing || self.is_edit_blocked() {
                     return Task::none();
                 }
                 let Some(proj) = &self.project else {
@@ -179,6 +179,7 @@ impl StudioApp {
                 let catalog = self.plugin_catalog.clone();
                 let span = self.loop_range;
                 let target_clone = target.clone();
+                let project_gen = self.project_gen;
                 self.freezing = true;
                 self.edit_error = None;
                 self.last_reload_note = Some("Freezing plugin to pure .maac PCM...".into());
@@ -202,6 +203,7 @@ impl StudioApp {
                             .unwrap_or_else(|_| Err("freeze worker panicked".into()))
                     },
                     move |result| Message::FreezeFinished {
+                        project_gen,
                         prev_source: prev_source.clone(),
                         target: target.clone(),
                         result,
@@ -210,10 +212,14 @@ impl StudioApp {
             }
 
             Message::FreezeFinished {
+                project_gen,
                 prev_source,
                 target,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.freezing = false;
                 match result {
                     Ok(outcome) => {
@@ -273,7 +279,7 @@ impl StudioApp {
             }
 
             Message::OpenSamplerImportDialog => {
-                if self.editing || self.project.is_none() {
+                if self.project.is_none() || self.is_edit_blocked() {
                     return Task::none();
                 }
                 let dir = self
@@ -362,10 +368,14 @@ impl StudioApp {
             }
 
             Message::SamplerImported {
+                project_gen,
                 prev_source,
                 summary,
                 result,
             } => {
+                if project_gen != self.project_gen {
+                    return Task::none();
+                }
                 self.editing = false;
                 match result {
                     Ok(data) => {

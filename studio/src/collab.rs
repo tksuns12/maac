@@ -19,7 +19,7 @@ pub use maac_workbench::agent::{
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::AnalysisSummary;
-use crate::code_view::compute_line_diff;
+use crate::code_view::{compute_line_diff, DiffSummary};
 use crate::editor::midi_to_pitch_symbol;
 use crate::plugins::{PluginSlotSummary, SlotTarget};
 use crate::project::{format_time, load_and_compile, ProjectData};
@@ -143,6 +143,145 @@ impl AiEditHighlight {
     }
 }
 
+/// Map a logical bundle source key (POSIX relative path in `bundle.sources`)
+/// to its concrete filesystem path under `project.project_root`.
+pub fn bundle_source_disk_path(project: &ProjectData, logical_path: &str) -> PathBuf {
+    if logical_path == project.bundle.entry {
+        return project.entry_path.clone();
+    }
+    let mut path = project.project_root.clone();
+    for part in logical_path.split('/') {
+        if !part.is_empty() && part != "." && part != ".." {
+            path.push(part);
+        }
+    }
+    path
+}
+
+/// Snapshot all local `.maac` source files belonging to `project`'s bundle,
+/// preferring the provided `entry_override` for `bundle.entry` and current
+/// on-disk contents for imported local modules.
+pub fn snapshot_bundle_maac_sources(
+    project: &ProjectData,
+    entry_override: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    for (logical_path, bundle_src) in &project.bundle.sources {
+        if logical_path == &project.bundle.entry {
+            if let Some(src) = entry_override {
+                files.insert(logical_path.clone(), src.to_owned());
+                continue;
+            }
+        }
+        let disk_path = bundle_source_disk_path(project, logical_path);
+        let content = std::fs::read_to_string(&disk_path).unwrap_or_else(|_| bundle_src.clone());
+        files.insert(logical_path.clone(), content);
+    }
+    if let Some(src) = entry_override {
+        files
+            .entry(project.bundle.entry.clone())
+            .or_insert_with(|| src.to_owned());
+    }
+    files
+}
+
+/// Compute a combined unified line diff across all local `.maac` files in a
+/// bundle, prefixing hunk headers with the relative file path whenever
+/// multiple files or non-entry modules changed.
+pub fn compute_bundle_diff(
+    entry: &str,
+    before_files: &BTreeMap<String, String>,
+    after_files: &BTreeMap<String, String>,
+    context_lines: usize,
+) -> DiffSummary {
+    let mut keys: Vec<&String> = before_files.keys().chain(after_files.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    if let Some(pos) = keys.iter().position(|k| k.as_str() == entry) {
+        let entry_key = keys.remove(pos);
+        keys.insert(0, entry_key);
+    }
+
+    let changed_keys: Vec<&String> = keys
+        .into_iter()
+        .filter(|k| {
+            before_files.get(*k).map(String::as_str).unwrap_or("")
+                != after_files.get(*k).map(String::as_str).unwrap_or("")
+        })
+        .collect();
+    let show_file_headers =
+        changed_keys.len() > 1 || changed_keys.iter().any(|k| k.as_str() != entry);
+
+    let mut combined = DiffSummary::default();
+    for key in changed_keys {
+        let old = before_files.get(key).map(String::as_str).unwrap_or("");
+        let new = after_files.get(key).map(String::as_str).unwrap_or("");
+        let file_diff = compute_line_diff(old, new, context_lines);
+        combined.added += file_diff.added;
+        combined.removed += file_diff.removed;
+        for mut hunk in file_diff.hunks {
+            if show_file_headers {
+                hunk.header = format!("{key}  {}", hunk.header);
+            }
+            combined.hunks.push(hunk);
+        }
+    }
+    combined
+}
+
+/// Write a snapshot of local bundle `.maac` files to disk, surfacing the first
+/// I/O error instead of silently ignoring failures.
+pub fn write_bundle_sources_to_disk(
+    project: &ProjectData,
+    files: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if files.is_empty() {
+        if let Some(entry_src) = project.bundle.sources.get(&project.bundle.entry) {
+            std::fs::write(&project.entry_path, entry_src)
+                .map_err(|e| format!("failed to write {}: {e}", project.entry_path.display()))?;
+        }
+        return Ok(());
+    }
+    for (logical_path, content) in files {
+        let disk_path = bundle_source_disk_path(project, logical_path);
+        if let Some(parent) = disk_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&disk_path, content)
+            .map_err(|e| format!("failed to write {}: {e}", disk_path.display()))?;
+    }
+    Ok(())
+}
+
+/// Restore all pre-edit bundle `.maac` files on disk and remove any newly added
+/// `.maac` files created during an AI edit.
+pub fn revert_ab_files_to_disk(ab: &AbComparison) -> Result<(), String> {
+    if ab.before_files.is_empty() {
+        std::fs::write(&ab.before_project.entry_path, &ab.before_source).map_err(|e| {
+            format!(
+                "failed to revert {}: {e}",
+                ab.before_project.entry_path.display()
+            )
+        })?;
+    } else {
+        write_bundle_sources_to_disk(&ab.before_project, &ab.before_files)?;
+    }
+    for logical_path in ab.after_files.keys() {
+        if !ab.before_files.contains_key(logical_path)
+            && logical_path != &ab.before_project.bundle.entry
+        {
+            let disk_path = bundle_source_disk_path(&ab.after_project, logical_path);
+            if let Err(err) = std::fs::remove_file(&disk_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("failed to remove {}: {err}", disk_path.display()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compare `before` and `after` compiled projects to pinpoint every note, drum
 /// hit, track, and time span modified by an AI edit.
 pub fn diff_projects_for_highlight(
@@ -151,7 +290,11 @@ pub fn diff_projects_for_highlight(
     before_src: &str,
     after_src: &str,
 ) -> AiEditHighlight {
-    let diff = compute_line_diff(before_src, after_src, 2);
+    let mut before_files = before.bundle.sources.clone();
+    before_files.insert(before.bundle.entry.clone(), before_src.to_owned());
+    let mut after_files = after.bundle.sources.clone();
+    after_files.insert(after.bundle.entry.clone(), after_src.to_owned());
+    let diff = compute_bundle_diff(&after.bundle.entry, &before_files, &after_files, 2);
 
     let before_notes: HashMap<&str, (u64, u64, i32, i32)> = before
         .notes
@@ -337,8 +480,10 @@ pub enum AbSide {
 pub struct AbComparison {
     pub label: String,
     pub before_source: String,
+    pub before_files: BTreeMap<String, String>,
     pub before_project: ProjectData,
     pub after_source: String,
+    pub after_files: BTreeMap<String, String>,
     pub after_project: ProjectData,
     pub active_side: AbSide,
     pub highlight: AiEditHighlight,
@@ -789,6 +934,9 @@ pub struct AgentTurnOutcome {
     pub elapsed_ms: u64,
     pub resolved_pins: Vec<u64>,
     pub updated_project: Option<(String, ProjectData, AiEditHighlight)>,
+    pub before_files: BTreeMap<String, String>,
+    pub after_files: BTreeMap<String, String>,
+    pub diff: DiffSummary,
     pub compile_error: Option<String>,
 }
 
@@ -798,14 +946,91 @@ impl std::fmt::Debug for AgentTurnOutcome {
             .field("elapsed_ms", &self.elapsed_ms)
             .field("resolved_pins", &self.resolved_pins)
             .field("has_edit", &self.updated_project.is_some())
+            .field("diff_added", &self.diff.added)
+            .field("diff_removed", &self.diff.removed)
             .field("compile_error", &self.compile_error)
             .finish()
     }
 }
 
+/// Result of comparing local `.maac` bundle files on disk after an agent turn.
+pub struct AgentDiskEvaluation {
+    pub updated_project: Option<(String, ProjectData, AiEditHighlight)>,
+    pub after_files: BTreeMap<String, String>,
+    pub diff: DiffSummary,
+    pub compile_error: Option<String>,
+}
+
+/// Inspect all local `.maac` files in `before_files` on disk after an agent
+/// turn, compiling and computing a multi-file diff whenever any local module
+/// changed.
+pub fn evaluate_agent_disk_changes(
+    before_project: &ProjectData,
+    before_source: &str,
+    before_files: &BTreeMap<String, String>,
+) -> AgentDiskEvaluation {
+    let mut after_disk_files = BTreeMap::new();
+    for logical_path in before_files.keys() {
+        let disk_path = bundle_source_disk_path(before_project, logical_path);
+        if let Ok(content) = std::fs::read_to_string(&disk_path) {
+            after_disk_files.insert(logical_path.clone(), content);
+        }
+    }
+
+    if &after_disk_files == before_files {
+        return AgentDiskEvaluation {
+            updated_project: None,
+            after_files: after_disk_files,
+            diff: DiffSummary::default(),
+            compile_error: None,
+        };
+    }
+
+    let after_source = after_disk_files
+        .get(&before_project.bundle.entry)
+        .cloned()
+        .unwrap_or_else(|| before_source.to_owned());
+
+    match load_and_compile(&before_project.entry_path) {
+        Ok(after_proj) => {
+            let mut after_files = after_proj.bundle.sources.clone();
+            after_files
+                .entry(after_proj.bundle.entry.clone())
+                .or_insert_with(|| after_source.clone());
+            let diff = compute_bundle_diff(&after_proj.bundle.entry, before_files, &after_files, 2);
+            let highlight = diff_projects_for_highlight(
+                before_project,
+                &after_proj,
+                before_source,
+                &after_source,
+            );
+            AgentDiskEvaluation {
+                updated_project: Some((after_source, after_proj, highlight)),
+                after_files,
+                diff,
+                compile_error: None,
+            }
+        }
+        Err(err) => {
+            let diff = compute_bundle_diff(
+                &before_project.bundle.entry,
+                before_files,
+                &after_disk_files,
+                2,
+            );
+            AgentDiskEvaluation {
+                updated_project: None,
+                after_files: after_disk_files,
+                diff,
+                compile_error: Some(err),
+            }
+        }
+    }
+}
+
 /// Run one non-interactive turn against a local agent CLI (`claude`, `agy`,
 /// `codex`, `gemini`) on a background thread, then check & compile any `.maac`
-/// edit it wrote to disk.
+/// edit it wrote across the project's local `.maac` bundle files.
 pub fn run_agent_turn(
     agent: &DetectedAgent,
     before_project: &ProjectData,
@@ -820,36 +1045,25 @@ pub fn run_agent_turn(
         )
     })?;
 
+    // Snapshot ALL local `.maac` files in the bundle (entry + imported modules).
+    let before_files = snapshot_bundle_maac_sources(before_project, Some(before_source));
+
     let (reply_text, elapsed_ms) =
         maac_workbench::agent::run_cli_agent_prompt(agent, &before_project.project_root, prompt)?;
     let resolved_pins = extract_resolved_pin_ids(&reply_text);
 
-    // Check if the agent modified the `.maac` file on disk.
-    let after_source = std::fs::read_to_string(&before_project.entry_path)
-        .unwrap_or_else(|_| before_source.to_owned());
-    let (updated_project, compile_error) = if after_source != before_source {
-        match load_and_compile(&before_project.entry_path) {
-            Ok(after_proj) => {
-                let highlight = diff_projects_for_highlight(
-                    before_project,
-                    &after_proj,
-                    before_source,
-                    &after_source,
-                );
-                (Some((after_source, after_proj, highlight)), None)
-            }
-            Err(err) => (None, Some(err)),
-        }
-    } else {
-        (None, None)
-    };
+    // Check if the agent modified ANY local `.maac` file in the bundle on disk.
+    let eval = evaluate_agent_disk_changes(before_project, before_source, &before_files);
 
     Ok(AgentTurnOutcome {
         reply_text,
         elapsed_ms,
         resolved_pins,
-        updated_project,
-        compile_error,
+        updated_project: eval.updated_project,
+        before_files,
+        after_files: eval.after_files,
+        diff: eval.diff,
+        compile_error: eval.compile_error,
     })
 }
 
@@ -970,5 +1184,102 @@ mod tests {
             extract_resolved_pin_ids("Done! [RESOLVED #7] and [resolved #12]."),
             vec![7, 12]
         );
+    }
+
+    #[test]
+    fn multi_file_bundle_detects_imported_module_edits_and_reverts_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "maac_studio_multifile_collab_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let part_v1 = r#"maac 1;
+library part { version = "1"; }
+pattern riff {
+  length = 2q;
+  note n1 { at = 0q; dur = 1q; pitch = C4; velocity = 0.8; }
+}
+"#;
+        let part_path = dir.join("part.maac");
+        std::fs::write(&part_path, part_v1).unwrap();
+
+        let hash_v1 = maac::bundle::sha256_digest(part_v1.as_bytes());
+        let song_v1 = format!(
+            r#"maac 1;
+import part {{ path = "part.maac"; hash = "{hash_v1}"; }}
+project p {{ score = [0q, 2q]; rate = 48000Hz; tempo = &clock; meter = &metre; output = &s:out; tail = 0s; }}
+tempo clock {{ points = [(0q, 120bpm, step)]; }}
+meter metre {{ points = [(0q, 4, 4)]; }}
+node s {{ type = "core.sine/1"; }}
+track notes {{ target = &s:events; }}
+place play {{ pattern = &part.riff; track = &notes; at = 0q; }}
+"#
+        );
+        let song_path = dir.join("song.maac");
+        std::fs::write(&song_path, &song_v1).unwrap();
+
+        let before_proj = load_and_compile(&song_path).expect("compile multi-file v1");
+        let before_files = snapshot_bundle_maac_sources(&before_proj, Some(&song_v1));
+        assert!(before_files.contains_key("part.maac"));
+
+        // 1. Agent edits ONLY imported `part.maac` without updating `song.maac` hash:
+        //    must be detected as a change (compile error due to hash mismatch), NOT "no edits".
+        let part_v2 = part_v1.replace("pitch = C4;", "pitch = D4;");
+        std::fs::write(&part_path, &part_v2).unwrap();
+        let err_eval = evaluate_agent_disk_changes(&before_proj, &song_v1, &before_files);
+        assert!(err_eval.updated_project.is_none());
+        assert!(
+            err_eval.compile_error.is_some(),
+            "expected hash-mismatch compile error when imported part.maac changed"
+        );
+        assert!(!err_eval.diff.is_empty());
+        assert!(err_eval
+            .diff
+            .hunks
+            .iter()
+            .any(|h| h.header.contains("part.maac")));
+
+        // 2. Agent also updates hash in `song.maac` so the project compiles:
+        //    must produce updated_project + multi-file diff + complete before/after snapshots.
+        let hash_v2 = maac::bundle::sha256_digest(part_v2.as_bytes());
+        let song_v2 = song_v1.replace(&hash_v1, &hash_v2);
+        std::fs::write(&song_path, &song_v2).unwrap();
+        let ok_eval = evaluate_agent_disk_changes(&before_proj, &song_v1, &before_files);
+        assert!(
+            ok_eval.compile_error.is_none(),
+            "unexpected compile error: {:?}",
+            ok_eval.compile_error
+        );
+        let (after_src, after_proj, highlight) =
+            ok_eval.updated_project.expect("updated multi-file project");
+        assert_eq!(after_src, song_v2);
+        assert!(ok_eval
+            .diff
+            .hunks
+            .iter()
+            .any(|h| h.header.contains("part.maac")));
+        assert!(highlight.added_lines >= 2);
+        assert!(highlight.removed_lines >= 2);
+
+        // 3. Reverting the A/B edit must restore BOTH `song.maac` and `part.maac` on disk.
+        let ab = AbComparison {
+            label: "Transpose riff".into(),
+            before_source: song_v1.clone(),
+            before_files,
+            before_project: before_proj,
+            after_source: song_v2,
+            after_files: ok_eval.after_files,
+            after_project: after_proj,
+            active_side: AbSide::After,
+            highlight,
+        };
+        revert_ab_files_to_disk(&ab).expect("revert multi-file edit");
+        assert_eq!(std::fs::read_to_string(&song_path).unwrap(), song_v1);
+        assert_eq!(std::fs::read_to_string(&part_path).unwrap(), part_v1);
+        load_and_compile(&song_path).expect("reverted multi-file project compiles");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
