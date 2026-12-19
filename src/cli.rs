@@ -509,6 +509,18 @@ pub enum Command {
         force: bool,
     },
     /// Watch a `.maac` project and auto-rebuild audio / SFX clips (with optional mix analysis) on every save.
+    #[command(
+        group(
+            clap::ArgGroup::new("watch_destination")
+                .args(["output", "sfx_dir"])
+                .multiple(false)
+        ),
+        group(
+            clap::ArgGroup::new("watch_window_target")
+                .args(["output", "analyze"])
+                .multiple(true)
+        )
+    )]
     Watch {
         /// Source file or project directory (defaults to main.maac in cwd).
         input: Option<PathBuf>,
@@ -519,13 +531,13 @@ pub enum Command {
         #[arg(long, conflicts_with = "output")]
         sfx_dir: Option<PathBuf>,
         /// Output encoding (`float32`, `pcm16`, or `ogg`; defaults to `ogg` for `.ogg` output paths, else `float32`).
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, requires = "watch_destination")]
         format: Option<FormatArg>,
         /// With `-o`: fold release/reverb tail onto bar 1 and embed loop metadata (`smpl` or `LOOPSTART`/`LOOPLENGTH`).
-        #[arg(long, conflicts_with_all = ["sfx_dir", "window"])]
+        #[arg(long, requires = "output", conflicts_with_all = ["sfx_dir", "window"])]
         loop_wrap: bool,
-        /// With `-o`: rebuild only a score window (`region:ID` or `bars:FIRST-LAST`).
-        #[arg(long, conflicts_with = "sfx_dir")]
+        /// With `-o` or `--analyze`: rebuild or analyze only a score window (`region:ID` or `bars:FIRST-LAST`).
+        #[arg(long, requires = "watch_window_target", conflicts_with = "sfx_dir")]
         window: Option<String>,
         /// With `--window`: approximate preroll seconds before the window.
         #[arg(long, value_name = "SECONDS", requires = "window")]
@@ -534,31 +546,36 @@ pub enum Command {
         #[arg(long, conflicts_with = "sfx_dir")]
         analyze: bool,
         /// With `--analyze`: lead `node:port` to measure against its mix point; repeat for multiple.
-        #[arg(long = "lead")]
+        #[arg(long = "lead", requires = "analyze")]
         leads: Vec<String>,
         /// With `--sfx-dir`: export only named `region` ID(s).
-        #[arg(long = "region")]
+        #[arg(long = "region", requires = "sfx_dir")]
         regions: Vec<String>,
         /// With `--sfx-dir`: number of deterministic variations per clip (`1..=64`).
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, requires = "sfx_dir")]
         variations: u32,
         /// With `--sfx-dir`: integer offset added to `seed = N` fields per variation step.
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, requires = "sfx_dir")]
         seed_stride: u32,
         /// With `--sfx-dir`: deterministic micro-pitch jitter (`±cents`, `0..=200`) for variations `2..=N`.
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.0, requires = "sfx_dir")]
         pitch_jitter_cents: f64,
         /// With `--sfx-dir`: trim leading and trailing dead silence.
-        #[arg(long)]
+        #[arg(long, requires = "sfx_dir")]
         trim_silence: bool,
         /// With `--sfx-dir` + `--trim-silence`: silence gate threshold in dBFS (default `-60.0`).
-        #[arg(long, default_value_t = -60.0, allow_hyphen_values = true)]
+        #[arg(
+            long,
+            default_value_t = -60.0,
+            allow_hyphen_values = true,
+            requires_all = ["sfx_dir", "trim_silence"]
+        )]
         silence_threshold_db: f64,
         /// With `--sfx-dir` + `--trim-silence`: trailing decay pad in ms (default `10.0`).
-        #[arg(long, default_value_t = 10.0)]
+        #[arg(long, default_value_t = 10.0, requires_all = ["sfx_dir", "trim_silence"])]
         pad_ms: f64,
         /// With `--sfx-dir`: write `sfx-manifest.json` on each rebuild.
-        #[arg(long)]
+        #[arg(long, requires = "sfx_dir")]
         manifest: bool,
         /// Poll interval in milliseconds (`50..=10000`, default `300`).
         #[arg(long, default_value_t = 300)]
@@ -5867,7 +5884,10 @@ where
                 preroll: *preroll,
             }
         } else {
-            crate::watch::WatchTarget::CheckOnly
+            crate::watch::WatchTarget::CheckOnly {
+                window: window.clone(),
+                preroll: *preroll,
+            }
         };
         let watch_opts = crate::watch::WatchOptions {
             entry,
