@@ -7,8 +7,10 @@
 //!   flat recessed dB fader, 14-segment stereo LED meter, and live custom-painted miniature
 //!   MIDI piano-roll clips per track that drag directly onto DAW timelines.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use maac::articulation::{all_articulation_maps, ArticulationMap, TrackArticulationBinding};
 use maac_workbench::code_view::DiffLineKind;
@@ -55,12 +57,140 @@ const LANE_COLORS: [Color32; 7] = [
     Color32::from_rgb(158, 149, 124), // warm sand
 ];
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DialogNotice {
+    Clear,
+    Set(String),
+}
+
+struct DialogOpenGuard(Arc<AtomicBool>);
+
+impl Drop for DialogOpenGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Runs OS file dialogs off the `baseview`/`egui` frame callback so modal
+/// panels (`NSOpenPanel`/`NSSavePanel` on macOS, `IFileDialog` on Windows,
+/// `xdg-desktop-portal` on Linux) never execute while `baseview`'s
+/// `window_handler` `RefCell` is mutably borrowed.
+///
+/// On macOS, calling `rfd::FileDialog` (v0.15.4) from a spawned thread
+/// dispatches `NSOpenPanel`/`NSSavePanel` onto the main GCD queue via
+/// `dispatch2::run_on_main`, which runs on the main runloop only after
+/// `baseview::WindowState::trigger_frame()` has returned and released its
+/// `RefCell` borrow. On Windows and Linux, the dialog runs directly on the
+/// background thread without blocking or re-entering the plugin UI thread.
+struct FileDialogDispatcher {
+    in_flight: Arc<AtomicBool>,
+    notices: Arc<Mutex<VecDeque<DialogNotice>>>,
+}
+
+impl Default for FileDialogDispatcher {
+    fn default() -> Self {
+        Self {
+            in_flight: Arc::new(AtomicBool::new(false)),
+            notices: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+}
+
+impl FileDialogDispatcher {
+    #[cfg(test)]
+    fn is_open(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    /// Spawn a background worker to run `run_dialog` and, if a path is chosen,
+    /// pass it to `on_pick`. Returns `false` if another dialog is already in
+    /// flight or if the worker thread could not be spawned.
+    fn launch<D, H>(&self, egui_ctx: Option<egui::Context>, run_dialog: D, on_pick: H) -> bool
+    where
+        D: FnOnce() -> Option<PathBuf> + Send + 'static,
+        H: FnOnce(PathBuf) -> Option<DialogNotice> + Send + 'static,
+    {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+
+        let guard = DialogOpenGuard(Arc::clone(&self.in_flight));
+        let notices = Arc::clone(&self.notices);
+
+        let spawn_res = std::thread::Builder::new()
+            .name("maac-file-dialog".into())
+            .spawn(move || {
+                // Guarantees `in_flight` resets to `false` on normal return or unwind.
+                let _guard = guard;
+                let dialog_result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_dialog));
+                let notice =
+                    match dialog_result {
+                        Ok(Some(path)) => match std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(move || on_pick(path)),
+                        ) {
+                            Ok(n) => n,
+                            Err(_) => {
+                                log::error!("file dialog result handler panicked");
+                                Some(DialogNotice::Set("File action failed unexpectedly.".into()))
+                            }
+                        },
+                        Ok(None) => None,
+                        Err(_) => {
+                            log::error!("OS file dialog panicked on background thread");
+                            Some(DialogNotice::Set(
+                                "File dialog is unavailable in this host environment.".into(),
+                            ))
+                        }
+                    };
+
+                if let Some(update) = notice {
+                    if let Ok(mut q) = notices.lock() {
+                        q.push_back(update);
+                    }
+                }
+                if let Some(ctx) = egui_ctx {
+                    ctx.request_repaint();
+                }
+            });
+
+        match spawn_res {
+            Ok(_) => true,
+            Err(err) => {
+                // `spawn` dropped the closure (and `guard`) before returning `Err`,
+                // so `in_flight` has already been reset to `false`.
+                log::error!("failed to spawn file dialog thread: {err}");
+                if let Ok(mut q) = self.notices.lock() {
+                    q.push_back(DialogNotice::Set(format!("Cannot open file dialog: {err}")));
+                }
+                false
+            }
+        }
+    }
+
+    fn apply_pending_notices(&self, local_notice: &mut Option<String>) {
+        if let Ok(mut q) = self.notices.lock() {
+            while let Some(update) = q.pop_front() {
+                match update {
+                    DialogNotice::Clear => *local_notice = None,
+                    DialogNotice::Set(msg) => *local_notice = Some(msg),
+                }
+            }
+        }
+    }
+}
+
 struct EditorUiState {
     prompt_text: String,
     show_diff: bool,
     show_ai_reply: bool,
     local_notice: Option<String>,
     selected_agent_idx: usize,
+    file_dialogs: FileDialogDispatcher,
 }
 
 impl Default for EditorUiState {
@@ -71,6 +201,7 @@ impl Default for EditorUiState {
             show_ai_reply: true,
             local_notice: None,
             selected_agent_idx: 0,
+            file_dialogs: FileDialogDispatcher::default(),
         }
     }
 }
@@ -89,6 +220,9 @@ pub fn create_editor(
         },
         move |egui_ctx, setter, ui_state| {
             egui_ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            ui_state
+                .file_dialogs
+                .apply_pending_notices(&mut ui_state.local_notice);
 
             let snap = coordinator.snapshot();
 
@@ -209,7 +343,7 @@ fn render_top_console(
     params: &Arc<MaacArrangerParams>,
     setter: &ParamSetter,
     coord: &Arc<PluginCoordinator>,
-    ui_state: &mut EditorUiState,
+    ui_state: &EditorUiState,
 ) {
     ui.centered_and_justified(|ui| {
         ui.horizontal(|ui| {
@@ -263,23 +397,35 @@ fn render_top_console(
             }
 
             if flat_button(ui, "Open", false, 44.0).clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("MaaC Score", &["maac"])
-                    .pick_file()
-                {
-                    coord.send(CoordinatorCmd::OpenFile(path));
-                    ui_state.local_notice = None;
-                }
+                let coord = Arc::clone(coord);
+                ui_state.file_dialogs.launch(
+                    Some(ui.ctx().clone()),
+                    || {
+                        rfd::FileDialog::new()
+                            .add_filter("MaaC Score", &["maac"])
+                            .pick_file()
+                    },
+                    move |path| {
+                        coord.send(CoordinatorCmd::OpenFile(path));
+                        Some(DialogNotice::Clear)
+                    },
+                );
             }
             if flat_button(ui, "New", false, 40.0).clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("MaaC Score", &["maac"])
-                    .set_file_name("arrangement.maac")
-                    .save_file()
-                {
-                    coord.send(CoordinatorCmd::NewStarterFile(path));
-                    ui_state.local_notice = None;
-                }
+                let coord = Arc::clone(coord);
+                ui_state.file_dialogs.launch(
+                    Some(ui.ctx().clone()),
+                    || {
+                        rfd::FileDialog::new()
+                            .add_filter("MaaC Score", &["maac"])
+                            .set_file_name("arrangement.maac")
+                            .save_file()
+                    },
+                    move |path| {
+                        coord.send(CoordinatorCmd::NewStarterFile(path));
+                        Some(DialogNotice::Clear)
+                    },
+                );
             }
 
             // Right side: Tempo LCD + Audio Preview fader + 14-seg LED meter + Watch LED
@@ -535,7 +681,7 @@ fn render_utility_strip(
                         .on_hover_text("Save all tracks as a Format 1 multi-track MIDI file")
                         .clicked()
                     {
-                        save_midi_with_dialog(coord, None, &snap.title, ui_state);
+                        save_midi_with_dialog(ui.ctx(), coord, None, &snap.title, ui_state);
                     }
 
                     // Tactile DRAG ALL handle with 6-dot vector grip
@@ -577,13 +723,19 @@ fn render_utility_strip(
                     .on_hover_text("Import a Standard MIDI File (.mid) into a new .maac score")
                     .clicked()
                 {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("MIDI File", &["mid", "midi"])
-                        .pick_file()
-                    {
-                        coord.send(CoordinatorCmd::ImportMidiFile(path));
-                        ui_state.local_notice = None;
-                    }
+                    let coord = Arc::clone(coord);
+                    ui_state.file_dialogs.launch(
+                        Some(ui.ctx().clone()),
+                        || {
+                            rfd::FileDialog::new()
+                                .add_filter("MIDI File", &["mid", "midi"])
+                                .pick_file()
+                        },
+                        move |path| {
+                            coord.send(CoordinatorCmd::ImportMidiFile(path));
+                            Some(DialogNotice::Clear)
+                        },
+                    );
                 }
 
                 let guard_on = snap.session.protect_melody_on_ai;
@@ -1041,12 +1193,21 @@ fn render_track_deck(
                                 }
                                 ui.separator();
                                 if ui.button("Load .maac-artic.json...").clicked() {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("Articulation Map", &["json"])
-                                        .pick_file()
-                                    {
-                                        coord.send(CoordinatorCmd::LoadArticulationMapFile(path));
-                                    }
+                                    let coord = Arc::clone(coord);
+                                    ui_state.file_dialogs.launch(
+                                        Some(ui.ctx().clone()),
+                                        || {
+                                            rfd::FileDialog::new()
+                                                .add_filter("Articulation Map", &["json"])
+                                                .pick_file()
+                                        },
+                                        move |path| {
+                                            coord.send(CoordinatorCmd::LoadArticulationMapFile(
+                                                path,
+                                            ));
+                                            Some(DialogNotice::Clear)
+                                        },
+                                    );
                                 }
                                 if !snap.session.custom_articulation_maps.is_empty()
                                     && ui.button("Clear custom maps").clicked()
@@ -1095,7 +1256,13 @@ fn render_track_deck(
                             .on_hover_text(format!("Export '{}' as .mid", tr.name))
                             .clicked()
                         {
-                            save_midi_with_dialog(coord, Some(&tr.name), &snap.title, ui_state);
+                            save_midi_with_dialog(
+                                child.ctx(),
+                                coord,
+                                Some(&tr.name),
+                                &snap.title,
+                                ui_state,
+                            );
                         }
                     }
                 });
@@ -1799,35 +1966,37 @@ fn trigger_drag_out(
 }
 
 fn save_midi_with_dialog(
+    ctx: &egui::Context,
     coord: &Arc<PluginCoordinator>,
     track_filter: Option<&str>,
     title: &str,
-    ui_state: &mut EditorUiState,
+    ui_state: &EditorUiState,
 ) {
     let default_name = match track_filter {
         Some(tr) => format!("{title}-{tr}.mid"),
         None => format!("{title}-all.mid"),
     };
-    let Some(dest) = rfd::FileDialog::new()
-        .add_filter("MIDI File", &["mid"])
-        .set_file_name(&default_name)
-        .save_file()
-    else {
-        return;
-    };
-    match coord.export_midi_to_temp(track_filter) {
-        Ok(tmp_path) => match std::fs::copy(&tmp_path, &dest) {
-            Ok(_) => {
-                ui_state.local_notice = Some(format!("Exported {}", dest.display()));
-            }
-            Err(e) => {
-                ui_state.local_notice = Some(format!("Export error: {e}"));
-            }
+    let coord = Arc::clone(coord);
+    let track_filter = track_filter.map(str::to_owned);
+    ui_state.file_dialogs.launch(
+        Some(ctx.clone()),
+        move || {
+            rfd::FileDialog::new()
+                .add_filter("MIDI File", &["mid"])
+                .set_file_name(&default_name)
+                .save_file()
         },
-        Err(e) => {
-            ui_state.local_notice = Some(format!("MIDI export failed: {e}"));
-        }
-    }
+        move |dest| {
+            let msg = match coord.export_midi_to_temp(track_filter.as_deref()) {
+                Ok(tmp_path) => match std::fs::copy(&tmp_path, &dest) {
+                    Ok(_) => format!("Exported {}", dest.display()),
+                    Err(e) => format!("Export error: {e}"),
+                },
+                Err(e) => format!("MIDI export failed: {e}"),
+            };
+            Some(DialogNotice::Set(msg))
+        },
+    );
 }
 
 fn apply_hardware_theme(ctx: &egui::Context) {
@@ -1968,5 +2137,172 @@ fn format_artic_badge(
             format!("{prefix}:{short_art}")
         }
         None => short_map,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn wait_until_closed(dispatcher: &FileDialogDispatcher) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while dispatcher.is_open() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for file dialog guard to release"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn editor_ui_state_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<EditorUiState>();
+    }
+
+    #[test]
+    fn file_dialog_runs_off_caller_thread_and_delivers_path_and_notice() {
+        let dispatcher = FileDialogDispatcher::default();
+        let caller_tid = std::thread::current().id();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (picked_tx, picked_rx) = mpsc::channel();
+
+        let launched = dispatcher.launch(
+            None,
+            move || {
+                let worker_tid = std::thread::current().id();
+                entered_tx.send(worker_tid).unwrap();
+                release_rx.recv().unwrap();
+                Some(PathBuf::from("/tmp/score.maac"))
+            },
+            move |path| {
+                picked_tx.send(path.clone()).unwrap();
+                Some(DialogNotice::Set(format!("Exported {}", path.display())))
+            },
+        );
+
+        assert!(launched);
+        assert!(dispatcher.is_open());
+
+        // `launch` returned while the dialog is still blocked on `release_rx`.
+        let worker_tid = entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("dialog thread started");
+        assert_ne!(worker_tid, caller_tid);
+        assert!(dispatcher.is_open());
+
+        release_tx.send(()).unwrap();
+        let picked = picked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("picked path delivered");
+        assert_eq!(picked, PathBuf::from("/tmp/score.maac"));
+
+        wait_until_closed(&dispatcher);
+
+        let mut notice = Some("previous".to_owned());
+        dispatcher.apply_pending_notices(&mut notice);
+        assert_eq!(notice.as_deref(), Some("Exported /tmp/score.maac"));
+    }
+
+    #[test]
+    fn file_dialog_prevents_duplicate_concurrent_dialogs() {
+        let dispatcher = FileDialogDispatcher::default();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let second_ran = Arc::new(AtomicBool::new(false));
+        let second_ran_clone = Arc::clone(&second_ran);
+
+        assert!(dispatcher.launch(
+            None,
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Some(PathBuf::from("/tmp/first.maac"))
+            },
+            |_| Some(DialogNotice::Clear),
+        ));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first dialog running");
+
+        // Second launch while first is still active must be rejected.
+        let second_launched = dispatcher.launch(
+            None,
+            move || {
+                second_ran_clone.store(true, Ordering::SeqCst);
+                Some(PathBuf::from("/tmp/second.maac"))
+            },
+            |_| Some(DialogNotice::Clear),
+        );
+        assert!(!second_launched);
+        assert!(!second_ran.load(Ordering::SeqCst));
+
+        release_tx.send(()).unwrap();
+        wait_until_closed(&dispatcher);
+
+        let mut notice = Some("stale error".to_owned());
+        dispatcher.apply_pending_notices(&mut notice);
+        assert_eq!(notice, None);
+
+        // Once the first dialog finishes, a subsequent dialog can launch cleanly.
+        let (done_tx, done_rx) = mpsc::channel();
+        assert!(dispatcher.launch(
+            None,
+            || Some(PathBuf::from("/tmp/third.maac")),
+            move |p| {
+                done_tx.send(p).unwrap();
+                None
+            },
+        ));
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PathBuf::from("/tmp/third.maac")
+        );
+        wait_until_closed(&dispatcher);
+    }
+
+    #[test]
+    fn file_dialog_cancel_resets_guard_without_clearing_notice() {
+        let dispatcher = FileDialogDispatcher::default();
+        let handler_called = Arc::new(AtomicBool::new(false));
+        let handler_called_clone = Arc::clone(&handler_called);
+
+        assert!(dispatcher.launch(
+            None,
+            || None,
+            move |_| {
+                handler_called_clone.store(true, Ordering::SeqCst);
+                Some(DialogNotice::Clear)
+            },
+        ));
+
+        wait_until_closed(&dispatcher);
+        assert!(!handler_called.load(Ordering::SeqCst));
+
+        let mut notice = Some("keep me".to_owned());
+        dispatcher.apply_pending_notices(&mut notice);
+        assert_eq!(notice.as_deref(), Some("keep me"));
+    }
+
+    #[test]
+    fn file_dialog_panic_resets_guard_and_reports_notice() {
+        let dispatcher = FileDialogDispatcher::default();
+
+        assert!(dispatcher.launch(
+            None,
+            || panic!("simulated non-windowed rfd panic"),
+            |_| Some(DialogNotice::Clear),
+        ));
+
+        wait_until_closed(&dispatcher);
+
+        let mut notice = None;
+        dispatcher.apply_pending_notices(&mut notice);
+        assert!(notice.as_deref().is_some_and(|m| m.contains("unavailable")));
     }
 }

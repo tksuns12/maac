@@ -4,8 +4,10 @@
 //! display wells (`#111113`), studio amber (`#e68639`), and macOS native SF Pro
 //! / SF Mono typography with zero emojis and zero visual clutter.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use maac_workbench::agent::copy_to_clipboard;
 use maac_workbench::listen::{
@@ -50,6 +52,119 @@ enum LowerTab {
     Diff,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DialogNotice {
+    Clear,
+    Set(String),
+}
+
+struct DialogOpenGuard(Arc<AtomicBool>);
+
+impl Drop for DialogOpenGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Runs OS file dialogs off the `baseview`/`egui` frame callback so modal
+/// panels never execute while `baseview`'s `window_handler` `RefCell` is
+/// mutably borrowed.
+struct FileDialogDispatcher {
+    in_flight: Arc<AtomicBool>,
+    notices: Arc<Mutex<VecDeque<DialogNotice>>>,
+}
+
+impl Default for FileDialogDispatcher {
+    fn default() -> Self {
+        Self {
+            in_flight: Arc::new(AtomicBool::new(false)),
+            notices: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+}
+
+impl FileDialogDispatcher {
+    #[cfg(test)]
+    fn is_open(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    fn launch<D, H>(&self, egui_ctx: Option<egui::Context>, run_dialog: D, on_pick: H) -> bool
+    where
+        D: FnOnce() -> Option<PathBuf> + Send + 'static,
+        H: FnOnce(PathBuf) -> Option<DialogNotice> + Send + 'static,
+    {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+
+        let guard = DialogOpenGuard(Arc::clone(&self.in_flight));
+        let notices = Arc::clone(&self.notices);
+
+        let spawn_res = std::thread::Builder::new()
+            .name("maac-listen-file-dialog".into())
+            .spawn(move || {
+                let _guard = guard;
+                let dialog_result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_dialog));
+                let notice =
+                    match dialog_result {
+                        Ok(Some(path)) => match std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(move || on_pick(path)),
+                        ) {
+                            Ok(n) => n,
+                            Err(_) => {
+                                log::error!("file dialog result handler panicked");
+                                Some(DialogNotice::Set("File action failed unexpectedly.".into()))
+                            }
+                        },
+                        Ok(None) => None,
+                        Err(_) => {
+                            log::error!("OS file dialog panicked on background thread");
+                            Some(DialogNotice::Set(
+                                "File dialog is unavailable in this host environment.".into(),
+                            ))
+                        }
+                    };
+
+                if let Some(update) = notice {
+                    if let Ok(mut q) = notices.lock() {
+                        q.push_back(update);
+                    }
+                }
+                if let Some(ctx) = egui_ctx {
+                    ctx.request_repaint();
+                }
+            });
+
+        match spawn_res {
+            Ok(_) => true,
+            Err(err) => {
+                log::error!("failed to spawn file dialog thread: {err}");
+                if let Ok(mut q) = self.notices.lock() {
+                    q.push_back(DialogNotice::Set(format!("Cannot open file dialog: {err}")));
+                }
+                false
+            }
+        }
+    }
+
+    fn apply_pending_notices(&self, local_notice: &mut Option<String>) {
+        if let Ok(mut q) = self.notices.lock() {
+            while let Some(update) = q.pop_front() {
+                match update {
+                    DialogNotice::Clear => *local_notice = None,
+                    DialogNotice::Set(msg) => *local_notice = Some(msg),
+                }
+            }
+        }
+    }
+}
+
 struct ListenUiState {
     bus_name_draft: String,
     bus_name_synced_from: String,
@@ -61,6 +176,7 @@ struct ListenUiState {
     show_ai_reply: bool,
     local_notice: Option<String>,
     selected_agent_idx: usize,
+    file_dialogs: FileDialogDispatcher,
 }
 
 impl Default for ListenUiState {
@@ -76,6 +192,7 @@ impl Default for ListenUiState {
             show_ai_reply: true,
             local_notice: None,
             selected_agent_idx: 0,
+            file_dialogs: FileDialogDispatcher::default(),
         }
     }
 }
@@ -94,6 +211,9 @@ pub fn create_editor(
         },
         move |egui_ctx, setter, ui_state| {
             egui_ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            ui_state
+                .file_dialogs
+                .apply_pending_notices(&mut ui_state.local_notice);
 
             let snap = coordinator.snapshot();
             if ui_state.bus_name_synced_from != snap.state.bus_name {
@@ -373,12 +493,19 @@ fn render_top_console(
         .on_hover_text("Load a commercial reference .wav to compare tonal balance & loudness")
         .clicked()
     {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("WAV audio", &["wav", "WAV"])
-            .pick_file()
-        {
-            coord.send(ListenCmd::LoadReferenceWav(path));
-        }
+        let coord = Arc::clone(coord);
+        ui_state.file_dialogs.launch(
+            Some(ui.ctx().clone()),
+            || {
+                rfd::FileDialog::new()
+                    .add_filter("WAV audio", &["wav", "WAV"])
+                    .pick_file()
+            },
+            move |path| {
+                coord.send(ListenCmd::LoadReferenceWav(path));
+                Some(DialogNotice::Clear)
+            },
+        );
     }
 
     // Right-aligned live bus hub status indicator
@@ -2157,5 +2284,86 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         let mut out: String = chars[..max_chars.saturating_sub(1)].iter().collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn wait_until_closed(dispatcher: &FileDialogDispatcher) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while dispatcher.is_open() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for listen file dialog guard to release"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn listen_ui_state_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ListenUiState>();
+    }
+
+    #[test]
+    fn listen_file_dialog_is_non_blocking_and_rejects_duplicates() {
+        let dispatcher = FileDialogDispatcher::default();
+        let caller_tid = std::thread::current().id();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (picked_tx, picked_rx) = mpsc::channel();
+
+        assert!(dispatcher.launch(
+            None,
+            move || {
+                entered_tx.send(std::thread::current().id()).unwrap();
+                release_rx.recv().unwrap();
+                Some(PathBuf::from("/tmp/ref.wav"))
+            },
+            move |path| {
+                picked_tx.send(path).unwrap();
+                Some(DialogNotice::Clear)
+            },
+        ));
+
+        let worker_tid = entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("listen dialog thread started");
+        assert_ne!(worker_tid, caller_tid);
+        assert!(dispatcher.is_open());
+
+        // Duplicate dialog launch while in flight must be rejected.
+        assert!(!dispatcher.launch(None, || Some(PathBuf::from("/tmp/other.wav")), |_| None));
+
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            picked_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PathBuf::from("/tmp/ref.wav")
+        );
+        wait_until_closed(&dispatcher);
+
+        let mut notice = Some("previous warning".to_owned());
+        dispatcher.apply_pending_notices(&mut notice);
+        assert_eq!(notice, None);
+    }
+
+    #[test]
+    fn listen_file_dialog_panic_resets_guard() {
+        let dispatcher = FileDialogDispatcher::default();
+        assert!(dispatcher.launch(
+            None,
+            || panic!("simulated rfd failure"),
+            |_| Some(DialogNotice::Clear),
+        ));
+        wait_until_closed(&dispatcher);
+
+        let mut notice = None;
+        dispatcher.apply_pending_notices(&mut notice);
+        assert!(notice.is_some());
     }
 }

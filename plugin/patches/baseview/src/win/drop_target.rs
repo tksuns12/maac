@@ -91,14 +91,10 @@ impl DropTarget {
             return;
         };
 
-        unsafe {
-            let mut window = crate::Window::new(window_state.create_window());
+        let event_status = window_state.trigger_event(Event::Mouse(event));
 
-            let event = Event::Mouse(event);
-            let event_status =
-                window_state.handler_mut().as_mut().unwrap().on_event(&mut window, event);
-
-            if let Some(pdwEffect) = pdwEffect {
+        if let Some(pdwEffect) = pdwEffect {
+            unsafe {
                 match event_status {
                     EventStatus::AcceptDrop(DropEffect::Copy) => *pdwEffect = DROPEFFECT_COPY,
                     EventStatus::AcceptDrop(DropEffect::Move) => *pdwEffect = DROPEFFECT_MOVE,

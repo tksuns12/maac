@@ -384,10 +384,15 @@ impl WindowState {
     }
 
     /// Trigger the event immediately and return the event status.
-    /// Will panic if `window_handler` is already borrowed (see `trigger_deferrable_event`).
+    /// If `window_handler` is already borrowed (for example during a nested modal
+    /// AppKit runloop), the event is queued in `deferred_events` and
+    /// `EventStatus::Ignored` is returned instead of panicking across `extern "C"`.
     pub(super) fn trigger_event(&self, event: Event) -> EventStatus {
+        let Ok(mut window_handler) = self.window_handler.try_borrow_mut() else {
+            self.deferred_events.borrow_mut().push_back(event);
+            return EventStatus::Ignored;
+        };
         let mut window = crate::Window::new(Window { inner: &self.window_inner });
-        let mut window_handler = self.window_handler.borrow_mut();
         let status = window_handler.on_event(&mut window, event);
         self.send_deferred_events(window_handler.as_mut());
         status
@@ -407,8 +412,10 @@ impl WindowState {
     }
 
     pub(super) fn trigger_frame(&self) {
+        let Ok(mut window_handler) = self.window_handler.try_borrow_mut() else {
+            return;
+        };
         let mut window = crate::Window::new(Window { inner: &self.window_inner });
-        let mut window_handler = self.window_handler.borrow_mut();
         window_handler.on_frame(&mut window);
         self.send_deferred_events(window_handler.as_mut());
     }
@@ -478,5 +485,77 @@ pub fn copy_to_clipboard(string: &str) {
 
         pb.clearContents();
         pb.setString_forType(ns_str, cocoa::appkit::NSPasteboardTypeString);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WindowEvent;
+    use std::rc::Weak;
+
+    struct ReentrantTestHandler {
+        state_ref: Rc<RefCell<Option<Weak<WindowState>>>>,
+        log: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl WindowHandler for ReentrantTestHandler {
+        fn on_frame(&mut self, _window: &mut crate::Window) {
+            self.log.borrow_mut().push("frame_enter");
+            if let Some(state) = self.state_ref.borrow().as_ref().and_then(Weak::upgrade) {
+                // Reproduces issue #78: NSWindowDidResignKeyNotification firing
+                // while `trigger_frame()` holds `window_handler.borrow_mut()`.
+                state.trigger_deferrable_event(Event::Window(WindowEvent::Unfocused));
+                let status = state.trigger_event(Event::Window(WindowEvent::Focused));
+                assert!(matches!(status, EventStatus::Ignored));
+                // Re-entrant frame tick must also not double-borrow or recurse.
+                state.trigger_frame();
+            }
+            self.log.borrow_mut().push("frame_exit");
+        }
+
+        fn on_event(&mut self, _window: &mut crate::Window, event: Event) -> EventStatus {
+            match event {
+                Event::Window(WindowEvent::Unfocused) => self.log.borrow_mut().push("unfocused"),
+                Event::Window(WindowEvent::Focused) => self.log.borrow_mut().push("focused"),
+                _ => {}
+            }
+            EventStatus::Captured
+        }
+    }
+
+    #[test]
+    fn reentrant_events_during_trigger_frame_defer_without_panicking() {
+        let state_ref: Rc<RefCell<Option<Weak<WindowState>>>> = Rc::new(RefCell::new(None));
+        let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let handler = ReentrantTestHandler {
+            state_ref: Rc::clone(&state_ref),
+            log: Rc::clone(&log),
+        };
+        let window_inner = WindowInner {
+            open: Cell::new(false),
+            ns_app: Cell::new(None),
+            ns_window: Cell::new(None),
+            ns_view: nil,
+            #[cfg(feature = "opengl")]
+            gl_context: None,
+        };
+        let window_state = Rc::new(WindowState {
+            window_inner,
+            window_handler: RefCell::new(Box::new(handler)),
+            keyboard_state: KeyboardState::new(),
+            frame_timer: Cell::new(None),
+            window_info: Cell::new(WindowInfo::from_logical_size(Size::new(100.0, 100.0), 1.0)),
+            deferred_events: RefCell::default(),
+        });
+        *state_ref.borrow_mut() = Some(Rc::downgrade(&window_state));
+
+        window_state.trigger_frame();
+
+        assert_eq!(
+            *log.borrow(),
+            vec!["frame_enter", "frame_exit", "unfocused", "focused"]
+        );
     }
 }
