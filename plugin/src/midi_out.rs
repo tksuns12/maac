@@ -12,7 +12,7 @@ use maac::articulation::{
     resolve_articulation_switches, ArticulationNoteInput, ArticulationTrigger,
 };
 use maac_workbench::midi::MidiExportControlKind;
-use maac_workbench::score::CompiledScore;
+use maac_workbench::score::{CompiledScore, ScoreTempoCurve};
 use nih_plug::midi::NoteEvent;
 
 use crate::state::PluginSessionState;
@@ -47,6 +47,7 @@ pub struct ScheduledMidiControl {
 pub struct MidiTimeline {
     pub generation: u64,
     pub score_end_q: f64,
+    pub tempo_curve: ScoreTempoCurve,
     pub events: Vec<ScheduledMidiNote>,
     pub keyswitches: Vec<ScheduledMidiKeyswitch>,
     pub controls: Vec<ScheduledMidiControl>,
@@ -174,6 +175,7 @@ impl MidiTimeline {
         Self {
             generation,
             score_end_q: score.score_end_q.max(0.0),
+            tempo_curve: score.tempo_curve(),
             events,
             keyswitches,
             controls,
@@ -188,17 +190,8 @@ fn control_kind_order(kind: MidiExportControlKind) -> (u8, u8) {
     }
 }
 
-fn chase_cc_slot(cc: u8) -> Option<usize> {
-    match cc {
-        1 => Some(0),  // Dynamics / Modulation
-        11 => Some(1), // Expression
-        32 => Some(2), // UACC Articulation Switch
-        74 => Some(3), // Brightness / Timbre
-        _ => None,
-    }
-}
-
-const CHASE_CCS: [u8; 4] = [1, 11, 32, 74];
+/// Max simultaneous `(channel, note)` slots across all 16 MIDI channels × 128 keys.
+const MAX_NOTE_SLOTS: usize = 16 * 128;
 
 /// Audio-thread MIDI Out state machine. Performs zero heap allocations in `process_block`.
 pub struct MidiOutScheduler {
@@ -209,6 +202,12 @@ pub struct MidiOutScheduler {
     bent_channels: u16,
     was_playing: bool,
     last_end_beat: Option<f64>,
+    /// Pre-allocated buffers sized for `MAX_NOTE_SLOTS` (16 × 128) so `process_block`
+    /// never allocates and never overflows into out-of-order `NoteOff` emissions.
+    pending_offs_buf: Vec<(u32, u8, u8)>,
+    inline_offs_buf: Vec<(u32, u8, u8)>,
+    /// Scratch table for chasing arbitrary CCs (`0..=127`) per channel on seek.
+    chase_cc_vals: [[f32; 128]; 16],
 }
 
 impl Default for MidiOutScheduler {
@@ -226,6 +225,9 @@ impl MidiOutScheduler {
             bent_channels: 0,
             was_playing: false,
             last_end_beat: None,
+            pending_offs_buf: Vec::with_capacity(MAX_NOTE_SLOTS),
+            inline_offs_buf: Vec::with_capacity(MAX_NOTE_SLOTS),
+            chase_cc_vals: [[0.0; 128]; 16],
         }
     }
 
@@ -244,6 +246,11 @@ impl MidiOutScheduler {
 
     pub fn current_generation(&self) -> u64 {
         self.timeline.as_ref().map_or(0, |t| t.generation)
+    }
+
+    /// Tempo curve from the active compiled timeline, if loaded.
+    pub fn tempo_curve(&self) -> Option<&ScoreTempoCurve> {
+        self.timeline.as_ref().map(|t| &t.tempo_curve)
     }
 
     pub fn has_active_notes(&self) -> bool {
@@ -340,10 +347,11 @@ impl MidiOutScheduler {
             ((frac * (num_samples as f64)).floor() as u32).min(max_sample)
         };
 
-        // 1. Collect any currently sounding notes finishing before `block_end_q` into a
-        // fixed stack buffer so we can merge them in strict timing order without allocating.
-        let mut pending_offs = [(0u32, 0u8, 0u8); 128];
-        let mut off_len = 0usize;
+        // 1. Collect any currently sounding notes finishing before `block_end_q` into our
+        // pre-allocated buffer (sized for all 16 × 128 keys) so we merge in strictly
+        // non-decreasing sample-offset order with zero allocations and zero overflows.
+        self.pending_offs_buf.clear();
+        let mut pending_off_mask = [0u128; 16];
         for ch in 0..16usize {
             let mut mask = self.active_mask[ch];
             while mask != 0 {
@@ -356,34 +364,29 @@ impl MidiOutScheduler {
                     } else {
                         beat_to_timing(end_q)
                     };
-                    if off_len < pending_offs.len() {
-                        pending_offs[off_len] = (timing, ch as u8, note as u8);
-                        off_len += 1;
-                    } else {
-                        // Overflow guard (only possible if >128 notes end in one 10ms block).
-                        emit(NoteEvent::NoteOff {
-                            timing,
-                            voice_id: None,
-                            channel: ch as u8,
-                            note: note as u8,
-                            velocity: 0.0,
-                        });
+                    if self.pending_offs_buf.len() < self.pending_offs_buf.capacity() {
+                        self.pending_offs_buf.push((timing, ch as u8, note as u8));
+                        pending_off_mask[ch] |= 1u128 << note;
+                        self.active_mask[ch] &= !(1u128 << note);
                     }
-                    self.active_mask[ch] &= !(1u128 << note);
                 }
             }
         }
-        // Sort stack-allocated finishing NoteOffs by (timing, ch, note).
-        pending_offs[..off_len].sort_unstable();
+        // Sort finishing NoteOffs by (timing, ch, note).
+        self.pending_offs_buf.sort_unstable();
 
-        // 2. Locate control and note slices falling in `[block_start_q, block_end_q)`.
-        let lower_bound = (block_start_q - 1e-9).max(0.0);
+        // 2. Partition consecutive blocks exactly `[start_0, end_0), [end_0, end_1), ...`
+        // with zero boundary overlap (no double-triggers) and zero small-gap drops.
         let prev_end_opt = if jumped { None } else { self.last_end_beat };
+        let lower_bound = match prev_end_opt {
+            Some(pe) => pe.max(0.0),
+            None => block_start_q.max(0.0),
+        };
 
         // Clone only the `Arc` pointer (no heap allocation, just atomic refcount bump) so
         // we can mutate `self.active_mask` / `self.bent_channels` freely during merge.
         let Some(tl) = self.timeline.clone() else {
-            for &(timing, ch, note) in &pending_offs[..off_len] {
+            for &(timing, ch, note) in &self.pending_offs_buf {
                 emit(NoteEvent::NoteOff {
                     timing,
                     voice_id: None,
@@ -393,7 +396,7 @@ impl MidiOutScheduler {
                 });
             }
             self.was_playing = true;
-            self.last_end_beat = Some(block_end_q);
+            self.last_end_beat = Some(prev_end_opt.map_or(block_end_q, |pe| block_end_q.max(pe)));
             return;
         };
 
@@ -402,56 +405,64 @@ impl MidiOutScheduler {
 
         // Track ultra-short notes (and chased keyswitches) that both start AND end inside
         // this single block without allocating, so their NoteOffs stay strictly monotonic.
-        let mut inline_offs = [(0u32, 0u8, 0u8); 48];
-        let mut inline_off_len = 0usize;
+        self.inline_offs_buf.clear();
+        let mut inline_off_mask = [0u128; 16];
 
-        // Zero-allocation CC + Keyswitch chase on seek / transport start:
-        // Look backward from `ctrl_i` / `ks_i` for the most recent CC1 / CC11 / CC32 / CC74
-        // and keyswitch per channel so jumping directly to Bar 25 immediately restores both
-        // dynamics AND the active orchestral articulation before the first note plays.
+        // Zero-allocation full CC (`0..=127`) + Keyswitch chase on seek / transport start:
+        // Look backward from `ctrl_i` / `ks_i` for the most recent value of ANY CC emitted
+        // by expression curves or custom articulation maps, plus the latest keyswitch per
+        // channel. Chased CCs emit immediately at timing 0; chased keyswitches are merged
+        // at `(timing=0, priority=Keyswitch)` so ALL controls at timing 0 precede keyswitches.
         if jumped && ctrl_i > 0 {
-            let mut chased: [[Option<f32>; 4]; 16] = [[None; 4]; 16];
-            let mut skip_chase: [[bool; 4]; 16] = [[false; 4]; 16];
-            // If an event right at `block_start_q` already sets (ch, cc), don't emit a stale chase.
+            let mut skip_chase = [0u128; 16];
+            let mut chased_mask = [0u128; 16];
+            // If an event at sample 0 of this block already sets (ch, cc), skip stale chase.
             for c in &tl.controls[ctrl_i..] {
-                if c.at_q > block_start_q + 1e-6 {
+                if c.at_q >= block_end_q {
+                    break;
+                }
+                if c.at_q > block_start_q + 1e-6 && beat_to_timing(c.at_q) > 0 {
                     break;
                 }
                 if let MidiExportControlKind::Cc { cc, .. } = c.kind {
-                    if let Some(slot) = chase_cc_slot(cc) {
-                        skip_chase[c.channel as usize][slot] = true;
-                    }
+                    skip_chase[c.channel as usize] |= 1u128 << cc.min(127);
                 }
             }
             for c in tl.controls[..ctrl_i].iter().rev() {
                 if let MidiExportControlKind::Cc { cc, value } = c.kind {
-                    if let Some(slot) = chase_cc_slot(cc) {
-                        let ch = c.channel as usize;
-                        if !skip_chase[ch][slot] && chased[ch][slot].is_none() {
-                            chased[ch][slot] = Some(value);
-                        }
+                    let ch = c.channel as usize;
+                    let cc_u = cc.min(127);
+                    let bit = 1u128 << cc_u;
+                    if ((skip_chase[ch] | chased_mask[ch]) & bit) == 0 {
+                        self.chase_cc_vals[ch][usize::from(cc_u)] = value.clamp(0.0, 1.0);
+                        chased_mask[ch] |= bit;
                     }
                 }
             }
-            for (ch, slots) in chased.iter().enumerate() {
-                for (slot_idx, val_opt) in slots.iter().enumerate() {
-                    if let Some(value) = *val_opt {
-                        emit(NoteEvent::MidiCC {
-                            timing: 0,
-                            channel: ch as u8,
-                            cc: CHASE_CCS[slot_idx],
-                            value,
-                        });
-                    }
+            for (ch, &mask_init) in chased_mask.iter().enumerate() {
+                let mut mask = mask_init;
+                while mask != 0 {
+                    let cc = mask.trailing_zeros() as u8;
+                    mask &= !(1u128 << cc);
+                    emit(NoteEvent::MidiCC {
+                        timing: 0,
+                        channel: ch as u8,
+                        cc,
+                        value: self.chase_cc_vals[ch][usize::from(cc)],
+                    });
                 }
             }
         }
 
+        let mut chased_ks: [Option<(u8, f32)>; 16] = [None; 16];
+        let mut chased_ks_ch = 0usize;
         if jumped && ks_i > 0 {
-            let mut chased_ks: [Option<(u8, f32)>; 16] = [None; 16];
             let mut skip_ks_chase = [false; 16];
             for k in &tl.keyswitches[ks_i..] {
-                if k.at_q > block_start_q + 1e-6 {
+                if k.at_q >= block_end_q {
+                    break;
+                }
+                if k.at_q > block_start_q + 1e-6 && beat_to_timing(k.at_q) > 0 {
                     break;
                 }
                 skip_ks_chase[k.channel as usize] = true;
@@ -462,30 +473,12 @@ impl MidiOutScheduler {
                     chased_ks[ch] = Some((k.midi_note, k.velocity));
                 }
             }
-            for (ch, ks_opt) in chased_ks.iter().enumerate() {
-                if let Some((note, velocity)) = *ks_opt {
-                    emit(NoteEvent::NoteOn {
-                        timing: 0,
-                        voice_id: None,
-                        channel: ch as u8,
-                        note,
-                        velocity,
-                    });
-                    if max_sample >= 1 && inline_off_len < inline_offs.len() {
-                        inline_offs[inline_off_len] = (max_sample.min(16), ch as u8, note);
-                        inline_off_len += 1;
-                    } else {
-                        self.active_mask[ch] |= 1u128 << usize::from(note);
-                        self.active_end_q[ch][usize::from(note)] = block_end_q;
-                    }
-                }
-            }
         }
 
         let mut note_i = tl.events.partition_point(|e| e.start_q < lower_bound);
         let mut off_i = 0usize;
 
-        // Advance `ctrl_i` / `ks_i` / `note_i` past any boundary-dedup events from previous block.
+        // Advance `ctrl_i` / `ks_i` / `note_i` strictly past `prev_end` (no `- 1e-9` overlap).
         let skip_prev_ctrl = |idx: &mut usize| {
             while *idx < tl.controls.len() {
                 let c = &tl.controls[*idx];
@@ -493,7 +486,7 @@ impl MidiOutScheduler {
                     break;
                 }
                 if let Some(prev_end) = prev_end_opt {
-                    if c.at_q < prev_end - 1e-9 {
+                    if c.at_q < prev_end {
                         *idx += 1;
                         continue;
                     }
@@ -508,7 +501,7 @@ impl MidiOutScheduler {
                     break;
                 }
                 if let Some(prev_end) = prev_end_opt {
-                    if k.at_q < prev_end - 1e-9 {
+                    if k.at_q < prev_end {
                         *idx += 1;
                         continue;
                     }
@@ -523,7 +516,7 @@ impl MidiOutScheduler {
                     break;
                 }
                 if let Some(prev_end) = prev_end_opt {
-                    if e.start_q < prev_end - 1e-9 {
+                    if e.start_q < prev_end {
                         *idx += 1;
                         continue;
                     }
@@ -534,21 +527,28 @@ impl MidiOutScheduler {
 
         // 3. Strictly sample-ordered merge:
         //    priority at equal sample timing:
-        //      NoteOff (0) < Control/PitchBend/CC32 (1) < Keyswitch NoteOn (2) < Musical NoteOn (3).
+        //      NoteOff (0) < Control/PitchBend/CC (1) < Chased Keyswitch (2)
+        //      < Keyswitch NoteOn (3) < Musical NoteOn (4).
         loop {
+            while off_i < self.pending_offs_buf.len() && self.pending_offs_buf[off_i].1 == 0xFF {
+                off_i += 1;
+            }
+            while chased_ks_ch < 16 && chased_ks[chased_ks_ch].is_none() {
+                chased_ks_ch += 1;
+            }
             skip_prev_ctrl(&mut ctrl_i);
             skip_prev_ks(&mut ks_i);
             skip_prev_note(&mut note_i);
 
-            let next_off_t = if off_i < off_len {
-                Some(pending_offs[off_i].0)
+            let next_off_t = if off_i < self.pending_offs_buf.len() {
+                Some(self.pending_offs_buf[off_i].0)
             } else {
                 None
             };
-            let next_inline_off_idx = if inline_off_len > 0 {
+            let next_inline_off_idx = if !self.inline_offs_buf.is_empty() {
                 let mut best_i = 0usize;
-                for k in 1..inline_off_len {
-                    if inline_offs[k].0 < inline_offs[best_i].0 {
+                for k in 1..self.inline_offs_buf.len() {
+                    if self.inline_offs_buf[k] < self.inline_offs_buf[best_i] {
                         best_i = k;
                     }
                 }
@@ -556,7 +556,7 @@ impl MidiOutScheduler {
             } else {
                 None
             };
-            let next_inline_off_t = next_inline_off_idx.map(|i| inline_offs[i].0);
+            let next_inline_off_t = next_inline_off_idx.map(|i| self.inline_offs_buf[i].0);
 
             let next_ctrl_t =
                 if ctrl_i < tl.controls.len() && tl.controls[ctrl_i].at_q < block_end_q {
@@ -564,6 +564,7 @@ impl MidiOutScheduler {
                 } else {
                     None
                 };
+            let next_chased_ks_t = if chased_ks_ch < 16 { Some(0u32) } else { None };
             let next_ks_t =
                 if ks_i < tl.keyswitches.len() && tl.keyswitches[ks_i].at_q < block_end_q {
                     Some(beat_to_timing(tl.keyswitches[ks_i].at_q))
@@ -579,7 +580,7 @@ impl MidiOutScheduler {
 
             // Pick earliest (timing, priority).
             let mut best_key: Option<(u32, u8)> = None;
-            let mut choice = 0u8; // 1=pending_off, 2=inline_off, 3=ctrl, 4=keyswitch, 5=note
+            let mut choice = 0u8; // 1=pending_off, 2=inline_off, 3=ctrl, 4=chased_ks, 5=keyswitch, 6=note
             if let Some(t) = next_off_t {
                 best_key = Some((t, 0));
                 choice = 1;
@@ -598,24 +599,32 @@ impl MidiOutScheduler {
                     choice = 3;
                 }
             }
-            if let Some(t) = next_ks_t {
+            if let Some(t) = next_chased_ks_t {
                 let key = (t, 2);
                 if best_key.is_none_or(|b| key < b) {
                     best_key = Some(key);
                     choice = 4;
                 }
             }
-            if let Some(t) = next_note_t {
+            if let Some(t) = next_ks_t {
                 let key = (t, 3);
                 if best_key.is_none_or(|b| key < b) {
+                    best_key = Some(key);
                     choice = 5;
+                }
+            }
+            if let Some(t) = next_note_t {
+                let key = (t, 4);
+                if best_key.is_none_or(|b| key < b) {
+                    choice = 6;
                 }
             }
 
             match choice {
                 1 => {
-                    let (timing, ch, note) = pending_offs[off_i];
+                    let (timing, ch, note) = self.pending_offs_buf[off_i];
                     off_i += 1;
+                    pending_off_mask[ch as usize] &= !(1u128 << note);
                     emit(NoteEvent::NoteOff {
                         timing,
                         voice_id: None,
@@ -626,9 +635,8 @@ impl MidiOutScheduler {
                 }
                 2 => {
                     let idx = next_inline_off_idx.unwrap();
-                    let (timing, ch, note) = inline_offs[idx];
-                    inline_off_len -= 1;
-                    inline_offs[idx] = inline_offs[inline_off_len];
+                    let (timing, ch, note) = self.inline_offs_buf.swap_remove(idx);
+                    inline_off_mask[ch as usize] &= !(1u128 << note);
                     emit(NoteEvent::NoteOff {
                         timing,
                         voice_id: None,
@@ -666,6 +674,70 @@ impl MidiOutScheduler {
                     }
                 }
                 4 => {
+                    let ch = chased_ks_ch;
+                    let (note_u8, velocity) = chased_ks[ch].take().unwrap();
+                    chased_ks_ch += 1;
+                    let note = usize::from(note_u8);
+                    let bit = 1u128 << note;
+                    let timing = 0u32;
+
+                    let mut needs_retrigger_off = false;
+                    if (self.active_mask[ch] & bit) != 0 {
+                        self.active_mask[ch] &= !bit;
+                        needs_retrigger_off = true;
+                    }
+                    if (pending_off_mask[ch] & bit) != 0 {
+                        pending_off_mask[ch] &= !bit;
+                        needs_retrigger_off = true;
+                        for entry in &mut self.pending_offs_buf[off_i..] {
+                            if entry.1 == ch as u8 && entry.2 == note_u8 {
+                                entry.1 = 0xFF;
+                            }
+                        }
+                    }
+                    if (inline_off_mask[ch] & bit) != 0 {
+                        inline_off_mask[ch] &= !bit;
+                        needs_retrigger_off = true;
+                        let mut k = 0;
+                        while k < self.inline_offs_buf.len() {
+                            let entry = self.inline_offs_buf[k];
+                            if entry.1 == ch as u8 && entry.2 == note_u8 {
+                                self.inline_offs_buf.swap_remove(k);
+                            } else {
+                                k += 1;
+                            }
+                        }
+                    }
+                    if needs_retrigger_off {
+                        emit(NoteEvent::NoteOff {
+                            timing,
+                            voice_id: None,
+                            channel: ch as u8,
+                            note: note_u8,
+                            velocity: 0.0,
+                        });
+                    }
+
+                    emit(NoteEvent::NoteOn {
+                        timing,
+                        voice_id: None,
+                        channel: ch as u8,
+                        note: note_u8,
+                        velocity,
+                    });
+
+                    if max_sample >= 1
+                        && self.inline_offs_buf.len() < self.inline_offs_buf.capacity()
+                    {
+                        self.inline_offs_buf
+                            .push((max_sample.min(16), ch as u8, note_u8));
+                        inline_off_mask[ch] |= bit;
+                    } else {
+                        self.active_mask[ch] |= bit;
+                        self.active_end_q[ch][note] = block_end_q;
+                    }
+                }
+                5 => {
                     let ks = tl.keyswitches[ks_i];
                     ks_i += 1;
                     let timing = beat_to_timing(ks.at_q);
@@ -673,7 +745,34 @@ impl MidiOutScheduler {
                     let note = ks.midi_note as usize;
                     let bit = 1u128 << note;
 
+                    let mut needs_retrigger_off = false;
                     if (self.active_mask[ch] & bit) != 0 {
+                        self.active_mask[ch] &= !bit;
+                        needs_retrigger_off = true;
+                    }
+                    if (pending_off_mask[ch] & bit) != 0 {
+                        pending_off_mask[ch] &= !bit;
+                        needs_retrigger_off = true;
+                        for entry in &mut self.pending_offs_buf[off_i..] {
+                            if entry.1 == ks.channel && entry.2 == ks.midi_note {
+                                entry.1 = 0xFF;
+                            }
+                        }
+                    }
+                    if (inline_off_mask[ch] & bit) != 0 {
+                        inline_off_mask[ch] &= !bit;
+                        needs_retrigger_off = true;
+                        let mut k = 0;
+                        while k < self.inline_offs_buf.len() {
+                            let entry = self.inline_offs_buf[k];
+                            if entry.1 == ks.channel && entry.2 == ks.midi_note {
+                                self.inline_offs_buf.swap_remove(k);
+                            } else {
+                                k += 1;
+                            }
+                        }
+                    }
+                    if needs_retrigger_off {
                         emit(NoteEvent::NoteOff {
                             timing,
                             voice_id: None,
@@ -681,7 +780,6 @@ impl MidiOutScheduler {
                             note: ks.midi_note,
                             velocity: 0.0,
                         });
-                        self.active_mask[ch] &= !bit;
                     }
 
                     emit(NoteEvent::NoteOn {
@@ -694,9 +792,10 @@ impl MidiOutScheduler {
 
                     if ks.end_q < block_end_q && max_sample > timing {
                         let off_timing = beat_to_timing(ks.end_q).max(timing + 1).min(max_sample);
-                        if inline_off_len < inline_offs.len() {
-                            inline_offs[inline_off_len] = (off_timing, ks.channel, ks.midi_note);
-                            inline_off_len += 1;
+                        if self.inline_offs_buf.len() < self.inline_offs_buf.capacity() {
+                            self.inline_offs_buf
+                                .push((off_timing, ks.channel, ks.midi_note));
+                            inline_off_mask[ch] |= bit;
                         } else {
                             self.active_mask[ch] |= bit;
                             self.active_end_q[ch][note] = ks.end_q;
@@ -706,7 +805,7 @@ impl MidiOutScheduler {
                         self.active_end_q[ch][note] = ks.end_q;
                     }
                 }
-                5 => {
+                6 => {
                     let ev = tl.events[note_i];
                     note_i += 1;
                     let timing = beat_to_timing(ev.start_q);
@@ -714,8 +813,36 @@ impl MidiOutScheduler {
                     let note = ev.midi_note as usize;
                     let bit = 1u128 << note;
 
-                    // Retrigger cleanly if the same key is still active on this channel.
+                    // Retrigger cleanly and cancel any scheduled pending/inline NoteOff
+                    // on `(ch, note)` so an earlier overlapping note never cuts off this one.
+                    let mut needs_retrigger_off = false;
                     if (self.active_mask[ch] & bit) != 0 {
+                        self.active_mask[ch] &= !bit;
+                        needs_retrigger_off = true;
+                    }
+                    if (pending_off_mask[ch] & bit) != 0 {
+                        pending_off_mask[ch] &= !bit;
+                        needs_retrigger_off = true;
+                        for entry in &mut self.pending_offs_buf[off_i..] {
+                            if entry.1 == ev.channel && entry.2 == ev.midi_note {
+                                entry.1 = 0xFF;
+                            }
+                        }
+                    }
+                    if (inline_off_mask[ch] & bit) != 0 {
+                        inline_off_mask[ch] &= !bit;
+                        needs_retrigger_off = true;
+                        let mut k = 0;
+                        while k < self.inline_offs_buf.len() {
+                            let entry = self.inline_offs_buf[k];
+                            if entry.1 == ev.channel && entry.2 == ev.midi_note {
+                                self.inline_offs_buf.swap_remove(k);
+                            } else {
+                                k += 1;
+                            }
+                        }
+                    }
+                    if needs_retrigger_off {
                         emit(NoteEvent::NoteOff {
                             timing,
                             voice_id: None,
@@ -723,7 +850,6 @@ impl MidiOutScheduler {
                             note: ev.midi_note,
                             velocity: 0.0,
                         });
-                        self.active_mask[ch] &= !bit;
                     }
 
                     emit(NoteEvent::NoteOn {
@@ -736,17 +862,14 @@ impl MidiOutScheduler {
 
                     if ev.end_q < block_end_q {
                         let off_timing = beat_to_timing(ev.end_q).max(timing);
-                        if inline_off_len < inline_offs.len() {
-                            inline_offs[inline_off_len] = (off_timing, ev.channel, ev.midi_note);
-                            inline_off_len += 1;
+                        if self.inline_offs_buf.len() < self.inline_offs_buf.capacity() {
+                            self.inline_offs_buf
+                                .push((off_timing, ev.channel, ev.midi_note));
+                            inline_off_mask[ch] |= bit;
                         } else {
-                            emit(NoteEvent::NoteOff {
-                                timing: off_timing,
-                                voice_id: None,
-                                channel: ev.channel,
-                                note: ev.midi_note,
-                                velocity: 0.0,
-                            });
+                            // Never emit an out-of-order NoteOff directly; defer to active_mask.
+                            self.active_mask[ch] |= bit;
+                            self.active_end_q[ch][note] = ev.end_q;
                         }
                     } else {
                         self.active_mask[ch] |= bit;
@@ -758,7 +881,7 @@ impl MidiOutScheduler {
         }
 
         self.was_playing = true;
-        self.last_end_beat = Some(block_end_q);
+        self.last_end_beat = Some(prev_end_opt.map_or(block_end_q, |pe| block_end_q.max(pe)));
     }
 }
 
@@ -770,6 +893,7 @@ mod tests {
         Arc::new(MidiTimeline {
             generation: 1,
             score_end_q: 4.0,
+            tempo_curve: ScoreTempoCurve::default(),
             events: vec![
                 ScheduledMidiNote {
                     start_q: 0.0,
@@ -928,6 +1052,7 @@ mod tests {
         let tl = Arc::new(MidiTimeline {
             generation: 2,
             score_end_q: 8.0,
+            tempo_curve: ScoreTempoCurve::default(),
             events: vec![
                 ScheduledMidiNote {
                     start_q: 0.0,
@@ -1082,6 +1207,7 @@ mod tests {
         let tl = Arc::new(MidiTimeline {
             generation: 3,
             score_end_q: 8.0,
+            tempo_curve: ScoreTempoCurve::default(),
             events: vec![
                 ScheduledMidiNote {
                     start_q: 0.0,
@@ -1223,5 +1349,504 @@ mod tests {
         assert!(cc32_idx < note78_idx);
         assert!(ks2_on_idx < note78_idx);
         assert!(ks2_off_idx > note78_idx);
+    }
+
+    #[test]
+    fn block_boundary_events_fire_once_without_double_triggers_or_jitter_drops() {
+        let block_end = 1.0_f64;
+        let tl = Arc::new(MidiTimeline {
+            generation: 4,
+            score_end_q: 4.0,
+            tempo_curve: ScoreTempoCurve::default(),
+            events: vec![
+                // Sits in `[prev_end - 1e-9, prev_end)` — previously double-triggered!
+                ScheduledMidiNote {
+                    start_q: block_end - 1e-12,
+                    end_q: 1.5,
+                    midi_note: 60,
+                    velocity: 0.8,
+                    channel: 0,
+                },
+                // Sits exactly at `prev_end` — must fire in Block 2 only.
+                ScheduledMidiNote {
+                    start_q: block_end,
+                    end_q: 1.5,
+                    midi_note: 62,
+                    velocity: 0.8,
+                    channel: 0,
+                },
+                // Sits inside small positive host jitter gap `[prev_end, prev_end + 0.002)`.
+                ScheduledMidiNote {
+                    start_q: block_end + 0.001,
+                    end_q: 1.5,
+                    midi_note: 64,
+                    velocity: 0.8,
+                    channel: 0,
+                },
+                // Sits just before second boundary `1.02 - 1e-12`.
+                ScheduledMidiNote {
+                    start_q: 1.02 - 1e-12,
+                    end_q: 1.5,
+                    midi_note: 65,
+                    velocity: 0.8,
+                    channel: 0,
+                },
+            ],
+            keyswitches: vec![ScheduledMidiKeyswitch {
+                at_q: block_end - 1e-12,
+                end_q: block_end + 0.01,
+                midi_note: 12,
+                velocity: 0.5,
+                channel: 1,
+            }],
+            controls: vec![
+                ScheduledMidiControl {
+                    at_q: block_end - 1e-12,
+                    channel: 0,
+                    kind: MidiExportControlKind::Cc { cc: 1, value: 0.7 },
+                },
+                ScheduledMidiControl {
+                    at_q: block_end + 0.001,
+                    channel: 0,
+                    kind: MidiExportControlKind::Cc { cc: 11, value: 0.8 },
+                },
+            ],
+        });
+
+        let mut sched = MidiOutScheduler::new();
+        sched.set_timeline(Some(tl));
+
+        let mut all = Vec::new();
+        // Block 1: `[0.98, 1.0)`
+        sched.process_block(true, 0.98, block_end, 512, |ev| all.push((1, ev)));
+        // Block 2: small positive host jitter (`+0.002`, <= 0.05 so `!jumped`): `[1.002, 1.02)`
+        sched.process_block(true, block_end + 0.002, 1.02, 512, |ev| all.push((2, ev)));
+        // Block 3: tiny negative host jitter (`-5e-7`, within `1e-6` so `!jumped`): `[1.02 - 5e-7, 1.04)`
+        sched.process_block(true, 1.02 - 5e-7, 1.04, 512, |ev| all.push((3, ev)));
+
+        for note in [60u8, 62, 64, 65] {
+            let count = all
+                .iter()
+                .filter(|(_, e)| {
+                    matches!(e, NoteEvent::NoteOn { channel: 0, note: n, .. } if *n == note)
+                })
+                .count();
+            assert_eq!(count, 1, "note {note} must fire exactly once, got {count}");
+        }
+        let ks_count = all
+            .iter()
+            .filter(|(_, e)| {
+                matches!(
+                    e,
+                    NoteEvent::NoteOn {
+                        channel: 1,
+                        note: 12,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(ks_count, 1, "boundary keyswitch must fire exactly once");
+
+        let cc1_count = all
+            .iter()
+            .filter(|(_, e)| {
+                matches!(
+                    e,
+                    NoteEvent::MidiCC {
+                        channel: 0,
+                        cc: 1,
+                        ..
+                    }
+                )
+            })
+            .count();
+        let cc11_count = all
+            .iter()
+            .filter(|(_, e)| {
+                matches!(
+                    e,
+                    NoteEvent::MidiCC {
+                        channel: 0,
+                        cc: 11,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(cc1_count, 1, "boundary CC1 must fire exactly once");
+        assert_eq!(cc11_count, 1, "jitter-gap CC11 must not be dropped");
+    }
+
+    #[test]
+    fn overlapping_same_pitch_notes_and_keyswitches_do_not_cut_off_new_notes() {
+        // Use exact power-of-2 beat span `[1.0, 1.0625)` (span = 1/16 beat) so sample offsets
+        // are exact integers: 1.015625 -> 128, 1.03125 -> 256, 1.046875 -> 384.
+        //
+        // Case A: Note 1 started in Block 1 (`end_q = 1.046875`, lands in Block 2 `pending_offs`
+        // at sample 384). Note 2 on the SAME `(ch=0, note=60)` starts in Block 2 at
+        // `1.015625` (sample 128) and sustains to `2.0`. Note 1's stale `pending_offs` entry
+        // must be cancelled at sample 128 so Note 2 is NOT killed at sample 384!
+        //
+        // Case B: Short Note 3 on `(ch=0, note=64)` starts at `1.0078125` (sample 64) and ends
+        // at `1.0546875` (sample 448, scheduled in `inline_offs`). Note 4 on `(ch=0, note=64)`
+        // starts at `1.03125` (sample 256) and sustains to `2.0`. Note 3's `inline_offs` entry
+        // must be cancelled at sample 256!
+        let tl = Arc::new(MidiTimeline {
+            generation: 5,
+            score_end_q: 4.0,
+            tempo_curve: ScoreTempoCurve::default(),
+            events: vec![
+                ScheduledMidiNote {
+                    start_q: 0.96875,
+                    end_q: 1.046875,
+                    midi_note: 60,
+                    velocity: 0.8,
+                    channel: 0,
+                },
+                ScheduledMidiNote {
+                    start_q: 1.0078125,
+                    end_q: 1.0546875,
+                    midi_note: 64,
+                    velocity: 0.8,
+                    channel: 0,
+                },
+                ScheduledMidiNote {
+                    start_q: 1.015625,
+                    end_q: 2.0,
+                    midi_note: 60,
+                    velocity: 0.9,
+                    channel: 0,
+                },
+                ScheduledMidiNote {
+                    start_q: 1.03125,
+                    end_q: 2.0,
+                    midi_note: 64,
+                    velocity: 0.9,
+                    channel: 0,
+                },
+            ],
+            keyswitches: vec![
+                // Earlier keyswitch on ch 2 note 24 -> chased on seek to beat 3.0 with inline_off at sample 16.
+                ScheduledMidiKeyswitch {
+                    at_q: 0.5,
+                    end_q: 0.6,
+                    midi_note: 24,
+                    velocity: 0.5,
+                    channel: 2,
+                },
+                // Overlapping keyswitch on SAME `(ch=2, note=24)` at sample ~5 of the seek block `[3.0, 3.02)`
+                // sustaining into next block (`end_q = 3.5`).
+                ScheduledMidiKeyswitch {
+                    at_q: 3.0002,
+                    end_q: 3.5,
+                    midi_note: 24,
+                    velocity: 0.7,
+                    channel: 2,
+                },
+            ],
+            controls: Vec::new(),
+        });
+
+        let mut sched = MidiOutScheduler::new();
+        sched.set_timeline(Some(tl));
+
+        // Block 1 starts Note 60 (`[0.9375, 1.0)`).
+        let mut b1 = Vec::new();
+        sched.process_block(true, 0.9375, 1.0, 512, |ev| b1.push(ev));
+        assert!(b1
+            .iter()
+            .any(|e| matches!(e, NoteEvent::NoteOn { note: 60, .. })));
+
+        // Block 2 (`[1.0, 1.0625)`): verify monotonic timing and zero cutoff after new NoteOn!
+        let mut b2 = Vec::new();
+        let mut prev_t = 0u32;
+        sched.process_block(true, 1.0, 1.0625, 512, |ev| {
+            assert!(ev.timing() >= prev_t, "non-monotonic timing in block 2");
+            prev_t = ev.timing();
+            b2.push(ev);
+        });
+
+        // For note 60: must see NoteOff(128) followed by NoteOn(128), and NO NoteOff at 384!
+        let n60: Vec<_> = b2
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    NoteEvent::NoteOn { note: 60, .. } | NoteEvent::NoteOff { note: 60, .. }
+                )
+            })
+            .collect();
+        assert_eq!(n60.len(), 2, "note 60 events in block 2: {n60:?}");
+        assert!(matches!(n60[0], NoteEvent::NoteOff { timing: 128, .. }));
+        assert!(matches!(n60[1], NoteEvent::NoteOn { timing: 128, .. }));
+
+        // For note 64: NoteOn(64) -> retrigger NoteOff(256) -> NoteOn(256), and NO stale NoteOff(448)!
+        let n64: Vec<_> = b2
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    NoteEvent::NoteOn { note: 64, .. } | NoteEvent::NoteOff { note: 64, .. }
+                )
+            })
+            .collect();
+        assert_eq!(n64.len(), 3, "note 64 events in block 2: {n64:?}");
+        assert!(matches!(n64[0], NoteEvent::NoteOn { timing: 64, .. }));
+        assert!(matches!(n64[1], NoteEvent::NoteOff { timing: 256, .. }));
+        assert!(matches!(n64[2], NoteEvent::NoteOn { timing: 256, .. }));
+
+        // Case C: Seek to beat 3.0 (`[3.0, 3.02)`). Chased keyswitch 24 fires at t=0 (inline_off
+        // would have been at t=16), then timeline keyswitch 24 fires at t=5 and sustains to 3.5.
+        // Chased keyswitch's stale inline_off at t=16 MUST be cancelled!
+        let mut seek_evs = Vec::new();
+        let mut prev_seek_t = 0u32;
+        sched.process_block(true, 3.0, 3.02, 512, |ev| {
+            assert!(ev.timing() >= prev_seek_t);
+            prev_seek_t = ev.timing();
+            seek_evs.push(ev);
+        });
+        let ks24: Vec<_> = seek_evs
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    NoteEvent::NoteOn {
+                        channel: 2,
+                        note: 24,
+                        ..
+                    } | NoteEvent::NoteOff {
+                        channel: 2,
+                        note: 24,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(
+            ks24.len(),
+            3,
+            "expected chased NoteOn(0), retrigger NoteOff(t), new NoteOn(t) with NO stale NoteOff(16), got {ks24:?}"
+        );
+        assert!(matches!(ks24[0], NoteEvent::NoteOn { timing: 0, .. }));
+        assert!(
+            matches!(ks24[1], NoteEvent::NoteOff { timing, .. } if *timing > 0 && *timing < 16)
+        );
+        assert!(matches!(ks24[2], NoteEvent::NoteOn { timing, .. } if *timing > 0 && *timing < 16));
+    }
+
+    #[test]
+    fn custom_articulation_cc_chased_on_seek_and_emitted_before_keyswitch_at_timing_zero() {
+        let tl = Arc::new(MidiTimeline {
+            generation: 6,
+            score_end_q: 8.0,
+            tempo_curve: ScoreTempoCurve::default(),
+            events: vec![ScheduledMidiNote {
+                start_q: 4.0,
+                end_q: 5.0,
+                midi_note: 67,
+                velocity: 0.85,
+                channel: 0,
+            }],
+            keyswitches: vec![ScheduledMidiKeyswitch {
+                at_q: 1.0,
+                end_q: 1.1,
+                midi_note: 12,
+                velocity: 0.6,
+                channel: 0,
+            }],
+            controls: vec![
+                // Custom articulation CCs outside [1, 11, 32, 74]: CC 20 and CC 64!
+                ScheduledMidiControl {
+                    at_q: 1.0,
+                    channel: 0,
+                    kind: MidiExportControlKind::Cc {
+                        cc: 20,
+                        value: 0.25,
+                    },
+                },
+                ScheduledMidiControl {
+                    at_q: 2.0,
+                    channel: 0,
+                    kind: MidiExportControlKind::Cc {
+                        cc: 20,
+                        value: 0.75,
+                    },
+                },
+                ScheduledMidiControl {
+                    at_q: 2.5,
+                    channel: 0,
+                    kind: MidiExportControlKind::Cc { cc: 64, value: 1.0 },
+                },
+                // Fresh CC 1 right AT beat 4.0 (timing 0): must ALSO emit BEFORE chased keyswitch 12!
+                ScheduledMidiControl {
+                    at_q: 4.0,
+                    channel: 0,
+                    kind: MidiExportControlKind::Cc { cc: 1, value: 0.88 },
+                },
+            ],
+        });
+
+        let mut sched = MidiOutScheduler::new();
+        sched.set_timeline(Some(tl));
+
+        let mut evs = Vec::new();
+        let mut prev_t = 0u32;
+        sched.process_block(true, 4.0, 4.05, 512, |ev| {
+            assert!(ev.timing() >= prev_t);
+            prev_t = ev.timing();
+            evs.push(ev);
+        });
+
+        let cc20_idx = evs
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    NoteEvent::MidiCC {
+                        timing: 0,
+                        channel: 0,
+                        cc: 20,
+                        value
+                    } if (*value - 0.75).abs() < 1e-4
+                )
+            })
+            .expect("latest custom CC 20 (0.75) must be chased");
+        let cc64_idx = evs
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    NoteEvent::MidiCC {
+                        timing: 0,
+                        channel: 0,
+                        cc: 64,
+                        value
+                    } if (*value - 1.0).abs() < 1e-4
+                )
+            })
+            .expect("custom CC 64 (1.0) must be chased");
+        let cc1_idx = evs
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    NoteEvent::MidiCC {
+                        timing: 0,
+                        channel: 0,
+                        cc: 1,
+                        value
+                    } if (*value - 0.88).abs() < 1e-4
+                )
+            })
+            .expect("timeline CC 1 at beat 4.0 must emit");
+        let ks_idx = evs
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    NoteEvent::NoteOn {
+                        timing: 0,
+                        channel: 0,
+                        note: 12,
+                        ..
+                    }
+                )
+            })
+            .expect("chased keyswitch 12 must emit at timing 0");
+        let note_idx = evs
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    NoteEvent::NoteOn {
+                        timing: 0,
+                        channel: 0,
+                        note: 67,
+                        ..
+                    }
+                )
+            })
+            .expect("musical NoteOn 67 must emit at timing 0");
+
+        // All Controls (both chased custom CCs and timeline CC at t=0) MUST precede Keyswitch < NoteOn.
+        assert!(cc20_idx < ks_idx);
+        assert!(cc64_idx < ks_idx);
+        assert!(cc1_idx < ks_idx);
+        assert!(ks_idx < note_idx);
+    }
+
+    #[test]
+    fn many_simultaneous_pending_and_inline_offs_stay_strictly_monotonic() {
+        // 160 notes (> old 128 pending_offs cap) ending across Block 2 in staggered order,
+        // PLUS 64 ultra-short intra-block notes (> old 48 inline_offs cap) in Block 2!
+        let mut events = Vec::new();
+        for i in 0..160usize {
+            let ch = (i / 64) as u8;
+            let note = (20 + (i % 64)) as u8;
+            events.push(ScheduledMidiNote {
+                start_q: 0.0,
+                end_q: 1.0 + (i as f64) * 0.0001,
+                midi_note: note,
+                velocity: 0.7,
+                channel: ch,
+            });
+        }
+        for i in 0..64usize {
+            let ch = (4 + i / 32) as u8;
+            let note = (30 + (i % 32)) as u8;
+            let s = 1.001 + (i as f64) * 0.0001;
+            events.push(ScheduledMidiNote {
+                start_q: s,
+                end_q: s + 0.005,
+                midi_note: note,
+                velocity: 0.8,
+                channel: ch,
+            });
+        }
+        events.sort_by(|a, b| a.start_q.total_cmp(&b.start_q));
+
+        let tl = Arc::new(MidiTimeline {
+            generation: 7,
+            score_end_q: 4.0,
+            tempo_curve: ScoreTempoCurve::default(),
+            events,
+            keyswitches: Vec::new(),
+            controls: Vec::new(),
+        });
+
+        let mut sched = MidiOutScheduler::new();
+        sched.set_timeline(Some(tl));
+
+        // Block 1: starts all 160 long notes.
+        let mut on_count_b1 = 0usize;
+        sched.process_block(true, 0.0, 1.0, 512, |ev| {
+            if matches!(ev, NoteEvent::NoteOn { .. }) {
+                on_count_b1 += 1;
+            }
+        });
+        assert_eq!(on_count_b1, 160);
+
+        // Block 2: finishes all 160 pending notes AND starts+finishes all 64 short notes.
+        let mut prev_t = 0u32;
+        let mut offs_b2 = 0usize;
+        let mut ons_b2 = 0usize;
+        sched.process_block(true, 1.0, 1.05, 512, |ev| {
+            assert!(
+                ev.timing() >= prev_t,
+                "overflow must never produce out-of-order timing: {} < {}",
+                ev.timing(),
+                prev_t
+            );
+            prev_t = ev.timing();
+            match ev {
+                NoteEvent::NoteOn { .. } => ons_b2 += 1,
+                NoteEvent::NoteOff { .. } => offs_b2 += 1,
+                _ => {}
+            }
+        });
+        assert_eq!(ons_b2, 64);
+        assert_eq!(offs_b2, 160 + 64);
+        assert!(!sched.has_active_notes());
     }
 }

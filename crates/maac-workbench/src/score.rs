@@ -109,6 +109,222 @@ impl CompiledScore {
             .ceil()
             .max(1.0) as u32
     }
+
+    /// Exact piecewise beat <-> seconds <-> frame tempo curve from the compiled plan.
+    pub fn tempo_curve(&self) -> ScoreTempoCurve {
+        ScoreTempoCurve::from_plan(&self.plan)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TempoCurveSegment {
+    q: f64,
+    time_s: f64,
+    bpm: f64,
+    /// BPM per quarter note over `[q, next_q)` (0.0 for step or final segment).
+    slope: f64,
+}
+
+/// Exact piecewise beat <-> physical seconds <-> score-frame map matching MaaC's
+/// `TempoMap` (supporting both `step` jumps and `linear` ramps), anchored at
+/// `score_start_q` (frame 0 of rendered audio).
+#[derive(Clone, Debug)]
+pub struct ScoreTempoCurve {
+    segments: Vec<TempoCurveSegment>,
+    origin_time_s: f64,
+    score_start_q: f64,
+    sample_rate_hz: f64,
+}
+
+impl Default for ScoreTempoCurve {
+    fn default() -> Self {
+        Self::constant(120.0, 48_000.0)
+    }
+}
+
+impl ScoreTempoCurve {
+    /// Constant-tempo curve anchored at beat 0.
+    pub fn constant(bpm: f64, sample_rate_hz: f64) -> Self {
+        let safe_bpm = if bpm.is_finite() && bpm > 1.0 {
+            bpm
+        } else {
+            120.0
+        };
+        let safe_sr = if sample_rate_hz.is_finite() && sample_rate_hz >= 1.0 {
+            sample_rate_hz
+        } else {
+            48_000.0
+        };
+        Self {
+            segments: vec![TempoCurveSegment {
+                q: 0.0,
+                time_s: 0.0,
+                bpm: safe_bpm,
+                slope: 0.0,
+            }],
+            origin_time_s: 0.0,
+            score_start_q: 0.0,
+            sample_rate_hz: safe_sr,
+        }
+    }
+
+    /// Build from explicit `(beat_q, bpm, interpolation)` points, matching MaaC's
+    /// tempo integration (`step` constant and `linear` logarithmic integral).
+    pub fn from_points(
+        points: &[(f64, f64, Interpolation)],
+        score_start_q: f64,
+        sample_rate_hz: f64,
+    ) -> Self {
+        let safe_sr = if sample_rate_hz.is_finite() && sample_rate_hz >= 1.0 {
+            sample_rate_hz
+        } else {
+            48_000.0
+        };
+        let safe_origin_q = if score_start_q.is_finite() {
+            score_start_q
+        } else {
+            0.0
+        };
+        let raw: Vec<(f64, f64, Interpolation)> = points
+            .iter()
+            .copied()
+            .filter(|&(q, bpm, _)| q.is_finite() && bpm.is_finite() && bpm > 0.0)
+            .collect();
+        if raw.is_empty() {
+            return Self::constant(120.0, safe_sr);
+        }
+
+        let mut segments = Vec::with_capacity(raw.len());
+        let mut time_s = 0.0;
+        for (idx, &(q, bpm, shape)) in raw.iter().enumerate() {
+            let slope = match (shape, raw.get(idx + 1)) {
+                (Interpolation::Linear, Some(&(next_q, next_bpm, _))) if next_q > q => {
+                    (next_bpm - bpm) / (next_q - q)
+                }
+                _ => 0.0,
+            };
+            segments.push(TempoCurveSegment {
+                q,
+                time_s,
+                bpm,
+                slope,
+            });
+            if let Some(&(next_q, _, _)) = raw.get(idx + 1) {
+                if next_q > q {
+                    time_s += tempo_segment_elapsed_s(next_q - q, bpm, slope);
+                }
+            }
+        }
+
+        let mut curve = Self {
+            segments,
+            origin_time_s: 0.0,
+            score_start_q: safe_origin_q,
+            sample_rate_hz: safe_sr,
+        };
+        curve.origin_time_s = curve.relative_time_s(safe_origin_q);
+        curve
+    }
+
+    /// Build directly from a compiled [`PlanArtifact`].
+    pub fn from_plan(plan: &PlanArtifact) -> Self {
+        let output = plan.output();
+        let score_start_q = output.score_start_q.to_f64().unwrap_or(0.0);
+        let sample_rate_hz = f64::from(output.sample_rate_hz.max(1));
+        let raw: Vec<(f64, f64, Interpolation)> = plan
+            .tempo()
+            .points
+            .iter()
+            .filter_map(|pt| {
+                let q = pt.q.to_f64()?;
+                let bpm = pt.bpm.to_f64()?;
+                (q.is_finite() && bpm.is_finite() && bpm > 0.0).then_some((q, bpm, pt.shape))
+            })
+            .collect();
+        Self::from_points(&raw, score_start_q, sample_rate_hz)
+    }
+
+    fn relative_time_s(&self, beat_q: f64) -> f64 {
+        let first = self.segments[0];
+        if beat_q < first.q {
+            return first.time_s + 60.0 * (beat_q - first.q) / first.bpm;
+        }
+        let idx = self
+            .segments
+            .partition_point(|s| s.q <= beat_q)
+            .saturating_sub(1);
+        let seg = self.segments[idx];
+        seg.time_s + tempo_segment_elapsed_s(beat_q - seg.q, seg.bpm, seg.slope)
+    }
+
+    /// Physical seconds from `score_start_q` (frame 0) to `beat_q`.
+    pub fn seconds_at_beat(&self, beat_q: f64) -> f64 {
+        self.relative_time_s(beat_q) - self.origin_time_s
+    }
+
+    /// Score audio frame index at `beat_q` using the plan's sample rate.
+    pub fn frame_at_beat(&self, beat_q: f64) -> f64 {
+        self.seconds_at_beat(beat_q) * self.sample_rate_hz
+    }
+
+    /// Score audio frame index at `beat_q` for an explicit `score_rate_hz`.
+    pub fn frame_at_beat_for_rate(&self, beat_q: f64, score_rate_hz: f64) -> f64 {
+        self.seconds_at_beat(beat_q) * score_rate_hz
+    }
+
+    /// Exact inverse of [`Self::seconds_at_beat`]: score beat at `seconds` after `score_start_q`.
+    pub fn beat_at_seconds(&self, seconds: f64) -> f64 {
+        let rel = seconds + self.origin_time_s;
+        let first = self.segments[0];
+        if rel < first.time_s {
+            return first.q + (rel - first.time_s) * first.bpm / 60.0;
+        }
+        let idx = self
+            .segments
+            .partition_point(|s| s.time_s <= rel)
+            .saturating_sub(1);
+        let seg = self.segments[idx];
+        let dt = rel - seg.time_s;
+        if seg.slope.abs() < 1e-12 {
+            seg.q + dt * seg.bpm / 60.0
+        } else {
+            seg.q + seg.bpm * (seg.slope * dt / 60.0).exp_m1() / seg.slope
+        }
+    }
+
+    /// Instantaneous tempo in BPM at `beat_q`.
+    pub fn bpm_at_beat(&self, beat_q: f64) -> f64 {
+        let first = self.segments[0];
+        if beat_q < first.q {
+            return first.bpm;
+        }
+        let idx = self
+            .segments
+            .partition_point(|s| s.q <= beat_q)
+            .saturating_sub(1);
+        let seg = self.segments[idx];
+        (seg.bpm + seg.slope * (beat_q - seg.q)).max(1.0)
+    }
+
+    pub fn score_start_q(&self) -> f64 {
+        self.score_start_q
+    }
+
+    pub fn sample_rate_hz(&self) -> f64 {
+        self.sample_rate_hz
+    }
+}
+
+fn tempo_segment_elapsed_s(dq: f64, bpm: f64, slope: f64) -> f64 {
+    if dq == 0.0 {
+        return 0.0;
+    }
+    let ratio = slope * dq / bpm;
+    if slope.abs() < 1e-12 || ratio.abs() < 1e-9 || 1.0 + ratio <= 1e-9 {
+        60.0 * dq / (bpm + 0.5 * slope * dq).max(1e-6)
+    } else {
+        (60.0 / slope) * ratio.ln_1p()
+    }
 }
 
 /// Generate a clean 4-bar starter `.maac` project template.
@@ -212,7 +428,7 @@ pub fn compile_score_from_bundle(
         .get(&authored_bundle.entry)
         .ok_or_else(|| "missing entry source in bundle".to_string())?;
 
-    let authored_bpm = read_initial_bpm_from_source(authored_src).unwrap_or(120.0);
+    let authored_bpm_parsed = read_initial_bpm_from_source(authored_src);
     let (meter_num, meter_den) = read_initial_meter_from_source(authored_src).unwrap_or((4, 4));
     let title = entry_path
         .file_stem()
@@ -240,9 +456,15 @@ pub fn compile_score_from_bundle(
     let channels = usize::from(output.channels);
     let score_start_q = output.score_start_q.to_f64().unwrap_or(0.0);
     let score_end_q = output.score_end_q.to_f64().unwrap_or(16.0);
-    let effective_bpm = host_bpm_override
-        .filter(|b| b.is_finite() && (20.0..=360.0).contains(b))
-        .unwrap_or(authored_bpm);
+    // Derive effective BPM from the actual compiled plan so rounding or fallback
+    // (e.g., when no editable tempo object exists in the entry file) never
+    // desynchronizes audio preview framing from the rendered plan.
+    let effective_bpm = eval_tempo_at_q(&plan, score_start_q);
+    let authored_bpm = authored_bpm_parsed.unwrap_or(if host_bpm_override.is_none() {
+        effective_bpm
+    } else {
+        120.0
+    });
 
     let source_labels = SourceLabelIndex::from_source(authored_src);
     let (tracks, events, controls, tempo_points) = extract_score_midi_data(&plan, &limits)?;
@@ -293,8 +515,10 @@ pub fn override_bundle_bpm(bundle: &SourceBundle, host_bpm: f64) -> Result<Sourc
     let Some((tempo_id, _)) = find_tempo_object(objects) else {
         return Ok(bundle.clone());
     };
-    let bpm_tenths = (host_bpm * 10.0).round() as i64;
-    let (bn, bd) = reduce_frac(bpm_tenths.max(200), 10);
+    // Preserve milli-BPM precision (`1/1000` BPM reduced rational) so fractional DAW
+    // tempos like `128.45` or `128.125` compile without audible tempo drift.
+    let bpm_milli = (host_bpm * 1000.0).round() as i64;
+    let (bn, bd) = reduce_frac(bpm_milli.max(20_000), 1000);
     let ops = vec![Operation::Set {
         object: vec![tempo_id],
         field: vec!["points".into()],
@@ -2135,5 +2359,140 @@ mod tests {
         )
         .expect("core export no expr");
         assert_eq!(core_no_expr.bytes, no_expr.bytes);
+    }
+
+    #[test]
+    fn override_bundle_bpm_preserves_fractional_precision_and_matches_compiled_plan() {
+        let src = create_starter_project_source("frac_bpm", 110.0);
+        let bundle = SourceBundle::new("frac_bpm.maac", src);
+        let score = compile_score_from_bundle(
+            PathBuf::from("frac_bpm.maac"),
+            PathBuf::from("."),
+            bundle,
+            Some(128.45),
+        )
+        .expect("compile fractional host BPM");
+
+        assert!(
+            (score.effective_bpm - 128.45).abs() < 1e-6,
+            "expected exact 128.45 effective_bpm, got {}",
+            score.effective_bpm
+        );
+        let plan_bpm = score
+            .plan
+            .tempo()
+            .points
+            .first()
+            .and_then(|pt| pt.bpm.to_f64())
+            .expect("plan tempo point");
+        assert!(
+            (plan_bpm - score.effective_bpm).abs() < 1e-9,
+            "effective_bpm ({}) must match compiled plan BPM ({})",
+            score.effective_bpm,
+            plan_bpm
+        );
+
+        // Sub-milli fractional host BPM rounds to milli-BPM (`1/1000`); `effective_bpm`
+        // must store the exact rounded BPM from the compiled plan, never the mismatched input.
+        let src_round = create_starter_project_source("submilli_bpm", 110.0);
+        let rounded_score = compile_score_from_bundle(
+            PathBuf::from("submilli_bpm.maac"),
+            PathBuf::from("."),
+            SourceBundle::new("submilli_bpm.maac", src_round),
+            Some(128.4567),
+        )
+        .expect("compile sub-milli host BPM");
+        let rounded_plan_bpm = rounded_score
+            .plan
+            .tempo()
+            .points
+            .first()
+            .and_then(|pt| pt.bpm.to_f64())
+            .expect("plan tempo point");
+        assert!((rounded_plan_bpm - 128.457).abs() < 1e-9);
+        assert!(
+            (rounded_score.effective_bpm - rounded_plan_bpm).abs() < 1e-12,
+            "effective_bpm ({}) must match compiled plan BPM ({})",
+            rounded_score.effective_bpm,
+            rounded_plan_bpm
+        );
+
+        // When `override_bundle_bpm` cannot apply (e.g. out-of-range host BPM), the compiled
+        // plan keeps authored tempo and `effective_bpm` matches the compiled plan (110.0).
+        let src_fallback = create_starter_project_source("fallback_bpm", 110.0);
+        let fallback_score = compile_score_from_bundle(
+            PathBuf::from("fallback_bpm.maac"),
+            PathBuf::from("."),
+            SourceBundle::new("fallback_bpm.maac", src_fallback),
+            Some(400.0),
+        )
+        .expect("compile with out-of-range host BPM");
+        assert!(
+            (fallback_score.effective_bpm - 110.0).abs() < 1e-9,
+            "unapplied host BPM must keep effective_bpm at compiled plan's 110.0, got {}",
+            fallback_score.effective_bpm
+        );
+    }
+
+    #[test]
+    fn tempo_curve_beat_to_frame_accuracy_matches_analytic_integral_and_homeward_plan() {
+        // 1. Analytic check on piecewise constant + linear ramp + ritardando:
+        //    [0q, 4q): constant 80 BPM -> 4 * 60 / 80 = 3.0s
+        //    [4q, 12q): linear 80 -> 120 BPM (slope = +5 bpm/q) -> (60/5) * ln(120/80) = 12 * ln(1.5)
+        //    [12q, 16q): linear 120 -> 60 BPM (slope = -15 bpm/q) -> (60/-15) * ln(60/120) = 4 * ln(2)
+        //    [16q, ..): constant 60 BPM -> 1s per beat
+        let curve = ScoreTempoCurve::from_points(
+            &[
+                (0.0, 80.0, Interpolation::Step),
+                (4.0, 80.0, Interpolation::Linear),
+                (12.0, 120.0, Interpolation::Linear),
+                (16.0, 60.0, Interpolation::Step),
+            ],
+            0.0,
+            48_000.0,
+        );
+        let t4 = 3.0;
+        let t12 = t4 + 12.0 * (1.5_f64).ln();
+        let t16 = t12 + 4.0 * (2.0_f64).ln();
+        let t20 = t16 + 4.0;
+
+        assert!((curve.seconds_at_beat(0.0)).abs() < 1e-12);
+        assert!((curve.seconds_at_beat(4.0) - t4).abs() < 1e-12);
+        assert!((curve.seconds_at_beat(12.0) - t12).abs() < 1e-12);
+        assert!((curve.seconds_at_beat(16.0) - t16).abs() < 1e-12);
+        assert!((curve.seconds_at_beat(20.0) - t20).abs() < 1e-12);
+
+        // Mid-ramp exact check at q = 8 (bpm = 100): t4 + 12 * ln(100/80)
+        let t8 = t4 + 12.0 * (1.25_f64).ln();
+        assert!((curve.seconds_at_beat(8.0) - t8).abs() < 1e-12);
+        assert!((curve.frame_at_beat(8.0) - t8 * 48_000.0).abs() < 1e-6);
+
+        // Exact inverse roundtrip across all segments.
+        for &q in &[0.0, 1.5, 4.0, 6.25, 8.0, 11.75, 12.0, 14.3, 16.0, 22.5] {
+            let s = curve.seconds_at_beat(q);
+            let q_back = curve.beat_at_seconds(s);
+            assert!(
+                (q_back - q).abs() < 1e-9,
+                "roundtrip mismatch at q={q}: s={s}, q_back={q_back}"
+            );
+        }
+
+        // 2. Verify against real compiled `homeward.maac` (76 -> 84 -> 72 BPM ramps):
+        //    every note's `tempo_curve.frame_at_beat(start_q)` must match the compiler's `on_frame`.
+        let homeward_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/homeward/homeward.maac");
+        let score = load_and_compile_score(&homeward_path, None).expect("compile homeward");
+        let plan_curve = score.tempo_curve();
+        assert!(!score.events.is_empty());
+        for ev in &score.events {
+            let computed = plan_curve.frame_at_beat(ev.start_q);
+            let err = (computed - ev.on_frame as f64).abs();
+            assert!(
+                err <= 1.5,
+                "tempo ramp frame mismatch at beat {}: computed={computed}, plan on_frame={} (err={err})",
+                ev.start_q,
+                ev.on_frame
+            );
+        }
     }
 }

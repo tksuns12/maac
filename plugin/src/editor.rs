@@ -468,12 +468,36 @@ fn render_top_console(
                 // 14-segment stereo LED peak meter
                 paint_led_meter(ui, snap.peak_l, snap.peak_r);
 
-                // Flat recessed dB gain fader bar (replaces stock egui ball slider)
+                // Flat recessed dB gain fader bar (replaces stock egui ball slider).
+                // Open one DAW automation/undo gesture per drag (`drag_started`..`drag_stopped`)
+                // instead of emitting begin/end on every frame.
                 let cur_db = util::gain_to_db(params.preview_gain.value()).clamp(-48.0, 6.0);
-                if let Some(new_db) = flat_gain_fader(ui, cur_db, params.audio_preview.value()) {
-                    let new_gain = util::db_to_gain(new_db);
+                let (new_db, fader_resp) =
+                    flat_gain_fader(ui, cur_db, params.audio_preview.value());
+                let is_drag = fader_resp.drag_started()
+                    || fader_resp.dragged()
+                    || fader_resp.drag_stopped();
+                if fader_resp.drag_started() {
                     setter.begin_set_parameter(&params.preview_gain);
-                    setter.set_parameter(&params.preview_gain, new_gain);
+                }
+                if is_drag {
+                    if let Some(db) = new_db {
+                        let norm = params
+                            .preview_gain
+                            .preview_normalized(util::db_to_gain(db));
+                        setter.set_parameter_normalized(&params.preview_gain, norm);
+                    }
+                } else if fader_resp.double_clicked() || fader_resp.clicked() {
+                    if let Some(db) = new_db {
+                        let norm = params
+                            .preview_gain
+                            .preview_normalized(util::db_to_gain(db));
+                        setter.begin_set_parameter(&params.preview_gain);
+                        setter.set_parameter_normalized(&params.preview_gain, norm);
+                        setter.end_set_parameter(&params.preview_gain);
+                    }
+                }
+                if fader_resp.drag_stopped() {
                     setter.end_set_parameter(&params.preview_gain);
                 }
 
@@ -1525,13 +1549,17 @@ fn paint_midi_clip_well(
     resp
 }
 
-fn flat_gain_fader(ui: &mut egui::Ui, gain_db: f32, enabled: bool) -> Option<f32> {
+fn flat_gain_fader(
+    ui: &mut egui::Ui,
+    gain_db: f32,
+    enabled: bool,
+) -> (Option<f32>, egui::Response) {
     let (rect, resp) = ui.allocate_exact_size(vec2(86.0, 22.0), Sense::click_and_drag());
     let mut updated = None;
 
     if resp.double_clicked() {
         updated = Some(0.0);
-    } else if resp.dragged() || resp.clicked() {
+    } else if resp.drag_started() || resp.dragged() || resp.drag_stopped() || resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
             let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
             updated = Some(-48.0 + t * 54.0);
@@ -1592,8 +1620,9 @@ fn flat_gain_fader(ui: &mut egui::Ui, gain_db: f32, enabled: bool) -> Option<f32
         if enabled { TEXT_HI } else { TEXT_LO },
     );
 
-    resp.on_hover_text("Drag to adjust preview output gain (double-click resets to 0 dB)");
-    updated
+    let resp =
+        resp.on_hover_text("Drag to adjust preview output gain (double-click resets to 0 dB)");
+    (updated, resp)
 }
 
 fn paint_led_meter(ui: &mut egui::Ui, peak_l: f32, peak_r: f32) {

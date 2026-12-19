@@ -12,6 +12,7 @@ use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use maac_workbench::score::ScoreTempoCurve;
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 
@@ -20,6 +21,187 @@ use crate::capture::RawCapturedMidiEvent;
 use crate::coordinator::PluginCoordinator;
 use crate::midi_out::{MidiOutScheduler, MidiTimeline};
 use crate::state::SharedPersistedSession;
+
+/// Block timing window resolved from host DAW transport in either `DAW`
+/// (`follow_daw_tempo = true`) or `SCR` (`follow_daw_tempo = false`) mode.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockTiming {
+    pub start_q: f64,
+    pub end_q: f64,
+    pub beats_per_sample: f64,
+    pub score_start_s: f64,
+}
+
+/// Transport clock tracker ensuring continuous, seek-aware score beat windows
+/// in both `DAW` (host-beat follow) and `SCR` (score-tempo elapsed-time) modes.
+#[derive(Clone, Debug, Default)]
+pub struct TransportClock {
+    was_playing: bool,
+    was_follow_daw: bool,
+    expected_host_samples: Option<i64>,
+    expected_host_beat: Option<f64>,
+    scr_elapsed_s: f64,
+}
+
+impl TransportClock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.was_playing = false;
+        self.was_follow_daw = false;
+        self.expected_host_samples = None;
+        self.expected_host_beat = None;
+        self.scr_elapsed_s = 0.0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance(
+        &mut self,
+        playing: bool,
+        follow_daw: bool,
+        num_samples: usize,
+        host_sr: f64,
+        host_bpm: f64,
+        pos_samples: Option<i64>,
+        pos_beats: Option<f64>,
+        tempo_curve: Option<&ScoreTempoCurve>,
+        fallback_scr_bpm: f64,
+    ) -> BlockTiming {
+        let safe_sr = host_sr.max(1.0);
+        let safe_host_bpm = if host_bpm.is_finite() && (20.0..=360.0).contains(&host_bpm) {
+            host_bpm
+        } else {
+            120.0
+        };
+        let safe_scr_bpm =
+            if fallback_scr_bpm.is_finite() && (20.0..=360.0).contains(&fallback_scr_bpm) {
+                fallback_scr_bpm
+            } else {
+                safe_host_bpm
+            };
+        let finite_beats = pos_beats.filter(|b| b.is_finite());
+        let host_bps = safe_host_bpm / (60.0 * safe_sr);
+
+        let host_time_s = || -> f64 {
+            if let Some(s) = pos_samples {
+                (s.max(0) as f64) / safe_sr
+            } else if let Some(b) = finite_beats {
+                (b.max(0.0) * 60.0) / safe_host_bpm
+            } else {
+                0.0
+            }
+        };
+        let beat_at_s = |seconds: f64| -> f64 {
+            if let Some(curve) = tempo_curve {
+                curve.beat_at_seconds(seconds).max(0.0)
+            } else {
+                (seconds.max(0.0) * safe_scr_bpm / 60.0).max(0.0)
+            }
+        };
+        let seconds_at_q = |beat_q: f64| -> f64 {
+            if let Some(curve) = tempo_curve {
+                curve.seconds_at_beat(beat_q).max(0.0)
+            } else {
+                (beat_q.max(0.0) * 60.0 / safe_scr_bpm).max(0.0)
+            }
+        };
+
+        if !playing {
+            self.was_playing = false;
+            self.expected_host_samples = None;
+            self.expected_host_beat = None;
+            if follow_daw {
+                let start_q = finite_beats
+                    .or_else(|| pos_samples.map(|s| (s.max(0) as f64) * host_bps))
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let score_start_s = seconds_at_q(start_q);
+                self.scr_elapsed_s = score_start_s;
+                return BlockTiming {
+                    start_q,
+                    end_q: start_q,
+                    beats_per_sample: host_bps,
+                    score_start_s,
+                };
+            } else {
+                let t = host_time_s();
+                self.scr_elapsed_s = t;
+                let start_q = beat_at_s(t);
+                let local_bpm = tempo_curve.map_or(safe_scr_bpm, |c| c.bpm_at_beat(start_q));
+                return BlockTiming {
+                    start_q,
+                    end_q: start_q,
+                    beats_per_sample: local_bpm / (60.0 * safe_sr),
+                    score_start_s: t,
+                };
+            }
+        }
+
+        if follow_daw {
+            let start_q = finite_beats
+                .or_else(|| pos_samples.map(|s| (s.max(0) as f64) * host_bps))
+                .unwrap_or(0.0)
+                .max(0.0);
+            let end_q = start_q + (num_samples as f64) * host_bps;
+            let score_start_s = seconds_at_q(start_q);
+            self.was_playing = true;
+            self.was_follow_daw = true;
+            self.expected_host_samples = pos_samples.map(|s| s.saturating_add(num_samples as i64));
+            self.expected_host_beat = finite_beats.map(|b| b + (num_samples as f64) * host_bps);
+            self.scr_elapsed_s = score_start_s;
+            return BlockTiming {
+                start_q,
+                end_q,
+                beats_per_sample: host_bps,
+                score_start_s,
+            };
+        }
+
+        // SCR mode (`follow_daw == false`): detect host seeks/loops using host sample
+        // or host-BPM beat discontinuities (NEVER comparing host beats against authored BPM),
+        // and advance score time continuously by elapsed real time `num_samples / host_sr`.
+        let host_jumped = if !self.was_playing || self.was_follow_daw {
+            true
+        } else if let (Some(cur_s), Some(exp_s)) = (pos_samples, self.expected_host_samples) {
+            cur_s.abs_diff(exp_s) > 16
+        } else if let (Some(cur_b), Some(exp_b)) = (finite_beats, self.expected_host_beat) {
+            cur_b + 1e-3 < exp_b || (cur_b - exp_b).abs() > 0.05
+        } else {
+            false
+        };
+
+        if host_jumped {
+            self.scr_elapsed_s = host_time_s();
+        }
+
+        let dt = (num_samples as f64) / safe_sr;
+        let start_s = self.scr_elapsed_s.max(0.0);
+        let end_s = start_s + dt;
+        let start_q = beat_at_s(start_s);
+        let end_q = beat_at_s(end_s).max(start_q);
+        let beats_per_sample = if num_samples > 0 {
+            (end_q - start_q) / (num_samples as f64)
+        } else {
+            let local_bpm = tempo_curve.map_or(safe_scr_bpm, |c| c.bpm_at_beat(start_q));
+            local_bpm / (60.0 * safe_sr)
+        };
+
+        self.scr_elapsed_s = end_s;
+        self.was_playing = true;
+        self.was_follow_daw = false;
+        self.expected_host_samples = pos_samples.map(|s| s.saturating_add(num_samples as i64));
+        self.expected_host_beat = finite_beats.map(|b| b + (num_samples as f64) * host_bps);
+
+        BlockTiming {
+            start_q,
+            end_q,
+            beats_per_sample,
+            score_start_s: start_s,
+        }
+    }
+}
 
 pub struct MaacArranger {
     params: Arc<MaacArrangerParams>,
@@ -30,6 +212,7 @@ pub struct MaacArranger {
     /// retired timeline queue is momentarily full, guaranteeing `Arc<MidiTimeline>`
     /// is never dropped on the DAW audio thread.
     pending_retired_timeline: Option<Arc<MidiTimeline>>,
+    transport_clock: TransportClock,
     host_sample_rate: f64,
 }
 
@@ -91,6 +274,7 @@ impl Default for MaacArranger {
             audio_engine,
             midi_scheduler: MidiOutScheduler::new(),
             pending_retired_timeline: None,
+            transport_clock: TransportClock::new(),
             host_sample_rate: 48_000.0,
         }
     }
@@ -138,12 +322,14 @@ impl Plugin for MaacArranger {
         self.audio_engine
             .set_host_sample_rate(self.host_sample_rate);
         self.midi_scheduler.reset_transport();
+        self.transport_clock.reset();
         true
     }
 
     fn reset(&mut self) {
         self.audio_engine.reset();
         self.midi_scheduler.reset_transport();
+        self.transport_clock.reset();
     }
 
     fn process(
@@ -195,25 +381,25 @@ impl Plugin for MaacArranger {
         );
 
         // Compute exact quarter-note beat window `[block_start_q, block_end_q)` from DAW transport.
-        let active_bpm = if follow_daw {
-            host_bpm
-        } else if eff_bpm.is_finite() && (20.0..=360.0).contains(&eff_bpm) {
+        let fallback_scr_bpm = if eff_bpm.is_finite() && (20.0..=360.0).contains(&eff_bpm) {
             eff_bpm
         } else {
             host_bpm
         };
-        let beats_per_sample = active_bpm / (60.0 * host_sr);
-        let block_start_q = transport
-            .pos_beats()
-            .filter(|b| b.is_finite())
-            .or_else(|| {
-                transport
-                    .pos_samples()
-                    .map(|s| (s.max(0) as f64) * beats_per_sample)
-            })
-            .unwrap_or(0.0)
-            .max(0.0);
-        let block_end_q = block_start_q + (num_samples as f64) * beats_per_sample;
+        let timing = self.transport_clock.advance(
+            playing,
+            follow_daw,
+            num_samples,
+            host_sr,
+            host_bpm,
+            transport.pos_samples(),
+            transport.pos_beats(),
+            self.midi_scheduler.tempo_curve(),
+            fallback_scr_bpm,
+        );
+        let block_start_q = timing.start_q;
+        let block_end_q = timing.end_q;
+        let beats_per_sample = timing.beats_per_sample;
         self.coordinator
             .metrics
             .host_beat_bits
@@ -263,31 +449,34 @@ impl Plugin for MaacArranger {
                 context.send_event(ev);
             });
 
-        // 3. Render transport-synced MaaC stereo audio preview directly into output buffer.
-        let gain = self
-            .params
-            .preview_gain
-            .smoothed
-            .next_step(num_samples as u32);
+        // 3. Render transport-synced MaaC stereo audio preview directly into output buffer
+        // with per-sample smoothed gain and score tempo curve mapping.
         let slices = buffer.as_slice();
         let (peak_l, peak_r) = if slices.len() >= 2 {
             let (left_part, right_part) = slices.split_at_mut(1);
             let out_l = &mut left_part[0][..num_samples];
             let out_r = &mut right_part[0][..num_samples];
-            self.audio_engine.process_stereo(
+            let tempo_curve = self.midi_scheduler.tempo_curve();
+            self.audio_engine.process_stereo_smoothed(
                 playing,
                 audio_enabled,
-                gain,
+                || self.params.preview_gain.smoothed.next(),
                 block_start_q,
+                tempo_curve,
                 out_l,
                 out_r,
             )
-        } else if let Some(mono) = slices.first_mut() {
-            for s in &mut mono[..num_samples] {
-                *s = 0.0;
-            }
-            (0.0, 0.0)
         } else {
+            let _ = self
+                .params
+                .preview_gain
+                .smoothed
+                .next_step(num_samples as u32);
+            if let Some(mono) = slices.first_mut() {
+                for s in &mut mono[..num_samples] {
+                    *s = 0.0;
+                }
+            }
             (0.0, 0.0)
         };
         self.coordinator.metrics.set_peaks(peak_l, peak_r);
@@ -354,6 +543,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use maac_workbench::score::create_starter_project_source;
+    use nih_plug::midi::NoteEvent;
     use nih_plug::params::persist::PersistentField;
 
     use crate::audio_engine::AudioPreviewEngine;
@@ -362,6 +552,7 @@ mod tests {
     use crate::midi_out::{MidiOutScheduler, MidiTimeline, ScheduledMidiNote};
     use crate::poll_midi_timeline_swap;
     use crate::state::{PersistedSessionSlot, PluginSessionState};
+    use crate::TransportClock;
 
     fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
         let start = Instant::now();
@@ -431,11 +622,11 @@ mod tests {
                 &mut out_r,
             );
             max_peak = max_peak.max(pl).max(pr);
-            if max_peak > 1e-4 && blk >= 5 {
+            if max_peak > 1e-4 && blk >= 19 {
                 break;
             }
             blk += 1;
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
             max_peak > 1e-4,
@@ -596,6 +787,7 @@ mod tests {
             Arc::new(MidiTimeline {
                 generation,
                 score_end_q: 4.0,
+                tempo_curve: maac_workbench::score::ScoreTempoCurve::constant(120.0, 48_000.0),
                 events: vec![ScheduledMidiNote {
                     start_q: 0.0,
                     end_q: 1.0,
@@ -680,5 +872,245 @@ mod tests {
         assert!(pending_retired.is_none());
         assert_eq!(sched.current_generation(), 79);
         coord.drain_retired_timelines();
+    }
+
+    #[test]
+    fn scr_mode_runs_smoothly_when_authored_bpm_differs_from_host_bpm() {
+        log::set_max_level(log::LevelFilter::Warn);
+        use std::path::PathBuf;
+
+        use maac::bundle::SourceBundle;
+        use maac::dsp::{BackgroundSession, PlaybackConfig, SessionPolicy};
+        use maac_workbench::score::{compile_score_from_bundle, ScoreTempoCurve};
+
+        use crate::audio_engine::{PlaybackHandle, PlaybackMailbox};
+        use crate::midi_out::{MidiTimeline, ScheduledMidiNote};
+
+        for (authored_bpm, host_bpm) in [(90.0_f64, 120.0_f64), (120.0_f64, 90.0_f64)] {
+            for provide_samples in [true, false] {
+                let host_sr = 48_000.0;
+                let block = 512usize;
+                let curve = ScoreTempoCurve::constant(authored_bpm, 48_000.0);
+
+                // 8 quarter-note beats, 1 note every 0.5 beat (16 notes total) sustaining 0.4q each.
+                let mut notes = Vec::new();
+                for i in 0..16usize {
+                    let start_q = (i as f64) * 0.5;
+                    notes.push(ScheduledMidiNote {
+                        start_q,
+                        end_q: start_q + 0.4,
+                        midi_note: (60 + (i % 8)) as u8,
+                        velocity: 0.8,
+                        channel: 0,
+                    });
+                }
+                let tl = Arc::new(MidiTimeline {
+                    generation: 1,
+                    score_end_q: 8.0,
+                    tempo_curve: curve.clone(),
+                    events: notes,
+                    keyswitches: Vec::new(),
+                    controls: Vec::new(),
+                });
+
+                let mut clock = TransportClock::new();
+                let mut sched = MidiOutScheduler::new();
+                sched.set_timeline(Some(tl));
+
+                // Run long enough to cover all 8 beats at `authored_bpm` plus margin.
+                let total_seconds = (8.5 * 60.0) / authored_bpm;
+                let num_blocks = ((total_seconds * host_sr) / (block as f64)).ceil() as usize;
+                let host_bps = host_bpm / (60.0 * host_sr);
+
+                let mut note_ons: Vec<(u64, u8)> = Vec::new();
+                let mut note_offs: Vec<(u64, u8)> = Vec::new();
+                let mut prev_end_q: Option<f64> = None;
+
+                for blk in 0..num_blocks {
+                    let abs_sample = (blk * block) as i64;
+                    let host_beat = (abs_sample as f64) * host_bps;
+                    let timing = clock.advance(
+                        true,
+                        false, // SCR mode
+                        block,
+                        host_sr,
+                        host_bpm,
+                        provide_samples.then_some(abs_sample),
+                        Some(host_beat),
+                        sched.tempo_curve(),
+                        authored_bpm,
+                    );
+                    if let Some(pe) = prev_end_q {
+                        assert!(
+                            (timing.start_q - pe).abs() < 1e-12,
+                            "SCR mode (authored={authored_bpm}, host={host_bpm}, samples={provide_samples}) gap/overlap at blk {blk}: {} vs {pe}",
+                            timing.start_q
+                        );
+                    }
+                    prev_end_q = Some(timing.end_q);
+
+                    let mut prev_t = 0u32;
+                    sched.process_block(true, timing.start_q, timing.end_q, block, |ev| {
+                        assert!(
+                            ev.timing() >= prev_t,
+                            "non-monotonic MIDI offset in SCR mode"
+                        );
+                        prev_t = ev.timing();
+                        let s = (abs_sample as u64) + u64::from(ev.timing());
+                        match ev {
+                            NoteEvent::NoteOn { note, .. } => note_ons.push((s, note)),
+                            NoteEvent::NoteOff { note, .. } => note_offs.push((s, note)),
+                            _ => {}
+                        }
+                    });
+                }
+
+                // Every single one of the 16 notes must emit ONCE at exact authored-BPM wall time,
+                // with zero drops, zero double-triggers, and zero premature flushes!
+                assert_eq!(
+                    note_ons.len(),
+                    16,
+                    "SCR mode (authored={authored_bpm}, host={host_bpm}, samples={provide_samples}) expected 16 NoteOns, got {}",
+                    note_ons.len()
+                );
+                assert_eq!(
+                    note_offs.len(),
+                    16,
+                    "SCR mode (authored={authored_bpm}, host={host_bpm}, samples={provide_samples}) expected 16 NoteOffs, got {}",
+                    note_offs.len()
+                );
+                for (i, (&(on_s, on_n), &(off_s, off_n))) in
+                    note_ons.iter().zip(note_offs.iter()).enumerate()
+                {
+                    let expected_note = (60 + (i % 8)) as u8;
+                    assert_eq!(on_n, expected_note);
+                    assert_eq!(off_n, expected_note);
+                    let expected_on =
+                        (((i as f64) * 0.5) * 60.0 / authored_bpm * host_sr).round() as u64;
+                    let expected_off =
+                        ((((i as f64) * 0.5) + 0.4) * 60.0 / authored_bpm * host_sr).round() as u64;
+                    assert!(
+                        on_s.abs_diff(expected_on) <= 2,
+                        "SCR note {i} NoteOn sample {on_s} vs expected {expected_on} (authored={authored_bpm}, host={host_bpm})"
+                    );
+                    assert!(
+                        off_s.abs_diff(expected_off) <= 2,
+                        "SCR note {i} NoteOff sample {off_s} vs expected {expected_off} (authored={authored_bpm}, host={host_bpm})"
+                    );
+                }
+
+                // Verify a real host loop back to 0 IS detected and restarts cleanly at beat 0.
+                let loop_timing = clock.advance(
+                    true,
+                    false,
+                    block,
+                    host_sr,
+                    host_bpm,
+                    provide_samples.then_some(0),
+                    Some(0.0),
+                    sched.tempo_curve(),
+                    authored_bpm,
+                );
+                assert!(
+                    loop_timing.start_q.abs() < 1e-12,
+                    "host seek back to 0 must reset SCR playhead to beat 0, got {}",
+                    loop_timing.start_q
+                );
+                let mut loop_evs = Vec::new();
+                sched.process_block(true, loop_timing.start_q, loop_timing.end_q, block, |ev| {
+                    loop_evs.push(ev);
+                });
+                assert!(
+                    loop_evs.iter().any(|e| matches!(
+                        e,
+                        NoteEvent::NoteOn {
+                            timing: 0,
+                            note: 60,
+                            ..
+                        }
+                    )),
+                    "restarting at 0 in SCR mode must immediately trigger beat-0 note"
+                );
+            }
+
+            // Also verify AudioPreviewEngine stays continuous (zero spurious seeks) in SCR mode!
+            let src = create_starter_project_source("scr_audio", authored_bpm);
+            let score = compile_score_from_bundle(
+                PathBuf::from("scr_audio.maac"),
+                PathBuf::from("."),
+                SourceBundle::new("scr_audio.maac", src),
+                None,
+            )
+            .expect("compile SCR starter");
+            let curve = score.tempo_curve();
+            let mut policy = SessionPolicy::new(48_000 * 4);
+            policy.render_threads = Some(1);
+            let session = BackgroundSession::new(&score.plan, &score.limits, policy).unwrap();
+            let playback = session
+                .play(
+                    0,
+                    PlaybackConfig {
+                        lead_frames: 48_000,
+                        chunk_frames: 1_024,
+                        preview_preroll_frames: 4_096,
+                        approximate_start: true,
+                        render_threads: Some(1),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let start = Instant::now();
+            while playback.status().buffered_frames < 8_192
+                && start.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+
+            let mailbox = Arc::new(PlaybackMailbox::new());
+            mailbox.publish(PlaybackHandle {
+                playback,
+                score_rate_hz: f64::from(score.sample_rate_hz),
+                total_frames: score.total_frames,
+                effective_bpm: score.effective_bpm,
+                generation: 1,
+            });
+            let mut engine = AudioPreviewEngine::new(mailbox);
+            engine.set_host_sample_rate(48_000.0);
+            let mut clock = TransportClock::new();
+            let mut out_l = vec![0.0_f32; 512];
+            let mut out_r = vec![0.0_f32; 512];
+            let host_bps = host_bpm / (60.0 * 48_000.0);
+            let mut max_peak = 0.0_f32;
+
+            for blk in 0..40 {
+                let s = (blk * 512) as i64;
+                let timing = clock.advance(
+                    true,
+                    false,
+                    512,
+                    48_000.0,
+                    host_bpm,
+                    Some(s),
+                    Some((s as f64) * host_bps),
+                    Some(&curve),
+                    authored_bpm,
+                );
+                let (pl, pr) = engine.process_stereo_smoothed(
+                    true,
+                    true,
+                    || 1.0,
+                    timing.start_q,
+                    Some(&curve),
+                    &mut out_l,
+                    &mut out_r,
+                );
+                max_peak = max_peak.max(pl).max(pr);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                max_peak > 1e-4,
+                "SCR audio preview (authored={authored_bpm}, host={host_bpm}) must be audible, got peak={max_peak}"
+            );
+        }
     }
 }
