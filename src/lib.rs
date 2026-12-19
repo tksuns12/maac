@@ -90,6 +90,8 @@ pub mod semantic;
 pub mod sfx_export;
 pub mod stdlib;
 mod succession;
+#[cfg(feature = "native")]
+pub mod sync_imports;
 pub mod syntax;
 pub mod synth;
 pub mod takes;

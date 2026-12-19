@@ -2,6 +2,8 @@
 
 Bring MaaC's plain-text score engine and objective BS.1770 / 10-octave mixing telemetry directly inside your existing DAW (**REAPER**, **Logic Pro**, **GarageBand**, **Ableton Live**, **FL Studio**, **Bitwig Studio**, **Cubase**).
 
+Both plugins are **authoring-time DAW tools**: compose and mix with your real VST3/CLAP/AUv2 instruments and effects inside your DAW, then bounce ordinary `.ogg` / `.wav` loops or stems for your game or video (nothing runs or ships inside your game engine).
+
 | Plugin | Role | Formats | Latency |
 | --- | --- | --- | --- |
 | **`MaaC Arranger`** | Plain-Text Score DAW Instrument + Multi-Channel MIDI Out + Native MIDI Clip Drag-and-Drop | **CLAP**, **VST3**, **AUv2** (macOS) | 0 samples (beat-locked) |

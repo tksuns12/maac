@@ -335,6 +335,11 @@ impl Declared {
             source: None,
         }
     }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn hash_span(&self) -> crate::diagnostic::Span {
+        self.hash.span()
+    }
 }
 
 /// Locate unlocated failures about a declaration: hash failures at its `hash`

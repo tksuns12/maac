@@ -29,19 +29,28 @@ for **REAPER, Logic Pro, Ableton Live, FL Studio, Bitwig, and Cubase**.
 MaaC is a plain-text score language, an offline Rust compiler and synthesizer
 (`maac`), and two native DAW plugins ([**`MaaC Arranger`** and
 **`MaaC Listen`**](docs/plugins.md)). You write notes, chords, grooves,
-instruments, and mixing graphs in `.maac` source; `maac` checks the score,
-compiles an inspectable performance plan, and renders deterministic WAV audio
-with no sample downloads and no network calls.
+instruments, and full mixing graphs (parametric EQ, compression, sidechain
+ducking, send buses, reverb, and true-peak limiting) in `.maac` source; `maac`
+checks the score, compiles an inspectable performance plan, and renders
+deterministic WAV or Ogg Vorbis audio with no sample downloads and no network
+calls.
+
+For production instruments, **`MaaC Arranger`** runs **at authoring time**
+inside your DAW (driving Kontakt, BBC Symphony Orchestra, Serum, Dexed, or your
+existing mix bus) so you bounce standard `.ogg` / `.wav` loops and stems to
+ship in your game or video — you never ship VSTs or a custom audio runtime in
+your build.
 
 There is no AI model built into MaaC. Scores are plain text with exact rational
-timing, so you can track them in Git, edit them in any text editor, drive
-external DAW instruments over MIDI, and inspect mixes in objective numbers via
-**`maac analyze`** (offline) or **`MaaC Listen` + `maac listen`** (live inside
-your DAW: bar-by-bar LUFS, true peak, 10-octave spectra, stereo phase, buried
-notes, and cross-bus frequency clashes). Because both the score and the audio
-measurements are plain text and JSON, the same workflow also pairs cleanly with
-scripts or external coding assistants (`Claude`, `Codex`, `Gemini`, etc.) if you
-use them.
+timing, so you can track them in Git, share common themes across variants with
+`library`/`import` + `maac sync-imports`, edit them in any text editor, and
+inspect mixes in objective numbers via **`maac analyze`** (offline) or
+**`MaaC Listen` + `maac listen`** (live inside your DAW: bar-by-bar LUFS, true
+peak, 10-octave spectra, stereo phase, buried notes, and cross-bus frequency
+clashes). Because both the score/mix graph and the acoustic measurements are
+plain text and JSON, the same edit-measure-refine loop pairs cleanly with
+scripts or external coding assistants (`Claude`, `Codex`, `Gemini`, etc.) if
+you use them.
 
 **Status:** experimental, version 0.13.0. Tested on macOS, Linux, and Windows,
 with prebuilt CLI binaries and DAW plugins for all three. The
@@ -50,8 +59,10 @@ with prebuilt CLI binaries and DAW plugins for all three. The
 ## Use inside your DAW
 
 You do not have to leave your DAW or give up Kontakt, BBC Symphony Orchestra,
-Serum, or your mix bus. MaaC ships two lightweight native plugins (**CLAP**,
-**VST3**, and Apple `auval`-validated macOS **AUv2**; full setup in
+Serum, or your mix bus — and if you make games, plugins stay strictly at
+**authoring time** in your DAW while your build ships ordinary `.ogg` / `.wav`
+loops and stems. MaaC ships two lightweight native plugins (**CLAP**, **VST3**,
+and Apple `auval`-validated macOS **AUv2**; full setup in
 [docs/plugins.md](docs/plugins.md)):
 
 ### 1. `MaaC Listen` + `maac listen`: Live Mix Telemetry (works on *any* DAW project)
@@ -357,6 +368,15 @@ samples via `--disk-media`):
 ```sh
 maac import-soundfont GeneralUser.sf2 --list-presets
 maac import-soundfont GeneralUser.sf2 --bank 0 --program 0 --disk-media -o my_project/
+```
+
+Share a base theme `library` across seasonal or combat variants (`town_morning.maac`,
+`town_winter.maac`, etc.) and propagate edits to all pinned `import` and asset
+hashes in one pass (or verify freshness in CI with `--check`):
+
+```sh
+maac sync-imports .
+maac sync-imports --check .
 ```
 
 Browse built-in instruments and their controls:

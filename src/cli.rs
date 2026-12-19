@@ -252,6 +252,18 @@ pub enum Command {
     },
     /// Compute the canonical SHA-256 pin for a bounded local file.
     Hash { input: PathBuf },
+    /// Recompute and update SHA-256 `hash` pins for local `import` and asset
+    /// declarations across one or more `.maac` files or a project directory.
+    SyncImports {
+        /// `.maac` file(s) or project directory(ies) to sync (defaults to `.`).
+        inputs: Vec<PathBuf>,
+        /// Verify pins without modifying files; exit non-zero (`E_HASH`) if any pin is stale.
+        #[arg(long)]
+        check: bool,
+        /// Root used to resolve project-relative imports and assets.
+        #[arg(long)]
+        project_root: Option<PathBuf>,
+    },
     /// List embedded instruments, or describe one export with a runnable example.
     Instruments {
         name: Option<String>,
@@ -894,6 +906,8 @@ pub struct ArtifactCommandResult {
     midi_import: Option<MidiImportCliReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     init: Option<InitCliReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync_imports: Option<crate::sync_imports::SyncImportsReport>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1527,6 +1541,7 @@ pub fn execute_artifact_with_range(
         sfx_export: counts.sfx_export,
         midi_import: counts.midi_import,
         init: counts.init,
+        sync_imports: counts.sync_imports,
     })
 }
 
@@ -1561,6 +1576,7 @@ fn execute_disk_media(
             sfx_export: None,
             midi_import: None,
             init: None,
+            sync_imports: None,
         });
     }
     let (input, project_root, profile) = match command {
@@ -1654,6 +1670,7 @@ fn execute_disk_media(
             sfx_export: None,
             midi_import: None,
             init: None,
+            sync_imports: None,
         });
     }
     let limits = profile.limits();
@@ -1836,7 +1853,20 @@ fn execute_disk_media(
         sfx_export: None,
         midi_import: None,
         init: None,
+        sync_imports: None,
     })
+}
+
+fn short_pin_display(hash: &str) -> String {
+    if hash.is_empty() {
+        return "(empty)".to_owned();
+    }
+    if let Some(hex) = hash.strip_prefix("sha256:") {
+        if hex.len() > 12 {
+            return format!("sha256:{}...", &hex[..12]);
+        }
+    }
+    hash.to_owned()
 }
 
 /// A short text summary: findings first, then the output per section.
@@ -2120,6 +2150,7 @@ struct EventCounts {
     sfx_export: Option<crate::sfx_export::SfxExportReport>,
     midi_import: Option<MidiImportCliReport>,
     init: Option<InitCliReport>,
+    sync_imports: Option<crate::sync_imports::SyncImportsReport>,
 }
 impl EventCounts {
     fn record(&mut self, plan: &PlanArtifact) {
@@ -2702,6 +2733,71 @@ fn execute_impl(
         Command::Hash { input } => {
             let bytes = read_bounded(input)?;
             Ok(CommandResult::hash(input, sha256_digest(&bytes)))
+        }
+        Command::SyncImports {
+            inputs,
+            check,
+            project_root,
+        } => {
+            let report = crate::sync_imports::sync_imports(
+                inputs,
+                crate::sync_imports::SyncImportsOptions {
+                    project_root: project_root.as_deref(),
+                    check_only: *check,
+                },
+            )
+            .map_err(|error| CliError::from_diagnostics(&error))?;
+            if *check && report.pins_updated > 0 {
+                let mut detail = format!(
+                    "{} stale pin{} in {} file{}; run `maac sync-imports` to update:",
+                    report.pins_updated,
+                    if report.pins_updated == 1 { "" } else { "s" },
+                    report.files_updated,
+                    if report.files_updated == 1 { "" } else { "s" },
+                );
+                for update in &report.updates {
+                    detail.push_str(&format!(
+                        "\n  {}: {} `{}` ({}) expected {}, actual {}",
+                        update.file,
+                        update.kind,
+                        update.alias,
+                        update.target,
+                        short_pin_display(&update.old_hash),
+                        short_pin_display(&update.new_hash),
+                    ));
+                }
+                return Err(CliError::new("E_HASH", detail));
+            }
+            let input_label = if inputs.is_empty() {
+                ".".to_owned()
+            } else if inputs.len() == 1 {
+                inputs[0].display().to_string()
+            } else {
+                inputs
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            counts.sync_imports = Some(report);
+            Ok(CommandResult {
+                ok: true,
+                command: "sync-imports".into(),
+                input: input_label,
+                output: None,
+                format: None,
+                notes: None,
+                frames: None,
+                digest: None,
+                exports: None,
+                catalog: None,
+                instrument: None,
+                kit: None,
+                library: None,
+                libraries: None,
+                delivery: None,
+                freeze: None,
+            })
         }
         Command::Module { command } => match command {
             ModuleCommand::Export {
@@ -4514,6 +4610,7 @@ fn execute_checked_patch(
         sfx_export: None,
         midi_import: None,
         init: None,
+        sync_imports: None,
     })
 }
 
@@ -5043,6 +5140,44 @@ pub fn format_human_artifact(result: &ArtifactCommandResult) -> String {
         out.push_str(&format!(
             "\n\nNext:\n  maac build {dest} --profile song -o out.wav"
         ));
+        return out;
+    }
+    if let Some(sync) = &result.sync_imports {
+        if sync.pins_updated == 0 {
+            return format!(
+                "sync-imports: all {} pin{} across {} file{} are up to date",
+                sync.pins_checked,
+                if sync.pins_checked == 1 { "" } else { "s" },
+                sync.files_scanned,
+                if sync.files_scanned == 1 { "" } else { "s" },
+            );
+        }
+        let mut out = format!(
+            "sync-imports: updated {} pin{} across {} file{} (checked {} file{}, {} pin{} total)",
+            sync.pins_updated,
+            if sync.pins_updated == 1 { "" } else { "s" },
+            sync.files_updated,
+            if sync.files_updated == 1 { "" } else { "s" },
+            sync.files_scanned,
+            if sync.files_scanned == 1 { "" } else { "s" },
+            sync.pins_checked,
+            if sync.pins_checked == 1 { "" } else { "s" },
+        );
+        let mut current_file: Option<&str> = None;
+        for update in &sync.updates {
+            if current_file != Some(update.file.as_str()) {
+                out.push_str(&format!("\n  {}", update.file));
+                current_file = Some(update.file.as_str());
+            }
+            out.push_str(&format!(
+                "\n    {} {} -> {} ({} -> {})",
+                update.kind,
+                update.alias,
+                update.target,
+                short_pin_display(&update.old_hash),
+                short_pin_display(&update.new_hash),
+            ));
+        }
         return out;
     }
     if let Some(init) = &result.init {

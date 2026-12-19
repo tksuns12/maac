@@ -28,6 +28,7 @@ language.
 | `maac export-midi [INPUT] -o OUTPUT [--split-tracks] [--track ID]... [--articulation-map FILE] [--articulation TRACK=MAP[:TECHNIQUE]]... [--no-expression] [--plan] [--force] [--project-root ROOT] [--profile default\|song]` | Export a composition or retained plan to Format 1 `.mid` (with `CC1`/`CC11`/`CC74` expression, 14-bit Pitch Bend, keyswitches / UACC `CC32` when bound, and tempo ramps unless `--no-expression`); `--split-tracks` writes one numbered `.mid` per track into `OUTPUT` directory |
 | `maac listen [--session-dir DIR] [--bars FIRST-LAST] [--save-baseline [NAME] \| --diff [NAME] \| --clear-baseline [NAME]]` | Read live multi-bus DAW telemetry published by `MaaC Listen` FX plugins, or pin and compare Before/After mix baseline snapshots |
 | `maac hash FILE` | Print the `sha256:` pin for the file's exact bytes without writing a file |
+| `maac sync-imports [INPUT]... [--check] [--project-root ROOT]` | Recompute and update SHA-256 `hash` pins for local `import` and asset declarations bottom-up across files or a directory (defaults to `.`); `--check` verifies without modifying files and exits `E_HASH` if stale |
 
 
 `patch` accepts a MaaC source file and an exact Protocol 2 transaction. The transaction
@@ -191,8 +192,15 @@ resolution. Contained relative and absolute symlinks remain supported.
 
 Source, plan, and `hash` inputs use a 4 MiB per-file bound. In human mode,
 `maac hash FILE` writes one copy-ready `sha256:` line. With `--json`, the same
-value is the `digest` field. Failed output writes do not publish partial
-destinations. Compilation validates source and schedules; rendering can
+value is the `digest` field. `maac sync-imports` updates local `import`,
+`sample`, `wavetable`, and `asset` SHA-256 pins (including empty `hash = ""`
+placeholders) in bottom-up topological order so transitive library chains and
+shared-theme variants converge in a single pass; it edits only the quoted
+`hash` string spans (preserving comments, whitespace, and line endings
+byte-for-byte), validates every edited file before publishing any write
+atomically, refuses import cycles and project-root escapes, and accepts
+`--check` for dry-run CI verification. Failed output writes do not publish
+partial destinations. Compilation validates source and schedules; rendering can
 additionally fail for runtime voice capacity, nonfinite DSP results, export
 overload, or I/O errors.
 

@@ -498,6 +498,64 @@ impl ProjectRoot {
             pinned_resolution: true,
         })
     }
+
+    pub(crate) fn canonical_path(&self) -> &Path {
+        &self.canonical
+    }
+}
+
+pub(crate) fn open_contained_file(
+    root: &ProjectRoot,
+    logical_path: &str,
+    label: &str,
+    code: DiagnosticCode,
+) -> Result<File, Diagnostics> {
+    contained_file(root, logical_path, label, code)
+}
+
+pub(crate) fn resolve_contained_disk_path(
+    root: &ProjectRoot,
+    logical_path: &str,
+    label: &str,
+    code: DiagnosticCode,
+) -> Result<PathBuf, Diagnostics> {
+    let candidate = logical_path
+        .split('/')
+        .fold(root.canonical.clone(), |path, component| {
+            path.join(component)
+        });
+    let canonical = canonicalize(&candidate, &format!("{label} `{logical_path}`"), code)?;
+    ensure_contained(
+        &root.canonical,
+        &canonical,
+        &format!("{label} `{logical_path}`"),
+        code,
+    )?;
+    let metadata = std::fs::metadata(&canonical).map_err(|failure| {
+        error(
+            code,
+            format!("cannot inspect {label} `{logical_path}`: {failure}"),
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(error(
+            code,
+            format!("{label} `{logical_path}` is not a regular file"),
+        ));
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn read_bounded_source(file: File, logical_path: &str) -> Result<Vec<u8>, Diagnostics> {
+    read_bounded(file, logical_path, "source")
+}
+
+pub(crate) fn logical_path_under_root(
+    root: &Path,
+    candidate: &Path,
+    canonical: &Path,
+) -> Result<String, Diagnostics> {
+    logical_entry_path(root, candidate, canonical)
 }
 
 fn contained_file(

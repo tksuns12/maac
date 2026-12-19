@@ -29,6 +29,11 @@ impl Location {
         }
     }
 
+    #[cfg(feature = "native")]
+    pub(crate) fn span(&self) -> Span {
+        self.span
+    }
+
     /// A child object of this object, spanning its kind keyword.
     pub(crate) fn child(&self, child: &Object) -> Self {
         let mut object = self.object.clone();

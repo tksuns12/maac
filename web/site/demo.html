@@ -93,7 +93,7 @@
             <h1 class="boot-title">MaaC Game Audio Arcade</h1>
             <p class="boot-sub">
               Every track across all <strong>4 playable game genres</strong> is scored in plain-text <code>.maac</code> code —
-              played through real <strong>Studio External Plugins</strong> (Spitfire BBCSO Discover, Dexed FM, Apple DLS) by default,
+              defaulting to ordinary audio loops bounced at authoring time through real <strong>Studio DAW Plugins</strong> (Spitfire BBCSO Discover, Dexed FM, Apple DLS — never shipped in your game build),
               with 1-click toggle to live <strong>WebAssembly synth</strong>, <strong>.sf2 SoundFont</strong>, <strong>Web MIDI Out</strong>, and <strong>WAM2</strong> plugins.
             </p>
             <div class="boot-badges">
@@ -217,7 +217,7 @@
             </div>
 
             <div class="ext-footnote" id="demoExtFootnote">
-              Studio Plugins mode plays the exact <code>.maac</code> scores rendered via Spitfire BBCSO Discover, Dexed FM, and Apple DLS. Drop any local <code>.sf2</code> SoundFont here to swap instruments right inside WebAssembly, or route live Web MIDI Out to your DAW!
+              Studio Plugins mode plays normal audio loops bounced at authoring time from these exact <code>.maac</code> scores via Spitfire BBCSO Discover, Dexed FM, and Apple DLS (your game ships standard <code>.ogg</code>/<code>.wav</code> files, never VSTs). Drop any local <code>.sf2</code> SoundFont here to swap instruments right inside WebAssembly, or route live Web MIDI Out to your DAW!
             </div>
           </div>
           <div class="panel-footer">

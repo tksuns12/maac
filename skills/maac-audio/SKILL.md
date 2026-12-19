@@ -19,7 +19,8 @@ expressive Format 1 MIDI.
 ## Prerequisites
 
 Verify `maac` is installed (latest release recommended for `maac init`
-embedded starter templates, `maac watch` live auto-rebuild & telemetry,
+embedded starter templates, `maac sync-imports` multi-variant SHA-256 pin sync,
+`maac watch` live auto-rebuild & telemetry,
 `maac import-midi` `.mid` -> `.maac` import, `maac import-soundfont`
 `.sf2`/`.sfz` CLI import, `maac export-sfx` batch region slicing/trimming/variations,
 pure-Rust `--format ogg` with `LOOPSTART`/`LOOPLENGTH` loop tags, `--loop-wrap`
@@ -87,6 +88,13 @@ Common non-destructive tweak patterns:
   with its own `voicings`. Compare
   [game-bgm-base.maac](./examples/game-bgm-base.maac) vs
   [game-bgm-christmas.maac](./examples/game-bgm-christmas.maac).
+- **Shared theme across multiple variant files (`library` + `import`):** put
+  reusable patterns/instruments in `shared/theme.maac` (`library`) and import it
+  from `town_morning.maac`, `town_winter.maac`, `town_night.maac` (new imports
+  can start with `hash = ""`). Whenever you edit the shared theme or a local
+  audio asset, run `maac sync-imports .` to refresh all pinned SHA-256 hashes
+  bottom-up across every variant in one pass (use `maac sync-imports --check .`
+  for a dry-run check).
 - **Clear space for video narration / dialogue (e.g., bars 5–8):** split a
   `place` around the dialogue window (or omit drums/lead during those bars) or
   automate a bus `core.gain/1` down during `[16q, 32q]`.
