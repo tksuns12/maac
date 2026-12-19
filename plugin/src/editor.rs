@@ -22,7 +22,7 @@ use nih_plug_egui::egui::{
 use nih_plug_egui::{create_egui_editor, EguiState};
 
 use crate::coordinator::{
-    AbReviewUi, CoordinatorCmd, PluginCoordinator, TrackClipPreview, UiSnapshot,
+    AbReviewUi, CoordinatorCmd, LiveUiTelemetry, PluginCoordinator, TrackClipPreview, UiSnapshot,
 };
 use crate::drag_out::start_native_file_drag;
 use crate::MaacArrangerParams;
@@ -191,6 +191,8 @@ struct EditorUiState {
     local_notice: Option<String>,
     selected_agent_idx: usize,
     file_dialogs: FileDialogDispatcher,
+    cached_artic_ver: u64,
+    cached_artic_maps: Arc<Vec<ArticulationMap>>,
 }
 
 impl Default for EditorUiState {
@@ -202,6 +204,8 @@ impl Default for EditorUiState {
             local_notice: None,
             selected_agent_idx: 0,
             file_dialogs: FileDialogDispatcher::default(),
+            cached_artic_ver: u64::MAX,
+            cached_artic_maps: Arc::new(Vec::new()),
         }
     }
 }
@@ -219,12 +223,19 @@ pub fn create_editor(
             apply_hardware_theme(egui_ctx);
         },
         move |egui_ctx, setter, ui_state| {
-            egui_ctx.request_repaint_after(std::time::Duration::from_millis(40));
             ui_state
                 .file_dialogs
                 .apply_pending_notices(&mut ui_state.local_notice);
 
-            let snap = coordinator.snapshot();
+            let snap = coordinator.snapshot_arc();
+            let live = coordinator.live_telemetry(snap.capture_note_count);
+            let active_ui = live.host_playing
+                || live.capture_armed
+                || snap.ai_running
+                || live.peak_l > 1e-4
+                || live.peak_r > 1e-4;
+            let repaint_ms = if active_ui { 40 } else { 200 };
+            egui_ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
 
             if let Some(pref) = &snap.session.selected_agent_bin {
                 if let Some(pos) = snap
@@ -285,7 +296,7 @@ pub fn create_editor(
                         .inner_margin(Margin::symmetric(14, 0)),
                 )
                 .show(egui_ctx, |ui| {
-                    render_top_console(ui, &snap, &params, setter, &coordinator, ui_state);
+                    render_top_console(ui, &snap, &live, &params, setter, &coordinator, ui_state);
                     draw_bottom_hairline(ui, HAIRLINE);
                 });
 
@@ -298,7 +309,7 @@ pub fn create_editor(
                         .inner_margin(Margin::symmetric(14, 0)),
                 )
                 .show(egui_ctx, |ui| {
-                    render_utility_strip(ui, &snap, &coordinator, ui_state);
+                    render_utility_strip(ui, &snap, &live, &coordinator, ui_state);
                     draw_bottom_hairline(ui, HAIRLINE_SOFT);
                 });
 
@@ -312,7 +323,7 @@ pub fn create_editor(
                 }))
                 .show(egui_ctx, |ui| {
                     draw_top_hairline(ui, HAIRLINE);
-                    render_bottom_console(ui, &snap, &coordinator, ui_state);
+                    render_bottom_console(ui, &snap, &live, &coordinator, ui_state);
                 });
 
             // 4. Center Track Clips Deck (fills all remaining space cleanly)
@@ -334,7 +345,7 @@ pub fn create_editor(
                         ui.add_space(6.0);
                     }
 
-                    render_track_deck(ui, &snap, &coordinator, ui_state);
+                    render_track_deck(ui, &snap, &live, &coordinator, ui_state);
                 });
         },
     )
@@ -343,6 +354,7 @@ pub fn create_editor(
 fn render_top_console(
     ui: &mut egui::Ui,
     snap: &UiSnapshot,
+    live: &LiveUiTelemetry,
     params: &Arc<MaacArrangerParams>,
     setter: &ParamSetter,
     coord: &Arc<PluginCoordinator>,
@@ -469,7 +481,7 @@ fn render_top_console(
                 led_resp.on_hover_text(tip);
 
                 // 14-segment stereo LED peak meter
-                paint_led_meter(ui, snap.peak_l, snap.peak_r);
+                paint_led_meter(ui, live.peak_l, live.peak_r);
 
                 // Flat recessed dB gain fader bar (replaces stock egui ball slider).
                 // Open one DAW automation/undo gesture per drag (`drag_started`..`drag_stopped`)
@@ -544,7 +556,7 @@ fn render_top_console(
                 }
 
                 let shown_bpm = if follow {
-                    snap.host_bpm
+                    live.host_bpm
                 } else {
                     snap.authored_bpm
                 };
@@ -574,6 +586,7 @@ fn render_top_console(
 fn render_utility_strip(
     ui: &mut egui::Ui,
     snap: &UiSnapshot,
+    live: &LiveUiTelemetry,
     coord: &Arc<PluginCoordinator>,
     ui_state: &mut EditorUiState,
 ) {
@@ -583,19 +596,19 @@ fn render_utility_strip(
 
             // Tactile REC MELODY hardware button
             let (rec_rect, rec_resp) = ui.allocate_exact_size(
-                vec2(if snap.capture_armed { 142.0 } else { 126.0 }, 22.0),
+                vec2(if live.capture_armed { 142.0 } else { 126.0 }, 22.0),
                 Sense::click(),
             );
             {
                 let p = ui.painter();
-                let bg = if snap.capture_armed {
+                let bg = if live.capture_armed {
                     RED
                 } else if rec_resp.hovered() {
                     KEYCAP_HOVER
                 } else {
                     KEYCAP
                 };
-                let stroke_col = if snap.capture_armed { RED } else { HAIRLINE };
+                let stroke_col = if live.capture_armed { RED } else { HAIRLINE };
                 p.rect_filled(rec_rect, 3.0, bg);
                 p.rect_stroke(
                     rec_rect,
@@ -604,7 +617,7 @@ fn render_utility_strip(
                     StrokeKind::Inside,
                 );
                 let icon_c = pos2(rec_rect.left() + 12.0, rec_rect.center().y);
-                if snap.capture_armed {
+                if live.capture_armed {
                     p.rect_filled(
                         Rect::from_center_size(icon_c, vec2(6.5, 6.5)),
                         1.0,
@@ -613,7 +626,7 @@ fn render_utility_strip(
                     p.text(
                         pos2(rec_rect.left() + 22.0, rec_rect.center().y),
                         Align2::LEFT_CENTER,
-                        format!("STOP & SAVE ({})", snap.capture_note_count),
+                        format!("STOP & SAVE ({})", live.capture_note_count),
                         FontId::proportional(10.5),
                         Color32::WHITE,
                     );
@@ -634,7 +647,7 @@ fn render_utility_strip(
                 )
                 .clicked()
             {
-                if snap.capture_armed {
+                if live.capture_armed {
                     coord.send(CoordinatorCmd::StopCaptureAndSave);
                 } else {
                     coord.send(CoordinatorCmd::StartCapture);
@@ -915,6 +928,7 @@ fn render_error_strip(ui: &mut egui::Ui, err: &str) {
 fn render_track_deck(
     ui: &mut egui::Ui,
     snap: &UiSnapshot,
+    live: &LiveUiTelemetry,
     coord: &Arc<PluginCoordinator>,
     ui_state: &mut EditorUiState,
 ) {
@@ -967,8 +981,8 @@ fn render_track_deck(
     ui.add_space(4.0);
 
     let span_q = (snap.score_end_q - snap.score_start_q).max(1.0);
-    let playhead_frac = if snap.host_playing || snap.host_beat_q > 0.0 {
-        Some(((snap.host_beat_q - snap.score_start_q) / span_q).clamp(0.0, 1.0) as f32)
+    let playhead_frac = if live.host_playing || live.host_beat_q > 0.0 {
+        Some(((live.host_beat_q - snap.score_start_q) / span_q).clamp(0.0, 1.0) as f32)
     } else {
         None
     };
@@ -1015,6 +1029,15 @@ fn render_track_deck(
 
                     let empty_preview = TrackClipPreview::default();
                     let row_h = ((deck_h / snap.tracks.len() as f32).clamp(38.0, 46.0)).floor();
+
+                    // Hoist & cache articulation map list outside the per-track loop.
+                    if ui_state.cached_artic_ver != snap.snapshot_ver {
+                        ui_state.cached_artic_maps = Arc::new(all_articulation_maps(
+                            &snap.session.custom_articulation_maps,
+                        ));
+                        ui_state.cached_artic_ver = snap.snapshot_ver;
+                    }
+                    let available_maps = Arc::clone(&ui_state.cached_artic_maps);
 
                     for (idx, tr) in snap.tracks.iter().enumerate() {
                         let lane_col = LANE_COLORS[idx % LANE_COLORS.len()];
@@ -1152,8 +1175,6 @@ fn render_track_deck(
                             });
 
                         // 3b. Articulation / Keyswitch map selector (melodic tracks)
-                        let available_maps =
-                            all_articulation_maps(&snap.session.custom_articulation_maps);
                         let current_artic = snap.session.track_articulations.get(&tr.name);
                         let artic_label = format_artic_badge(current_artic, &available_maps);
                         let artic_resp = egui::ComboBox::from_id_salt(("midi_artic", &tr.name))
@@ -1175,7 +1196,7 @@ fn render_track_deck(
                                     ));
                                 }
                                 ui.separator();
-                                for map in &available_maps {
+                                for map in available_maps.iter() {
                                     let is_auto_sel = current_artic.is_some_and(|b| {
                                         b.map_id.eq_ignore_ascii_case(&map.id)
                                             && b.fixed_articulation.is_none()
@@ -1299,6 +1320,7 @@ fn render_track_deck(
 fn render_bottom_console(
     ui: &mut egui::Ui,
     snap: &UiSnapshot,
+    live: &LiveUiTelemetry,
     coord: &Arc<PluginCoordinator>,
     ui_state: &mut EditorUiState,
 ) {
@@ -1409,12 +1431,12 @@ fn render_bottom_console(
     // Quiet monochrome hardware status rail
     ui.horizontal(|ui| {
         let bar_q = f64::from(snap.meter_num.max(1)) * (4.0 / f64::from(snap.meter_den.max(1)));
-        let bar = (snap.host_beat_q / bar_q).floor() as u64 + 1;
-        let beat = (snap.host_beat_q % bar_q).floor() as u64 + 1;
+        let bar = (live.host_beat_q / bar_q).floor() as u64 + 1;
+        let beat = (live.host_beat_q % bar_q).floor() as u64 + 1;
 
         let (tri_rect, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
         let p = ui.painter();
-        if snap.host_playing {
+        if live.host_playing {
             p.add(egui::Shape::convex_polygon(
                 vec![
                     pos2(tri_rect.left() + 1.0, tri_rect.top() + 2.0),
@@ -1447,7 +1469,7 @@ fn render_bottom_console(
             RichText::new(format!("BAR {bar}.{beat}"))
                 .monospace()
                 .size(10.0)
-                .color(if snap.host_playing { AMBER } else { TEXT_MID }),
+                .color(if live.host_playing { AMBER } else { TEXT_MID }),
         );
         paint_v_divider(ui, 10.0);
 

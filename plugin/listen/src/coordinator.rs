@@ -1,6 +1,7 @@
 //! Lock-free audio tap queue, background streaming analyzer worker, multi-bus
 //! IPC hub synchronization, reference WAV loading, and AI mixing advisor runner.
 
+use std::mem::MaybeUninit;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -13,29 +14,82 @@ use maac_workbench::agent::{detect_local_agents, run_cli_agent_prompt, DetectedA
 use maac_workbench::listen::{
     analyze_reference_wav, build_mix_advisor_prompt_with_diff, compute_mix_diff,
     default_listen_dir, format_mix_diff_markdown, format_mix_report_markdown,
-    load_baseline_snapshot, publish_and_merge_session, remove_baseline_snapshot,
-    remove_bus_snapshot, save_baseline_snapshot, BusRole, BusTelemetrySnapshot,
-    MixBaselineSnapshot, MixDiffReport, MixSessionReport, ReferencePreset, ReferenceProfile,
-    StreamingMixMeter,
+    remove_baseline_snapshot, remove_bus_snapshot, save_baseline_snapshot, BusRole,
+    BusTelemetrySnapshot, ListenIpcCache, MixBaselineSnapshot, MixDiffReport, MixSessionReport,
+    ReferencePreset, ReferenceProfile, StreamingMixMeter,
 };
 
 use crate::state::{claim_unique_bus_id, BusIdLease, ListenPluginState, PersistedListenSlot};
 
-pub const TAP_CHUNK_FRAMES: usize = 512;
-const TAP_QUEUE_CAPACITY: usize = 128;
+pub const TAP_CHUNK_FRAMES: usize = 128;
+const TAP_QUEUE_CAPACITY: usize = 512;
 
 /// Fixed-size stack-allocated audio chunk pushed from the real-time audio
-/// thread into `ArrayQueue` with zero heap allocations.
+/// thread into `ArrayQueue` with zero heap allocations and no tail zeroing.
 pub struct AudioTapPacket {
-    pub frames: usize,
+    frames: usize,
     pub sample_rate: u32,
     pub playing: bool,
     pub start_beat_q: f64,
     pub bpm: f64,
     pub meter_num: u32,
     pub meter_den: u32,
-    pub left: [f32; TAP_CHUNK_FRAMES],
-    pub right: [f32; TAP_CHUNK_FRAMES],
+    left: [MaybeUninit<f32>; TAP_CHUNK_FRAMES],
+    right: [MaybeUninit<f32>; TAP_CHUNK_FRAMES],
+}
+
+impl AudioTapPacket {
+    /// Construct a tap packet copying only `frames = left_src.len().min(right_src.len()).min(TAP_CHUNK_FRAMES)`
+    /// without zero-initializing unused tail elements.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_slices(
+        left_src: &[f32],
+        right_src: &[f32],
+        sample_rate: u32,
+        playing: bool,
+        start_beat_q: f64,
+        bpm: f64,
+        meter_num: u32,
+        meter_den: u32,
+    ) -> Self {
+        let frames = left_src.len().min(right_src.len()).min(TAP_CHUNK_FRAMES);
+        let mut left = [const { MaybeUninit::uninit() }; TAP_CHUNK_FRAMES];
+        let mut right = [const { MaybeUninit::uninit() }; TAP_CHUNK_FRAMES];
+        for (dst, &s) in left[..frames].iter_mut().zip(&left_src[..frames]) {
+            dst.write(s);
+        }
+        for (dst, &s) in right[..frames].iter_mut().zip(&right_src[..frames]) {
+            dst.write(s);
+        }
+        Self {
+            frames,
+            sample_rate,
+            playing,
+            start_beat_q,
+            bpm,
+            meter_num,
+            meter_den,
+            left,
+            right,
+        }
+    }
+
+    #[inline]
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    #[inline]
+    pub fn left_samples(&self) -> &[f32] {
+        // SAFETY: `from_slices` initializes `self.left[..self.frames]` and clamps `self.frames <= TAP_CHUNK_FRAMES`.
+        unsafe { std::slice::from_raw_parts(self.left.as_ptr().cast::<f32>(), self.frames) }
+    }
+
+    #[inline]
+    pub fn right_samples(&self) -> &[f32] {
+        // SAFETY: `from_slices` initializes `self.right[..self.frames]` and clamps `self.frames <= TAP_CHUNK_FRAMES`.
+        unsafe { std::slice::from_raw_parts(self.right.as_ptr().cast::<f32>(), self.frames) }
+    }
 }
 
 impl Default for AudioTapPacket {
@@ -48,8 +102,8 @@ impl Default for AudioTapPacket {
             bpm: 120.0,
             meter_num: 4,
             meter_den: 4,
-            left: [0.0; TAP_CHUNK_FRAMES],
-            right: [0.0; TAP_CHUNK_FRAMES],
+            left: [const { MaybeUninit::uninit() }; TAP_CHUNK_FRAMES],
+            right: [const { MaybeUninit::uninit() }; TAP_CHUNK_FRAMES],
         }
     }
 }
@@ -130,7 +184,7 @@ pub struct ListenCoordinator {
     pub tap_queue: Arc<ArrayQueue<AudioTapPacket>>,
     pub frozen_flag: Arc<AtomicBool>,
     cmd_tx: Sender<ListenCmd>,
-    ui_snapshot: Arc<Mutex<UiListenSnapshot>>,
+    ui_snapshot: Arc<Mutex<Arc<UiListenSnapshot>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -156,11 +210,11 @@ impl ListenCoordinator {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (initial_state, init_gen, bus_lease) =
             resolve_initial_state_with_hook(&persist_slot, before_initial_write);
-        let ui_snapshot = Arc::new(Mutex::new(UiListenSnapshot {
+        let ui_snapshot = Arc::new(Mutex::new(Arc::new(UiListenSnapshot {
             state: initial_state.clone(),
             session_dir: session_dir.clone(),
             ..UiListenSnapshot::default()
-        }));
+        })));
 
         let coord = Arc::new(Self {
             tap_queue: Arc::clone(&tap_queue),
@@ -203,11 +257,12 @@ impl ListenCoordinator {
         let _ = self.cmd_tx.send(cmd);
     }
 
-    pub fn snapshot(&self) -> UiListenSnapshot {
+    /// O(1) `Arc::clone` of the latest immutable `UiListenSnapshot`.
+    pub fn snapshot(&self) -> Arc<UiListenSnapshot> {
         self.ui_snapshot
             .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(UiListenSnapshot::default()))
     }
 
     /// Format the latest live mix telemetry report as Markdown for clipboard copy.
@@ -251,7 +306,7 @@ struct ListenWorker {
     ref_load_seq: u64,
     tap_queue: Arc<ArrayQueue<AudioTapPacket>>,
     frozen_flag: Arc<AtomicBool>,
-    ui_snapshot: Arc<Mutex<UiListenSnapshot>>,
+    ui_snapshot: Arc<Mutex<Arc<UiListenSnapshot>>>,
     persist_slot: Arc<PersistedListenSlot>,
     last_host_load_gen: u64,
     session_dir: PathBuf,
@@ -260,6 +315,7 @@ struct ListenWorker {
 
     state: ListenPluginState,
     meter: StreamingMixMeter,
+    ipc_cache: ListenIpcCache,
     detected_agents: Vec<DetectedAgent>,
     ai_running: bool,
     ai_last_reply: Option<String>,
@@ -269,6 +325,7 @@ struct ListenWorker {
     baseline: Option<MixBaselineSnapshot>,
     last_diff: Option<MixDiffReport>,
     dirty_audio: bool,
+    dirty_ui: bool,
 }
 
 impl ListenWorker {
@@ -277,7 +334,7 @@ impl ListenWorker {
         cmd_rx: Receiver<ListenCmd>,
         tap_queue: Arc<ArrayQueue<AudioTapPacket>>,
         frozen_flag: Arc<AtomicBool>,
-        ui_snapshot: Arc<Mutex<UiListenSnapshot>>,
+        ui_snapshot: Arc<Mutex<Arc<UiListenSnapshot>>>,
         persist_slot: Arc<PersistedListenSlot>,
         session_dir: PathBuf,
         mut state: ListenPluginState,
@@ -313,6 +370,7 @@ impl ListenWorker {
             published_bus_id: None,
             state,
             meter: StreamingMixMeter::new(48_000),
+            ipc_cache: ListenIpcCache::new(),
             detected_agents,
             ai_running: false,
             ai_last_reply: None,
@@ -322,6 +380,7 @@ impl ListenWorker {
             baseline: None,
             last_diff: None,
             dirty_audio: false,
+            dirty_ui: true,
         }
     }
 
@@ -329,7 +388,7 @@ impl ListenWorker {
         if self.persist_slot.host_load_generation() != self.last_host_load_gen {
             self.reload_from_host_state();
         } else {
-            self.publish_ipc_and_ui();
+            self.publish_ipc_and_ui(true);
         }
         let mut last_ui_tick = Instant::now();
         let mut last_ipc_tick = Instant::now();
@@ -369,7 +428,7 @@ impl ListenWorker {
                         self.state.reference_preset = ReferencePreset::CustomWav;
                         self.error_banner = None;
                         self.persist_state();
-                        self.publish_ipc_and_ui();
+                        self.publish_ipc_and_ui(true);
                     }
                     Err(err) => {
                         self.error_banner = Some(err);
@@ -392,6 +451,7 @@ impl ListenWorker {
                     }
                 }
                 self.push_ui_snapshot();
+                self.dirty_ui = false;
             }
 
             // 5. Drain lock-free audio tap queue.
@@ -399,14 +459,13 @@ impl ListenWorker {
             let mut processed_packets = 0usize;
             while let Some(pkt) = self.tap_queue.pop() {
                 processed_packets += 1;
-                if !frozen && pkt.frames > 0 {
-                    let frames = pkt.frames.min(TAP_CHUNK_FRAMES);
+                if !frozen && pkt.frames() > 0 {
                     if pkt.sample_rate >= 8_000 && pkt.sample_rate != self.meter.sample_rate() {
                         self.meter.set_sample_rate(pkt.sample_rate);
                     }
                     self.meter.push_block(
-                        &pkt.left[..frames],
-                        &pkt.right[..frames],
+                        pkt.left_samples(),
+                        pkt.right_samples(),
                         pkt.playing,
                         pkt.start_beat_q,
                         pkt.bpm,
@@ -414,21 +473,18 @@ impl ListenWorker {
                         pkt.meter_den,
                     );
                     self.dirty_audio = true;
+                    self.dirty_ui = true;
                 }
-                if processed_packets >= 64 {
+                if processed_packets >= 256 {
                     break;
                 }
             }
 
-            // 6. Publish GUI snapshot (~25 Hz while audio flows, ~4 Hz idle).
+            // 6. Publish GUI snapshot (~25 Hz while audio flows; skip when idle/unchanged).
             let now = Instant::now();
-            let ui_interval = if self.dirty_audio {
-                Duration::from_millis(40)
-            } else {
-                Duration::from_millis(220)
-            };
-            if now.duration_since(last_ui_tick) >= ui_interval {
+            if self.dirty_ui && now.duration_since(last_ui_tick) >= Duration::from_millis(40) {
                 self.push_ui_snapshot();
+                self.dirty_ui = false;
                 last_ui_tick = now;
             }
 
@@ -439,8 +495,9 @@ impl ListenWorker {
                 Duration::from_millis(1500)
             };
             if now.duration_since(last_ipc_tick) >= ipc_interval {
-                self.publish_ipc_and_ui();
+                self.publish_ipc_and_ui(false);
                 self.dirty_audio = false;
+                self.dirty_ui = false;
                 last_ipc_tick = now;
             }
 
@@ -492,7 +549,7 @@ impl ListenWorker {
             self.state.bus_name,
             self.state.role.label()
         );
-        self.publish_ipc_and_ui();
+        self.publish_ipc_and_ui(true);
     }
 
     fn handle_cmd(&mut self, cmd: ListenCmd) {
@@ -514,14 +571,14 @@ impl ListenWorker {
                     self.state.bus_name,
                     self.state.role.label()
                 );
-                self.publish_ipc_and_ui();
+                self.publish_ipc_and_ui(true);
             }
             ListenCmd::SetReferencePreset(preset) => {
                 self.ref_load_seq = self.ref_load_seq.wrapping_add(1);
                 self.state.reference_preset = preset;
                 self.persist_state();
                 self.status_line = format!("Reference target: {}", preset.label());
-                self.publish_ipc_and_ui();
+                self.publish_ipc_and_ui(true);
             }
             ListenCmd::LoadReferenceWav(path) => {
                 self.ref_load_seq = self.ref_load_seq.wrapping_add(1);
@@ -559,17 +616,18 @@ impl ListenWorker {
                 } else {
                     "Live metering resumed.".into()
                 };
-                self.publish_ipc_and_ui();
+                self.publish_ipc_and_ui(true);
             }
             ListenCmd::ResetMeters => {
                 self.meter.reset();
                 self.status_line = "Meters & bar history reset.".into();
-                self.publish_ipc_and_ui();
+                self.publish_ipc_and_ui(true);
             }
             ListenCmd::SaveBaseline => {
-                self.publish_ipc_and_ui();
+                self.publish_ipc_and_ui(true);
                 match save_baseline_snapshot(&self.session_dir, None, &self.last_session) {
                     Ok((_, snap)) => {
+                        self.ipc_cache.invalidate_baseline();
                         let bus_cnt = snap.session.buses.len();
                         let finding_cnt = snap.session.findings.len();
                         self.last_diff = Some(compute_mix_diff(&snap, &self.last_session, None));
@@ -588,6 +646,7 @@ impl ListenWorker {
             ListenCmd::ClearBaseline => {
                 match remove_baseline_snapshot(&self.session_dir, None) {
                     Ok(_) => {
+                        self.ipc_cache.invalidate_baseline();
                         self.baseline = None;
                         self.last_diff = None;
                         self.error_banner = None;
@@ -629,7 +688,7 @@ impl ListenWorker {
                 };
 
                 // Refresh merged session right before building prompt so all buses are fresh.
-                self.publish_ipc_and_ui();
+                self.publish_ipc_and_ui(true);
                 let full_prompt = build_mix_advisor_prompt_with_diff(
                     &self.last_session,
                     self.last_diff.as_ref(),
@@ -672,25 +731,36 @@ impl ListenWorker {
         )
     }
 
-    fn publish_ipc_and_ui(&mut self) {
+    fn publish_ipc_and_ui(&mut self, force_ui: bool) {
         let own = self.current_bus_snapshot();
-        match publish_and_merge_session(&self.session_dir, &own) {
-            Ok(session) => {
+        let mut ipc_changed = false;
+        match self.ipc_cache.publish_and_merge(&self.session_dir, &own) {
+            Ok((session, peers_changed)) => {
                 self.published_bus_id = Some(self.state.bus_id.clone());
                 self.last_session = session;
+                ipc_changed |= peers_changed;
             }
             Err(err) => {
                 self.error_banner = Some(err);
+                ipc_changed = true;
             }
         }
-        if let Ok(loaded_baseline) = load_baseline_snapshot(&self.session_dir, None) {
-            self.baseline = loaded_baseline;
+        if let Ok((loaded_baseline, baseline_changed)) =
+            self.ipc_cache.load_baseline(&self.session_dir, None)
+        {
+            if baseline_changed {
+                self.baseline = loaded_baseline;
+                ipc_changed = true;
+            }
         }
-        self.last_diff = self
-            .baseline
-            .as_ref()
-            .map(|base| compute_mix_diff(base, &self.last_session, None));
-        self.write_ui_snapshot(own);
+        let needs_update = force_ui || self.dirty_audio || self.dirty_ui || ipc_changed;
+        if needs_update {
+            self.last_diff = self
+                .baseline
+                .as_ref()
+                .map(|base| compute_mix_diff(base, &self.last_session, None));
+            self.write_ui_snapshot(own);
+        }
     }
 
     fn push_ui_snapshot(&self) {
@@ -699,7 +769,7 @@ impl ListenWorker {
     }
 
     fn write_ui_snapshot(&self, own: BusTelemetrySnapshot) {
-        let snap = UiListenSnapshot {
+        let snap = Arc::new(UiListenSnapshot {
             state: self.state.clone(),
             own,
             session: self.last_session.clone(),
@@ -712,7 +782,7 @@ impl ListenWorker {
             detected_agents: self.detected_agents.clone(),
             ai_running: self.ai_running,
             ai_last_reply: self.ai_last_reply.clone(),
-        };
+        });
         if let Ok(mut g) = self.ui_snapshot.lock() {
             *g = snap;
         }
@@ -845,7 +915,8 @@ mod tests {
         // Worker must immediately pick up the DAW-restored state on startup.
         assert!(
             wait_until(Duration::from_secs(3), || {
-                let st = coord.snapshot().state;
+                let snap = coord.snapshot();
+                let st = &snap.state;
                 st.bus_id == "toctou-restored-vox"
                     && st.bus_name == "Vocal Bus"
                     && st.role == BusRole::Bus
@@ -910,7 +981,7 @@ mod tests {
             coord_a.snapshot().session.buses.len()
         );
 
-        let id_b = coord_b.snapshot().state.bus_id;
+        let id_b = coord_b.snapshot().state.bus_id.clone();
         assert_eq!(
             ListenPluginState::from_json(&slot_b.read_json())
                 .expect("slot_b json")
@@ -965,18 +1036,18 @@ mod tests {
             name: "MixBus".into(),
             role: BusRole::Master,
         });
+        let samples = [0.1f32; TAP_CHUNK_FRAMES];
         for i in 0..32u32 {
-            let mut pkt = AudioTapPacket {
-                frames: TAP_CHUNK_FRAMES,
-                sample_rate: 48_000,
-                playing: true,
-                start_beat_q: f64::from(i) * (TAP_CHUNK_FRAMES as f64 / 24_000.0),
-                bpm: 120.0,
-                meter_num: 4,
-                meter_den: 4,
-                left: [0.1; TAP_CHUNK_FRAMES],
-                right: [0.1; TAP_CHUNK_FRAMES],
-            };
+            let mut pkt = AudioTapPacket::from_slices(
+                &samples,
+                &samples,
+                48_000,
+                true,
+                f64::from(i) * (TAP_CHUNK_FRAMES as f64 / 24_000.0),
+                120.0,
+                4,
+                4,
+            );
             while let Err(returned) = coord.tap_queue.push(pkt) {
                 pkt = returned;
                 std::thread::sleep(Duration::from_millis(2));
@@ -994,7 +1065,8 @@ mod tests {
         // Background WAV analysis must eventually complete and activate CustomWav.
         assert!(
             wait_until(Duration::from_secs(10), || {
-                let st = coord.snapshot().state;
+                let snap = coord.snapshot();
+                let st = &snap.state;
                 st.reference_preset == ReferencePreset::CustomWav
                     && st
                         .custom_reference_profile
@@ -1014,5 +1086,21 @@ mod tests {
 
         drop(coord);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_tap_packet_copies_exact_slice_without_tail_zeroing() {
+        let left: Vec<f32> = (0..64).map(|i| i as f32 * 0.01).collect();
+        let right: Vec<f32> = (0..64).map(|i| -(i as f32) * 0.01).collect();
+        let pkt = AudioTapPacket::from_slices(&left, &right, 48_000, true, 1.5, 124.0, 4, 4);
+        assert_eq!(pkt.frames(), 64);
+        assert_eq!(pkt.left_samples(), left.as_slice());
+        assert_eq!(pkt.right_samples(), right.as_slice());
+
+        // Oversized slices clamp cleanly to TAP_CHUNK_FRAMES.
+        let big = vec![0.25f32; TAP_CHUNK_FRAMES + 32];
+        let clamped = AudioTapPacket::from_slices(&big, &big, 48_000, true, 0.0, 120.0, 4, 4);
+        assert_eq!(clamped.frames(), TAP_CHUNK_FRAMES);
+        assert_eq!(clamped.left_samples().len(), TAP_CHUNK_FRAMES);
     }
 }

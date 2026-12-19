@@ -16,6 +16,7 @@ use maac::compiler::compile_bundle_artifact_with_limits;
 use maac::editing::{BundleEditContext, Operation, SourceDocument, Transaction};
 use maac::interchange::{export_midi1_smf, AdapterPolicy};
 use maac::plan::{EventKind, ExpressionClock, Interpolation, PlanLimits};
+use maac::syntax::{Document as SyntaxDocument, Object as SyntaxObject, Unit, ValueKind};
 use maac::PlanArtifact;
 use num_traits::ToPrimitive;
 use serde_json::{json, Value};
@@ -462,21 +463,28 @@ pub fn compile_score_from_bundle(
         .get(&authored_bundle.entry)
         .ok_or_else(|| "missing entry source in bundle".to_string())?;
 
-    let authored_bpm_parsed = read_initial_bpm_from_source(authored_src);
-    let (meter_num, meter_den) = read_initial_meter_from_source(authored_src).unwrap_or((4, 4));
+    // Parse the entry `.maac` source once and reuse the AST for BPM, meter,
+    // in-memory host tempo override, and annotation detection.
+    let parsed_doc = maac::parse(authored_src).ok();
+    let authored_bpm_parsed = parsed_doc.as_ref().and_then(read_initial_bpm_from_doc);
+    let (meter_num, meter_den) = parsed_doc
+        .as_ref()
+        .and_then(read_initial_meter_from_doc)
+        .unwrap_or((4, 4));
     let title = entry_path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "untitled".into());
 
-    let compile_bundle = if let Some(bpm) = host_bpm_override {
-        override_bundle_bpm(&authored_bundle, bpm).unwrap_or_else(|_| authored_bundle.clone())
-    } else {
-        authored_bundle.clone()
+    let overridden_bundle = match (host_bpm_override, parsed_doc.as_ref()) {
+        (Some(bpm), Some(doc)) => override_bundle_bpm_with_doc(&authored_bundle, doc, bpm).ok(),
+        (Some(bpm), None) => override_bundle_bpm(&authored_bundle, bpm).ok(),
+        (None, _) => None,
     };
+    let compile_bundle = overridden_bundle.as_ref().unwrap_or(&authored_bundle);
 
-    let plan = compile_bundle_artifact_with_limits(&compile_bundle, &limits).map_err(|diags| {
+    let plan = compile_bundle_artifact_with_limits(compile_bundle, &limits).map_err(|diags| {
         diags
             .iter()
             .map(|d| d.to_string())
@@ -500,7 +508,11 @@ pub fn compile_score_from_bundle(
         120.0
     });
 
-    let source_labels = SourceLabelIndex::from_source(authored_src);
+    let source_labels = if parsed_doc.as_ref().is_none_or(doc_has_source_annotations) {
+        SourceLabelIndex::from_source(authored_src)
+    } else {
+        SourceLabelIndex::default()
+    };
     let (tracks, events, controls, tempo_points) = extract_score_midi_data(&plan, &limits)?;
 
     Ok(CompiledScore {
@@ -527,13 +539,73 @@ pub fn compile_score_from_bundle(
     })
 }
 
-/// Apply an in-memory Protocol-2 override of `tempo.points` on a cloned bundle so
+/// Apply an in-memory override of `tempo.points` on a cloned bundle so
 /// audio preview renders at the host DAW's exact BPM while the authored `.maac`
 /// on disk remains untouched.
 pub fn override_bundle_bpm(bundle: &SourceBundle, host_bpm: f64) -> Result<SourceBundle, String> {
     if !host_bpm.is_finite() || !(20.0..=360.0).contains(&host_bpm) {
         return Ok(bundle.clone());
     }
+    let entry_src = bundle
+        .sources
+        .get(&bundle.entry)
+        .ok_or_else(|| "missing entry source in bundle".to_string())?;
+    let doc = maac::parse(entry_src).map_err(|diags| {
+        diags
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
+    override_bundle_bpm_with_doc(bundle, &doc, host_bpm)
+}
+
+fn override_bundle_bpm_with_doc(
+    bundle: &SourceBundle,
+    doc: &SyntaxDocument,
+    host_bpm: f64,
+) -> Result<SourceBundle, String> {
+    if !host_bpm.is_finite() || !(20.0..=360.0).contains(&host_bpm) {
+        return Ok(bundle.clone());
+    }
+    let entry_src = bundle
+        .sources
+        .get(&bundle.entry)
+        .ok_or_else(|| "missing entry source in bundle".to_string())?;
+    let Some(tempo_obj) = find_tempo_object_in_doc(doc) else {
+        return Ok(bundle.clone());
+    };
+    let Some(points_field) = tempo_obj.field("points") else {
+        return override_bundle_bpm_protocol2(bundle, host_bpm);
+    };
+    let span = points_field.value.span;
+    if span.start > span.end || span.end > entry_src.len() {
+        return override_bundle_bpm_protocol2(bundle, host_bpm);
+    }
+
+    // Preserve milli-BPM precision (`1/1000` BPM reduced rational) so fractional DAW
+    // tempos like `128.45` or `128.125` compile without audible tempo drift.
+    let bpm_milli = (host_bpm * 1000.0).round() as i64;
+    let (bn, bd) = reduce_frac(bpm_milli.max(20_000), 1000);
+    let replacement = if bd == 1 {
+        format!("[(0q, {bn}bpm, step)]")
+    } else {
+        format!("[(0q, {bn}/{bd}bpm, step)]")
+    };
+    let mut overridden = String::with_capacity(entry_src.len() + replacement.len());
+    overridden.push_str(&entry_src[..span.start]);
+    overridden.push_str(&replacement);
+    overridden.push_str(&entry_src[span.end..]);
+
+    let mut updated = bundle.clone();
+    updated.sources.insert(updated.entry.clone(), overridden);
+    Ok(updated)
+}
+
+fn override_bundle_bpm_protocol2(
+    bundle: &SourceBundle,
+    host_bpm: f64,
+) -> Result<SourceBundle, String> {
     let entry_src = bundle
         .sources
         .get(&bundle.entry)
@@ -706,9 +778,8 @@ fn expression_coord(clock: ExpressionClock, frac: f64, dur_q: f64, dur_seconds: 
     }
 }
 
-fn extract_sampled_tempo_points(plan: &PlanArtifact, score_end_q: f64) -> Vec<(f64, f64)> {
-    let raw: Vec<(f64, f64, Interpolation)> = plan
-        .tempo()
+fn extract_raw_tempo_points(plan: &PlanArtifact) -> Vec<(f64, f64, Interpolation)> {
+    plan.tempo()
         .points
         .iter()
         .filter_map(|pt| {
@@ -716,7 +787,13 @@ fn extract_sampled_tempo_points(plan: &PlanArtifact, score_end_q: f64) -> Vec<(f
             let bpm = pt.bpm.to_f64()?;
             (bpm.is_finite() && bpm > 1.0).then_some((q, bpm, pt.shape))
         })
-        .collect();
+        .collect()
+}
+
+fn extract_sampled_tempo_points(
+    raw: &[(f64, f64, Interpolation)],
+    score_end_q: f64,
+) -> Vec<(f64, f64)> {
     if raw.is_empty() {
         return vec![(0.0, 120.0)];
     }
@@ -742,17 +819,11 @@ fn extract_sampled_tempo_points(plan: &PlanArtifact, score_end_q: f64) -> Vec<(f
     out
 }
 
-fn eval_tempo_at_q(plan: &PlanArtifact, q: f64) -> f64 {
-    let pts: Vec<(f64, f64, Interpolation)> = plan
-        .tempo()
-        .points
-        .iter()
-        .filter_map(|pt| Some((pt.q.to_f64()?, pt.bpm.to_f64()?, pt.shape)))
-        .collect();
-    if pts.is_empty() {
+fn eval_tempo_at_q(raw_tempo_points: &[(f64, f64, Interpolation)], q: f64) -> f64 {
+    if raw_tempo_points.is_empty() {
         120.0
     } else {
-        eval_piecewise_f64(&pts, q).clamp(20.0, 360.0)
+        eval_piecewise_f64(raw_tempo_points, q).clamp(20.0, 360.0)
     }
 }
 
@@ -785,7 +856,8 @@ pub fn extract_score_midi_data(
     let sample_rate_hz = output.sample_rate_hz.max(1);
     let total_frames = output.total_frames;
     let score_end_q = output.score_end_q.to_f64().unwrap_or(16.0).max(0.0);
-    let tempo_points = extract_sampled_tempo_points(plan, score_end_q);
+    let raw_tempo_points = extract_raw_tempo_points(plan);
+    let tempo_points = extract_sampled_tempo_points(&raw_tempo_points, score_end_q);
     let joins = plan.note_joins();
 
     let raw_events = plan
@@ -1130,7 +1202,7 @@ pub fn extract_score_midi_data(
                                 (f64::from(prev_midi) - f64::from(m.midi_note)) * 100.0;
                             let clamped_cents =
                                 delta_cents.clamp(-PITCH_BEND_RANGE_CENTS, PITCH_BEND_RANGE_CENTS);
-                            let local_bpm = eval_tempo_at_q(plan, m.start_q);
+                            let local_bpm = eval_tempo_at_q(&raw_tempo_points, m.start_q);
                             let slide_q = (slide_s * local_bpm / 60.0).min(dur_q * 0.85).max(0.02);
                             let glide_steps =
                                 ((slide_q / (EXPR_STEP_Q * 0.5)).ceil() as usize).clamp(4, 16);
@@ -1327,6 +1399,29 @@ pub fn export_score_to_midi_full(
     articulation_bindings: Option<&BTreeMap<String, TrackArticulationBinding>>,
     custom_articulation_maps: &[ArticulationMap],
 ) -> Result<MidiExportSummary, String> {
+    export_score_to_midi_full_with_options(
+        score,
+        track_filter,
+        channel_overrides,
+        include_expression,
+        articulation_bindings,
+        custom_articulation_maps,
+        true,
+    )
+}
+
+/// Same as [`export_score_to_midi_full`], allowing callers that do not display
+/// `interchange_losses` (such as OS drag-and-drop temp export) to skip the
+/// redundant second `export_midi1_smf` pass.
+pub fn export_score_to_midi_full_with_options(
+    score: &CompiledScore,
+    track_filter: Option<&str>,
+    channel_overrides: Option<&BTreeMap<String, Option<u8>>>,
+    include_expression: bool,
+    articulation_bindings: Option<&BTreeMap<String, TrackArticulationBinding>>,
+    custom_articulation_maps: &[ArticulationMap],
+    compute_interchange_losses: bool,
+) -> Result<MidiExportSummary, String> {
     let resolved_channel = |tr: &ScoreTrackInfo| -> Option<u8> {
         match channel_overrides.and_then(|m| m.get(&tr.name)) {
             Some(explicit) => explicit.map(|ch| ch.min(15)),
@@ -1334,12 +1429,20 @@ pub fn export_score_to_midi_full(
         }
     };
 
-    let interchange_losses = if track_filter.is_none() {
+    let interchange_losses = if compute_interchange_losses && track_filter.is_none() {
         export_midi1_smf(&score.plan, &AdapterPolicy::default())
             .map(|ex| ex.loss_report.losses.len())
             .unwrap_or(0)
     } else {
         0
+    };
+
+    let wanted_track_idx = match track_filter {
+        Some(wanted) => match score.tracks.iter().position(|t| t.name == wanted) {
+            Some(idx) => Some(idx),
+            None => return Err("no MIDI notes or drum hits found for export".into()),
+        },
+        None => None,
     };
 
     let artic_switches = if let Some(bindings) = articulation_bindings {
@@ -1350,7 +1453,7 @@ pub fn export_score_to_midi_full(
                 .events
                 .iter()
                 .filter(|ev| !ev.is_hit)
-                .filter(|ev| track_filter.is_none_or(|wanted| ev.track_name == wanted))
+                .filter(|ev| wanted_track_idx.is_none_or(|w| ev.track_idx == w))
                 .filter_map(|ev| {
                     let tr = score.tracks.get(ev.track_idx)?;
                     let ch = resolved_channel(tr)?;
@@ -1378,72 +1481,93 @@ pub fn export_score_to_midi_full(
         Vec::new()
     };
 
-    let mut tracks = Vec::new();
-    for (idx, tr) in score.tracks.iter().enumerate() {
-        if let Some(wanted) = track_filter {
-            if tr.name != wanted {
+    // Single-pass O(E + C + S) grouping by track index.
+    let n_tracks = score.tracks.len();
+    let mut notes_by_track: Vec<Vec<MidiExportNote>> = vec![Vec::new(); n_tracks];
+    let mut hits_by_track: Vec<Vec<MidiExportHit>> = vec![Vec::new(); n_tracks];
+    let mut controls_by_track: Vec<Vec<MidiExportControl>> = vec![Vec::new(); n_tracks];
+    let mut keyswitches_by_track: Vec<Vec<MidiExportNote>> = vec![Vec::new(); n_tracks];
+
+    for ev in &score.events {
+        if ev.track_idx >= n_tracks || wanted_track_idx.is_some_and(|wanted| ev.track_idx != wanted)
+        {
+            continue;
+        }
+        if ev.is_hit {
+            hits_by_track[ev.track_idx].push(MidiExportHit {
+                start_q: ev.start_q,
+                key: ev.hit_key.clone().unwrap_or_else(|| "snare".into()),
+                velocity: ev.velocity,
+            });
+        } else {
+            notes_by_track[ev.track_idx].push(MidiExportNote {
+                start_q: ev.start_q,
+                end_q: ev.end_q,
+                midi_pitch: ev.midi_note,
+                velocity: ev.velocity,
+            });
+        }
+    }
+
+    if include_expression {
+        for c in &score.controls {
+            if c.track_idx >= n_tracks
+                || wanted_track_idx.is_some_and(|wanted| c.track_idx != wanted)
+            {
                 continue;
             }
+            controls_by_track[c.track_idx].push(MidiExportControl {
+                at_q: c.at_q,
+                kind: c.kind,
+            });
+        }
+    }
+
+    for sw in &artic_switches {
+        if sw.track_idx >= n_tracks || wanted_track_idx.is_some_and(|wanted| sw.track_idx != wanted)
+        {
+            continue;
+        }
+        match sw.trigger {
+            ArticulationTrigger::Keyswitch { note, velocity } => {
+                keyswitches_by_track[sw.track_idx].push(MidiExportNote {
+                    start_q: sw.at_q,
+                    end_q: sw.end_q,
+                    midi_pitch: note,
+                    velocity: f32::from(velocity) / 127.0,
+                });
+            }
+            ArticulationTrigger::Cc { cc, value } => {
+                controls_by_track[sw.track_idx].push(MidiExportControl {
+                    at_q: sw.at_q,
+                    kind: MidiExportControlKind::Cc {
+                        cc,
+                        value: f32::from(value) / 127.0,
+                    },
+                });
+            }
+        }
+    }
+
+    let mut tracks = Vec::with_capacity(if wanted_track_idx.is_some() {
+        1
+    } else {
+        n_tracks
+    });
+    for (idx, tr) in score.tracks.iter().enumerate() {
+        if wanted_track_idx.is_some_and(|wanted| idx != wanted) {
+            continue;
+        }
+        let notes = std::mem::take(&mut notes_by_track[idx]);
+        let hits = std::mem::take(&mut hits_by_track[idx]);
+        if notes.is_empty() && hits.is_empty() {
+            continue;
         }
         let Some(ch) = resolved_channel(tr) else {
             continue;
         };
-        let mut notes = Vec::new();
-        let mut hits = Vec::new();
-        for ev in score.events.iter().filter(|e| e.track_idx == idx) {
-            if ev.is_hit {
-                hits.push(MidiExportHit {
-                    start_q: ev.start_q,
-                    key: ev.hit_key.clone().unwrap_or_else(|| "snare".into()),
-                    velocity: ev.velocity,
-                });
-            } else {
-                notes.push(MidiExportNote {
-                    start_q: ev.start_q,
-                    end_q: ev.end_q,
-                    midi_pitch: ev.midi_note,
-                    velocity: ev.velocity,
-                });
-            }
-        }
-        if notes.is_empty() && hits.is_empty() {
-            continue;
-        }
-        let mut controls = if include_expression {
-            score
-                .controls
-                .iter()
-                .filter(|c| c.track_idx == idx)
-                .map(|c| MidiExportControl {
-                    at_q: c.at_q,
-                    kind: c.kind,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut keyswitches = Vec::new();
-        for sw in artic_switches.iter().filter(|s| s.track_idx == idx) {
-            match sw.trigger {
-                ArticulationTrigger::Keyswitch { note, velocity } => {
-                    keyswitches.push(MidiExportNote {
-                        start_q: sw.at_q,
-                        end_q: sw.end_q,
-                        midi_pitch: note,
-                        velocity: f32::from(velocity) / 127.0,
-                    });
-                }
-                ArticulationTrigger::Cc { cc, value } => {
-                    controls.push(MidiExportControl {
-                        at_q: sw.at_q,
-                        kind: MidiExportControlKind::Cc {
-                            cc,
-                            value: f32::from(value) / 127.0,
-                        },
-                    });
-                }
-            }
-        }
+        let controls = std::mem::take(&mut controls_by_track[idx]);
+        let keyswitches = std::mem::take(&mut keyswitches_by_track[idx]);
         tracks.push(MidiExportTrack {
             name: tr.name.clone(),
             channel: Some(ch),
@@ -1945,6 +2069,100 @@ pub fn build_plugin_agent_prompt(
     out
 }
 
+fn find_tempo_object_in_doc(doc: &SyntaxDocument) -> Option<&SyntaxObject> {
+    let tempo_id = doc
+        .objects
+        .values()
+        .find(|o| o.kind == "project")
+        .and_then(|p| p.field("tempo"))
+        .and_then(|f| f.value.reference())
+        .and_then(|r| r.path.first())
+        .map(String::as_str)
+        .or_else(|| {
+            doc.objects
+                .iter()
+                .find(|(_, o)| o.kind == "tempo")
+                .map(|(id, _)| id.as_str())
+        })?;
+    doc.objects.get(tempo_id)
+}
+
+fn read_initial_bpm_from_doc(doc: &SyntaxDocument) -> Option<f64> {
+    let tempo_obj = find_tempo_object_in_doc(doc)?;
+    let ValueKind::List(items) = &tempo_obj.field("points")?.value.kind else {
+        return None;
+    };
+    let ValueKind::Tuple(tuple) = &items.first()?.kind else {
+        return None;
+    };
+    let ValueKind::Quantity {
+        value,
+        unit: Unit::Bpm,
+    } = &tuple.get(1)?.kind
+    else {
+        return None;
+    };
+    let bpm = value.to_f64()?;
+    (bpm > 1.0).then_some(bpm)
+}
+
+fn read_initial_meter_from_doc(doc: &SyntaxDocument) -> Option<(u32, u32)> {
+    let meter_id = doc
+        .objects
+        .values()
+        .find(|o| o.kind == "project")
+        .and_then(|p| p.field("meter"))
+        .and_then(|f| f.value.reference())
+        .and_then(|r| r.path.first())
+        .map(String::as_str)
+        .or_else(|| {
+            doc.objects
+                .iter()
+                .find(|(_, o)| o.kind == "meter")
+                .map(|(id, _)| id.as_str())
+        })?;
+    let meter_obj = doc.objects.get(meter_id)?;
+    let ValueKind::List(items) = &meter_obj.field("points")?.value.kind else {
+        return None;
+    };
+    let ValueKind::Tuple(tuple) = &items.first()?.kind else {
+        return None;
+    };
+    let ValueKind::Number(num_r) = &tuple.get(1)?.kind else {
+        return None;
+    };
+    let ValueKind::Number(den_r) = &tuple.get(2)?.kind else {
+        return None;
+    };
+    let num = num_r.to_f64()?.round() as u32;
+    let den = den_r.to_f64()?.round() as u32;
+    (num >= 1 && den >= 1).then_some((num, den))
+}
+
+fn object_has_source_annotations(obj: &SyntaxObject) -> bool {
+    if let Some(field) = obj.field("label") {
+        if let ValueKind::String(label) = &field.value.kind {
+            if !label.trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    if matches!(obj.kind.as_str(), "place" | "use") {
+        if let Some(field) = obj.field("articulation") {
+            if let ValueKind::String(art) = &field.value.kind {
+                if !art.trim().is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    obj.children.values().any(object_has_source_annotations)
+}
+
+fn doc_has_source_annotations(doc: &SyntaxDocument) -> bool {
+    doc.objects.values().any(object_has_source_annotations)
+}
+
 fn find_tempo_object(objects: &serde_json::Map<String, Value>) -> Option<(String, &Value)> {
     let tempo_id = objects
         .values()
@@ -1960,47 +2178,8 @@ fn find_tempo_object(objects: &serde_json::Map<String, Value>) -> Option<(String
     objects.get(tempo_id).map(|o| (tempo_id.to_owned(), o))
 }
 
-fn read_initial_bpm_from_source(src: &str) -> Option<f64> {
-    let doc = SourceDocument::parse(src).ok()?;
-    let objects = doc.authored().tree().get("objects")?.as_object()?;
-    let (_, tempo_obj) = find_tempo_object(objects)?;
-    let first = tempo_obj
-        .pointer("/fields/points/items/0/items/1")
-        .and_then(read_quantity_bpm)?;
-    (first > 1.0).then_some(first)
-}
-
-fn read_initial_meter_from_source(src: &str) -> Option<(u32, u32)> {
-    let doc = SourceDocument::parse(src).ok()?;
-    let objects = doc.authored().tree().get("objects")?.as_object()?;
-    let meter_id = objects
-        .values()
-        .find(|o| o.get("kind").and_then(|k| k.as_str()) == Some("project"))
-        .and_then(|p| p.pointer("/fields/meter/path/0"))
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            objects
-                .iter()
-                .find(|(_, o)| o.get("kind").and_then(|k| k.as_str()) == Some("meter"))
-                .map(|(id, _)| id.as_str())
-        })?;
-    let meter_obj = objects.get(meter_id)?;
-    let num = read_number_f64(meter_obj.pointer("/fields/points/items/0/items/1")?)?.round() as u32;
-    let den = read_number_f64(meter_obj.pointer("/fields/points/items/0/items/2")?)?.round() as u32;
-    (num >= 1 && den >= 1).then_some((num, den))
-}
-
 fn read_quantity_bpm(value: &Value) -> Option<f64> {
     if value.get("t")?.as_str()? != "quantity" || value.get("u")?.as_str()? != "bpm" {
-        return None;
-    }
-    let n: f64 = value.get("n")?.as_str()?.parse().ok()?;
-    let d: f64 = value.get("d")?.as_str()?.parse().ok()?;
-    (d > 0.0).then_some(n / d)
-}
-
-fn read_number_f64(value: &Value) -> Option<f64> {
-    if value.get("t")?.as_str()? != "number" {
         return None;
     }
     let n: f64 = value.get("n")?.as_str()?.parse().ok()?;
@@ -2768,5 +2947,112 @@ mod tests {
             .find(|t| t.name == "melody_2")
             .unwrap();
         assert_eq!(m2.note_count, 2);
+    }
+
+    #[test]
+    fn single_parse_compile_and_single_pass_export_match_reference_equivalently() {
+        // Fast span-splice BPM override must compile identically to Protocol-2 override
+        // including fractional BPMs like 128.5 BPM.
+        let starter_src = create_starter_project_source("bpm_equiv", 110.0);
+        let starter_bundle = SourceBundle::new("bpm_equiv.maac", starter_src);
+        let fast_score = compile_score_from_bundle(
+            PathBuf::from("bpm_equiv.maac"),
+            PathBuf::from("."),
+            starter_bundle.clone(),
+            Some(128.5),
+        )
+        .expect("compile starter with fast override");
+        let p2_bundle = override_bundle_bpm_protocol2(&starter_bundle, 128.5).expect("p2 override");
+        let p2_plan = compile_bundle_artifact_with_limits(&p2_bundle, &fast_score.limits)
+            .expect("compile p2 bundle");
+        assert_eq!(fast_score.total_frames, p2_plan.output().total_frames);
+        assert_eq!(fast_score.sample_rate_hz, p2_plan.output().sample_rate_hz);
+        assert!((fast_score.effective_bpm - 128.5).abs() < 0.01);
+        assert!((fast_score.authored_bpm - 110.0).abs() < 0.01);
+
+        let homeward_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/homeward/homeward.maac");
+        let score = load_and_compile_score(&homeward_path, Some(92.5)).expect("compile homeward");
+        assert!((score.effective_bpm - 92.5).abs() < 0.01);
+        assert!(
+            score
+                .tempo_points
+                .iter()
+                .all(|&(_, b)| (b - 92.5).abs() < 0.05),
+            "expected span-spliced host BPM override on homeward, got {:?}",
+            score.tempo_points
+        );
+
+        // Score without any `label` or `articulation` annotations skips SourceLabelIndex re-parse cleanly.
+        let plain_src = create_starter_project_source("plain_song", 118.0).replace(
+            "region loop_a { span = [0q, 16q]; label = \"Main Loop\"; }\n",
+            "",
+        );
+        let plain_score = compile_score_from_bundle(
+            PathBuf::from("plain_song.maac"),
+            PathBuf::from("."),
+            SourceBundle::new("plain_song.maac", plain_src),
+            None,
+        )
+        .expect("compile plain score");
+        assert!(plain_score.source_labels.is_empty());
+        assert!((plain_score.authored_bpm - 118.0).abs() < 0.01);
+        assert_eq!((plain_score.meter_num, plain_score.meter_den), (4, 4));
+
+        // Single-pass track grouping with articulation bindings + expression:
+        // skipping `interchange_losses` must yield byte-for-byte identical SMF bytes.
+        let mut bindings = BTreeMap::new();
+        bindings.insert(
+            "violins".to_owned(),
+            TrackArticulationBinding::auto("bbcso_strings"),
+        );
+        bindings.insert(
+            "horns".to_owned(),
+            TrackArticulationBinding::auto("uacc_winds"),
+        );
+
+        let full_with_loss =
+            export_score_to_midi_full(&score, None, None, true, Some(&bindings), &[])
+                .expect("full export with loss report");
+        let full_fast = export_score_to_midi_full_with_options(
+            &score,
+            None,
+            None,
+            true,
+            Some(&bindings),
+            &[],
+            false,
+        )
+        .expect("fast export without loss report");
+        assert_eq!(full_fast.interchange_losses, 0);
+        assert_eq!(full_fast.bytes, full_with_loss.bytes);
+        assert_eq!(full_fast.track_count, full_with_loss.track_count);
+        assert_eq!(full_fast.note_count, full_with_loss.note_count);
+        assert_eq!(full_fast.control_count, full_with_loss.control_count);
+
+        // Single-track filter returns only the requested track with its notes & controls.
+        let violins_only = export_score_to_midi_full_with_options(
+            &score,
+            Some("violins"),
+            None,
+            true,
+            Some(&bindings),
+            &[],
+            false,
+        )
+        .expect("single-track export");
+        assert_eq!(violins_only.track_count, 1);
+        assert!(violins_only.note_count > 0);
+        assert!(violins_only.control_count > 0);
+        assert!(export_score_to_midi_full_with_options(
+            &score,
+            Some("nonexistent_track"),
+            None,
+            true,
+            None,
+            &[],
+            false,
+        )
+        .is_err());
     }
 }

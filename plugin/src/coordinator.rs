@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -18,7 +18,7 @@ use maac::articulation::{
     sidecar_articulation_path, ArticulationMapFile, TrackArticulationBinding,
 };
 use maac::bundle::SourceBundle;
-use maac::dsp::{BackgroundSession, PlaybackConfig, SessionPolicy};
+use maac::dsp::{BackgroundSession, Playback, PlaybackConfig, SessionPolicy};
 use maac::plan::PlanLimits;
 use maac_workbench::agent::{
     copy_to_clipboard, detect_local_agents, run_cli_agent_prompt, DetectedAgent,
@@ -27,9 +27,9 @@ use maac_workbench::code_view::{compute_line_diff, DiffSummary};
 use maac_workbench::midi::midi_bytes_to_maac_source;
 use maac_workbench::score::{
     build_plugin_agent_prompt, check_melody_guard, compile_score_from_bundle,
-    create_starter_project_source, export_score_to_midi_full, insert_captured_melody_into_source,
-    load_and_compile_score, summarize_analysis_for_prompt, sync_bpm_to_source, CompiledScore,
-    MelodyGuardStatus, ScoreTrackInfo,
+    create_starter_project_source, export_score_to_midi_full_with_options,
+    insert_captured_melody_into_source, load_and_compile_score, summarize_analysis_for_prompt,
+    sync_bpm_to_source, CompiledScore, MelodyGuardStatus, ScoreTrackInfo,
 };
 use maac_workbench::watcher::ProjectWatcher;
 
@@ -84,6 +84,21 @@ pub struct UiSnapshot {
     pub peak_l: f32,
     pub peak_r: f32,
     pub generation: u64,
+    /// Monotonic counter incremented whenever a new immutable `UiSnapshot` is published.
+    pub snapshot_ver: u64,
+}
+
+/// Lock-free live transport/meter/capture values sampled directly from atomics
+/// on every UI frame without cloning `UiSnapshot`.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveUiTelemetry {
+    pub host_bpm: f64,
+    pub host_playing: bool,
+    pub host_beat_q: f64,
+    pub peak_l: f32,
+    pub peak_r: f32,
+    pub capture_armed: bool,
+    pub capture_note_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -120,12 +135,13 @@ impl Default for UiSnapshot {
             capture_armed: false,
             capture_note_count: 0,
             ab_review: None,
-            detected_agents: detect_local_agents(),
+            detected_agents: Vec::new(),
             ai_running: false,
             ai_last_reply: None,
             peak_l: 0.0,
             peak_r: 0.0,
             generation: 0,
+            snapshot_ver: 0,
         }
     }
 }
@@ -293,9 +309,9 @@ pub struct PluginCoordinator {
     pub midi_timeline: Arc<Mutex<Option<Arc<MidiTimeline>>>>,
     retired_timelines: Arc<BoundedQueue<Arc<MidiTimeline>>>,
     pub capture_bridge: Arc<MidiCaptureBridge>,
-    ui_snapshot: Arc<Mutex<UiSnapshot>>,
+    ui_snapshot: Arc<Mutex<Arc<UiSnapshot>>>,
     /// Kept in sync with the active `CompiledScore` so UI MIDI drag-out works synchronously.
-    active_score_for_export: Arc<Mutex<Option<CompiledScore>>>,
+    active_score_for_export: Arc<Mutex<Option<Arc<CompiledScore>>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -314,7 +330,7 @@ impl PluginCoordinator {
         let midi_timeline = Arc::new(Mutex::new(None));
         let retired_timelines = Arc::new(BoundedQueue::new(RETIRED_TIMELINE_CAP));
         let capture_bridge = Arc::new(MidiCaptureBridge::new());
-        let ui_snapshot = Arc::new(Mutex::new(UiSnapshot::default()));
+        let ui_snapshot = Arc::new(Mutex::new(Arc::new(UiSnapshot::default())));
         let active_score_for_export = Arc::new(Mutex::new(None));
 
         let coord = Arc::new(Self {
@@ -366,22 +382,44 @@ impl PluginCoordinator {
         let _ = self.cmd_tx.send(cmd);
     }
 
-    pub fn snapshot(&self) -> UiSnapshot {
-        let mut snap = self
-            .ui_snapshot
+    /// O(1) `Arc::clone` of the latest immutable `UiSnapshot`.
+    pub fn snapshot_arc(&self) -> Arc<UiSnapshot> {
+        self.ui_snapshot
             .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        snap.host_bpm = self.metrics.host_bpm();
-        snap.host_playing = self.metrics.host_playing.load(Ordering::Relaxed);
-        snap.host_beat_q = f64::from_bits(self.metrics.host_beat_bits.load(Ordering::Relaxed));
-        let (pl, pr) = self.metrics.peaks();
-        snap.peak_l = pl;
-        snap.peak_r = pr;
-        snap.capture_armed = self.capture_bridge.is_armed();
-        if snap.capture_armed {
-            snap.capture_note_count = self.capture_bridge.live_note_on_count();
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(UiSnapshot::default()))
+    }
+
+    /// Sample lock-free live DAW transport, stereo peak meters, and MIDI capture counters.
+    pub fn live_telemetry(&self, fallback_capture_count: usize) -> LiveUiTelemetry {
+        let (peak_l, peak_r) = self.metrics.peaks();
+        let capture_armed = self.capture_bridge.is_armed();
+        let capture_note_count = if capture_armed {
+            self.capture_bridge.live_note_on_count()
+        } else {
+            fallback_capture_count
+        };
+        LiveUiTelemetry {
+            host_bpm: self.metrics.host_bpm(),
+            host_playing: self.metrics.host_playing.load(Ordering::Relaxed),
+            host_beat_q: f64::from_bits(self.metrics.host_beat_bits.load(Ordering::Relaxed)),
+            peak_l,
+            peak_r,
+            capture_armed,
+            capture_note_count,
         }
+    }
+
+    pub fn snapshot(&self) -> UiSnapshot {
+        let mut snap = (*self.snapshot_arc()).clone();
+        let live = self.live_telemetry(snap.capture_note_count);
+        snap.host_bpm = live.host_bpm;
+        snap.host_playing = live.host_playing;
+        snap.host_beat_q = live.host_beat_q;
+        snap.peak_l = live.peak_l;
+        snap.peak_r = live.peak_r;
+        snap.capture_armed = live.capture_armed;
+        snap.capture_note_count = live.capture_note_count;
         snap
     }
 
@@ -449,7 +487,7 @@ impl PluginCoordinator {
             .ok()
             .and_then(|g| g.clone())
             .ok_or_else(|| "no compiled score loaded".to_string())?;
-        let snap = self.snapshot();
+        let snap = self.snapshot_arc();
         let mut overrides: BTreeMap<String, Option<u8>> = BTreeMap::new();
         for tr in &score.tracks {
             let ch = if track_filter.is_none() && !snap.session.is_track_audible(&tr.name) {
@@ -459,13 +497,14 @@ impl PluginCoordinator {
             };
             overrides.insert(tr.name.clone(), ch);
         }
-        let summary = export_score_to_midi_full(
+        let summary = export_score_to_midi_full_with_options(
             &score,
             track_filter,
             Some(&overrides),
             snap.session.emit_midi_expression,
             Some(&snap.session.track_articulations),
             &snap.session.custom_articulation_maps,
+            false,
         )?;
         let dir = crate::drag_out::drag_temp_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create drag temp dir: {e}"))?;
@@ -506,8 +545,8 @@ enum ProjectOverridePolicy {
 }
 
 struct AbReviewActive {
-    before: CompiledScore,
-    after: CompiledScore,
+    before: Arc<CompiledScore>,
+    after: Arc<CompiledScore>,
     showing_after: bool,
     diff: DiffSummary,
     melody_guard: MelodyGuardStatus,
@@ -523,19 +562,22 @@ struct WorkerState {
     midi_timeline: Arc<Mutex<Option<Arc<MidiTimeline>>>>,
     retired_timelines: Arc<BoundedQueue<Arc<MidiTimeline>>>,
     capture_bridge: Arc<MidiCaptureBridge>,
-    ui_snapshot: Arc<Mutex<UiSnapshot>>,
-    active_score_for_export: Arc<Mutex<Option<CompiledScore>>>,
+    ui_snapshot: Arc<Mutex<Arc<UiSnapshot>>>,
+    active_score_for_export: Arc<Mutex<Option<Arc<CompiledScore>>>>,
     persist_slot: Arc<PersistedSessionSlot>,
     last_host_load_gen: u64,
 
     session_state: PluginSessionState,
-    active_score: Option<CompiledScore>,
+    active_score: Option<Arc<CompiledScore>>,
     active_track_previews: Arc<Vec<TrackClipPreview>>,
     bg_session: Option<BackgroundSession>,
+    live_playback: Weak<Playback>,
     watcher: Option<ProjectWatcher>,
     watcher_scope: Option<(PathBuf, Vec<PathBuf>)>,
     using_embedded_snapshot: bool,
     generation: u64,
+    snapshot_ver: u64,
+    ui_dirty: bool,
 
     // Debounce state for file watching & host BPM changes.
     pending_disk_reload: Option<Instant>,
@@ -569,8 +611,8 @@ impl WorkerState {
         midi_timeline: Arc<Mutex<Option<Arc<MidiTimeline>>>>,
         retired_timelines: Arc<BoundedQueue<Arc<MidiTimeline>>>,
         capture_bridge: Arc<MidiCaptureBridge>,
-        ui_snapshot: Arc<Mutex<UiSnapshot>>,
-        active_score_for_export: Arc<Mutex<Option<CompiledScore>>>,
+        ui_snapshot: Arc<Mutex<Arc<UiSnapshot>>>,
+        active_score_for_export: Arc<Mutex<Option<Arc<CompiledScore>>>>,
         persist_slot: Arc<PersistedSessionSlot>,
     ) -> Self {
         let (ai_tx, ai_rx) = mpsc::channel();
@@ -592,10 +634,13 @@ impl WorkerState {
             active_score: None,
             active_track_previews: Arc::new(Vec::new()),
             bg_session: None,
+            live_playback: Weak::new(),
             watcher: None,
             watcher_scope: None,
             using_embedded_snapshot: false,
             generation: 0,
+            snapshot_ver: 0,
+            ui_dirty: true,
             pending_disk_reload: None,
             suppress_watch_until: None,
             last_file_stamps: BTreeMap::new(),
@@ -618,11 +663,16 @@ impl WorkerState {
     }
 
     fn run(&mut self) {
+        self.publish_ui_snapshot();
+        self.ui_dirty = false;
         let mut raw_capture_buf: Vec<RawCapturedMidiEvent> = Vec::with_capacity(256);
         loop {
             match self.cmd_rx.recv_timeout(Duration::from_millis(40)) {
                 Ok(CoordinatorCmd::Shutdown) => break,
-                Ok(cmd) => self.handle_cmd(cmd),
+                Ok(cmd) => {
+                    self.handle_cmd(cmd);
+                    self.ui_dirty = true;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -633,6 +683,7 @@ impl WorkerState {
                     return;
                 }
                 self.handle_cmd(cmd);
+                self.ui_dirty = true;
             }
 
             // Drop any `Playback` and `Arc<MidiTimeline>` objects retired by
@@ -647,6 +698,7 @@ impl WorkerState {
                 let raw = self.persist_slot.read_json();
                 let restored = PluginSessionState::from_json(&raw);
                 self.handle_cmd(CoordinatorCmd::RestoreState(Box::new(restored)));
+                self.ui_dirty = true;
             }
 
             // Drain live captured MIDI notes while armed.
@@ -655,12 +707,14 @@ impl WorkerState {
                 self.capture_bridge.drain_into(&mut raw_capture_buf);
                 if !raw_capture_buf.is_empty() {
                     self.capture_assembler.feed(&raw_capture_buf);
+                    self.ui_dirty = true;
                 }
             }
 
             // Check completed AI CLI turns.
             while let Ok(ev) = self.ai_rx.try_recv() {
                 self.handle_ai_finished(ev);
+                self.ui_dirty = true;
             }
 
             // Poll filesystem watcher with 150 ms debounce and self-save suppression.
@@ -696,13 +750,17 @@ impl WorkerState {
                 if at.elapsed() >= Duration::from_millis(150) {
                     self.pending_disk_reload = None;
                     self.reload_from_disk(true);
+                    self.ui_dirty = true;
                 }
             }
 
             // Check `Follow DAW Tempo` toggle and debounced host BPM changes.
             self.check_tempo_sync();
 
-            self.publish_ui_snapshot();
+            if self.ui_dirty {
+                self.publish_ui_snapshot();
+                self.ui_dirty = false;
+            }
         }
     }
 
@@ -716,46 +774,75 @@ impl WorkerState {
     }
 
     fn check_tempo_sync(&mut self) {
-        let Some(score) = self.active_score.clone() else {
+        if self.active_score.is_none() {
             return;
-        };
+        }
         let follow = self.metrics.follow_daw_tempo.load(Ordering::Relaxed);
         let host_bpm = self.metrics.host_bpm();
 
-        if follow != self.last_compiled_follow {
+        let should_recompile = if follow != self.last_compiled_follow {
             self.pending_bpm_change = None;
-            self.recompile_for_tempo_change(&score, follow, host_bpm);
-            return;
-        }
-        if follow && (host_bpm - self.last_compiled_host_bpm).abs() > 0.05 {
+            true
+        } else if follow && (host_bpm - self.last_compiled_host_bpm).abs() > 0.05 {
             match self.pending_bpm_change {
                 Some((pending_bpm, _)) if (pending_bpm - host_bpm).abs() > 0.05 => {
                     self.pending_bpm_change = Some((host_bpm, Instant::now()));
+                    false
                 }
                 Some((_, since)) if since.elapsed() >= Duration::from_millis(250) => {
                     self.pending_bpm_change = None;
-                    self.recompile_for_tempo_change(&score, true, host_bpm);
+                    true
                 }
                 None => {
                     self.pending_bpm_change = Some((host_bpm, Instant::now()));
+                    false
                 }
-                _ => {}
+                _ => false,
             }
+        } else {
+            self.pending_bpm_change = None;
+            false
+        };
+
+        if !should_recompile {
+            return;
         }
+
+        // Only clone the minimal fields needed for recompilation when tempo actually changed.
+        let Some((entry_path, project_root, authored_bundle)) =
+            self.active_score.as_deref().map(|s| {
+                (
+                    s.entry_path.clone(),
+                    s.project_root.clone(),
+                    s.authored_bundle.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        self.recompile_for_tempo_change(
+            entry_path,
+            project_root,
+            authored_bundle,
+            follow,
+            host_bpm,
+        );
     }
 
-    fn recompile_for_tempo_change(&mut self, current: &CompiledScore, follow: bool, host_bpm: f64) {
+    fn recompile_for_tempo_change(
+        &mut self,
+        entry_path: PathBuf,
+        project_root: PathBuf,
+        authored_bundle: SourceBundle,
+        follow: bool,
+        host_bpm: f64,
+    ) {
         let bpm_override = follow.then_some(host_bpm);
-        match compile_score_from_bundle(
-            current.entry_path.clone(),
-            current.project_root.clone(),
-            current.authored_bundle.clone(),
-            bpm_override,
-        ) {
+        match compile_score_from_bundle(entry_path, project_root, authored_bundle, bpm_override) {
             Ok(updated) => {
                 self.last_compiled_follow = follow;
                 self.last_compiled_host_bpm = host_bpm;
-                self.install_score(updated, false, false);
+                self.install_score(Arc::new(updated), false, false);
                 self.status_badge = if follow {
                     "SYNC".into()
                 } else {
@@ -769,10 +856,12 @@ impl WorkerState {
                         self.active_score.as_ref().map_or(120.0, |s| s.authored_bpm)
                     )
                 };
+                self.ui_dirty = true;
             }
             Err(err) => {
                 self.compile_error = Some(err);
                 self.status_badge = "ERROR".into();
+                self.ui_dirty = true;
             }
         }
     }
@@ -819,7 +908,7 @@ impl WorkerState {
                             self.using_embedded_snapshot = true;
                             self.last_compiled_follow = bpm_override.is_some();
                             self.last_compiled_host_bpm = self.metrics.host_bpm();
-                            self.install_score(score, true, false);
+                            self.install_score(Arc::new(score), true, false);
                             self.status_badge = "SNAPSHOT".into();
                             self.status_message =
                                 "Original .maac not found on disk — playing embedded DAW snapshot."
@@ -871,17 +960,17 @@ impl WorkerState {
                 if !self.session_state.muted_tracks.remove(&name) {
                     self.session_state.muted_tracks.insert(name);
                 }
-                self.refresh_routing_and_persist();
+                self.refresh_mute_solo_and_persist();
             }
             CoordinatorCmd::ToggleSolo(name) => {
                 if !self.session_state.solo_tracks.remove(&name) {
                     self.session_state.solo_tracks.insert(name);
                 }
-                self.refresh_routing_and_persist();
+                self.refresh_mute_solo_and_persist();
             }
             CoordinatorCmd::SetTrackChannel(name, ch) => {
                 self.session_state.track_channels.insert(name, ch);
-                self.refresh_routing_and_persist();
+                self.refresh_midi_routing_and_persist();
             }
             CoordinatorCmd::SetTrackArticulation(name, binding) => {
                 match binding {
@@ -900,7 +989,7 @@ impl WorkerState {
                         self.status_message = format!("Articulation for '{name}' -> Off");
                     }
                 }
-                self.refresh_routing_and_persist();
+                self.refresh_midi_routing_and_persist();
             }
             CoordinatorCmd::LoadArticulationMapFile(path) => {
                 match ArticulationMapFile::load_from_path(&path) {
@@ -923,7 +1012,7 @@ impl WorkerState {
                         for (tr, b) in track_bindings {
                             self.session_state.track_articulations.insert(tr, b);
                         }
-                        self.refresh_routing_and_persist();
+                        self.refresh_midi_routing_and_persist();
                         self.status_message = format!(
                             "Loaded articulation map {} ({map_count} custom maps, {bind_count} track bindings).",
                             path.file_name()
@@ -938,7 +1027,7 @@ impl WorkerState {
             }
             CoordinatorCmd::ClearCustomArticulationMaps => {
                 self.session_state.custom_articulation_maps.clear();
-                self.refresh_routing_and_persist();
+                self.refresh_midi_routing_and_persist();
                 self.status_message = "Cleared custom articulation maps.".into();
             }
             CoordinatorCmd::StartCapture => {
@@ -966,7 +1055,7 @@ impl WorkerState {
             }
             CoordinatorCmd::SetEmitMidiExpression(on) => {
                 self.session_state.emit_midi_expression = on;
-                self.refresh_routing_and_persist();
+                self.refresh_midi_routing_and_persist();
                 self.status_message = if on {
                     "MIDI expression enabled (CC1 / CC11 / CC74 / Pitch Bend).".into()
                 } else {
@@ -981,9 +1070,9 @@ impl WorkerState {
                 if let Some(ab) = &mut self.ab_review {
                     ab.showing_after = show_after;
                     let chosen = if show_after {
-                        ab.after.clone()
+                        Arc::clone(&ab.after)
                     } else {
-                        ab.before.clone()
+                        Arc::clone(&ab.before)
                     };
                     self.install_score(chosen, false, false);
                     self.status_message = if show_after {
@@ -1094,7 +1183,7 @@ impl WorkerState {
                     playback.set_muted_nodes(all_muted);
                 }
                 self.playback_mailbox.publish(PlaybackHandle {
-                    playback,
+                    playback: Arc::new(playback),
                     score_rate_hz: 48_000.0,
                     total_frames: 0,
                     effective_bpm: 120.0,
@@ -1103,17 +1192,16 @@ impl WorkerState {
             }
         }
         self.bg_session = None;
+        self.live_playback = Weak::new();
         self.active_score = None;
         self.active_track_previews = Arc::new(Vec::new());
         if let Ok(mut export_slot) = self.active_score_for_export.lock() {
             *export_slot = None;
         }
-        if let Ok(mut slot) = self.midi_timeline.lock() {
-            *slot = Some(Arc::new(MidiTimeline {
-                generation: gen,
-                ..MidiTimeline::default()
-            }));
-        }
+        self.publish_timeline(Arc::new(MidiTimeline {
+            generation: gen,
+            ..MidiTimeline::default()
+        }));
         self.metrics.total_frames.store(0, Ordering::Relaxed);
         self.watcher = None;
         self.watcher_scope = None;
@@ -1202,7 +1290,7 @@ impl WorkerState {
                 self.last_compiled_host_bpm = self.metrics.host_bpm();
                 self.last_file_stamps = collect_file_stamps(&score.watched_local_paths());
                 self.ensure_watcher_for_score(&score);
-                self.install_score(score, true, true);
+                self.install_score(Arc::new(score), true, true);
                 self.status_badge = if bpm_override.is_some() {
                     "SYNC".into()
                 } else {
@@ -1321,6 +1409,7 @@ impl WorkerState {
         let prev = self.active_score.clone();
         match load_and_compile_score(&entry_path, bpm_override) {
             Ok(next) => {
+                let next = Arc::new(next);
                 self.compile_error = None;
                 self.using_embedded_snapshot = false;
                 let mut sidecar_reloaded = false;
@@ -1345,7 +1434,7 @@ impl WorkerState {
 
                 if !bundle_changed {
                     if sidecar_reloaded {
-                        self.refresh_routing_and_persist();
+                        self.refresh_midi_routing_and_persist();
                         self.status_message =
                             "Reloaded articulation sidecar (.maac-artic.json).".into();
                     }
@@ -1610,7 +1699,7 @@ impl WorkerState {
     /// Install a compiled score into the audio engine (`BackgroundSession::update`
     /// for zero-stop reload, or fresh `BackgroundSession` + `Playback` on first load
     /// / new project) and publish a fresh `MidiTimeline`.
-    fn install_score(&mut self, score: CompiledScore, rebuild_session: bool, persist: bool) {
+    fn install_score(&mut self, score: Arc<CompiledScore>, rebuild_session: bool, persist: bool) {
         self.generation = self.generation.wrapping_add(1);
         let gen = self.generation;
 
@@ -1624,33 +1713,15 @@ impl WorkerState {
         let muted_nodes = self.session_state.effective_muted_nodes(&score.tracks);
         let format_changed = self.last_playback_rate_hz != Some(score.sample_rate_hz)
             || self.last_playback_channels != Some(score.channels);
-        let muted_changed = self.last_muted_nodes != muted_nodes;
 
         let can_update_in_place = !rebuild_session && self.bg_session.is_some() && !format_changed;
         if can_update_in_place {
+            if let Some(pb) = self.live_playback.upgrade() {
+                pb.set_muted_nodes(muted_nodes.clone());
+            }
+            self.last_muted_nodes = muted_nodes;
             if let Some(session) = &self.bg_session {
                 session.update(&score.plan);
-                if muted_changed {
-                    let cfg = PlaybackConfig {
-                        lead_frames: 32_768,
-                        chunk_frames: 1_024,
-                        preview_preroll_frames: 12_000,
-                        approximate_start: true,
-                        render_threads: Some(2),
-                        ..Default::default()
-                    };
-                    if let Ok(playback) = session.play(0, cfg) {
-                        playback.set_muted_nodes(muted_nodes.clone());
-                        self.playback_mailbox.publish(PlaybackHandle {
-                            playback,
-                            score_rate_hz: f64::from(score.sample_rate_hz),
-                            total_frames: score.total_frames,
-                            effective_bpm: score.effective_bpm,
-                            generation: gen,
-                        });
-                        self.last_muted_nodes = muted_nodes;
-                    }
-                }
             }
         } else {
             let mut policy = SessionPolicy::new(48_000 * 4);
@@ -1670,6 +1741,8 @@ impl WorkerState {
                             if !muted_nodes.is_empty() {
                                 playback.set_muted_nodes(muted_nodes.clone());
                             }
+                            let playback = Arc::new(playback);
+                            self.live_playback = Arc::downgrade(&playback);
                             self.playback_mailbox.publish(PlaybackHandle {
                                 playback,
                                 score_rate_hz: f64::from(score.sample_rate_hz),
@@ -1699,7 +1772,7 @@ impl WorkerState {
         self.publish_timeline(timeline);
 
         if let Ok(mut export_slot) = self.active_score_for_export.lock() {
-            *export_slot = Some(score.clone());
+            *export_slot = Some(Arc::clone(&score));
         }
 
         if persist {
@@ -1710,46 +1783,44 @@ impl WorkerState {
 
         self.active_track_previews = Arc::new(build_track_clip_previews(&score));
         self.active_score = Some(score);
+        self.ui_dirty = true;
     }
 
-    fn refresh_routing_and_persist(&mut self) {
-        if let Some(score) = self.active_score.clone() {
+    /// Update the MIDI Out timeline and persisted state without touching audio
+    /// preview `Playback` (used for MIDI-only routing/expression/articulation edits).
+    fn refresh_midi_routing_and_persist(&mut self) {
+        if let Some(score) = &self.active_score {
             self.generation = self.generation.wrapping_add(1);
             let timeline = Arc::new(MidiTimeline::build(
-                &score,
+                score,
                 &self.session_state,
                 self.generation,
             ));
             self.publish_timeline(timeline);
-            // Only rebuild `Playback` when the effective muted node set actually
-            // changed (MIDI channel/articulation/expression changes only affect
-            // `MidiTimeline` and shouldn't interrupt audio preview!).
-            let muted = self.session_state.effective_muted_nodes(&score.tracks);
-            if muted != self.last_muted_nodes {
-                if let Some(session) = &self.bg_session {
-                    let cfg = PlaybackConfig {
-                        lead_frames: 32_768,
-                        chunk_frames: 1_024,
-                        preview_preroll_frames: 12_000,
-                        approximate_start: true,
-                        render_threads: Some(2),
-                        ..Default::default()
-                    };
-                    if let Ok(playback) = session.play(0, cfg) {
-                        playback.set_muted_nodes(muted.clone());
-                        self.playback_mailbox.publish(PlaybackHandle {
-                            playback,
-                            score_rate_hz: f64::from(score.sample_rate_hz),
-                            total_frames: score.total_frames,
-                            effective_bpm: score.effective_bpm,
-                            generation: self.generation,
-                        });
-                        self.last_muted_nodes = muted;
-                    }
-                }
-            }
         }
         self.persist_session_state();
+        self.ui_dirty = true;
+    }
+
+    /// Update the MIDI Out timeline, live audio preview mute mask in-place
+    /// (5 ms smooth fade without rebuilding `Playback`), and persisted state.
+    fn refresh_mute_solo_and_persist(&mut self) {
+        if let Some(score) = &self.active_score {
+            self.generation = self.generation.wrapping_add(1);
+            let timeline = Arc::new(MidiTimeline::build(
+                score,
+                &self.session_state,
+                self.generation,
+            ));
+            self.publish_timeline(timeline);
+            let muted = self.session_state.effective_muted_nodes(&score.tracks);
+            if let Some(playback) = self.live_playback.upgrade() {
+                playback.set_muted_nodes(muted.clone());
+            }
+            self.last_muted_nodes = muted;
+        }
+        self.persist_session_state();
+        self.ui_dirty = true;
     }
 
     fn publish_timeline(&self, timeline: Arc<MidiTimeline>) {
@@ -1773,50 +1844,114 @@ impl WorkerState {
             .write_from_coordinator(self.session_state.to_json());
     }
 
-    fn publish_ui_snapshot(&self) {
-        let Ok(mut snap) = self.ui_snapshot.lock() else {
-            return;
+    fn publish_ui_snapshot(&mut self) {
+        self.snapshot_ver = self.snapshot_ver.wrapping_add(1);
+        let session_for_ui = PluginSessionState {
+            version: self.session_state.version,
+            entry_path: self.session_state.entry_path.clone(),
+            // Drop full `.maac` source text from UI snapshots — the editor never reads it.
+            source_snapshot: None,
+            source_title: self.session_state.source_title.clone(),
+            track_channels: self.session_state.track_channels.clone(),
+            muted_tracks: self.session_state.muted_tracks.clone(),
+            solo_tracks: self.session_state.solo_tracks.clone(),
+            protected_melody: self.session_state.protected_melody.clone(),
+            capture_grid_subdiv: self.session_state.capture_grid_subdiv,
+            selected_agent_bin: self.session_state.selected_agent_bin.clone(),
+            protect_melody_on_ai: self.session_state.protect_melody_on_ai,
+            emit_midi_expression: self.session_state.emit_midi_expression,
+            track_articulations: self.session_state.track_articulations.clone(),
+            custom_articulation_maps: self.session_state.custom_articulation_maps.clone(),
         };
-        if let Some(score) = &self.active_score {
-            snap.entry_path = Some(score.entry_path.clone());
-            snap.title = score.title.clone();
-            snap.authored_bpm = score.authored_bpm;
-            snap.effective_bpm = score.effective_bpm;
-            snap.meter_num = score.meter_num;
-            snap.meter_den = score.meter_den;
-            snap.total_bars = score.total_bars();
-            snap.score_start_q = score.score_start_q;
-            snap.score_end_q = score.score_end_q;
-            snap.tracks = score.tracks.clone();
-            snap.track_previews = Arc::clone(&self.active_track_previews);
-        } else {
-            snap.entry_path = self.session_state.entry_path.clone();
-            snap.title = "No Score Loaded".into();
-            snap.tracks.clear();
-            snap.track_previews = Arc::new(Vec::new());
-        }
-        snap.using_embedded_snapshot = self.using_embedded_snapshot;
-        snap.watcher_active = self.watcher.is_some();
-        snap.session = self.session_state.clone();
-        snap.status_badge = self.status_badge.clone();
-        snap.status_message = self.status_message.clone();
-        snap.compile_error = self.compile_error.clone();
-        snap.capture_armed = self.capture_bridge.is_armed();
-        snap.capture_note_count = if snap.capture_armed {
+        let capture_armed = self.capture_bridge.is_armed();
+        let capture_note_count = if capture_armed {
             self.capture_bridge.live_note_on_count()
         } else {
             self.capture_assembler.note_count()
         };
-        snap.ab_review = self.ab_review.as_ref().map(|ab| AbReviewUi {
-            showing_after: ab.showing_after,
-            diff: ab.diff.clone(),
-            melody_guard: ab.melody_guard.clone(),
-            summary: ab.summary.clone(),
+        let (peak_l, peak_r) = self.metrics.peaks();
+        let (
+            entry_path,
+            title,
+            authored_bpm,
+            effective_bpm,
+            meter_num,
+            meter_den,
+            total_bars,
+            score_start_q,
+            score_end_q,
+            tracks,
+            track_previews,
+        ) = if let Some(score) = &self.active_score {
+            (
+                Some(score.entry_path.clone()),
+                score.title.clone(),
+                score.authored_bpm,
+                score.effective_bpm,
+                score.meter_num,
+                score.meter_den,
+                score.total_bars(),
+                score.score_start_q,
+                score.score_end_q,
+                score.tracks.clone(),
+                Arc::clone(&self.active_track_previews),
+            )
+        } else {
+            (
+                self.session_state.entry_path.clone(),
+                "No Score Loaded".into(),
+                120.0,
+                120.0,
+                4,
+                4,
+                4,
+                0.0,
+                16.0,
+                Vec::new(),
+                Arc::new(Vec::new()),
+            )
+        };
+
+        let next = Arc::new(UiSnapshot {
+            entry_path,
+            title,
+            using_embedded_snapshot: self.using_embedded_snapshot,
+            watcher_active: self.watcher.is_some(),
+            authored_bpm,
+            effective_bpm,
+            host_bpm: self.metrics.host_bpm(),
+            host_playing: self.metrics.host_playing.load(Ordering::Relaxed),
+            host_beat_q: f64::from_bits(self.metrics.host_beat_bits.load(Ordering::Relaxed)),
+            meter_num,
+            meter_den,
+            total_bars,
+            score_start_q,
+            score_end_q,
+            tracks,
+            track_previews,
+            session: session_for_ui,
+            status_badge: self.status_badge.clone(),
+            status_message: self.status_message.clone(),
+            compile_error: self.compile_error.clone(),
+            capture_armed,
+            capture_note_count,
+            ab_review: self.ab_review.as_ref().map(|ab| AbReviewUi {
+                showing_after: ab.showing_after,
+                diff: ab.diff.clone(),
+                melody_guard: ab.melody_guard.clone(),
+                summary: ab.summary.clone(),
+            }),
+            detected_agents: self.detected_agents.clone(),
+            ai_running: self.ai_running,
+            ai_last_reply: self.ai_last_reply.clone(),
+            peak_l,
+            peak_r,
+            generation: self.generation,
+            snapshot_ver: self.snapshot_ver,
         });
-        snap.detected_agents = self.detected_agents.clone();
-        snap.ai_running = self.ai_running;
-        snap.ai_last_reply = self.ai_last_reply.clone();
-        snap.generation = self.generation;
+        if let Ok(mut slot) = self.ui_snapshot.lock() {
+            *slot = next;
+        }
     }
 }
 
@@ -2587,6 +2722,185 @@ place main_kit  { pattern = &beat;      track = &kit;  at = 0q; count = 4; }
         let stamps_after = collect_file_stamps(&watched);
         assert_ne!(stamps_before, stamps_after);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn midi_routing_edits_do_not_rebuild_playback_and_mute_solo_updates_in_place() {
+        let _guard = lock_coord_test();
+        // Default UiSnapshot must not scan $PATH synchronously on the DAW main thread.
+        assert!(UiSnapshot::default().detected_agents.is_empty());
+
+        let tmp = std::env::temp_dir().join("maac_arranger_routing_perf_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let entry = tmp.join("routing_demo.maac");
+        let src = create_starter_project_source("routing_demo", 120.0);
+        std::fs::write(&entry, &src).unwrap();
+
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let metrics = Arc::new(SharedAudioMetrics::default());
+        let playback_mailbox = Arc::new(PlaybackMailbox::new());
+        let midi_timeline = Arc::new(Mutex::new(None));
+        let retired_timelines = Arc::new(BoundedQueue::new(64));
+        let capture_bridge = Arc::new(MidiCaptureBridge::new());
+        let ui_snapshot = Arc::new(Mutex::new(Arc::new(UiSnapshot::default())));
+        let active_score_for_export = Arc::new(Mutex::new(None));
+        let persist_slot = Arc::new(PersistedSessionSlot::new());
+
+        let mut worker = WorkerState::new(
+            cmd_rx,
+            Arc::clone(&metrics),
+            Arc::clone(&playback_mailbox),
+            Arc::clone(&midi_timeline),
+            Arc::clone(&retired_timelines),
+            Arc::clone(&capture_bridge),
+            Arc::clone(&ui_snapshot),
+            Arc::clone(&active_score_for_export),
+            Arc::clone(&persist_slot),
+        );
+
+        worker.handle_cmd(CoordinatorCmd::OpenFile(entry.clone()));
+        worker.publish_ui_snapshot();
+
+        // Published UiSnapshot drops the full `.maac` source text while DAW persistence keeps it.
+        let snap = Arc::clone(&ui_snapshot.lock().unwrap());
+        assert!(snap.session.source_snapshot.is_none());
+        let persisted = PluginSessionState::from_json(&persist_slot.read_json());
+        assert!(persisted.source_snapshot.is_some());
+
+        let pb_initial = worker
+            .live_playback
+            .upgrade()
+            .expect("live playback initialized on OpenFile");
+
+        let mut engine = AudioPreviewEngine::new(Arc::clone(&playback_mailbox));
+        engine.set_host_sample_rate(48_000.0);
+
+        // Wait deterministically for the background Playback producer to buffer initial frames.
+        let wait_start = Instant::now();
+        while pb_initial.status().buffered_frames < 4_096
+            && wait_start.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 1. MIDI-only routing edits must update MidiTimeline and generation WITHOUT rebuilding Playback.
+        let gen_before = worker.generation;
+        worker.handle_cmd(CoordinatorCmd::SetTrackChannel("piano".into(), Some(4)));
+        worker.handle_cmd(CoordinatorCmd::SetTrackArticulation(
+            "piano".into(),
+            Some(TrackArticulationBinding::auto("bbcso_strings")),
+        ));
+        worker.handle_cmd(CoordinatorCmd::SetEmitMidiExpression(false));
+        worker.handle_cmd(CoordinatorCmd::ClearCustomArticulationMaps);
+
+        assert!(worker.generation >= gen_before + 4);
+        let pb_after_midi = worker
+            .live_playback
+            .upgrade()
+            .expect("playback still alive after MIDI routing edits");
+        assert!(
+            Arc::ptr_eq(&pb_initial, &pb_after_midi),
+            "MIDI-only routing edits must never recreate Playback"
+        );
+
+        // 2. ToggleMute updates muted_nodes in place without recreating Playback.
+        let mut out_l = vec![0.0f32; 512];
+        let mut out_r = vec![0.0f32; 512];
+        let beats_per_block = (120.0 / (60.0 * 48_000.0)) * 512.0;
+        let mut blk = 0usize;
+        let mut audible_peak = 0.0f32;
+        while blk < 40 && audible_peak <= 1e-4 {
+            let (pl, pr) = engine.process_stereo(
+                true,
+                true,
+                1.0,
+                blk as f64 * beats_per_block,
+                &mut out_l,
+                &mut out_r,
+            );
+            audible_peak = audible_peak.max(pl).max(pr);
+            blk += 1;
+            if audible_peak <= 1e-4 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(audible_peak > 1e-4, "expected audible preview before mute");
+
+        worker.handle_cmd(CoordinatorCmd::ToggleMute("piano".into()));
+        worker.handle_cmd(CoordinatorCmd::ToggleMute("drums".into()));
+        let pb_after_mute = worker
+            .live_playback
+            .upgrade()
+            .expect("playback still alive after ToggleMute");
+        assert!(
+            Arc::ptr_eq(&pb_initial, &pb_after_mute),
+            "ToggleMute must update muted_nodes in place without recreating Playback"
+        );
+
+        // Drain pre-buffered chunks (lead_frames = 32_768 = 64 blocks) until the muted chunks arrive.
+        let mut silent_blocks = 0usize;
+        let mute_deadline = Instant::now() + Duration::from_secs(5);
+        while blk < 300 && silent_blocks < 4 && Instant::now() < mute_deadline {
+            while pb_initial.status().buffered_frames < 512 && Instant::now() < mute_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (pl, pr) = engine.process_stereo(
+                true,
+                true,
+                1.0,
+                blk as f64 * beats_per_block,
+                &mut out_l,
+                &mut out_r,
+            );
+            if pl.max(pr) < 1e-4 {
+                silent_blocks += 1;
+            } else {
+                silent_blocks = 0;
+            }
+            blk += 1;
+        }
+        assert!(
+            silent_blocks >= 4,
+            "expected muted Playback to fade to silence in place (blk={blk})"
+        );
+
+        // 3. ToggleSolo overrides mute in place without recreating Playback.
+        worker.handle_cmd(CoordinatorCmd::ToggleSolo("piano".into()));
+        let pb_after_solo = worker
+            .live_playback
+            .upgrade()
+            .expect("playback still alive after ToggleSolo");
+        assert!(
+            Arc::ptr_eq(&pb_initial, &pb_after_solo),
+            "ToggleSolo must update muted_nodes in place without recreating Playback"
+        );
+
+        let mut solo_peak = 0.0f32;
+        let solo_deadline = Instant::now() + Duration::from_secs(5);
+        while blk < 600 && solo_peak <= 1e-4 && Instant::now() < solo_deadline {
+            while pb_initial.status().buffered_frames < 512 && Instant::now() < solo_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (pl, pr) = engine.process_stereo(
+                true,
+                true,
+                1.0,
+                blk as f64 * beats_per_block,
+                &mut out_l,
+                &mut out_r,
+            );
+            solo_peak = solo_peak.max(pl).max(pr);
+            blk += 1;
+        }
+        assert!(
+            solo_peak > 1e-4,
+            "expected soloed piano to become audible again in place, got solo_peak={solo_peak}"
+        );
+
+        drop(engine);
+        drop(worker);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

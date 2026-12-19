@@ -210,12 +210,15 @@ pub fn create_editor(
             apply_hardware_theme(egui_ctx);
         },
         move |egui_ctx, setter, ui_state| {
-            egui_ctx.request_repaint_after(std::time::Duration::from_millis(40));
             ui_state
                 .file_dialogs
                 .apply_pending_notices(&mut ui_state.local_notice);
 
             let snap = coordinator.snapshot();
+            let active_ui = snap.ai_running
+                || (!snap.frozen && (snap.own.host_playing || snap.own.momentary_lufs > -65.0));
+            let repaint_ms = if active_ui { 40 } else { 220 };
+            egui_ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
             if ui_state.bus_name_synced_from != snap.state.bus_name {
                 ui_state.bus_name_draft = snap.state.bus_name.clone();
                 ui_state.bus_name_synced_from = snap.state.bus_name.clone();
@@ -674,7 +677,7 @@ fn paint_octave_spectrum(
     let bar_w = (col_w * 0.58).clamp(12.0, 30.0);
 
     // Compute loudness-aligned reference curve y-positions if a reference is active.
-    let active_ref = snap.state.active_reference();
+    let active_ref = snap.own.reference.as_ref();
     let mix_mean_db = {
         let mut sum = 0.0_f64;
         let mut cnt = 0usize;
@@ -690,15 +693,13 @@ fn paint_octave_spectrum(
             -24.0
         }
     };
-    let ref_curve_pts: Option<Vec<egui::Pos2>> = active_ref.as_ref().map(|r| {
+    let ref_curve_pts: Option<[egui::Pos2; 10]> = active_ref.map(|r| {
         let rel = mean_center_bands(r.relative_bands_db);
-        (0..10)
-            .map(|i| {
-                let cx = plot.left() + (i as f32 + 0.5) * col_w;
-                let target_db = (mix_mean_db + rel[i]).clamp(-60.0, 0.0);
-                pos2(cx, db_to_y(target_db))
-            })
-            .collect()
+        std::array::from_fn(|i| {
+            let cx = plot.left() + (i as f32 + 0.5) * col_w;
+            let target_db = (mix_mean_db + rel[i]).clamp(-60.0, 0.0);
+            pos2(cx, db_to_y(target_db))
+        })
     });
 
     let own_baseline_diff = snap.diff.as_ref().and_then(|d| {
@@ -813,11 +814,13 @@ fn paint_octave_spectrum(
     // Draw Baseline A 10-octave curve overlay + per-band Δ dB tags when enabled
     if show_base_curve {
         if let Some(bd) = own_baseline_diff {
-            let mut base_pts: Vec<egui::Pos2> = Vec::with_capacity(10);
+            let mut base_pts = [egui::Pos2::ZERO; 10];
+            let mut base_len = 0usize;
             for i in 0..10 {
                 let cx = plot.left() + (i as f32 + 0.5) * col_w;
                 if bd.available_bands[i] && bd.before_bands_db[i] > -60.0 {
-                    base_pts.push(pos2(cx, db_to_y(bd.before_bands_db[i])));
+                    base_pts[base_len] = pos2(cx, db_to_y(bd.before_bands_db[i]));
+                    base_len += 1;
                 }
                 if !clash_bands[i]
                     && bd.available_bands[i]
@@ -835,13 +838,13 @@ fn paint_octave_spectrum(
                     );
                 }
             }
-            for seg in base_pts.windows(2) {
+            for seg in base_pts[..base_len].windows(2) {
                 p.line_segment(
                     [seg[0], seg[1]],
                     Stroke::new(1.5_f32, GREEN.linear_multiply(0.85)),
                 );
             }
-            for pt in base_pts {
+            for &pt in &base_pts[..base_len] {
                 p.circle_filled(pt, 2.2, GREEN);
             }
         }

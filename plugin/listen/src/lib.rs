@@ -171,19 +171,16 @@ impl Plugin for MaacListen {
         let mut offset = 0usize;
         while offset < num_samples {
             let chunk = (num_samples - offset).min(TAP_CHUNK_FRAMES);
-            let mut pkt = AudioTapPacket {
-                frames: chunk,
-                sample_rate: self.sample_rate,
+            let pkt = AudioTapPacket::from_slices(
+                &left_ch[offset..offset + chunk],
+                &right_ch[offset..offset + chunk],
+                self.sample_rate,
                 playing,
-                start_beat_q: base_beat_q + (offset as f64) * beats_per_sample,
+                base_beat_q + (offset as f64) * beats_per_sample,
                 bpm,
                 meter_num,
                 meter_den,
-                left: [0.0; TAP_CHUNK_FRAMES],
-                right: [0.0; TAP_CHUNK_FRAMES],
-            };
-            pkt.left[..chunk].copy_from_slice(&left_ch[offset..offset + chunk]);
-            pkt.right[..chunk].copy_from_slice(&right_ch[offset..offset + chunk]);
+            );
             // Lock-free push; drops packet cleanly if background thread ever stalls.
             let _ = self.coordinator.tap_queue.push(pkt);
             offset += chunk;
@@ -263,25 +260,23 @@ mod tests {
         let bpm = 120.0;
         let bps = bpm / (60.0 * f64::from(rate));
         let mut idx = 0usize;
+        let mut buf = [0.0_f32; TAP_CHUNK_FRAMES];
         while idx < total {
             let chunk = (total - idx).min(TAP_CHUNK_FRAMES);
-            let mut pkt = AudioTapPacket {
-                frames: chunk,
-                sample_rate: rate,
-                playing: true,
-                start_beat_q: idx as f64 * bps,
-                bpm,
-                meter_num: 4,
-                meter_den: 4,
-                left: [0.0; TAP_CHUNK_FRAMES],
-                right: [0.0; TAP_CHUNK_FRAMES],
-            };
-            for i in 0..chunk {
-                let s =
+            for (i, slot) in buf[..chunk].iter_mut().enumerate() {
+                *slot =
                     (2.0 * PI * freq_hz * (idx + i) as f64 / f64::from(rate)).sin() as f32 * amp;
-                pkt.left[i] = s;
-                pkt.right[i] = s;
             }
+            let mut pkt = AudioTapPacket::from_slices(
+                &buf[..chunk],
+                &buf[..chunk],
+                rate,
+                true,
+                idx as f64 * bps,
+                bpm,
+                4,
+                4,
+            );
             while let Err(returned) = coord.tap_queue.push(pkt) {
                 pkt = returned;
                 std::thread::sleep(Duration::from_millis(5));

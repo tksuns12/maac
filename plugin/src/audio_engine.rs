@@ -231,7 +231,7 @@ impl<H, R> AudioSwapSlot<H, R> {
 }
 
 pub struct PlaybackHandle {
-    pub playback: Playback,
+    pub playback: Arc<Playback>,
     pub score_rate_hz: f64,
     pub total_frames: u64,
     pub effective_bpm: f64,
@@ -242,7 +242,7 @@ pub struct PlaybackHandle {
 /// and returning any retired `Playback` back to the coordinator thread so
 /// `JoinHandle::join()` NEVER happens on the audio thread.
 pub struct PlaybackMailbox {
-    inner: SwapMailbox<PlaybackHandle, Playback>,
+    inner: SwapMailbox<PlaybackHandle, Arc<Playback>>,
 }
 
 impl Default for PlaybackMailbox {
@@ -277,7 +277,7 @@ impl PlaybackMailbox {
 
 pub struct AudioPreviewEngine {
     mailbox: Arc<PlaybackMailbox>,
-    slot: AudioSwapSlot<PlaybackHandle, Playback>,
+    slot: AudioSwapSlot<PlaybackHandle, Arc<Playback>>,
     host_rate_hz: f64,
     /// Interleaved stereo scratch (`MAX_SCRATCH_FRAMES * 2` f64 samples).
     scratch: Vec<f64>,
@@ -1035,7 +1035,7 @@ mod tests {
         let mailbox = Arc::new(PlaybackMailbox::new());
         let mut engine = AudioPreviewEngine::new(Arc::clone(&mailbox));
         let make_pb = |gen: u64| PlaybackHandle {
-            playback: session.play(0, cfg).unwrap(),
+            playback: Arc::new(session.play(0, cfg).unwrap()),
             score_rate_hz: f64::from(score.sample_rate_hz),
             total_frames: score.total_frames,
             effective_bpm: score.effective_bpm,
@@ -1256,7 +1256,7 @@ mod tests {
 
         let mailbox = Arc::new(PlaybackMailbox::new());
         mailbox.publish(PlaybackHandle {
-            playback,
+            playback: Arc::new(playback),
             score_rate_hz: f64::from(score.sample_rate_hz),
             total_frames: score.total_frames,
             effective_bpm: score.effective_bpm,
@@ -1374,7 +1374,7 @@ place pl { pattern = &p; track = &t; at = 0q; count = 1; }
 
         let mailbox = Arc::new(PlaybackMailbox::new());
         mailbox.publish(PlaybackHandle {
-            playback,
+            playback: Arc::new(playback),
             score_rate_hz: f64::from(score.sample_rate_hz),
             total_frames: score.total_frames,
             effective_bpm: score.effective_bpm,

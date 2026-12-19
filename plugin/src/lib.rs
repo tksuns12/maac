@@ -1074,7 +1074,7 @@ mod tests {
 
             let mailbox = Arc::new(PlaybackMailbox::new());
             mailbox.publish(PlaybackHandle {
-                playback,
+                playback: Arc::new(playback),
                 score_rate_hz: f64::from(score.sample_rate_hz),
                 total_frames: score.total_frames,
                 effective_bpm: score.effective_bpm,

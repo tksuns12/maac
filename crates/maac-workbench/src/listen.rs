@@ -6,13 +6,13 @@
 //! interpolation, and 10 constant-peak-gain RBJ octave bands (`31.5 Hz – 16 kHz`)
 //! matching `maac analyze` while supporting arbitrary host DAW sample rates.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::{LN_2, PI, SQRT_2};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -562,36 +562,159 @@ impl Biquad {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct TruePeakInterpolator {
-    history: [[f64; 2]; 12],
+    /// Doubled 12-sample history ring (`history[pos] == history[pos + 12]`)
+    /// so all 12 FIR tap lookups index `[pos + 12 - k]` with zero `% 12` modulos.
+    history: [[f64; 2]; 24],
     pos: usize,
+}
+
+impl Default for TruePeakInterpolator {
+    fn default() -> Self {
+        Self {
+            history: [[0.0; 2]; 24],
+            pos: 0,
+        }
+    }
 }
 
 impl TruePeakInterpolator {
     #[inline]
     fn push(&mut self, frame: [f64; 2]) -> f64 {
+        let base = self.pos + 12;
         self.history[self.pos] = frame;
-        let mut max_tp = 0.0_f64;
-        for p in 0..4 {
-            let mut sum_l = 0.0_f64;
-            let mut sum_r = 0.0_f64;
-            for (k, taps) in TRUE_PEAK_TAPS.iter().enumerate() {
-                let h = self.history[(self.pos + 12 - k) % 12];
-                let t = taps[p];
-                sum_l += t * h[0];
-                sum_r += t * h[1];
-            }
-            max_tp = max_tp.max(sum_l.abs()).max(sum_r.abs());
+        self.history[base] = frame;
+        let mut sum_l = [0.0_f64; 4];
+        let mut sum_r = [0.0_f64; 4];
+        for (k, taps) in TRUE_PEAK_TAPS.iter().enumerate() {
+            let h = self.history[base - k];
+            sum_l[0] += taps[0] * h[0];
+            sum_r[0] += taps[0] * h[1];
+            sum_l[1] += taps[1] * h[0];
+            sum_r[1] += taps[1] * h[1];
+            sum_l[2] += taps[2] * h[0];
+            sum_r[2] += taps[2] * h[1];
+            sum_l[3] += taps[3] * h[0];
+            sum_r[3] += taps[3] * h[1];
         }
-        self.pos = (self.pos + 1) % 12;
-        max_tp
+        self.pos += 1;
+        if self.pos == 12 {
+            self.pos = 0;
+        }
+        sum_l[0]
+            .abs()
+            .max(sum_r[0].abs())
+            .max(sum_l[1].abs())
+            .max(sum_r[1].abs())
+            .max(sum_l[2].abs())
+            .max(sum_r[2].abs())
+            .max(sum_l[3].abs())
+            .max(sum_r[3].abs())
     }
 
     fn reset(&mut self) {
-        self.history = [[0.0; 2]; 12];
+        self.history = [[0.0; 2]; 24];
         self.pos = 0;
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BandPair {
+    idx: usize,
+    left: Biquad,
+    right: Biquad,
+}
+
+const LRA_MIN_LUFS: f64 = -70.0;
+const LRA_BINS_PER_LU: f64 = 10.0;
+const LRA_BIN_COUNT: usize = 800; // [-70.0, +10.0) LUFS at 0.1 LU resolution
+
+/// Fixed-memory 0.1 LU histogram for O(1)-update EBU Tech 3342 LRA calculation.
+#[derive(Clone, Debug)]
+struct LraHistogram {
+    bins: [u32; LRA_BIN_COUNT],
+    total_count: u64,
+    energy_sum: f64,
+}
+
+impl Default for LraHistogram {
+    fn default() -> Self {
+        Self {
+            bins: [0; LRA_BIN_COUNT],
+            total_count: 0,
+            energy_sum: 0.0,
+        }
+    }
+}
+
+impl LraHistogram {
+    #[inline]
+    fn push(&mut self, k_energy: f64, lufs: f64) {
+        if !lufs.is_finite() || lufs <= GATE_LUFS || !k_energy.is_finite() || k_energy <= 0.0 {
+            return;
+        }
+        let bin = ((lufs - LRA_MIN_LUFS) * LRA_BINS_PER_LU)
+            .round()
+            .clamp(0.0, (LRA_BIN_COUNT - 1) as f64) as usize;
+        self.bins[bin] = self.bins[bin].saturating_add(1);
+        self.total_count = self.total_count.saturating_add(1);
+        self.energy_sum += k_energy;
+    }
+
+    fn reset(&mut self) {
+        self.bins.fill(0);
+        self.total_count = 0;
+        self.energy_sum = 0.0;
+    }
+
+    /// Compute EBU Tech 3342 Loudness Range (10th to 95th percentile above the
+    /// -20 LU relative gate) in O(LRA_BIN_COUNT) with <= 0.1 LU quantization error.
+    fn compute_lra_lu(&self) -> f64 {
+        if self.total_count < 4 {
+            return 0.0;
+        }
+        let abs_mean = self.energy_sum / self.total_count as f64;
+        let rel_gate_lufs = loudness_db(abs_mean) - 20.0;
+        let start_bin = if rel_gate_lufs <= LRA_MIN_LUFS {
+            0
+        } else {
+            (((rel_gate_lufs - LRA_MIN_LUFS) * LRA_BINS_PER_LU).ceil() as usize).min(LRA_BIN_COUNT)
+        };
+        let gated_count: u64 = self.bins[start_bin..].iter().map(|&c| u64::from(c)).sum();
+        if gated_count < 4 {
+            return 0.0;
+        }
+        let lo_rank = (gated_count as f64 * 0.10) as u64;
+        let hi_rank = ((gated_count - 1) as f64 * 0.95) as u64;
+        let mut cum = 0u64;
+        let mut lo_bin = start_bin;
+        let mut hi_bin = start_bin;
+        let mut found_lo = false;
+        for (offset, &count) in self.bins[start_bin..].iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            cum += u64::from(count);
+            let bin = start_bin + offset;
+            if !found_lo && cum > lo_rank {
+                lo_bin = bin;
+                found_lo = true;
+            }
+            if cum > hi_rank {
+                hi_bin = bin;
+                break;
+            }
+        }
+        ((hi_bin.saturating_sub(lo_bin)) as f64 / LRA_BINS_PER_LU).max(0.0)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct BarEntry {
+    accum: EnergyAccum,
+    telemetry: BarTelemetry,
+    dirty: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -706,20 +829,32 @@ impl EnergyAccum {
 pub struct StreamingMixMeter {
     sample_rate: u32,
     hop_frames: u64,
+    track_bars: bool,
+    defer_summary_cache: bool,
     k_filters: [[Biquad; 2]; 2],
-    band_filters: [[Option<Biquad>; 10]; 2],
+    band_filters: Vec<BandPair>,
     available_bands: [bool; 10],
     true_peak_interp: TruePeakInterpolator,
 
     current_hop: EnergyAccum,
-    recent_hops: Vec<EnergyAccum>, // ring of up to 30 hops (3.0 s)
+    recent_hops: VecDeque<EnergyAccum>, // ring of up to 30 hops (3.0 s)
     gated_400ms_energies: Vec<f64>,
-    short_term_lufs_history: Vec<f64>,
+    gated_400ms_sum: f64,
+    lra_hist: LraHistogram,
     total: EnergyAccum,
-    bars: BTreeMap<u32, EnergyAccum>,
+    bars: BTreeMap<u32, BarEntry>,
+    dirty_bars: Vec<u32>,
     last_bar: Option<u32>,
     last_beat_q: f64,
     transport_reset_pending: bool,
+
+    // Cached values updated in `finish_hop()` / `flush_tail()` so `snapshot()` is O(1) for LUFS/LRA.
+    cached_momentary_lufs: f64,
+    cached_short_term_lufs: f64,
+    cached_integrated_lufs: f64,
+    cached_lra_lu: f64,
+    cached_realtime_bands_db: [f64; 10],
+    cached_momentary_stereo: (f64, f64, f64),
 
     peak_hold_bands_db: [f64; 10],
     host_playing: bool,
@@ -740,24 +875,44 @@ impl StreamingMixMeter {
                 Biquad::from_48k_bilinear(PASS_B_48K, PASS_A_48K, rate),
             ]
         };
-        let make_bands = || BAND_CENTERS_HZ.map(|hz| Biquad::octave_bandpass(hz, rate));
-        let available_bands = BAND_CENTERS_HZ.map(|hz| Biquad::octave_bandpass(hz, rate).is_some());
+        let mut band_filters = Vec::with_capacity(10);
+        let mut available_bands = [false; 10];
+        for (idx, &hz) in BAND_CENTERS_HZ.iter().enumerate() {
+            if let Some(left) = Biquad::octave_bandpass(hz, rate) {
+                available_bands[idx] = true;
+                band_filters.push(BandPair {
+                    idx,
+                    left,
+                    right: left,
+                });
+            }
+        }
         Self {
             sample_rate: rate,
             hop_frames,
+            track_bars: true,
+            defer_summary_cache: false,
             k_filters: [make_k(), make_k()],
-            band_filters: [make_bands(), make_bands()],
+            band_filters,
             available_bands,
             true_peak_interp: TruePeakInterpolator::default(),
             current_hop: EnergyAccum::default(),
-            recent_hops: Vec::with_capacity(32),
+            recent_hops: VecDeque::with_capacity(32),
             gated_400ms_energies: Vec::new(),
-            short_term_lufs_history: Vec::new(),
+            gated_400ms_sum: 0.0,
+            lra_hist: LraHistogram::default(),
             total: EnergyAccum::default(),
             bars: BTreeMap::new(),
+            dirty_bars: Vec::new(),
             last_bar: None,
             last_beat_q: -1.0,
             transport_reset_pending: false,
+            cached_momentary_lufs: FLOOR_DB,
+            cached_short_term_lufs: FLOOR_DB,
+            cached_integrated_lufs: FLOOR_DB,
+            cached_lra_lu: 0.0,
+            cached_realtime_bands_db: [FLOOR_DB; 10],
+            cached_momentary_stereo: (0.0, 1.0, 0.0),
             peak_hold_bands_db: [FLOOR_DB; 10],
             host_playing: false,
             host_bpm: 120.0,
@@ -768,6 +923,19 @@ impl StreamingMixMeter {
         }
     }
 
+    /// Enable or disable per-bar `BTreeMap` accumulation (disabled for offline
+    /// reference WAV analysis where bar summaries are unused).
+    pub fn with_bar_tracking(mut self, track_bars: bool) -> Self {
+        self.track_bars = track_bars;
+        self
+    }
+
+    fn new_for_offline_analysis(sample_rate: u32) -> Self {
+        let mut meter = Self::new(sample_rate).with_bar_tracking(false);
+        meter.defer_summary_cache = true;
+        meter
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -775,7 +943,11 @@ impl StreamingMixMeter {
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
         let rate = sample_rate.max(8_000);
         if rate != self.sample_rate {
+            let track_bars = self.track_bars;
+            let defer = self.defer_summary_cache;
             *self = Self::new(rate);
+            self.track_bars = track_bars;
+            self.defer_summary_cache = defer;
         }
     }
 
@@ -784,21 +956,28 @@ impl StreamingMixMeter {
             ch[0].reset();
             ch[1].reset();
         }
-        for ch in &mut self.band_filters {
-            for b in ch.iter_mut().flatten() {
-                b.reset();
-            }
+        for pair in &mut self.band_filters {
+            pair.left.reset();
+            pair.right.reset();
         }
         self.true_peak_interp.reset();
         self.current_hop = EnergyAccum::default();
         self.recent_hops.clear();
         self.gated_400ms_energies.clear();
-        self.short_term_lufs_history.clear();
+        self.gated_400ms_sum = 0.0;
+        self.lra_hist.reset();
         self.total = EnergyAccum::default();
         self.bars.clear();
+        self.dirty_bars.clear();
         self.last_bar = None;
         self.last_beat_q = -1.0;
         self.transport_reset_pending = false;
+        self.cached_momentary_lufs = FLOOR_DB;
+        self.cached_short_term_lufs = FLOOR_DB;
+        self.cached_integrated_lufs = FLOOR_DB;
+        self.cached_lra_lu = 0.0;
+        self.cached_realtime_bands_db = [FLOOR_DB; 10];
+        self.cached_momentary_stereo = (0.0, 1.0, 0.0);
         self.peak_hold_bands_db = [FLOOR_DB; 10];
     }
 
@@ -858,73 +1037,166 @@ impl StreamingMixMeter {
         if valid_pos && n > 0 {
             self.transport_reset_pending = false;
         }
+        let track_bars_active = self.track_bars && valid_pos;
 
-        for i in 0..n {
-            let l = f64::from(left[i]);
-            let r = f64::from(right[i]);
-            let l = if l.is_finite() { l } else { 0.0 };
-            let r = if r.is_finite() { r } else { 0.0 };
+        let bar_at = |idx: usize| -> u32 {
+            let bq = start_beat_q + (idx as f64) * beats_per_sample;
+            ((bq / beats_per_bar).floor() as u32)
+                .saturating_add(1)
+                .clamp(1, 9999)
+        };
 
-            let peak = l.abs().max(r.abs());
-            let clipped = u64::from(l.abs() >= 1.0) + u64::from(r.abs() >= 1.0);
-            let tp = self.true_peak_interp.push([l, r]);
+        let mut pos = 0usize;
+        while pos < n {
+            let hop_rem = self
+                .hop_frames
+                .saturating_sub(self.current_hop.frames)
+                .max(1) as usize;
+            let mut slice_end = (pos + hop_rem).min(n);
 
-            let [kl_stages, kr_stages] = &mut self.k_filters;
-            let kl_mid = kl_stages[0].process(l);
-            let kl = kl_stages[1].process(kl_mid);
-            let kr_mid = kr_stages[0].process(r);
-            let kr = kr_stages[1].process(kr_mid);
-            let k_sq = kl * kl + kr * kr;
-
-            let [bands_l, bands_r] = &mut self.band_filters;
-            let mut bands = [0.0_f64; 10];
-            for b in 0..10 {
-                if let (Some(fl), Some(fr)) = (&mut bands_l[b], &mut bands_r[b]) {
-                    let yl = fl.process(l);
-                    let yr = fr.process(r);
-                    bands[b] = yl * yl + yr * yr;
-                }
-            }
-
-            let sample_accum = EnergyAccum {
-                frames: 1,
-                k_sum: k_sq,
-                sq: [l * l, r * r],
-                lr: l * r,
-                peak,
-                true_peak: tp,
-                clipped,
-                bands,
-            };
-
-            self.current_hop.add_accum(&sample_accum);
-            // Only accumulate integrated/session stats when audio is playing OR clearly audible
-            // (so idle silence between plays doesn't skew averages).
-            if playing || peak > 1e-5 {
-                self.total.add_accum(&sample_accum);
-            }
-
-            if valid_pos {
-                let beat_q = start_beat_q + (i as f64) * beats_per_sample;
-                let bar = ((beat_q / beats_per_bar).floor() as u32)
-                    .saturating_add(1)
-                    .clamp(1, 9999);
-                if self.last_bar != Some(bar) || (i == 0 && jumped) {
-                    // Fresh bar entry: reset bar stats when re-entering near bar start or on jump.
-                    let bar_frac = (beat_q / beats_per_bar).fract();
-                    if bar_frac < 0.15 || jumped {
-                        self.bars.insert(bar, EnergyAccum::default());
+            if playing {
+                let mut cur_bar = 0u32;
+                if track_bars_active {
+                    cur_bar = bar_at(pos);
+                    // Split only at an actual bar boundary inside `[pos, slice_end)`.
+                    if cur_bar < 9999 && bar_at(slice_end - 1) != cur_bar {
+                        let mut lo = pos + 1;
+                        let mut hi = slice_end;
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            if bar_at(mid) == cur_bar {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        slice_end = lo;
                     }
-                    self.last_bar = Some(bar);
+                    if self.last_bar != Some(cur_bar) || (pos == 0 && jumped) {
+                        let beat_q = start_beat_q + (pos as f64) * beats_per_sample;
+                        let bar_frac = (beat_q / beats_per_bar).fract();
+                        if bar_frac < 0.15 || (pos == 0 && jumped) {
+                            self.bars.insert(cur_bar, BarEntry::default());
+                        }
+                        self.last_bar = Some(cur_bar);
+                    }
                 }
-                if self.bars.len() <= 512 || self.bars.contains_key(&bar) {
-                    self.bars.entry(bar).or_default().add_accum(&sample_accum);
+
+                let mut acc = EnergyAccum::default();
+                let [kl_stages, kr_stages] = &mut self.k_filters;
+                for i in pos..slice_end {
+                    let l = f64::from(left[i]);
+                    let r = f64::from(right[i]);
+                    let l = if l.is_finite() { l } else { 0.0 };
+                    let r = if r.is_finite() { r } else { 0.0 };
+
+                    let abs_l = l.abs();
+                    let abs_r = r.abs();
+                    let peak = abs_l.max(abs_r);
+                    acc.peak = acc.peak.max(peak);
+                    acc.clipped += u64::from(abs_l >= 1.0) + u64::from(abs_r >= 1.0);
+                    let tp = self.true_peak_interp.push([l, r]);
+                    acc.true_peak = acc.true_peak.max(tp);
+
+                    let kl_mid = kl_stages[0].process(l);
+                    let kl = kl_stages[1].process(kl_mid);
+                    let kr_mid = kr_stages[0].process(r);
+                    let kr = kr_stages[1].process(kr_mid);
+                    acc.k_sum += kl * kl + kr * kr;
+                    acc.sq[0] += l * l;
+                    acc.sq[1] += r * r;
+                    acc.lr += l * r;
+
+                    for pair in &mut self.band_filters {
+                        let yl = pair.left.process(l);
+                        let yr = pair.right.process(r);
+                        acc.bands[pair.idx] += yl * yl + yr * yr;
+                    }
+                }
+                acc.frames = (slice_end - pos) as u64;
+
+                self.current_hop.add_accum(&acc);
+                self.total.add_accum(&acc);
+                if track_bars_active && (self.bars.len() <= 512 || self.bars.contains_key(&cur_bar))
+                {
+                    let entry = self.bars.entry(cur_bar).or_default();
+                    entry.accum.add_accum(&acc);
+                    if !entry.dirty {
+                        entry.dirty = true;
+                        self.dirty_bars.push(cur_bar);
+                    }
+                }
+            } else {
+                // Idle/free-play: always accumulate into `current_hop`, but only
+                // accumulate clearly audible samples (`peak > 1e-5`) into `total`.
+                let mut hop_acc = EnergyAccum::default();
+                let mut audible_acc = EnergyAccum::default();
+                let [kl_stages, kr_stages] = &mut self.k_filters;
+                for i in pos..slice_end {
+                    let l = f64::from(left[i]);
+                    let r = f64::from(right[i]);
+                    let l = if l.is_finite() { l } else { 0.0 };
+                    let r = if r.is_finite() { r } else { 0.0 };
+
+                    let abs_l = l.abs();
+                    let abs_r = r.abs();
+                    let peak = abs_l.max(abs_r);
+                    let clipped = u64::from(abs_l >= 1.0) + u64::from(abs_r >= 1.0);
+                    let tp = self.true_peak_interp.push([l, r]);
+
+                    let kl_mid = kl_stages[0].process(l);
+                    let kl = kl_stages[1].process(kl_mid);
+                    let kr_mid = kr_stages[0].process(r);
+                    let kr = kr_stages[1].process(kr_mid);
+                    let k_sq = kl * kl + kr * kr;
+                    let ll = l * l;
+                    let rr = r * r;
+                    let lr = l * r;
+
+                    hop_acc.peak = hop_acc.peak.max(peak);
+                    hop_acc.true_peak = hop_acc.true_peak.max(tp);
+                    hop_acc.clipped += clipped;
+                    hop_acc.k_sum += k_sq;
+                    hop_acc.sq[0] += ll;
+                    hop_acc.sq[1] += rr;
+                    hop_acc.lr += lr;
+
+                    if peak > 1e-5 {
+                        audible_acc.frames += 1;
+                        audible_acc.peak = audible_acc.peak.max(peak);
+                        audible_acc.true_peak = audible_acc.true_peak.max(tp);
+                        audible_acc.clipped += clipped;
+                        audible_acc.k_sum += k_sq;
+                        audible_acc.sq[0] += ll;
+                        audible_acc.sq[1] += rr;
+                        audible_acc.lr += lr;
+                        for pair in &mut self.band_filters {
+                            let yl = pair.left.process(l);
+                            let yr = pair.right.process(r);
+                            let be = yl * yl + yr * yr;
+                            hop_acc.bands[pair.idx] += be;
+                            audible_acc.bands[pair.idx] += be;
+                        }
+                    } else {
+                        for pair in &mut self.band_filters {
+                            let yl = pair.left.process(l);
+                            let yr = pair.right.process(r);
+                            hop_acc.bands[pair.idx] += yl * yl + yr * yr;
+                        }
+                    }
+                }
+                hop_acc.frames = (slice_end - pos) as u64;
+
+                self.current_hop.add_accum(&hop_acc);
+                if audible_acc.frames > 0 {
+                    self.total.add_accum(&audible_acc);
                 }
             }
 
             if self.current_hop.frames >= self.hop_frames {
                 self.finish_hop();
             }
+            pos = slice_end;
         }
 
         if valid_pos {
@@ -940,17 +1212,44 @@ impl StreamingMixMeter {
         }
     }
 
+    fn refresh_dirty_bars(&mut self) {
+        for bar in self.dirty_bars.drain(..) {
+            if let Some(entry) = self.bars.get_mut(&bar) {
+                if entry.dirty {
+                    entry.telemetry = entry.accum.to_bar_telemetry(bar, &self.available_bands);
+                    entry.dirty = false;
+                }
+            }
+        }
+    }
+
+    fn refresh_summary_cache(&mut self) {
+        if !self.gated_400ms_energies.is_empty() {
+            let abs_mean = self.gated_400ms_sum / self.gated_400ms_energies.len() as f64;
+            self.cached_integrated_lufs = round2(bs1770_integrated_with_mean(
+                &self.gated_400ms_energies,
+                abs_mean,
+            ));
+        } else {
+            self.cached_integrated_lufs = round2(self.total.lufs());
+        }
+        self.cached_lra_lu = round2(self.lra_hist.compute_lra_lu());
+    }
+
     fn finish_hop(&mut self) {
         let finished = std::mem::take(&mut self.current_hop);
         if self.recent_hops.len() >= 30 {
-            self.recent_hops.remove(0);
+            self.recent_hops.pop_front();
         }
-        self.recent_hops.push(finished);
+        self.recent_hops.push_back(finished);
+
+        self.refresh_dirty_bars();
 
         // Update 400 ms momentary window (last 4 hops) -> BS.1770 gating + peak-hold decay.
         let m_count = self.recent_hops.len().min(4);
         let mut m_accum = EnergyAccum::default();
-        for h in &self.recent_hops[self.recent_hops.len() - m_count..] {
+        let skip_m = self.recent_hops.len() - m_count;
+        for h in self.recent_hops.iter().skip(skip_m) {
             m_accum.add_accum(h);
         }
 
@@ -961,22 +1260,37 @@ impl StreamingMixMeter {
                 .max(rt_bands[i])
                 .max(FLOOR_DB);
         }
+        self.cached_momentary_lufs = round2(m_accum.lufs());
+        self.cached_realtime_bands_db = rt_bands;
+        self.cached_momentary_stereo = m_accum.stereo_metrics();
 
         if m_count == 4 {
             let e = m_accum.k_energy();
             if loudness_db(e) > GATE_LUFS && self.gated_400ms_energies.len() < 120_000 {
                 self.gated_400ms_energies.push(e);
+                self.gated_400ms_sum += e;
+                if !self.defer_summary_cache {
+                    let abs_mean = self.gated_400ms_sum / self.gated_400ms_energies.len() as f64;
+                    self.cached_integrated_lufs = round2(bs1770_integrated_with_mean(
+                        &self.gated_400ms_energies,
+                        abs_mean,
+                    ));
+                }
             }
         }
 
-        if self.recent_hops.len() >= 10 {
-            let mut st_accum = EnergyAccum::default();
-            for h in &self.recent_hops {
-                st_accum.add_accum(h);
-            }
-            let st_lufs = st_accum.lufs();
-            if st_lufs > GATE_LUFS && self.short_term_lufs_history.len() < 60_000 {
-                self.short_term_lufs_history.push(st_lufs);
+        let mut st_accum = EnergyAccum::default();
+        for h in &self.recent_hops {
+            st_accum.add_accum(h);
+        }
+        let st_energy = st_accum.k_energy();
+        let st_lufs = loudness_db(st_energy);
+        self.cached_short_term_lufs = round2(st_lufs);
+
+        if self.recent_hops.len() >= 10 && st_lufs > GATE_LUFS {
+            self.lra_hist.push(st_energy, st_lufs);
+            if !self.defer_summary_cache {
+                self.cached_lra_lu = round2(self.lra_hist.compute_lra_lu());
             }
         }
     }
@@ -984,6 +1298,11 @@ impl StreamingMixMeter {
     pub fn flush_tail(&mut self) {
         if self.current_hop.frames > 0 {
             self.finish_hop();
+        } else {
+            self.refresh_dirty_bars();
+        }
+        if self.defer_summary_cache {
+            self.refresh_summary_cache();
         }
     }
 
@@ -995,28 +1314,30 @@ impl StreamingMixMeter {
         frozen: bool,
         reference: Option<ReferenceProfile>,
     ) -> BusTelemetrySnapshot {
-        let mut m_accum = EnergyAccum::default();
-        if !self.recent_hops.is_empty() {
-            let m_count = self.recent_hops.len().min(4);
-            for h in &self.recent_hops[self.recent_hops.len() - m_count..] {
-                m_accum.add_accum(h);
-            }
+        let (momentary_lufs, short_term_lufs, realtime_bands_db, fallback_stereo) =
+            if !self.recent_hops.is_empty() {
+                (
+                    self.cached_momentary_lufs,
+                    self.cached_short_term_lufs,
+                    self.cached_realtime_bands_db,
+                    self.cached_momentary_stereo,
+                )
+            } else {
+                let lufs = round2(self.current_hop.lufs());
+                (
+                    lufs,
+                    lufs,
+                    self.current_hop.bands_db(&self.available_bands),
+                    self.current_hop.stereo_metrics(),
+                )
+            };
+
+        let integrated_lufs = if self.gated_400ms_energies.is_empty() {
+            round2(self.total.lufs())
         } else {
-            m_accum.add_accum(&self.current_hop);
-        }
-
-        let mut st_accum = EnergyAccum::default();
-        for h in &self.recent_hops {
-            st_accum.add_accum(h);
-        }
-        if st_accum.frames == 0 {
-            st_accum.add_accum(&self.current_hop);
-        }
-
-        let momentary_lufs = round2(m_accum.lufs());
-        let short_term_lufs = round2(st_accum.lufs());
-        let integrated_lufs = round2(bs1770_integrated(&self.gated_400ms_energies, &self.total));
-        let loudness_range_lu = round2(compute_lra(&self.short_term_lufs_history));
+            self.cached_integrated_lufs
+        };
+        let loudness_range_lu = self.cached_lra_lu;
 
         let sample_peak_db = round2(db_amp(self.total.peak));
         let true_peak_db = round2(db_amp(self.total.true_peak));
@@ -1030,14 +1351,20 @@ impl StreamingMixMeter {
         let (lr_balance_db, correlation, mono_loss_db) = if self.total.frames > 0 {
             self.total.stereo_metrics()
         } else {
-            m_accum.stereo_metrics()
+            fallback_stereo
         };
 
         let bars = self
             .bars
             .iter()
-            .filter(|(_, acc)| acc.frames > 0)
-            .map(|(&bar, acc)| acc.to_bar_telemetry(bar, &self.available_bands))
+            .filter(|(_, entry)| entry.accum.frames > 0)
+            .map(|(&bar, entry)| {
+                if entry.dirty {
+                    entry.accum.to_bar_telemetry(bar, &self.available_bands)
+                } else {
+                    entry.telemetry.clone()
+                }
+            })
             .collect();
 
         BusTelemetrySnapshot {
@@ -1067,7 +1394,7 @@ impl StreamingMixMeter {
             lr_balance_db,
             correlation,
             mono_loss_db,
-            realtime_bands_db: m_accum.bands_db(&self.available_bands),
+            realtime_bands_db,
             peak_hold_bands_db: self.peak_hold_bands_db.map(round2),
             avg_bands_db: self.total.bands_db(&self.available_bands),
             available_bands: self.available_bands,
@@ -1077,16 +1404,13 @@ impl StreamingMixMeter {
     }
 }
 
-fn bs1770_integrated(gated_400ms: &[f64], total: &EnergyAccum) -> f64 {
-    if gated_400ms.is_empty() {
-        return total.lufs();
-    }
-    let abs_mean = gated_400ms.iter().sum::<f64>() / gated_400ms.len() as f64;
-    let rel_threshold_lufs = loudness_db(abs_mean) - 10.0;
+fn bs1770_integrated_with_mean(gated_400ms: &[f64], abs_mean: f64) -> f64 {
+    // Relative threshold is -10 LU below ungated mean: 10^(-10/10) = 0.1 in linear energy.
+    let rel_threshold_energy = abs_mean * 0.1;
     let mut sum = 0.0_f64;
     let mut count = 0usize;
     for &e in gated_400ms {
-        if loudness_db(e) > rel_threshold_lufs {
+        if e > rel_threshold_energy {
             sum += e;
             count += 1;
         }
@@ -1098,6 +1422,16 @@ fn bs1770_integrated(gated_400ms: &[f64], total: &EnergyAccum) -> f64 {
     }
 }
 
+#[cfg(test)]
+fn bs1770_integrated(gated_400ms: &[f64], total: &EnergyAccum) -> f64 {
+    if gated_400ms.is_empty() {
+        return total.lufs();
+    }
+    let abs_mean = gated_400ms.iter().sum::<f64>() / gated_400ms.len() as f64;
+    bs1770_integrated_with_mean(gated_400ms, abs_mean)
+}
+
+#[cfg(test)]
 fn compute_lra(short_term: &[f64]) -> f64 {
     // EBU Tech 3342 Loudness Range (LRA):
     // 1. Absolute gate at -70 LUFS.
@@ -1145,7 +1479,7 @@ pub fn analyze_reference_wav(path: &Path) -> Result<ReferenceProfile, String> {
         return Err("reference WAV contains no audio frames".into());
     }
 
-    let mut meter = StreamingMixMeter::new(sample_rate);
+    let mut meter = StreamingMixMeter::new_for_offline_analysis(sample_rate);
     const CHUNK: usize = 4096;
     let beats_per_sample = 120.0 / (60.0 * f64::from(sample_rate));
     let mut off = 0usize;
@@ -1662,8 +1996,9 @@ pub fn default_listen_dir() -> PathBuf {
     std::env::temp_dir().join("maac-listen")
 }
 
-/// Publish one `MaaC Listen` bus snapshot atomically, read all active peer buses,
-/// compute cross-bus findings, and write merged `<dir>/mix-session.json`.
+/// Publish one `MaaC Listen` bus snapshot atomically (compact JSON), read all
+/// active peer buses, compute cross-bus findings, and write merged
+/// `<dir>/mix-session.json` when this bus is elected as the session writer.
 pub fn publish_and_merge_session(
     session_dir: &Path,
     own_snapshot: &BusTelemetrySnapshot,
@@ -1674,11 +2009,13 @@ pub fn publish_and_merge_session(
 
     let safe_id = sanitize_id(&own_snapshot.bus_id);
     let bus_file = buses_dir.join(format!("{safe_id}.json"));
-    write_json_atomic(&bus_file, own_snapshot)?;
+    write_json_compact_atomic(&bus_file, own_snapshot)?;
 
     let report = load_live_session_from_dir(session_dir, BUS_STALE_MS)?;
-    let merged_file = session_dir.join("mix-session.json");
-    let _ = write_json_atomic(&merged_file, &report);
+    if should_write_merged_session(&own_snapshot.bus_id, &report.buses) {
+        let merged_file = session_dir.join("mix-session.json");
+        let _ = write_json_compact_atomic(&merged_file, &report);
+    }
     Ok(report)
 }
 
@@ -1688,7 +2025,7 @@ pub fn remove_bus_snapshot(session_dir: &Path, bus_id: &str) {
     let bus_file = session_dir.join("buses").join(format!("{safe_id}.json"));
     let _ = fs::remove_file(&bus_file);
     if let Ok(report) = load_live_session_from_dir(session_dir, BUS_STALE_MS) {
-        let _ = write_json_atomic(&session_dir.join("mix-session.json"), &report);
+        let _ = write_json_compact_atomic(&session_dir.join("mix-session.json"), &report);
     }
 }
 
@@ -1786,7 +2123,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
                     }
                     Err(err) => {
                         last_err = err;
-                        std::thread::sleep(Duration::from_millis(2));
+                        std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                 }
             }
@@ -1828,6 +2165,208 @@ fn sanitize_id(raw: &str) -> String {
         "bus".into()
     } else {
         cleaned
+    }
+}
+
+static COMPACT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Serialize compact JSON (no pretty whitespace) and atomically replace `path`.
+/// Temp files use a `.tmp` extension so peer `.json` directory scans skip in-flight writes.
+fn write_json_compact_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let json = serde_json::to_string(value).map_err(|e| format!("serialize failed: {e}"))?;
+    let seq = COMPACT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    fs::write(&tmp, json).map_err(|e| format!("write {} failed: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {} failed: {e}", tmp.display(), path.display())
+    })
+}
+
+/// Deterministic single-writer election for `mix-session.json`:
+/// prefers the `BusRole::Master` instance with the lowest `bus_id`, or falls
+/// back to the lowest active `bus_id` when no Master instance is present.
+pub fn should_write_merged_session(
+    own_bus_id: &str,
+    active_buses: &[BusTelemetrySnapshot],
+) -> bool {
+    let leader = active_buses
+        .iter()
+        .filter(|b| b.role == BusRole::Master)
+        .min_by(|a, b| a.bus_id.cmp(&b.bus_id))
+        .or_else(|| active_buses.iter().min_by(|a, b| a.bus_id.cmp(&b.bus_id)));
+    leader.is_none_or(|b| b.bus_id == own_bus_id)
+}
+
+type FileStamp = (Option<SystemTime>, u64);
+
+fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+/// Per-instance metadata-keyed IPC cache eliminating redundant disk reads and
+/// JSON parses for unchanged peer `buses/*.json` and `baseline.json` files.
+#[derive(Debug, Default)]
+pub struct ListenIpcCache {
+    peer_buses: BTreeMap<PathBuf, (FileStamp, BusTelemetrySnapshot)>,
+    last_active_peer_ids: BTreeSet<String>,
+    baseline_path: Option<PathBuf>,
+    baseline_stamp: Option<FileStamp>,
+    baseline_cached: Option<MixBaselineSnapshot>,
+    #[cfg(test)]
+    peer_parse_count: usize,
+    #[cfg(test)]
+    baseline_parse_count: usize,
+}
+
+impl ListenIpcCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn invalidate_baseline(&mut self) {
+        self.baseline_path = None;
+        self.baseline_stamp = None;
+        self.baseline_cached = None;
+    }
+
+    /// Publish this instance's bus snapshot (compact JSON), load only peer bus
+    /// files whose `(modified, len)` changed since last tick, compute the
+    /// unified session report, and write `mix-session.json` only if elected.
+    ///
+    /// Returns `(report, peers_changed)`.
+    pub fn publish_and_merge(
+        &mut self,
+        session_dir: &Path,
+        own_snapshot: &BusTelemetrySnapshot,
+    ) -> Result<(MixSessionReport, bool), String> {
+        let buses_dir = session_dir.join("buses");
+        fs::create_dir_all(&buses_dir)
+            .map_err(|e| format!("cannot create {}: {e}", buses_dir.display()))?;
+
+        let safe_id = sanitize_id(&own_snapshot.bus_id);
+        let own_bus_file = buses_dir.join(format!("{safe_id}.json"));
+        write_json_compact_atomic(&own_bus_file, own_snapshot)?;
+
+        let mut seen_paths = BTreeSet::new();
+        let mut peers_changed = false;
+        if let Ok(entries) = fs::read_dir(&buses_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path == own_bus_file || path.extension().and_then(|e| e.to_str()) != Some("json")
+                {
+                    continue;
+                }
+                let Some(stamp) = read_file_stamp(&path) else {
+                    continue;
+                };
+                seen_paths.insert(path.clone());
+                let hit = self
+                    .peer_buses
+                    .get(&path)
+                    .is_some_and(|(cached_stamp, _)| *cached_stamp == stamp);
+                if hit {
+                    continue;
+                }
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    if let Ok(snap) = serde_json::from_str::<BusTelemetrySnapshot>(&raw) {
+                        self.peer_buses.insert(path, (stamp, snap));
+                        peers_changed = true;
+                        #[cfg(test)]
+                        {
+                            self.peer_parse_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let prev_cached_len = self.peer_buses.len();
+        self.peer_buses.retain(|p, _| seen_paths.contains(p));
+        if self.peer_buses.len() != prev_cached_len {
+            peers_changed = true;
+        }
+
+        let now = now_epoch_ms();
+        let mut stale_paths = Vec::new();
+        let mut by_id: BTreeMap<String, BusTelemetrySnapshot> = BTreeMap::new();
+        by_id.insert(own_snapshot.bus_id.clone(), own_snapshot.clone());
+        for (path, (_, snap)) in &self.peer_buses {
+            if now.saturating_sub(snap.updated_epoch_ms) > BUS_STALE_MS {
+                stale_paths.push(path.clone());
+                continue;
+            }
+            if snap.bus_id == own_snapshot.bus_id {
+                continue;
+            }
+            match by_id.entry(snap.bus_id.clone()) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(snap.clone());
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    if snap.updated_epoch_ms >= o.get().updated_epoch_ms {
+                        o.insert(snap.clone());
+                    }
+                }
+            }
+        }
+        for stale in stale_paths {
+            let _ = fs::remove_file(&stale);
+            self.peer_buses.remove(&stale);
+            peers_changed = true;
+        }
+        let active_peer_ids: BTreeSet<String> = by_id
+            .keys()
+            .filter(|id| id.as_str() != own_snapshot.bus_id.as_str())
+            .cloned()
+            .collect();
+        let buses: Vec<BusTelemetrySnapshot> = by_id.into_values().collect();
+        if active_peer_ids != self.last_active_peer_ids {
+            self.last_active_peer_ids = active_peer_ids;
+            peers_changed = true;
+        }
+
+        let report = compute_mix_session(buses);
+        if should_write_merged_session(&own_snapshot.bus_id, &report.buses) {
+            let merged_file = session_dir.join("mix-session.json");
+            let _ = write_json_compact_atomic(&merged_file, &report);
+        }
+        Ok((report, peers_changed))
+    }
+
+    /// Load a baseline snapshot, reusing the cached parsed value whenever
+    /// `(modified, len)` metadata is unchanged. Returns `(baseline, changed)`.
+    pub fn load_baseline(
+        &mut self,
+        session_dir: &Path,
+        name: Option<&str>,
+    ) -> Result<(Option<MixBaselineSnapshot>, bool), String> {
+        let (_, path) = baseline_snapshot_path(session_dir, name)?;
+        let Some(stamp) = read_file_stamp(&path) else {
+            let changed = self.baseline_cached.is_some() || self.baseline_stamp.is_some();
+            self.invalidate_baseline();
+            return Ok((None, changed));
+        };
+        if self.baseline_path.as_deref() == Some(path.as_path())
+            && self.baseline_stamp == Some(stamp)
+            && self.baseline_cached.is_some()
+        {
+            return Ok((self.baseline_cached.clone(), false));
+        }
+
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let snapshot: MixBaselineSnapshot = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid baseline snapshot {}: {e}", path.display()))?;
+        #[cfg(test)]
+        {
+            self.baseline_parse_count += 1;
+        }
+        self.baseline_path = Some(path);
+        self.baseline_stamp = Some(stamp);
+        self.baseline_cached = Some(snapshot.clone());
+        Ok((Some(snapshot), true))
     }
 }
 
@@ -2984,6 +3523,207 @@ mod tests {
     }
 
     #[test]
+    fn doubled_ring_true_peak_matches_reference_modulo_interpolator() {
+        struct RefTruePeak {
+            history: [[f64; 2]; 12],
+            pos: usize,
+        }
+        impl RefTruePeak {
+            fn push(&mut self, frame: [f64; 2]) -> f64 {
+                self.history[self.pos] = frame;
+                let mut max_tp = 0.0_f64;
+                for p in 0..4 {
+                    let mut sum_l = 0.0_f64;
+                    let mut sum_r = 0.0_f64;
+                    for (k, taps) in TRUE_PEAK_TAPS.iter().enumerate() {
+                        let h = self.history[(self.pos + 12 - k) % 12];
+                        let t = taps[p];
+                        sum_l += t * h[0];
+                        sum_r += t * h[1];
+                    }
+                    max_tp = max_tp.max(sum_l.abs()).max(sum_r.abs());
+                }
+                self.pos = (self.pos + 1) % 12;
+                max_tp
+            }
+        }
+
+        let mut fast = TruePeakInterpolator::default();
+        let mut reference = RefTruePeak {
+            history: [[0.0; 2]; 12],
+            pos: 0,
+        };
+
+        for i in 0..1024usize {
+            // Mix impulses, Nyquist/4 inter-sample peaks, and asymmetric stereo chirps.
+            let l = if i == 17 {
+                0.98
+            } else {
+                (PI * 0.25 + PI * 0.5 * i as f64).sin() * 0.85
+            };
+            let r = (2.0 * PI * (0.01 + 0.0002 * i as f64) * i as f64).cos() * 0.72;
+            let got = fast.push([l, r]);
+            let exp = reference.push([l, r]);
+            assert_eq!(
+                got.to_bits(),
+                exp.to_bits(),
+                "true-peak mismatch at sample {i}: got={got} exp={exp}"
+            );
+        }
+
+        fast.reset();
+        assert_eq!(fast.push([0.0, 0.0]), 0.0);
+    }
+
+    #[test]
+    fn chunked_accumulation_matches_sample_by_sample_and_caches_lufs_lra() {
+        let rate = 48_000u32;
+        let total_frames = rate as usize * 6; // 6 s = 3 bars at 120 BPM (4/4)
+        let bpm = 120.0;
+        let bps = bpm / (60.0 * f64::from(rate));
+
+        // Build a 6-second dynamic stereo signal: loud 3 s (-10 dB) + quiet 3 s (-22 dB).
+        let mut left = Vec::with_capacity(total_frames);
+        let mut right = Vec::with_capacity(total_frames);
+        for i in 0..total_frames {
+            let amp = if i < total_frames / 2 { 0.35 } else { 0.09 };
+            let t = i as f64 / f64::from(rate);
+            left.push((2.0 * PI * 440.0 * t).sin() as f32 * amp);
+            right.push((2.0 * PI * 440.0 * t + 0.25).sin() as f32 * amp * 0.9);
+        }
+
+        let mut chunked = StreamingMixMeter::new(rate);
+        let chunk_sizes = [64usize, 513, 1024, 2048, 333, 4096];
+        let mut pos = 0usize;
+        let mut ci = 0usize;
+        while pos < total_frames {
+            let len = chunk_sizes[ci % chunk_sizes.len()].min(total_frames - pos);
+            chunked.push_block(
+                &left[pos..pos + len],
+                &right[pos..pos + len],
+                true,
+                pos as f64 * bps,
+                bpm,
+                4,
+                4,
+            );
+            pos += len;
+            ci += 1;
+        }
+        chunked.flush_tail();
+
+        let mut sample_by_sample = StreamingMixMeter::new(rate);
+        for i in 0..total_frames {
+            sample_by_sample.push_block(
+                &left[i..i + 1],
+                &right[i..i + 1],
+                true,
+                i as f64 * bps,
+                bpm,
+                4,
+                4,
+            );
+        }
+        sample_by_sample.flush_tail();
+
+        let snap_a = chunked.snapshot("m", "Master", BusRole::Master, false, None);
+        let snap_b = sample_by_sample.snapshot("m", "Master", BusRole::Master, false, None);
+        assert_eq!(snap_a.frames_measured, snap_b.frames_measured);
+        assert!((snap_a.integrated_lufs - snap_b.integrated_lufs).abs() <= 0.01);
+        assert!((snap_a.momentary_lufs - snap_b.momentary_lufs).abs() <= 0.01);
+        assert!((snap_a.short_term_lufs - snap_b.short_term_lufs).abs() <= 0.01);
+        assert!((snap_a.loudness_range_lu - snap_b.loudness_range_lu).abs() <= 0.01);
+        assert!((snap_a.true_peak_db - snap_b.true_peak_db).abs() <= 0.01);
+        assert!((snap_a.correlation - snap_b.correlation).abs() <= 0.002);
+        assert!((snap_a.lr_balance_db - snap_b.lr_balance_db).abs() <= 0.01);
+        assert!((snap_a.mono_loss_db - snap_b.mono_loss_db).abs() <= 0.01);
+        assert_eq!(snap_a.bars.len(), 3);
+        assert_eq!(snap_a.bars.len(), snap_b.bars.len());
+        for (ba, bb) in snap_a.bars.iter().zip(&snap_b.bars) {
+            assert_eq!(ba.bar, bb.bar);
+            // `pos * bps + idx * bps` vs `(pos + idx) * bps` can differ by at most 1 ULP at exact bar boundary.
+            assert!(
+                ba.frames.abs_diff(bb.frames) <= 1,
+                "bar {} frame mismatch: chunked={} sample_by_sample={}",
+                ba.bar,
+                ba.frames,
+                bb.frames
+            );
+            assert!((ba.lufs - bb.lufs).abs() <= 0.01);
+            assert!((ba.true_peak_db - bb.true_peak_db).abs() <= 0.01);
+        }
+        // Comparing single large push vs 1-sample pushes on identical integer-aligned beat boundaries:
+        let mut single_block = StreamingMixMeter::new(rate);
+        single_block.push_block(&left, &right, true, 0.0, bpm, 4, 4);
+        single_block.flush_tail();
+        let snap_single = single_block.snapshot("m", "Master", BusRole::Master, false, None);
+        for (bs, bb) in snap_single.bars.iter().zip(&snap_b.bars) {
+            assert_eq!(bs.bar, bb.bar);
+            assert_eq!(bs.frames, bb.frames);
+            assert_eq!(bs.lufs, bb.lufs);
+            assert_eq!(bs.true_peak_db, bb.true_peak_db);
+        }
+        // Repeated cached snapshot calls return identical values.
+        let snap_a2 = chunked.snapshot("m", "Master", BusRole::Master, false, None);
+        assert_eq!(snap_a.integrated_lufs, snap_a2.integrated_lufs);
+        assert_eq!(snap_a.loudness_range_lu, snap_a2.loudness_range_lu);
+        assert!(
+            snap_a.loudness_range_lu > 5.0,
+            "expected substantial LRA between loud/quiet sections: {}",
+            snap_a.loudness_range_lu
+        );
+
+        // `with_bar_tracking(false)` skips bar tracking while keeping loudness/bands identical.
+        let mut no_bars = StreamingMixMeter::new(rate).with_bar_tracking(false);
+        no_bars.push_block(&left, &right, true, 0.0, bpm, 4, 4);
+        no_bars.flush_tail();
+        let snap_nb = no_bars.snapshot("m", "Master", BusRole::Master, false, None);
+        assert!(snap_nb.bars.is_empty());
+        assert!((snap_nb.integrated_lufs - snap_a.integrated_lufs).abs() <= 0.01);
+        assert!((snap_nb.loudness_range_lu - snap_a.loudness_range_lu).abs() <= 0.01);
+
+        // Verify linear-energy `bs1770_integrated` matches log10 gating exactly.
+        let energies = vec![1e-5, 1e-4, 5e-4, 1e-3, 2e-3, 5e-3, 1e-2];
+        let fast_int = bs1770_integrated(&energies, &EnergyAccum::default());
+        let abs_mean = energies.iter().sum::<f64>() / energies.len() as f64;
+        let rel_lufs = loudness_db(abs_mean) - 10.0;
+        let gated: Vec<f64> = energies
+            .iter()
+            .copied()
+            .filter(|&e| loudness_db(e) > rel_lufs)
+            .collect();
+        let ref_int = loudness_db(gated.iter().sum::<f64>() / gated.len() as f64);
+        assert!((fast_int - ref_int).abs() < 1e-12);
+
+        // Verify `LraHistogram` matches sorted percentiles within <= 0.1 LU and applies -20 LU gate.
+        let mut hist = LraHistogram::default();
+        let mut samples_above_gate = Vec::new();
+        for i in 0..100 {
+            let lufs = -24.0 + (i as f64) * 0.1; // -24.0 .. -14.1 LUFS (all within 20 LU of mean)
+            let energy = 10.0_f64.powf((lufs + 0.691) / 10.0);
+            hist.push(energy, lufs);
+            samples_above_gate.push(lufs);
+        }
+        let ref_lra = compute_lra(&samples_above_gate);
+        let hist_lra = hist.compute_lra_lu();
+        assert!(
+            (hist_lra - ref_lra).abs() <= 0.15,
+            "histogram LRA {hist_lra} diverged from sorted reference {ref_lra}"
+        );
+        // Adding very quiet (-55 LUFS) tails must be gated out by the -20 LU relative gate!
+        for _ in 0..25 {
+            let tail_lufs = -55.0;
+            let tail_energy = 10.0_f64.powf((tail_lufs + 0.691) / 10.0);
+            hist.push(tail_energy, tail_lufs);
+        }
+        let gated_lra = hist.compute_lra_lu();
+        assert!(
+            (gated_lra - hist_lra).abs() <= 0.2,
+            "EBU Tech 3342 -20 LU gate should ignore -55 LUFS tails: before={hist_lra} after={gated_lra}"
+        );
+    }
+
+    #[test]
     fn compute_lra_applies_ebu_tech_3342_minus_20_lu_relative_gate() {
         // Quiet intro/outro blocks at -55 LUFS are above the -70 LUFS absolute gate,
         // but must be excluded by EBU Tech 3342's -20 LU relative gate when the main
@@ -3006,5 +3746,128 @@ mod tests {
         // Constant program loudness has 0.0 LU range.
         let steady = vec![-14.0_f64; 16];
         assert_eq!(compute_lra(&steady), 0.0);
+    }
+
+    #[test]
+    fn ipc_cache_skips_unchanged_peers_and_baseline_and_elects_single_writer() {
+        let dir = std::env::temp_dir().join("maac_listen_ipc_cache_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_bus = |id: &str, name: &str, role: BusRole| BusTelemetrySnapshot {
+            bus_id: id.into(),
+            bus_name: name.into(),
+            role,
+            updated_epoch_ms: now_epoch_ms(),
+            frames_measured: 48_000,
+            integrated_lufs: -14.0,
+            ..BusTelemetrySnapshot::default()
+        };
+
+        let master = make_bus("bus_z_master", "Master", BusRole::Master);
+        let kick = make_bus("bus_a_kick", "Kick", BusRole::Bus);
+        let bass = make_bus("bus_b_bass", "Bass", BusRole::Bus);
+
+        // Single-writer election: Master wins over lower-id Bus; lowest bus_id wins when no Master.
+        assert!(should_write_merged_session(
+            &master.bus_id,
+            &[kick.clone(), bass.clone(), master.clone()]
+        ));
+        assert!(!should_write_merged_session(
+            &kick.bus_id,
+            &[kick.clone(), bass.clone(), master.clone()]
+        ));
+        assert!(should_write_merged_session(
+            &kick.bus_id,
+            &[bass.clone(), kick.clone()]
+        ));
+        assert!(!should_write_merged_session(
+            &bass.bus_id,
+            &[bass.clone(), kick.clone()]
+        ));
+
+        // Publish peer `kick` directly, then verify `master`'s cache parses it once and skips on repeat.
+        let mut master_cache = ListenIpcCache::new();
+        let mut kick_cache = ListenIpcCache::new();
+
+        let (rep_m1, ch_m1) = master_cache
+            .publish_and_merge(&dir, &master)
+            .expect("master publish 1");
+        assert_eq!(rep_m1.buses.len(), 1);
+        assert!(!ch_m1);
+        let merged_path = dir.join("mix-session.json");
+        assert!(merged_path.is_file());
+        // Verify compact JSON (single line, no pretty indentation).
+        let merged_raw = fs::read_to_string(&merged_path).unwrap();
+        assert!(
+            !merged_raw.contains('\n'),
+            "expected compact JSON for live IPC"
+        );
+
+        // Remove `mix-session.json` and publish from non-elected `kick` while `master` is active:
+        // non-elected peer must NOT write `mix-session.json`.
+        fs::remove_file(&merged_path).unwrap();
+        let (rep_k1, ch_k1) = kick_cache
+            .publish_and_merge(&dir, &kick)
+            .expect("kick publish 1");
+        assert_eq!(rep_k1.buses.len(), 2);
+        assert!(ch_k1);
+        assert_eq!(kick_cache.peer_parse_count, 1);
+        assert!(
+            !merged_path.exists(),
+            "non-elected bus must not write mix-session.json when Master is active"
+        );
+
+        // `master` publishes again: sees `kick` once, writes `mix-session.json`.
+        let (rep_m2, ch_m2) = master_cache
+            .publish_and_merge(&dir, &master)
+            .expect("master publish 2");
+        assert_eq!(rep_m2.buses.len(), 2);
+        assert!(ch_m2);
+        assert_eq!(master_cache.peer_parse_count, 1);
+        assert!(merged_path.is_file());
+
+        // Repeat `master` publish with unchanged `kick.json`: metadata cache hit -> zero re-parses!
+        let (rep_m3, ch_m3) = master_cache
+            .publish_and_merge(&dir, &master)
+            .expect("master publish 3");
+        assert_eq!(rep_m3.buses.len(), 2);
+        assert!(!ch_m3);
+        assert_eq!(master_cache.peer_parse_count, 1);
+
+        // Update `kick.json` with a different payload length -> cache invalidates and re-parses once.
+        let mut kick_v2 = kick.clone();
+        kick_v2.bus_name = "Kick Drum Bus".into();
+        let _ = kick_cache
+            .publish_and_merge(&dir, &kick_v2)
+            .expect("kick publish 2");
+        let (_, ch_m4) = master_cache
+            .publish_and_merge(&dir, &master)
+            .expect("master publish 4");
+        assert!(ch_m4);
+        assert_eq!(master_cache.peer_parse_count, 2);
+
+        // Baseline metadata cache: first load parses, second load hits cache, modified file re-parses.
+        save_baseline_snapshot(&dir, None, &rep_m2).expect("save baseline 1");
+        let (b1, bch1) = master_cache.load_baseline(&dir, None).expect("load b1");
+        assert!(b1.is_some() && bch1);
+        assert_eq!(master_cache.baseline_parse_count, 1);
+
+        let (b2, bch2) = master_cache.load_baseline(&dir, None).expect("load b2");
+        assert!(b2.is_some() && !bch2);
+        assert_eq!(master_cache.baseline_parse_count, 1);
+
+        let mut rep_modified = rep_m2.clone();
+        rep_modified.buses.push(bass);
+        save_baseline_snapshot(&dir, None, &rep_modified).expect("save baseline 2");
+        let (b3, bch3) = master_cache.load_baseline(&dir, None).expect("load b3");
+        assert!(b3.as_ref().is_some_and(|b| b.session.buses.len() == 3) && bch3);
+        assert_eq!(master_cache.baseline_parse_count, 2);
+
+        remove_baseline_snapshot(&dir, None).unwrap();
+        let (b4, bch4) = master_cache.load_baseline(&dir, None).expect("load b4");
+        assert!(b4.is_none() && bch4);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
