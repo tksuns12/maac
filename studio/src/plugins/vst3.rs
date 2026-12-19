@@ -60,82 +60,87 @@ fn normalize_uid(uid: &str) -> String {
     uid.trim().to_ascii_lowercase()
 }
 
-pub(crate) fn descriptors_from_bundle(path: &Path) -> Vec<PluginDescriptor> {
-    let probed = std::panic::catch_unwind(|| discovery::get_detailed_plugin_info(path));
-    match probed {
-        Ok(Ok(detailed)) => {
-            let default_vendor = if !detailed.info.vendor.trim().is_empty() {
-                detailed.info.vendor.clone()
-            } else if !detailed.factory.vendor.trim().is_empty() {
-                detailed.factory.vendor.clone()
-            } else {
-                "VST3".to_string()
-            };
+fn descriptors_from_detailed(
+    detailed: &discovery::DetailedPluginInfo,
+    path: &Path,
+) -> Vec<PluginDescriptor> {
+    let default_vendor = if !detailed.info.vendor.trim().is_empty() {
+        detailed.info.vendor.clone()
+    } else if !detailed.factory.vendor.trim().is_empty() {
+        detailed.factory.vendor.clone()
+    } else {
+        "VST3".to_string()
+    };
 
-            let audio_classes: Vec<&discovery::ClassInfo> = detailed
-                .classes
-                .iter()
-                .filter(|c| c.category.eq_ignore_ascii_case("Audio Module Class"))
-                .collect();
+    let audio_classes: Vec<&discovery::ClassInfo> = detailed
+        .classes
+        .iter()
+        .filter(|c| c.category.eq_ignore_ascii_case("Audio Module Class"))
+        .collect();
 
-            if audio_classes.len() > 1 {
-                let mut out = Vec::with_capacity(audio_classes.len());
-                for cls in audio_classes {
-                    let uid = normalize_uid(&cls.class_id);
-                    if uid.is_empty() {
-                        continue;
-                    }
-                    let sub_cat = detailed
-                        .module_info
-                        .as_ref()
-                        .and_then(|mi| {
-                            mi.classes
-                                .iter()
-                                .find(|mc| mc.class_id.eq_ignore_ascii_case(&cls.class_id))
-                        })
-                        .map(|mc| mc.sub_categories.join("|"))
-                        .unwrap_or_else(|| detailed.info.category.clone());
-                    let kind = classify_vst3_kind(
-                        &sub_cat,
-                        detailed.info.has_midi_input,
-                        detailed.info.audio_inputs,
-                    );
-                    out.push(PluginDescriptor {
-                        id: format!("vst3:{uid}"),
-                        name: if cls.name.trim().is_empty() {
-                            detailed.info.name.clone()
-                        } else {
-                            cls.name.clone()
-                        },
-                        vendor: default_vendor.clone(),
-                        format: PluginFormat::Vst3,
-                        kind,
-                        path: Some(path.to_path_buf()),
-                    });
-                }
-                if !out.is_empty() {
-                    return out;
-                }
-            }
-
-            let uid = normalize_uid(&detailed.info.uid);
+    if audio_classes.len() > 1 {
+        let mut out = Vec::with_capacity(audio_classes.len());
+        for cls in audio_classes {
+            let uid = normalize_uid(&cls.class_id);
             if uid.is_empty() {
-                return Vec::new();
+                continue;
             }
+            let sub_cat = detailed
+                .module_info
+                .as_ref()
+                .and_then(|mi| {
+                    mi.classes
+                        .iter()
+                        .find(|mc| mc.class_id.eq_ignore_ascii_case(&cls.class_id))
+                })
+                .map(|mc| mc.sub_categories.join("|"))
+                .unwrap_or_else(|| detailed.info.category.clone());
             let kind = classify_vst3_kind(
-                &detailed.info.category,
+                &sub_cat,
                 detailed.info.has_midi_input,
                 detailed.info.audio_inputs,
             );
-            vec![PluginDescriptor {
+            out.push(PluginDescriptor {
                 id: format!("vst3:{uid}"),
-                name: detailed.info.name,
-                vendor: default_vendor,
+                name: if cls.name.trim().is_empty() {
+                    detailed.info.name.clone()
+                } else {
+                    cls.name.clone()
+                },
+                vendor: default_vendor.clone(),
                 format: PluginFormat::Vst3,
                 kind,
                 path: Some(path.to_path_buf()),
-            }]
+            });
         }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    let uid = normalize_uid(&detailed.info.uid);
+    if uid.is_empty() {
+        return Vec::new();
+    }
+    let kind = classify_vst3_kind(
+        &detailed.info.category,
+        detailed.info.has_midi_input,
+        detailed.info.audio_inputs,
+    );
+    vec![PluginDescriptor {
+        id: format!("vst3:{uid}"),
+        name: detailed.info.name.clone(),
+        vendor: default_vendor,
+        format: PluginFormat::Vst3,
+        kind,
+        path: Some(path.to_path_buf()),
+    }]
+}
+
+pub(crate) fn descriptors_from_bundle(path: &Path) -> Vec<PluginDescriptor> {
+    let probed = std::panic::catch_unwind(|| discovery::get_detailed_plugin_info(path));
+    match probed {
+        Ok(Ok(detailed)) => descriptors_from_detailed(&detailed, path),
         _ => {
             // Fallback to lightweight basic probing if detailed introspection fails.
             let Ok(Ok(info)) = std::panic::catch_unwind(|| discovery::get_plugin_info(path)) else {
@@ -163,13 +168,31 @@ pub(crate) fn descriptors_from_bundle(path: &Path) -> Vec<PluginDescriptor> {
 }
 
 /// Enumerate all `.vst3` plugins found in standard VST3 directories (+ `VST3_PATH`).
+///
+/// Prefers `vst3_host::discovery::discover_plugins_safe` (out-of-process crash-isolated
+/// probing via `vst3-host-probe`) when the helper binary is present alongside the
+/// executable or via `VST3_HOST_PROBE_PATH`, and falls back to in-process bundle
+/// probing when `vst3-host-probe` is unavailable in offline/library-only builds.
 pub fn scan_vst3_plugins() -> Vec<PluginDescriptor> {
     let dirs = vst3_search_dirs();
+    let mut seen_ids = BTreeSet::new();
+    let mut out = Vec::new();
+
+    let safe_report = discovery::discover_plugins_safe(&dirs, discovery::DEFAULT_PROBE_TIMEOUT);
+    if safe_report.scan_ran() {
+        for detailed in &safe_report.plugins {
+            for desc in descriptors_from_detailed(detailed, &detailed.info.path) {
+                if seen_ids.insert(desc.id.clone()) {
+                    out.push(desc);
+                }
+            }
+        }
+        return out;
+    }
+
     let Ok(bundles) = discovery::scan_directories(&dirs) else {
         return Vec::new();
     };
-    let mut seen_ids = BTreeSet::new();
-    let mut out = Vec::new();
     for bundle_path in bundles {
         for desc in descriptors_from_bundle(&bundle_path) {
             if seen_ids.insert(desc.id.clone()) {
@@ -290,10 +313,14 @@ impl Vst3Instance {
         });
     }
 
-    fn ensure_buffer_capacity(&mut self, frames: usize) {
-        if frames > self.max_block_frames {
-            let next_max = frames.next_power_of_two().max(64);
-            let _ = self.activate(self.sample_rate, next_max);
+    fn ensure_buffer_capacity(&mut self, frames: usize) -> bool {
+        if !guard_active_and_capacity(self.active, self.max_block_frames, frames, |next_max| {
+            self.activate(self.sample_rate, next_max)
+        }) {
+            return false;
+        }
+        if !self.active {
+            return false;
         }
         self.buffers.block_size = frames;
         for ch in &mut self.buffers.inputs {
@@ -306,21 +333,81 @@ impl Vst3Instance {
                 ch.resize(frames, 0.0);
             }
         }
+        true
     }
 
-    fn write_outputs_interleaved(&self, frames: usize, channels: usize, dst: &mut [f64]) {
-        let out_l = self.buffers.outputs.first();
-        let out_r = self.buffers.outputs.get(1).or(out_l);
-        for i in 0..frames {
-            let l = f64::from(out_l.and_then(|c| c.get(i)).copied().unwrap_or(0.0));
-            let r = f64::from(out_r.and_then(|c| c.get(i)).copied().unwrap_or(l as f32));
-            let l = if l.is_finite() { l } else { 0.0 };
-            let r = if r.is_finite() { r } else { 0.0 };
-            if channels == 1 {
-                dst[i] = 0.5 * (l + r);
-            } else {
-                dst[i * channels] = l;
-                dst[i * channels + 1] = r;
+    fn write_outputs_interleaved(
+        &self,
+        frames: usize,
+        channels: usize,
+        dst: &mut [f64],
+        zero_extra_channels: bool,
+    ) {
+        write_planar_f32_to_interleaved_f64(
+            &self.buffers.outputs,
+            frames,
+            channels,
+            dst,
+            zero_extra_channels,
+        );
+    }
+}
+
+/// Guard VST3 block capacity reactivation: never allow `process_audio` to run
+/// when deactivated or when reactivation for a larger block size fails.
+fn guard_active_and_capacity<F>(
+    active: bool,
+    max_block_frames: usize,
+    frames: usize,
+    reactivate: F,
+) -> bool
+where
+    F: FnOnce(usize) -> Result<(), String>,
+{
+    if !active {
+        return false;
+    }
+    if frames > max_block_frames {
+        let next_max = frames.next_power_of_two().max(64);
+        if reactivate(next_max).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_planar_f32_to_interleaved_f64(
+    outputs: &[Vec<f32>],
+    frames: usize,
+    channels: usize,
+    dst: &mut [f64],
+    zero_extra_channels: bool,
+) {
+    if channels == 0 || frames == 0 {
+        return;
+    }
+    let Some(required) = frames.checked_mul(channels) else {
+        return;
+    };
+    if dst.len() < required {
+        return;
+    }
+    let out_l = outputs.first();
+    let out_r = outputs.get(1).or(out_l);
+    for i in 0..frames {
+        let l = f64::from(out_l.and_then(|c| c.get(i)).copied().unwrap_or(0.0));
+        let r = f64::from(out_r.and_then(|c| c.get(i)).copied().unwrap_or(l as f32));
+        let l = if l.is_finite() { l } else { 0.0 };
+        let r = if r.is_finite() { r } else { 0.0 };
+        if channels == 1 {
+            dst[i] = 0.5 * (l + r);
+        } else {
+            dst[i * channels] = l;
+            dst[i * channels + 1] = r;
+            if zero_extra_channels {
+                for c in 2..channels {
+                    dst[i * channels + c] = 0.0;
+                }
             }
         }
     }
@@ -358,7 +445,7 @@ impl PluginInstance for Vst3Instance {
         let _ = self.plugin.midi_panic();
         if self.active {
             let _ = self.plugin.stop_processing();
-            let _ = self.plugin.start_processing();
+            self.active = self.plugin.start_processing().is_ok();
         }
     }
 
@@ -390,18 +477,28 @@ impl PluginInstance for Vst3Instance {
         channels: usize,
         out: &mut [f64],
     ) {
-        if !self.active || channels == 0 || ctx.frames == 0 {
+        if channels == 0 || ctx.frames == 0 {
             return;
         }
-        let frames = ctx.frames;
-        self.ensure_buffer_capacity(frames);
+        let frames = ctx.frames.min(out.len() / channels);
+        if frames == 0 {
+            return;
+        }
+        if !self.ensure_buffer_capacity(frames) {
+            out[..frames * channels].fill(0.0);
+            return;
+        }
         self.sync_transport(ctx);
 
         let channel = MidiChannel::from_index(0).expect("MIDI channel 1 (index 0) is valid");
         let max_offset = frames.saturating_sub(1);
         for ev in events {
             let note = ev.midi_note.min(127);
-            let vel = (ev.velocity.clamp(0.0, 1.0) * 127.0).round() as u8;
+            let vel = if ev.velocity.is_finite() {
+                (ev.velocity.clamp(0.0, 1.0) * 127.0).round() as u8
+            } else {
+                0
+            };
             let midi_ev = if ev.is_note_on {
                 MidiEvent::NoteOn {
                     channel,
@@ -426,15 +523,20 @@ impl PluginInstance for Vst3Instance {
             ch[..frames].fill(0.0);
         }
         let _ = self.plugin.process_audio(&mut self.buffers);
-        self.write_outputs_interleaved(frames, channels, out);
+        self.write_outputs_interleaved(frames, channels, out, true);
     }
 
     fn process_effect(&mut self, ctx: HostBlockContext, channels: usize, io: &mut [f64]) {
-        if !self.active || channels == 0 || ctx.frames == 0 {
+        if channels == 0 || ctx.frames == 0 {
             return;
         }
-        let frames = ctx.frames;
-        self.ensure_buffer_capacity(frames);
+        let frames = ctx.frames.min(io.len() / channels);
+        if frames == 0 {
+            return;
+        }
+        if !self.ensure_buffer_capacity(frames) {
+            return;
+        }
         self.sync_transport(ctx);
 
         for i in 0..frames {
@@ -451,7 +553,7 @@ impl PluginInstance for Vst3Instance {
             ch[..frames].fill(0.0);
         }
         let _ = self.plugin.process_audio(&mut self.buffers);
-        self.write_outputs_interleaved(frames, channels, io);
+        self.write_outputs_interleaved(frames, channels, io, false);
     }
 
     fn save_state(&self) -> Result<Vec<u8>, String> {
@@ -651,6 +753,74 @@ mod tests {
         assert_eq!(decoded.slots.len(), 1);
         assert_eq!(decoded.slots[0].format, PluginFormat::Vst3);
         assert_eq!(decoded.slots[0].plugin_name, "Dexed");
+    }
+
+    #[test]
+    fn vst3_deactivated_and_capacity_reactivation_failure_guards_processing() {
+        // Inactive plugin never processes and does not attempt reactivation.
+        let mut reactivate_called = false;
+        assert!(!guard_active_and_capacity(false, 512, 256, |_| {
+            reactivate_called = true;
+            Ok(())
+        }));
+        assert!(!reactivate_called);
+
+        // Active plugin within max_block_frames succeeds without reactivating.
+        assert!(guard_active_and_capacity(true, 512, 512, |_| {
+            reactivate_called = true;
+            Ok(())
+        }));
+        assert!(!reactivate_called);
+
+        // Active plugin exceeding max_block_frames propagates reactivation failure.
+        let mut requested_max = 0usize;
+        assert!(!guard_active_and_capacity(true, 512, 600, |next_max| {
+            requested_max = next_max;
+            Err("reconfigure failed".into())
+        }));
+        assert_eq!(requested_max, 1024);
+
+        // Successful reactivation allows processing.
+        assert!(guard_active_and_capacity(true, 512, 600, |next_max| {
+            assert_eq!(next_max, 1024);
+            Ok(())
+        }));
+    }
+
+    #[test]
+    fn vst3_write_outputs_interleaved_checks_bounds_and_sanitizes_non_finite() {
+        let outputs = vec![
+            vec![0.25_f32, f32::NAN, f32::INFINITY, -0.5_f32],
+            vec![-0.25_f32, f32::NEG_INFINITY, 0.5_f32, 0.75_f32],
+        ];
+
+        // Undersized dst must NOT panic and must remain untouched.
+        let mut short = vec![9.0_f64; 5];
+        write_planar_f32_to_interleaved_f64(&outputs, 4, 2, &mut short, true);
+        assert_eq!(short, vec![9.0_f64; 5]);
+
+        // Overflowing frames * channels must NOT panic.
+        write_planar_f32_to_interleaved_f64(&outputs, usize::MAX, 2, &mut short, true);
+        assert_eq!(short, vec![9.0_f64; 5]);
+
+        // Zero channels or zero frames are safe no-ops.
+        write_planar_f32_to_interleaved_f64(&outputs, 4, 0, &mut short, true);
+        write_planar_f32_to_interleaved_f64(&outputs, 0, 2, &mut short, true);
+
+        // Stereo write sanitizes NaN / +Inf / -Inf to 0.0.
+        let mut stereo = vec![1.0_f64; 4 * 2];
+        write_planar_f32_to_interleaved_f64(&outputs, 4, 2, &mut stereo, false);
+        assert_eq!(stereo, vec![0.25, -0.25, 0.0, 0.0, 0.0, 0.5, -0.5, 0.75]);
+
+        // Mono downmix averages finite channels.
+        let mut mono = vec![1.0_f64; 4];
+        write_planar_f32_to_interleaved_f64(&outputs, 4, 1, &mut mono, false);
+        assert_eq!(mono, vec![0.0, 0.0, 0.25, 0.125]);
+
+        // 4-channel instrument mode zeroes extra channels 2..4.
+        let mut quad = vec![7.0_f64; 2 * 4];
+        write_planar_f32_to_interleaved_f64(&outputs, 2, 4, &mut quad, true);
+        assert_eq!(quad, vec![0.25, -0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]

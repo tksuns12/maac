@@ -1,6 +1,7 @@
 //! macOS Audio Unit v2 (`AudioToolbox` + `CoreFoundation`) plugin discovery,
 //! real-time rendering, parameter control, and `ClassInfo` state persistence.
 
+use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr};
 use std::mem::size_of;
 use std::ptr;
@@ -43,8 +44,10 @@ const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
 const K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
 const K_AUDIO_TIME_STAMP_SAMPLE_TIME_VALID: u32 = 1 << 0;
 
+const K_AUDIO_UNIT_PARAM_UNIT_CUSTOM_UNIT: u32 = 26;
 const K_AUDIO_UNIT_PARAM_FLAG_CF_NAME_RELEASE: u32 = 1 << 4;
 const K_AUDIO_UNIT_PARAM_FLAG_DISPLAY_LOGARITHMIC: u32 = 1 << 22;
+const K_AUDIO_UNIT_PARAM_FLAG_HAS_CF_NAME_STRING: u32 = 1 << 27;
 const K_AUDIO_UNIT_PARAM_FLAG_IS_WRITABLE: u32 = 1 << 31;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -109,6 +112,12 @@ struct AudioBuffer {
 }
 
 #[repr(C)]
+struct AudioBufferListHeader {
+    number_buffers: u32,
+    buffers: [AudioBuffer; 0],
+}
+
+#[repr(C)]
 struct AudioBufferList2 {
     number_buffers: u32,
     buffers: [AudioBuffer; 2],
@@ -127,13 +136,13 @@ struct AudioUnitParameterInfo {
     flags: u32,
 }
 
-type AURenderCallback = extern "C" fn(
+type AURenderCallback = unsafe extern "C" fn(
     in_ref_con: *mut c_void,
     io_action_flags: *mut u32,
     in_time_stamp: *const AudioTimeStamp,
     in_bus_number: u32,
     in_number_frames: u32,
-    io_data: *mut AudioBufferList2,
+    io_data: *mut c_void,
 ) -> OSStatus;
 
 #[repr(C)]
@@ -212,7 +221,7 @@ extern "C" {
         in_time_stamp: *const AudioTimeStamp,
         in_output_bus_number: u32,
         in_number_frames: u32,
-        io_data: *mut AudioBufferList2,
+        io_data: *mut c_void,
     ) -> OSStatus;
     fn MusicDeviceMIDIEvent(
         in_unit: AudioUnit,
@@ -283,6 +292,67 @@ fn parse_au_id(id: &str) -> Option<AudioComponentDescription> {
         component_flags: 0,
         component_flags_mask: 0,
     })
+}
+
+fn parse_fixed_c_str(buf: &[c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).trim().to_owned()
+}
+
+fn sanitize_sample(sample: f64) -> f64 {
+    if sample.is_finite() {
+        sample
+    } else {
+        0.0
+    }
+}
+
+fn clamp_au_midi_note(midi_note: u8) -> u32 {
+    u32::from(midi_note.min(127))
+}
+
+fn clamp_au_frame_offset(frame_offset: usize, frames: usize) -> u32 {
+    u32::try_from(frame_offset.min(frames.saturating_sub(1))).unwrap_or(u32::MAX)
+}
+
+fn extract_au_param_name_and_unit<FRead, FRelease>(
+    info: &AudioUnitParameterInfo,
+    mut read_cf: FRead,
+    mut release_cf: FRelease,
+) -> (String, String)
+where
+    FRead: FnMut(CFStringRef) -> Option<String>,
+    FRelease: FnMut(CFStringRef),
+{
+    let has_cf_name = (info.flags & K_AUDIO_UNIT_PARAM_FLAG_HAS_CF_NAME_STRING) != 0;
+    let release_cf_names = (info.flags & K_AUDIO_UNIT_PARAM_FLAG_CF_NAME_RELEASE) != 0;
+
+    let name = if has_cf_name && !info.cf_name_string.is_null() {
+        let s = read_cf(info.cf_name_string);
+        if release_cf_names {
+            release_cf(info.cf_name_string);
+        }
+        s.unwrap_or_else(|| parse_fixed_c_str(&info.name))
+    } else {
+        parse_fixed_c_str(&info.name)
+    };
+
+    let unit_label =
+        if info.unit == K_AUDIO_UNIT_PARAM_UNIT_CUSTOM_UNIT && !info.unit_name.is_null() {
+            let s = read_cf(info.unit_name).unwrap_or_default();
+            if release_cf_names {
+                release_cf(info.unit_name);
+            }
+            s
+        } else {
+            au_unit_label(info.unit).to_owned()
+        };
+
+    (name, unit_label)
 }
 
 fn cfstring_to_rust(cf: CFStringRef) -> Option<String> {
@@ -393,39 +463,61 @@ pub fn scan_audio_units() -> Vec<PluginDescriptor> {
     out
 }
 
-/// Pinned heap buffer read by the AU input render callback for effect plugins.
+/// Heap buffer read by the AU input render callback for effect plugins.
+/// Owned via `*mut UnsafeCell<RenderInputBuffer>` (`Box::into_raw`) so raw-pointer
+/// provenance registered with CoreAudio stays valid across `&mut AuInstance` calls.
 struct RenderInputBuffer {
     left: Vec<f32>,
     right: Vec<f32>,
 }
 
-extern "C" fn au_input_render_callback(
+unsafe extern "C" fn au_input_render_callback(
     in_ref_con: *mut c_void,
     _io_action_flags: *mut u32,
     _in_time_stamp: *const AudioTimeStamp,
     _in_bus_number: u32,
     in_number_frames: u32,
-    io_data: *mut AudioBufferList2,
+    io_data: *mut c_void,
 ) -> OSStatus {
     if in_ref_con.is_null() || io_data.is_null() {
         return -50;
     }
-    let state = unsafe { &*(in_ref_con as *const RenderInputBuffer) };
-    let list = unsafe { &mut *io_data };
+    let cell = in_ref_con as *const UnsafeCell<RenderInputBuffer>;
+    // SAFETY: `in_ref_con` is `AuInstance.input_buf`, which lives until after
+    // `AudioComponentInstanceDispose`, and `AuInstance` never holds a `&mut`
+    // reference to `RenderInputBuffer` while `AudioUnitRender` executes.
+    let state = &*(*cell).get();
+    let abl = io_data as *mut AudioBufferListHeader;
+    let num_bufs = ptr::addr_of!((*abl).number_buffers).read() as usize;
+    let buffers_ptr = ptr::addr_of_mut!((*abl).buffers).cast::<AudioBuffer>();
     let frames = in_number_frames as usize;
-    let num_bufs = (list.number_buffers as usize).min(2);
-    for (ch, buf) in list.buffers.iter_mut().enumerate().take(num_bufs) {
-        if buf.data.is_null() {
-            continue;
+    let Some(needed_bytes) = frames.checked_mul(size_of::<f32>()) else {
+        return -50;
+    };
+    let Ok(needed_bytes_u32) = u32::try_from(needed_bytes) else {
+        return -50;
+    };
+    for ch in 0..num_bufs {
+        let buf_ptr = buffers_ptr.add(ch);
+        let data_ptr = ptr::addr_of!((*buf_ptr).data).read();
+        let cap_bytes = ptr::addr_of!((*buf_ptr).data_byte_size).read() as usize;
+        if data_ptr.is_null() || cap_bytes < needed_bytes {
+            return -50;
         }
-        let dst = unsafe { std::slice::from_raw_parts_mut(buf.data as *mut f32, frames) };
-        let src = if ch == 0 { &state.left } else { &state.right };
-        let copy_len = frames.min(src.len());
-        dst[..copy_len].copy_from_slice(&src[..copy_len]);
-        if copy_len < frames {
-            dst[copy_len..].fill(0.0);
+        if frames > 0 {
+            let dst = std::slice::from_raw_parts_mut(data_ptr as *mut f32, frames);
+            let src: &[f32] = match ch {
+                0 => &state.left,
+                1 => &state.right,
+                _ => &[],
+            };
+            let copy_len = frames.min(src.len());
+            dst[..copy_len].copy_from_slice(&src[..copy_len]);
+            if copy_len < frames {
+                dst[copy_len..].fill(0.0);
+            }
         }
-        buf.data_byte_size = (frames * size_of::<f32>()) as u32;
+        ptr::addr_of_mut!((*buf_ptr).data_byte_size).write(needed_bytes_u32);
     }
     0
 }
@@ -437,8 +529,9 @@ pub struct AuInstance {
     sample_rate: f64,
     max_block: usize,
     params: Vec<PluginParamDescriptor>,
-    /// Heap-allocated input buffer whose address is registered with `SetRenderCallback`.
-    input_buf: Box<RenderInputBuffer>,
+    /// Heap-allocated input buffer whose raw `UnsafeCell` address is registered
+    /// with `SetRenderCallback`. Freed in `Drop` only after `AudioComponentInstanceDispose`.
+    input_buf: *mut UnsafeCell<RenderInputBuffer>,
     out_left: Vec<f32>,
     out_right: Vec<f32>,
     render_sample_time: f64,
@@ -466,10 +559,10 @@ impl AuInstance {
             ));
         }
 
-        let input_buf = Box::new(RenderInputBuffer {
+        let input_buf = Box::into_raw(Box::new(UnsafeCell::new(RenderInputBuffer {
             left: vec![0.0; 2_048],
             right: vec![0.0; 2_048],
-        });
+        })));
 
         let mut inst = Self {
             descriptor: descriptor.clone(),
@@ -520,6 +613,9 @@ impl AuInstance {
         if st != 0 {
             return;
         }
+        let actual_count =
+            ((byte_size as usize) / size_of::<AudioUnitParameterID>()).min(ids.len());
+        ids.truncate(actual_count);
         for param_id in ids {
             let mut info: AudioUnitParameterInfo = unsafe { std::mem::zeroed() };
             let mut info_size = size_of::<AudioUnitParameterInfo>() as u32;
@@ -536,23 +632,10 @@ impl AuInstance {
             if st != 0 {
                 continue;
             }
-            let name = if !info.cf_name_string.is_null() {
-                let s = cfstring_to_rust(info.cf_name_string);
-                if (info.flags & K_AUDIO_UNIT_PARAM_FLAG_CF_NAME_RELEASE) != 0 {
-                    unsafe { CFRelease(info.cf_name_string) };
-                }
-                s.unwrap_or_else(|| format!("Param {param_id}"))
-            } else {
-                let cstr = unsafe { CStr::from_ptr(info.name.as_ptr()) };
-                cstr.to_string_lossy().trim().to_owned()
-            };
-            let unit_label = if !info.unit_name.is_null() {
-                let s = cfstring_to_rust(info.unit_name).unwrap_or_default();
-                unsafe { CFRelease(info.unit_name) };
-                s
-            } else {
-                au_unit_label(info.unit).to_owned()
-            };
+            let (name, unit_label) =
+                extract_au_param_name_and_unit(&info, cfstring_to_rust, |cf| {
+                    unsafe { CFRelease(cf) };
+                });
             if (info.flags & K_AUDIO_UNIT_PARAM_FLAG_IS_WRITABLE) == 0 {
                 continue;
             }
@@ -616,8 +699,16 @@ impl AuInstance {
                 },
             ],
         };
-        let status =
-            unsafe { AudioUnitRender(self.unit, &mut flags, &ts, 0, frames as u32, &mut abl) };
+        let status = unsafe {
+            AudioUnitRender(
+                self.unit,
+                &mut flags,
+                &ts,
+                0,
+                frames as u32,
+                (&mut abl as *mut AudioBufferList2) as *mut c_void,
+            )
+        };
         self.render_sample_time += frames as f64;
         status == 0
     }
@@ -637,9 +728,12 @@ impl PluginInstance for AuInstance {
         }
         self.sample_rate = sample_rate.max(1.0);
         self.max_block = max_block_frames.max(64);
-        if self.input_buf.left.len() < self.max_block {
-            self.input_buf.left.resize(self.max_block, 0.0);
-            self.input_buf.right.resize(self.max_block, 0.0);
+        unsafe {
+            let buf = &mut *(*self.input_buf).get();
+            if buf.left.len() < self.max_block {
+                buf.left.resize(self.max_block, 0.0);
+                buf.right.resize(self.max_block, 0.0);
+            }
         }
         if self.out_left.len() < self.max_block {
             self.out_left.resize(self.max_block, 0.0);
@@ -697,7 +791,7 @@ impl PluginInstance for AuInstance {
             }
             let cb = AURenderCallbackStruct {
                 input_proc: au_input_render_callback,
-                input_proc_ref_con: (&mut *self.input_buf as *mut RenderInputBuffer) as *mut c_void,
+                input_proc_ref_con: self.input_buf as *mut c_void,
             };
             let st_cb = unsafe {
                 AudioUnitSetProperty(
@@ -786,12 +880,24 @@ impl PluginInstance for AuInstance {
         channels: usize,
         out: &mut [f64],
     ) {
-        if !self.initialized || channels == 0 {
+        if channels == 0 || ctx.frames == 0 {
+            return;
+        }
+        let frames = ctx.frames.min(out.len() / channels);
+        if frames == 0 {
+            return;
+        }
+        if !self.initialized {
+            out[..frames * channels].fill(0.0);
             return;
         }
         for ev in events {
             let (status, data2) = if ev.is_note_on {
-                let vel = ((ev.velocity * 127.0).round() as u32).clamp(1, 127);
+                let vel = if ev.velocity.is_finite() {
+                    ((ev.velocity.clamp(0.0, 1.0) * 127.0).round() as u32).clamp(1, 127)
+                } else {
+                    1
+                };
                 (0x90_u32, vel)
             } else {
                 (0x80_u32, 0_u32)
@@ -800,18 +906,19 @@ impl PluginInstance for AuInstance {
                 let _ = MusicDeviceMIDIEvent(
                     self.unit,
                     status,
-                    u32::from(ev.midi_note),
+                    clamp_au_midi_note(ev.midi_note),
                     data2,
-                    ev.frame_offset as u32,
+                    clamp_au_frame_offset(ev.frame_offset, frames),
                 );
             }
         }
-        if !self.render_stereo(ctx.frames) {
+        if !self.render_stereo(frames) {
+            out[..frames * channels].fill(0.0);
             return;
         }
-        for i in 0..ctx.frames {
-            let l = f64::from(self.out_left[i]);
-            let r = f64::from(self.out_right[i]);
+        for i in 0..frames {
+            let l = sanitize_sample(f64::from(self.out_left[i]));
+            let r = sanitize_sample(f64::from(self.out_right[i]));
             if channels == 1 {
                 out[i] = 0.5 * (l + r);
             } else {
@@ -828,27 +935,35 @@ impl PluginInstance for AuInstance {
         if !self.initialized || channels == 0 || ctx.frames == 0 {
             return;
         }
-        let frames = ctx.frames;
-        if self.input_buf.left.len() < frames {
-            self.input_buf.left.resize(frames, 0.0);
-            self.input_buf.right.resize(frames, 0.0);
+        let frames = ctx.frames.min(io.len() / channels);
+        if frames == 0 {
+            return;
         }
-        for i in 0..frames {
-            let l = io[i * channels] as f32;
-            let r = if channels >= 2 {
-                io[i * channels + 1] as f32
-            } else {
-                l
-            };
-            self.input_buf.left[i] = l;
-            self.input_buf.right[i] = r;
+        // SAFETY: Scoped mutable access through `UnsafeCell::get()` ends before
+        // `render_stereo` invokes `AudioUnitRender` / `au_input_render_callback`.
+        unsafe {
+            let buf = &mut *(*self.input_buf).get();
+            if buf.left.len() < frames {
+                buf.left.resize(frames, 0.0);
+                buf.right.resize(frames, 0.0);
+            }
+            for i in 0..frames {
+                let l = io[i * channels] as f32;
+                let r = if channels >= 2 {
+                    io[i * channels + 1] as f32
+                } else {
+                    l
+                };
+                buf.left[i] = l;
+                buf.right[i] = r;
+            }
         }
         if !self.render_stereo(frames) {
             return;
         }
         for i in 0..frames {
-            let l = f64::from(self.out_left[i]);
-            let r = f64::from(self.out_right[i]);
+            let l = sanitize_sample(f64::from(self.out_left[i]));
+            let r = sanitize_sample(f64::from(self.out_right[i]));
             if channels == 1 {
                 io[i] = 0.5 * (l + r);
             } else {
@@ -892,9 +1007,20 @@ impl PluginInstance for AuInstance {
             return Err("failed to serialize AU ClassInfo plist".into());
         }
         let bytes = unsafe {
-            let len = CFDataGetLength(data) as usize;
+            let len = CFDataGetLength(data);
             let ptr = CFDataGetBytePtr(data);
-            std::slice::from_raw_parts(ptr, len).to_vec()
+            if len < 0 {
+                CFRelease(data);
+                return Err("AU ClassInfo CFData returned negative length".into());
+            }
+            if len == 0 {
+                Vec::new()
+            } else if ptr.is_null() {
+                CFRelease(data);
+                return Err("AU ClassInfo CFData returned null byte pointer".into());
+            } else {
+                std::slice::from_raw_parts(ptr, len as usize).to_vec()
+            }
         };
         unsafe { CFRelease(data) };
         Ok(bytes)
@@ -983,11 +1109,21 @@ impl Drop for AuInstance {
             unsafe {
                 AudioUnitUninitialize(self.unit);
             }
+            self.initialized = false;
         }
         if !self.unit.is_null() {
             unsafe {
                 AudioComponentInstanceDispose(self.unit);
             }
+            self.unit = ptr::null_mut();
+        }
+        // Free `input_buf` strictly AFTER `AudioComponentInstanceDispose` so
+        // CoreAudio can never invoke `au_input_render_callback` after free.
+        if !self.input_buf.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.input_buf));
+            }
+            self.input_buf = ptr::null_mut();
         }
     }
 }
@@ -1129,5 +1265,273 @@ mod tests {
                 "expected macOS AudioComponent registrar to discover MaaC Listen AUv2 Effect"
             );
         }
+    }
+
+    #[test]
+    fn parse_fixed_c_str_handles_unterminated_52_byte_au_name() {
+        // Fill all 52 bytes with non-NUL ASCII characters — must not read out of bounds.
+        let full = [b'A' as c_char; 52];
+        assert_eq!(parse_fixed_c_str(&full), "A".repeat(52));
+
+        // Stops at first interior NUL and trims whitespace.
+        let mut partial = [b'X' as c_char; 52];
+        for (i, &b) in b"  Cutoff \0garbage".iter().enumerate() {
+            partial[i] = b as c_char;
+        }
+        assert_eq!(parse_fixed_c_str(&partial), "Cutoff");
+
+        let empty = [0 as c_char; 52];
+        assert_eq!(parse_fixed_c_str(&empty), "");
+    }
+
+    #[test]
+    fn extract_au_param_name_and_unit_respects_cf_flags_and_custom_unit() {
+        let fake_cf_name = 0x1000usize as CFStringRef;
+        let fake_cf_unit = 0x2000usize as CFStringRef;
+
+        // Non-NUL 52-byte fallback name + bogus non-null cf_name_string WITHOUT HasCFNameString flag,
+        // plus non-null unit_name with non-custom unit (Hz = 8) and CFNameRelease unset.
+        let mut info: AudioUnitParameterInfo = unsafe { std::mem::zeroed() };
+        for (i, &b) in b"Cutoff".iter().enumerate() {
+            info.name[i] = b as c_char;
+        }
+        info.cf_name_string = fake_cf_name;
+        info.unit_name = fake_cf_unit;
+        info.unit = 8; // Hz, NOT CustomUnit (26)
+        info.flags = K_AUDIO_UNIT_PARAM_FLAG_IS_WRITABLE;
+
+        let mut released = Vec::new();
+        let (name, unit) = extract_au_param_name_and_unit(
+            &info,
+            |_| panic!("must not read CFString without HasCFNameString / CustomUnit"),
+            |cf| released.push(cf),
+        );
+        assert_eq!(name, "Cutoff");
+        assert_eq!(unit, "Hz");
+        assert!(released.is_empty());
+
+        // CustomUnit (26) + HasCFNameString WITHOUT CFNameRelease: reads both, releases NEITHER.
+        info.unit = K_AUDIO_UNIT_PARAM_UNIT_CUSTOM_UNIT;
+        info.flags =
+            K_AUDIO_UNIT_PARAM_FLAG_IS_WRITABLE | K_AUDIO_UNIT_PARAM_FLAG_HAS_CF_NAME_STRING;
+        let mut released = Vec::new();
+        let (name, unit) = extract_au_param_name_and_unit(
+            &info,
+            |cf| {
+                if cf == fake_cf_name {
+                    Some("Filter Cutoff".into())
+                } else if cf == fake_cf_unit {
+                    Some("oct/s".into())
+                } else {
+                    None
+                }
+            },
+            |cf| released.push(cf),
+        );
+        assert_eq!(name, "Filter Cutoff");
+        assert_eq!(unit, "oct/s");
+        assert!(
+            released.is_empty(),
+            "must not CFRelease without kAudioUnitParameterFlag_CFNameRelease"
+        );
+
+        // With CFNameRelease set: releases both cf_name_string and custom unit_name once.
+        info.flags |= K_AUDIO_UNIT_PARAM_FLAG_CF_NAME_RELEASE;
+        let mut released = Vec::new();
+        let (name, unit) = extract_au_param_name_and_unit(
+            &info,
+            |cf| {
+                if cf == fake_cf_name {
+                    Some("Resonance".into())
+                } else {
+                    Some("Q".into())
+                }
+            },
+            |cf| released.push(cf),
+        );
+        assert_eq!(name, "Resonance");
+        assert_eq!(unit, "Q");
+        assert_eq!(released, vec![fake_cf_name, fake_cf_unit]);
+
+        // Even with CFNameRelease set, unit_name is NOT read or released when unit != 26.
+        info.unit = 13; // dB
+        let mut released = Vec::new();
+        let (name, unit) = extract_au_param_name_and_unit(
+            &info,
+            |cf| {
+                assert_eq!(cf, fake_cf_name);
+                Some("Gain".into())
+            },
+            |cf| released.push(cf),
+        );
+        assert_eq!(name, "Gain");
+        assert_eq!(unit, "dB");
+        assert_eq!(released, vec![fake_cf_name]);
+    }
+
+    #[test]
+    fn au_render_callback_handles_mono_list_bounds_and_null_guards() {
+        #[repr(C)]
+        struct AudioBufferList1 {
+            number_buffers: u32,
+            buffers: [AudioBuffer; 1],
+        }
+        #[repr(C)]
+        struct AudioBufferList3 {
+            number_buffers: u32,
+            buffers: [AudioBuffer; 3],
+        }
+
+        assert_eq!(
+            size_of::<AudioBufferListHeader>(),
+            std::mem::offset_of!(AudioBufferList1, buffers)
+        );
+        assert_eq!(
+            size_of::<AudioBufferListHeader>(),
+            std::mem::offset_of!(AudioBufferList2, buffers)
+        );
+
+        let cell = Box::into_raw(Box::new(UnsafeCell::new(RenderInputBuffer {
+            left: vec![0.25, 0.5, 0.75, 1.0],
+            right: vec![-0.25, -0.5, -0.75, -1.0],
+        })));
+        let ref_con = cell as *mut c_void;
+        let mut flags = 0u32;
+        let ts = AudioTimeStamp::default();
+
+        // 1-buffer mono AudioBufferList (never dereferences buffer index 1).
+        let mut mono_out = [99.0_f32; 4];
+        let mut abl1 = AudioBufferList1 {
+            number_buffers: 1,
+            buffers: [AudioBuffer {
+                number_channels: 1,
+                data_byte_size: (4 * size_of::<f32>()) as u32,
+                data: mono_out.as_mut_ptr() as *mut c_void,
+            }],
+        };
+        let st = unsafe {
+            au_input_render_callback(
+                ref_con,
+                &mut flags,
+                &ts,
+                0,
+                4,
+                (&mut abl1 as *mut AudioBufferList1) as *mut c_void,
+            )
+        };
+        assert_eq!(st, 0);
+        assert_eq!(mono_out, [0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(abl1.buffers[0].data_byte_size, 16);
+
+        // 3-buffer list: ch0=left, ch1=right, ch2=zeroed, and tail past src.len() zeroed.
+        let mut b0 = [9.0_f32; 6];
+        let mut b1 = [9.0_f32; 6];
+        let mut b2 = [9.0_f32; 6];
+        let mut abl3 = AudioBufferList3 {
+            number_buffers: 3,
+            buffers: [
+                AudioBuffer {
+                    number_channels: 1,
+                    data_byte_size: (6 * size_of::<f32>()) as u32,
+                    data: b0.as_mut_ptr() as *mut c_void,
+                },
+                AudioBuffer {
+                    number_channels: 1,
+                    data_byte_size: (6 * size_of::<f32>()) as u32,
+                    data: b1.as_mut_ptr() as *mut c_void,
+                },
+                AudioBuffer {
+                    number_channels: 1,
+                    data_byte_size: (6 * size_of::<f32>()) as u32,
+                    data: b2.as_mut_ptr() as *mut c_void,
+                },
+            ],
+        };
+        let st = unsafe {
+            au_input_render_callback(
+                ref_con,
+                &mut flags,
+                &ts,
+                0,
+                6,
+                (&mut abl3 as *mut AudioBufferList3) as *mut c_void,
+            )
+        };
+        assert_eq!(st, 0);
+        assert_eq!(b0, [0.25, 0.5, 0.75, 1.0, 0.0, 0.0]);
+        assert_eq!(b1, [-0.25, -0.5, -0.75, -1.0, 0.0, 0.0]);
+        assert_eq!(b2, [0.0; 6]);
+
+        // Undersized data_byte_size rejected with -50.
+        abl1.buffers[0].data_byte_size = 8;
+        let st = unsafe {
+            au_input_render_callback(
+                ref_con,
+                &mut flags,
+                &ts,
+                0,
+                4,
+                (&mut abl1 as *mut AudioBufferList1) as *mut c_void,
+            )
+        };
+        assert_eq!(st, -50);
+
+        // Null mData rejected with -50.
+        abl1.buffers[0].data_byte_size = 16;
+        abl1.buffers[0].data = ptr::null_mut();
+        let st = unsafe {
+            au_input_render_callback(
+                ref_con,
+                &mut flags,
+                &ts,
+                0,
+                4,
+                (&mut abl1 as *mut AudioBufferList1) as *mut c_void,
+            )
+        };
+        assert_eq!(st, -50);
+
+        // Null ref_con or io_data rejected with -50.
+        assert_eq!(
+            unsafe {
+                au_input_render_callback(
+                    ptr::null_mut(),
+                    &mut flags,
+                    &ts,
+                    0,
+                    4,
+                    (&mut abl1 as *mut AudioBufferList1) as *mut c_void,
+                )
+            },
+            -50
+        );
+        assert_eq!(
+            unsafe { au_input_render_callback(ref_con, &mut flags, &ts, 0, 4, ptr::null_mut()) },
+            -50
+        );
+
+        unsafe {
+            drop(Box::from_raw(cell));
+        }
+    }
+
+    #[test]
+    fn au_midi_note_offset_clamping_and_nan_sanitization() {
+        assert_eq!(clamp_au_midi_note(0), 0);
+        assert_eq!(clamp_au_midi_note(60), 60);
+        assert_eq!(clamp_au_midi_note(127), 127);
+        assert_eq!(clamp_au_midi_note(200), 127);
+        assert_eq!(clamp_au_midi_note(255), 127);
+
+        assert_eq!(clamp_au_frame_offset(0, 64), 0);
+        assert_eq!(clamp_au_frame_offset(63, 64), 63);
+        assert_eq!(clamp_au_frame_offset(1000, 64), 63);
+        assert_eq!(clamp_au_frame_offset(10, 0), 0);
+
+        assert_eq!(sanitize_sample(0.5), 0.5);
+        assert_eq!(sanitize_sample(-0.25), -0.25);
+        assert_eq!(sanitize_sample(f64::NAN), 0.0);
+        assert_eq!(sanitize_sample(f64::INFINITY), 0.0);
+        assert_eq!(sanitize_sample(f64::NEG_INFINITY), 0.0);
     }
 }

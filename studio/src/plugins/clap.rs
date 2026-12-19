@@ -1,12 +1,12 @@
 //! Cross-platform CLAP 1.2 dynamic plugin scanner and host backend.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use libloading::Library;
 use maac::dsp::{HostBlockContext, HostNoteEvent};
@@ -81,6 +81,10 @@ fn resolve_clap_binary(clap_path: &Path) -> Option<PathBuf> {
     None
 }
 
+const MAX_CLAP_FEATURES: usize = 64;
+const MAX_CLAP_STATE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PENDING_PARAMS: usize = 4_096;
+
 fn cstr_opt(ptr: *const c_char) -> String {
     if ptr.is_null() {
         return String::new();
@@ -90,23 +94,191 @@ fn cstr_opt(ptr: *const c_char) -> String {
         .into_owned()
 }
 
+fn cstr_fixed(buf: &[c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).trim().to_owned()
+}
+
+fn sanitize_sample(sample: f64) -> f64 {
+    if sample.is_finite() {
+        sample
+    } else {
+        0.0
+    }
+}
+
 fn classify_clap_features(features: *const *const c_char) -> PluginKind {
     if features.is_null() {
         return PluginKind::Effect;
     }
-    let mut i = 0usize;
-    loop {
+    for i in 0..MAX_CLAP_FEATURES {
         let feat_ptr = unsafe { *features.add(i) };
-        if feat_ptr.is_null() || i > 64 {
+        if feat_ptr.is_null() {
             break;
         }
         let s = cstr_opt(feat_ptr);
         if s == "instrument" || s == "synthesizer" || s == "sampler" || s == "drum-machine" {
             return PluginKind::Instrument;
         }
-        i += 1;
     }
     PluginKind::Effect
+}
+
+// ---- Process-wide refcounted CLAP DSO registry ----------------------------
+
+struct RefCountedEntry<T> {
+    value: T,
+    ref_count: usize,
+}
+
+struct DsoRefTable<T> {
+    entries: HashMap<PathBuf, RefCountedEntry<T>>,
+}
+
+impl<T> DsoRefTable<T> {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn acquire<FInit, FProj, R>(
+        &mut self,
+        key: PathBuf,
+        init_fn: FInit,
+        project: FProj,
+    ) -> Result<R, String>
+    where
+        FInit: FnOnce(&Path) -> Result<T, String>,
+        FProj: FnOnce(&T) -> R,
+    {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.ref_count += 1;
+            return Ok(project(&entry.value));
+        }
+        let value = init_fn(&key)?;
+        let projected = project(&value);
+        self.entries.insert(
+            key,
+            RefCountedEntry {
+                value,
+                ref_count: 1,
+            },
+        );
+        Ok(projected)
+    }
+
+    fn release<FDeinit>(&mut self, key: &Path, deinit_fn: FDeinit)
+    where
+        FDeinit: FnOnce(T),
+    {
+        let should_remove = if let Some(entry) = self.entries.get_mut(key) {
+            entry.ref_count = entry.ref_count.saturating_sub(1);
+            entry.ref_count == 0
+        } else {
+            false
+        };
+        if should_remove {
+            if let Some(removed) = self.entries.remove(key) {
+                deinit_fn(removed.value);
+            }
+        }
+    }
+}
+
+struct LoadedClapDso {
+    _lib: Library,
+    entry_ptr: *const clap_plugin_entry_t,
+    entry_deinit: Option<unsafe extern "C" fn()>,
+}
+
+// SAFETY: Access is serialized by `CLAP_DSO_REGISTRY`, and `entry_ptr` points to
+// the static `clap_entry` symbol kept alive by `_lib`.
+unsafe impl Send for LoadedClapDso {}
+
+static CLAP_DSO_REGISTRY: OnceLock<Mutex<DsoRefTable<LoadedClapDso>>> = OnceLock::new();
+
+fn clap_dso_registry() -> &'static Mutex<DsoRefTable<LoadedClapDso>> {
+    CLAP_DSO_REGISTRY.get_or_init(|| Mutex::new(DsoRefTable::new()))
+}
+
+pub(crate) struct ClapDsoLease {
+    key: PathBuf,
+    entry_ptr: *const clap_plugin_entry_t,
+}
+
+// SAFETY: `entry_ptr` stays valid for the lifetime of the registry lease.
+unsafe impl Send for ClapDsoLease {}
+
+impl ClapDsoLease {
+    fn acquire(clap_path: &Path) -> Result<Self, String> {
+        let canonical =
+            std::fs::canonicalize(clap_path).unwrap_or_else(|_| clap_path.to_path_buf());
+        let orig_path = clap_path.to_path_buf();
+        let mut reg = clap_dso_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry_ptr = reg.acquire(
+            canonical.clone(),
+            |key| {
+                let bin_path = resolve_clap_binary(key)
+                    .or_else(|| resolve_clap_binary(&orig_path))
+                    .ok_or_else(|| format!("no CLAP binary inside {}", orig_path.display()))?;
+                let path_cstr = CString::new(key.to_string_lossy().as_bytes())
+                    .map_err(|_| "CLAP path contains interior NUL".to_string())?;
+                let lib = unsafe { Library::new(&bin_path) }
+                    .map_err(|err| format!("failed to dlopen {}: {err}", bin_path.display()))?;
+                let entry_sym: libloading::Symbol<'_, *const clap_plugin_entry_t> = unsafe {
+                    lib.get(b"clap_entry\0")
+                }
+                .map_err(|err| format!("missing clap_entry in {}: {err}", bin_path.display()))?;
+                let entry_ptr = *entry_sym;
+                if entry_ptr.is_null() {
+                    return Err("clap_entry is null".into());
+                }
+                let entry = unsafe { &*entry_ptr };
+                if let Some(init) = entry.init {
+                    if !unsafe { init(path_cstr.as_ptr()) } {
+                        return Err(format!("clap_entry.init failed for {}", key.display()));
+                    }
+                }
+                Ok(LoadedClapDso {
+                    _lib: lib,
+                    entry_ptr,
+                    entry_deinit: entry.deinit,
+                })
+            },
+            |loaded| loaded.entry_ptr,
+        )?;
+        Ok(Self {
+            key: canonical,
+            entry_ptr,
+        })
+    }
+
+    fn entry(&self) -> &clap_plugin_entry_t {
+        // SAFETY: `entry_ptr` is non-null and kept valid by the refcounted registry entry.
+        unsafe { &*self.entry_ptr }
+    }
+}
+
+impl Drop for ClapDsoLease {
+    fn drop(&mut self) {
+        let mut reg = clap_dso_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.release(&self.key, |loaded| {
+            // Call `entry.deinit()` strictly BEFORE unloading `loaded._lib`.
+            if let Some(deinit) = loaded.entry_deinit {
+                unsafe { deinit() };
+            }
+            drop(loaded._lib);
+        });
+    }
 }
 
 /// Enumerate all `.clap` plugins found in standard CLAP directories.
@@ -130,29 +302,8 @@ pub fn scan_clap_plugins() -> Vec<PluginDescriptor> {
 }
 
 pub(crate) fn scan_clap_bundle(clap_path: &Path) -> Result<Vec<PluginDescriptor>, String> {
-    let bin_path = resolve_clap_binary(clap_path)
-        .ok_or_else(|| format!("no CLAP binary inside {}", clap_path.display()))?;
-    let path_cstr = CString::new(clap_path.to_string_lossy().as_bytes())
-        .map_err(|_| "CLAP path contains interior NUL".to_string())?;
-
-    let lib = unsafe { Library::new(&bin_path) }
-        .map_err(|err| format!("failed to dlopen {}: {err}", bin_path.display()))?;
-    let entry_sym: libloading::Symbol<'_, *const clap_plugin_entry_t> =
-        unsafe { lib.get(b"clap_entry\0") }
-            .map_err(|err| format!("missing clap_entry in {}: {err}", bin_path.display()))?;
-    let entry_ptr = *entry_sym;
-    if entry_ptr.is_null() {
-        return Err("clap_entry is null".into());
-    }
-    let entry = unsafe { &*entry_ptr };
-    if let Some(init) = entry.init {
-        if !unsafe { init(path_cstr.as_ptr()) } {
-            return Err(format!(
-                "clap_entry.init failed for {}",
-                clap_path.display()
-            ));
-        }
-    }
+    let lease = ClapDsoLease::acquire(clap_path)?;
+    let entry = lease.entry();
 
     let mut out = Vec::new();
     if let Some(get_factory) = entry.get_factory {
@@ -193,9 +344,7 @@ pub(crate) fn scan_clap_bundle(clap_path: &Path) -> Result<Vec<PluginDescriptor>
         }
     }
 
-    if let Some(deinit) = entry.deinit {
-        unsafe { deinit() };
-    }
+    // `lease` drops here, calling `entry.deinit()` only if no live instance holds the DSO.
     Ok(out)
 }
 
@@ -332,14 +481,20 @@ impl QueuedEvent {
 }
 
 unsafe extern "C" fn input_events_size(list: *const clap_input_events_t) -> u32 {
+    if list.is_null() || (*list).ctx.is_null() {
+        return 0;
+    }
     let vec = &*((*list).ctx as *const Vec<QueuedEvent>);
-    vec.len() as u32
+    u32::try_from(vec.len()).unwrap_or(u32::MAX)
 }
 
 unsafe extern "C" fn input_events_get(
     list: *const clap_input_events_t,
     index: u32,
 ) -> *const clap_event_header_t {
+    if list.is_null() || (*list).ctx.is_null() {
+        return ptr::null();
+    }
     let vec = &*((*list).ctx as *const Vec<QueuedEvent>);
     vec.get(index as usize)
         .map_or(ptr::null(), QueuedEvent::as_header_ptr)
@@ -357,13 +512,31 @@ unsafe extern "C" fn ostream_write(
     buffer: *const c_void,
     size: u64,
 ) -> i64 {
-    if stream.is_null() || buffer.is_null() {
+    if stream.is_null() || (*stream).ctx.is_null() || buffer.is_null() {
         return -1;
     }
+    if size == 0 {
+        return 0;
+    }
+    let Ok(req_len) = usize::try_from(size) else {
+        return -1;
+    };
+    let Ok(written_i64) = i64::try_from(req_len) else {
+        return -1;
+    };
     let vec = &mut *((*stream).ctx as *mut Vec<u8>);
-    let slice = std::slice::from_raw_parts(buffer as *const u8, size as usize);
+    let Some(new_len) = vec.len().checked_add(req_len) else {
+        return -1;
+    };
+    if new_len > MAX_CLAP_STATE_BYTES {
+        return -1;
+    }
+    if vec.try_reserve(req_len).is_err() {
+        return -1;
+    }
+    let slice = std::slice::from_raw_parts(buffer as *const u8, req_len);
     vec.extend_from_slice(slice);
-    size as i64
+    written_i64
 }
 
 struct ReadCursor<'a> {
@@ -376,12 +549,18 @@ unsafe extern "C" fn istream_read(
     buffer: *mut c_void,
     size: u64,
 ) -> i64 {
-    if stream.is_null() || buffer.is_null() {
+    if stream.is_null() || (*stream).ctx.is_null() || buffer.is_null() {
         return -1;
     }
+    if size == 0 {
+        return 0;
+    }
+    let max_read = usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .min(i64::MAX as usize);
     let cursor = &mut *((*stream).ctx as *mut ReadCursor<'_>);
     let remaining = cursor.bytes.len().saturating_sub(cursor.pos);
-    let take = remaining.min(size as usize);
+    let take = remaining.min(max_read);
     if take > 0 {
         ptr::copy_nonoverlapping(
             cursor.bytes.as_ptr().add(cursor.pos),
@@ -390,16 +569,67 @@ unsafe extern "C" fn istream_read(
         );
         cursor.pos += take;
     }
-    take as i64
+    i64::try_from(take).unwrap_or(-1)
+}
+
+/// RAII allocation guard for raw-owned `ClapHostState` and `clap_host_t` during
+/// instantiation so raw pointers passed to `create_plugin` are never invalidated
+/// by moving a `Box`, and are never leaked on early error return.
+struct ClapHostAlloc {
+    host_state: *mut ClapHostState,
+    host: *mut clap_host_t,
+}
+
+impl ClapHostAlloc {
+    fn new() -> Self {
+        let host_state = Box::into_raw(Box::new(ClapHostState::new()));
+        let host = Box::into_raw(Box::new(clap_host_t {
+            clap_version: CLAP_VERSION_INIT,
+            host_data: host_state as *mut c_void,
+            name: c"MaaC Studio".as_ptr(),
+            vendor: c"MaaC".as_ptr(),
+            url: c"https://github.com/tksuns12/maac".as_ptr(),
+            version: c"0.1.0".as_ptr(),
+            get_extension: Some(host_get_extension),
+            request_restart: Some(host_noop),
+            request_process: Some(host_noop),
+            request_callback: Some(host_request_callback),
+        }));
+        Self { host_state, host }
+    }
+
+    fn into_raw(mut self) -> (*mut ClapHostState, *mut clap_host_t) {
+        let pair = (self.host_state, self.host);
+        self.host_state = ptr::null_mut();
+        self.host = ptr::null_mut();
+        pair
+    }
+}
+
+impl Drop for ClapHostAlloc {
+    fn drop(&mut self) {
+        if !self.host.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.host));
+            }
+            self.host = ptr::null_mut();
+        }
+        if !self.host_state.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.host_state));
+            }
+            self.host_state = ptr::null_mut();
+        }
+    }
 }
 
 pub struct ClapInstance {
     descriptor: PluginDescriptor,
-    /// Dynamic library handle kept alive until after `plugin.destroy` & `entry.deinit`.
-    _lib: Option<Library>,
-    entry_deinit: Option<unsafe extern "C" fn()>,
-    host_state: Box<ClapHostState>,
-    _host: Box<clap_host_t>,
+    /// Refcounted process-wide DSO lease; dropped strictly AFTER `plugin.destroy`
+    /// and freeing `host`/`host_state`.
+    dso_lease: Option<ClapDsoLease>,
+    host_state: *mut ClapHostState,
+    host: *mut clap_host_t,
     plugin: *const clap_plugin_t,
     params_ext: *const clap_plugin_params_t,
     state_ext: *const clap_plugin_state_t,
@@ -409,16 +639,17 @@ pub struct ClapInstance {
     native_ui: Option<NativePluginWindow>,
     activated: bool,
     processing: bool,
+    max_block_frames: usize,
     params: Vec<PluginParamDescriptor>,
     param_cookies: BTreeMap<u32, *mut c_void>,
-    pending_params: Vec<(u32, f64)>,
+    pending_params: BTreeMap<u32, f64>,
     in_left: Vec<f32>,
     in_right: Vec<f32>,
     out_left: Vec<f32>,
     out_right: Vec<f32>,
 }
 
-// SAFETY: `ClapInstance` owns its plugin pointer & library handle exclusively
+// SAFETY: `ClapInstance` owns its plugin pointer & DSO lease exclusively
 // and is synchronized behind `Mutex<HostRack>`.
 unsafe impl Send for ClapInstance {}
 
@@ -428,33 +659,18 @@ impl ClapInstance {
             .path
             .as_deref()
             .ok_or_else(|| format!("missing CLAP bundle path for {}", descriptor.name))?;
-        let bin_path = resolve_clap_binary(clap_path)
-            .ok_or_else(|| format!("no CLAP binary inside {}", clap_path.display()))?;
-        let path_cstr = CString::new(clap_path.to_string_lossy().as_bytes())
-            .map_err(|_| "CLAP path contains interior NUL".to_string())?;
-        let lib = unsafe { Library::new(&bin_path) }
-            .map_err(|err| format!("failed to load {}: {err}", bin_path.display()))?;
-        let entry_sym: libloading::Symbol<'_, *const clap_plugin_entry_t> =
-            unsafe { lib.get(b"clap_entry\0") }
-                .map_err(|err| format!("missing clap_entry: {err}"))?;
-        let entry_ptr = *entry_sym;
-        if entry_ptr.is_null() {
-            return Err("clap_entry is null".into());
-        }
-        let entry = unsafe { &*entry_ptr };
-        if let Some(init) = entry.init {
-            if !unsafe { init(path_cstr.as_ptr()) } {
-                return Err(format!("clap_entry.init failed for {}", descriptor.name));
-            }
-        }
-        Self::from_entry(descriptor, Some(lib), entry)
+        let lease = ClapDsoLease::acquire(clap_path)?;
+        let entry_ptr = lease.entry_ptr;
+        // SAFETY: `lease` keeps the DSO loaded & initialized; on `from_entry` error,
+        // `lease` drops and calls `entry.deinit()` on 1->0.
+        Self::from_entry(descriptor, Some(lease), unsafe { &*entry_ptr })
     }
 
     /// Instantiate directly from an in-process `clap_plugin_entry_t` (also used
     /// by unit tests to exercise the complete CLAP 1.2 C ABI without external files).
     pub(crate) fn from_entry(
         descriptor: &PluginDescriptor,
-        lib: Option<Library>,
+        dso_lease: Option<ClapDsoLease>,
         entry: &clap_plugin_entry_t,
     ) -> Result<Self, String> {
         let raw_id = descriptor
@@ -476,22 +692,9 @@ impl ClapInstance {
             .create_plugin
             .ok_or_else(|| "CLAP factory missing create_plugin".to_string())?;
 
-        let mut host_state = Box::new(ClapHostState::new());
-        let host_data_ptr = (&mut *host_state as *mut ClapHostState) as *mut c_void;
-        let host = Box::new(clap_host_t {
-            clap_version: CLAP_VERSION_INIT,
-            host_data: host_data_ptr,
-            name: c"MaaC Studio".as_ptr(),
-            vendor: c"MaaC".as_ptr(),
-            url: c"https://github.com/tksuns12/maac".as_ptr(),
-            version: c"0.1.0".as_ptr(),
-            get_extension: Some(host_get_extension),
-            request_restart: Some(host_noop),
-            request_process: Some(host_noop),
-            request_callback: Some(host_request_callback),
-        });
-
-        let plugin_ptr = unsafe { create_plugin(factory_ptr, &*host, id_cstr.as_ptr()) };
+        // Allocated after `dso_lease` so on any error path `host_alloc` drops BEFORE `dso_lease`.
+        let host_alloc = ClapHostAlloc::new();
+        let plugin_ptr = unsafe { create_plugin(factory_ptr, host_alloc.host, id_cstr.as_ptr()) };
         if plugin_ptr.is_null() {
             return Err(format!("CLAP create_plugin failed for {}", descriptor.name));
         }
@@ -515,12 +718,12 @@ impl ClapInstance {
             f(plugin_ptr, CLAP_EXT_GUI.as_ptr())
         }) as *const clap_plugin_gui_t;
 
+        let (host_state, host) = host_alloc.into_raw();
         let mut inst = Self {
             descriptor: descriptor.clone(),
-            _lib: lib,
-            entry_deinit: entry.deinit,
+            dso_lease,
             host_state,
-            _host: host,
+            host,
             plugin: plugin_ptr,
             params_ext,
             state_ext,
@@ -530,9 +733,10 @@ impl ClapInstance {
             native_ui: None,
             activated: false,
             processing: false,
+            max_block_frames: 512,
             params: Vec::new(),
             param_cookies: BTreeMap::new(),
-            pending_params: Vec::new(),
+            pending_params: BTreeMap::new(),
             in_left: vec![0.0; 2_048],
             in_right: vec![0.0; 2_048],
             out_left: vec![0.0; 2_048],
@@ -540,6 +744,69 @@ impl ClapInstance {
         };
         inst.discover_parameters();
         Ok(inst)
+    }
+
+    fn host_state(&self) -> &ClapHostState {
+        // SAFETY: `self.host_state` stays valid for the lifetime of `self` and
+        // is freed only in `Drop` after `plugin.destroy()`.
+        unsafe { &*self.host_state }
+    }
+
+    fn queue_pending_param(&mut self, param_id: u32, value: f64) {
+        if self.pending_params.contains_key(&param_id)
+            || self.pending_params.len() < MAX_PENDING_PARAMS
+        {
+            self.pending_params.insert(param_id, value);
+        }
+    }
+
+    fn flush_params_now(&mut self, extra: Option<(u32, f64)>) -> bool {
+        if self.params_ext.is_null() {
+            return false;
+        }
+        let ext = unsafe { &*self.params_ext };
+        let Some(flush) = ext.flush else {
+            return false;
+        };
+        if let Some((param_id, value)) = extra {
+            self.queue_pending_param(param_id, value);
+        }
+        let queued = std::mem::take(&mut self.pending_params);
+        let mut evs = Vec::with_capacity(queued.len());
+        for (param_id, value) in queued {
+            let cookie = self
+                .param_cookies
+                .get(&param_id)
+                .copied()
+                .unwrap_or(ptr::null_mut());
+            evs.push(QueuedEvent::Param(clap_event_param_value_t {
+                header: clap_event_header_t {
+                    size: size_of::<clap_event_param_value_t>() as u32,
+                    time: 0,
+                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                    type_: CLAP_EVENT_PARAM_VALUE,
+                    flags: 0,
+                },
+                param_id,
+                cookie,
+                note_id: -1,
+                port_index: -1,
+                channel: -1,
+                key: -1,
+                value,
+            }));
+        }
+        let in_events = clap_input_events_t {
+            ctx: (&evs as *const Vec<QueuedEvent>) as *mut c_void,
+            size: Some(input_events_size),
+            get: Some(input_events_get),
+        };
+        let out_events = clap_output_events_t {
+            ctx: ptr::null_mut(),
+            try_push: Some(output_events_try_push),
+        };
+        unsafe { flush(self.plugin, &in_events, &out_events) };
+        true
     }
 
     fn discover_parameters(&mut self) {
@@ -567,7 +834,7 @@ impl ClapInstance {
             {
                 continue;
             }
-            let name = cstr_opt(info.name.as_ptr());
+            let name = cstr_fixed(&info.name);
             let min = info.min_value as f32;
             let max = info.max_value as f32;
             let default = (info.default_value as f32).clamp(min, max);
@@ -588,16 +855,18 @@ impl ClapInstance {
         }
     }
 
-    fn run_clap_process(
+    fn run_clap_process_chunk(
         &mut self,
-        ctx: HostBlockContext,
+        start_frame: u64,
+        tempo_bpm: f64,
+        frames: usize,
         note_events: &[HostNoteEvent],
         has_audio_in: bool,
     ) {
-        if !self.activated || ctx.frames == 0 {
+        if !self.activated || frames == 0 {
             return;
         }
-        let frames = ctx.frames;
+        debug_assert!(frames <= self.max_block_frames);
         if self.out_left.len() < frames {
             self.out_left.resize(frames, 0.0);
             self.out_right.resize(frames, 0.0);
@@ -605,8 +874,9 @@ impl ClapInstance {
         self.out_left[..frames].fill(0.0);
         self.out_right[..frames].fill(0.0);
 
-        let mut events = Vec::with_capacity(note_events.len() + self.pending_params.len());
-        for (param_id, value) in self.pending_params.drain(..) {
+        let queued_params = std::mem::take(&mut self.pending_params);
+        let mut events = Vec::with_capacity(note_events.len() + queued_params.len());
+        for (param_id, value) in queued_params {
             let cookie = self
                 .param_cookies
                 .get(&param_id)
@@ -629,11 +899,19 @@ impl ClapInstance {
                 value,
             }));
         }
+        let max_offset = frames.saturating_sub(1);
         for ev in note_events {
+            let clamped_time = u32::try_from(ev.frame_offset.min(max_offset)).unwrap_or(u32::MAX);
+            let clamped_key = i16::from(ev.midi_note.min(127));
+            let clamped_vel = if ev.velocity.is_finite() {
+                f64::from(ev.velocity.clamp(0.0, 1.0))
+            } else {
+                0.0
+            };
             events.push(QueuedEvent::Note(clap_event_note_t {
                 header: clap_event_header_t {
                     size: size_of::<clap_event_note_t>() as u32,
-                    time: ev.frame_offset as u32,
+                    time: clamped_time,
                     space_id: CLAP_CORE_EVENT_SPACE_ID,
                     type_: if ev.is_note_on {
                         CLAP_EVENT_NOTE_ON
@@ -645,8 +923,8 @@ impl ClapInstance {
                 note_id: -1,
                 port_index: 0,
                 channel: 0,
-                key: i16::from(ev.midi_note),
-                velocity: f64::from(ev.velocity),
+                key: clamped_key,
+                velocity: clamped_vel,
             }));
         }
         events.sort_by_key(QueuedEvent::time);
@@ -665,13 +943,13 @@ impl ClapInstance {
                 size: size_of::<clap_event_transport_t>() as u32,
                 time: 0,
                 space_id: CLAP_CORE_EVENT_SPACE_ID,
-                type_: 9,
+                type_: CLAP_EVENT_TRANSPORT,
                 flags: 0,
             },
             flags: CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_IS_PLAYING,
             song_pos_beats: 0,
             song_pos_seconds: 0,
-            tempo: ctx.tempo_bpm,
+            tempo: tempo_bpm,
             tempo_inc: 0.0,
             loop_start_beats: 0,
             loop_end_beats: 0,
@@ -700,7 +978,7 @@ impl ClapInstance {
             constant_mask: 0,
         };
         let proc_data = clap_process_t {
-            steady_time: ctx.start_frame as i64,
+            steady_time: start_frame as i64,
             frames_count: frames as u32,
             transport: &transport,
             audio_inputs: if has_audio_in { &audio_in } else { ptr::null() },
@@ -749,6 +1027,7 @@ impl PluginInstance for ClapInstance {
                 return Err(format!("CLAP activate failed for {}", self.descriptor.name));
             }
         }
+        self.max_block_frames = max_f;
         self.activated = true;
         if let Some(start) = plugin.start_processing {
             self.processing = unsafe { start(self.plugin) };
@@ -771,6 +1050,11 @@ impl PluginInstance for ClapInstance {
     }
 
     fn get_param(&self, param_id: u32) -> Option<f32> {
+        if let Some(&pending) = self.pending_params.get(&param_id) {
+            if pending.is_finite() {
+                return Some(pending as f32);
+            }
+        }
         if self.params_ext.is_null() {
             return None;
         }
@@ -786,44 +1070,11 @@ impl PluginInstance for ClapInstance {
         if !value.is_finite() {
             return;
         }
-        self.pending_params.push((param_id, f64::from(value)));
-        // Also flush immediately if the plugin supports params.flush so `get_param`
-        // reflects the updated value even while transport is paused.
-        if !self.params_ext.is_null() {
-            let ext = unsafe { &*self.params_ext };
-            if let Some(flush) = ext.flush {
-                let cookie = self
-                    .param_cookies
-                    .get(&param_id)
-                    .copied()
-                    .unwrap_or(ptr::null_mut());
-                let ev = vec![QueuedEvent::Param(clap_event_param_value_t {
-                    header: clap_event_header_t {
-                        size: size_of::<clap_event_param_value_t>() as u32,
-                        time: 0,
-                        space_id: CLAP_CORE_EVENT_SPACE_ID,
-                        type_: CLAP_EVENT_PARAM_VALUE,
-                        flags: 0,
-                    },
-                    param_id,
-                    cookie,
-                    note_id: -1,
-                    port_index: -1,
-                    channel: -1,
-                    key: -1,
-                    value: f64::from(value),
-                })];
-                let in_events = clap_input_events_t {
-                    ctx: (&ev as *const Vec<QueuedEvent>) as *mut c_void,
-                    size: Some(input_events_size),
-                    get: Some(input_events_get),
-                };
-                let out_events = clap_output_events_t {
-                    ctx: ptr::null_mut(),
-                    try_push: Some(output_events_try_push),
-                };
-                unsafe { flush(self.plugin, &in_events, &out_events) };
-            }
+        let val = f64::from(value);
+        // Per CLAP 1.2 `ext/params.h`, `flush()` must NOT be invoked from the UI
+        // thread while the plugin is active and processing; queue for `process()`.
+        if (self.activated && self.processing) || !self.flush_params_now(Some((param_id, val))) {
+            self.queue_pending_param(param_id, val);
         }
     }
 
@@ -837,16 +1088,51 @@ impl PluginInstance for ClapInstance {
         if channels == 0 || ctx.frames == 0 {
             return;
         }
-        self.run_clap_process(ctx, events, false);
-        for i in 0..ctx.frames {
-            let l = f64::from(self.out_left[i]);
-            let r = f64::from(self.out_right[i]);
-            if channels == 1 {
-                out[i] = 0.5 * (l + r);
-            } else {
-                out[i * channels] = l;
-                out[i * channels + 1] = r;
+        let total_frames = ctx.frames.min(out.len() / channels);
+        if total_frames == 0 {
+            return;
+        }
+        if !self.activated {
+            out[..total_frames * channels].fill(0.0);
+            return;
+        }
+        let max_chunk = self.max_block_frames.max(1);
+        let max_offset = total_frames.saturating_sub(1);
+        let mut offset = 0usize;
+        let mut chunk_notes = Vec::new();
+        while offset < total_frames {
+            let chunk = (total_frames - offset).min(max_chunk);
+            chunk_notes.clear();
+            for ev in events {
+                let clamped = ev.frame_offset.min(max_offset);
+                if clamped >= offset && clamped < offset + chunk {
+                    let mut shifted = *ev;
+                    shifted.frame_offset = clamped - offset;
+                    chunk_notes.push(shifted);
+                }
             }
+            self.run_clap_process_chunk(
+                ctx.start_frame + offset as u64,
+                ctx.tempo_bpm,
+                chunk,
+                &chunk_notes,
+                false,
+            );
+            for i in 0..chunk {
+                let l = sanitize_sample(f64::from(self.out_left[i]));
+                let r = sanitize_sample(f64::from(self.out_right[i]));
+                let dst_frame = offset + i;
+                if channels == 1 {
+                    out[dst_frame] = 0.5 * (l + r);
+                } else {
+                    out[dst_frame * channels] = l;
+                    out[dst_frame * channels + 1] = r;
+                    for c in 2..channels {
+                        out[dst_frame * channels + c] = 0.0;
+                    }
+                }
+            }
+            offset += chunk;
         }
     }
 
@@ -854,31 +1140,48 @@ impl PluginInstance for ClapInstance {
         if channels == 0 || ctx.frames == 0 {
             return;
         }
-        let frames = ctx.frames;
-        if self.in_left.len() < frames {
-            self.in_left.resize(frames, 0.0);
-            self.in_right.resize(frames, 0.0);
+        let total_frames = ctx.frames.min(io.len() / channels);
+        if total_frames == 0 || !self.activated {
+            return;
         }
-        for i in 0..frames {
-            let l = io[i * channels] as f32;
-            let r = if channels >= 2 {
-                io[i * channels + 1] as f32
-            } else {
-                l
-            };
-            self.in_left[i] = l;
-            self.in_right[i] = r;
+        let max_chunk = self.max_block_frames.max(1);
+        if self.in_left.len() < max_chunk {
+            self.in_left.resize(max_chunk, 0.0);
+            self.in_right.resize(max_chunk, 0.0);
         }
-        self.run_clap_process(ctx, &[], true);
-        for i in 0..frames {
-            let l = f64::from(self.out_left[i]);
-            let r = f64::from(self.out_right[i]);
-            if channels == 1 {
-                io[i] = 0.5 * (l + r);
-            } else {
-                io[i * channels] = l;
-                io[i * channels + 1] = r;
+        let mut offset = 0usize;
+        while offset < total_frames {
+            let chunk = (total_frames - offset).min(max_chunk);
+            for i in 0..chunk {
+                let src_frame = offset + i;
+                let l = io[src_frame * channels] as f32;
+                let r = if channels >= 2 {
+                    io[src_frame * channels + 1] as f32
+                } else {
+                    l
+                };
+                self.in_left[i] = l;
+                self.in_right[i] = r;
             }
+            self.run_clap_process_chunk(
+                ctx.start_frame + offset as u64,
+                ctx.tempo_bpm,
+                chunk,
+                &[],
+                true,
+            );
+            for i in 0..chunk {
+                let l = sanitize_sample(f64::from(self.out_left[i]));
+                let r = sanitize_sample(f64::from(self.out_right[i]));
+                let dst_frame = offset + i;
+                if channels == 1 {
+                    io[dst_frame] = 0.5 * (l + r);
+                } else {
+                    io[dst_frame * channels] = l;
+                    io[dst_frame * channels + 1] = r;
+                }
+            }
+            offset += chunk;
         }
     }
 
@@ -923,6 +1226,7 @@ impl PluginInstance for ClapInstance {
                 self.descriptor.name
             ));
         }
+        self.pending_params.clear();
         Ok(())
     }
 
@@ -1008,7 +1312,7 @@ impl PluginInstance for ClapInstance {
                 ));
             }
             self.gui_created = true;
-            self.host_state.gui_closed.store(false, Ordering::Release);
+            self.host_state().gui_closed.store(false, Ordering::Release);
 
             if supports_embedded {
                 let mut w: u32 = 800;
@@ -1078,13 +1382,13 @@ impl PluginInstance for ClapInstance {
         if let Some(mut win) = self.native_ui.take() {
             win.close();
         }
-        self.host_state.gui_closed.store(false, Ordering::Release);
+        self.host_state().gui_closed.store(false, Ordering::Release);
     }
 
     fn poll_main_thread(&mut self) -> bool {
         let mut changed = false;
         if self
-            .host_state
+            .host_state()
             .callback_requested
             .swap(false, Ordering::AcqRel)
             && !self.plugin.is_null()
@@ -1095,24 +1399,14 @@ impl PluginInstance for ClapInstance {
             }
         }
         if self
-            .host_state
+            .host_state()
             .flush_requested
             .swap(false, Ordering::AcqRel)
-            && !self.params_ext.is_null()
         {
-            let ext = unsafe { &*self.params_ext };
-            if let Some(flush) = ext.flush {
-                let empty: Vec<QueuedEvent> = Vec::new();
-                let in_events = clap_input_events_t {
-                    ctx: (&empty as *const Vec<QueuedEvent>) as *mut c_void,
-                    size: Some(input_events_size),
-                    get: Some(input_events_get),
-                };
-                let out_events = clap_output_events_t {
-                    ctx: ptr::null_mut(),
-                    try_push: Some(output_events_try_push),
-                };
-                unsafe { flush(self.plugin, &in_events, &out_events) };
+            // Per CLAP 1.2 `ext/params.h`, only call `flush()` from the main thread
+            // when the plugin is not actively processing on the audio thread.
+            if !(self.activated && self.processing) {
+                let _ = self.flush_params_now(None);
             }
             changed = true;
         }
@@ -1121,7 +1415,7 @@ impl PluginInstance for ClapInstance {
             if let Some(win) = &mut self.native_ui {
                 win.pump_events();
             }
-            if let Ok(mut guard) = self.host_state.pending_resize.lock() {
+            if let Ok(mut guard) = self.host_state().pending_resize.lock() {
                 if let Some((w, h)) = guard.take() {
                     if let Some(win) = &self.native_ui {
                         win.set_content_size(f64::from(w), f64::from(h));
@@ -1135,7 +1429,7 @@ impl PluginInstance for ClapInstance {
                 }
             }
             if self.gui_created {
-                let closed_by_plugin = self.host_state.gui_closed.swap(false, Ordering::AcqRel);
+                let closed_by_plugin = self.host_state().gui_closed.swap(false, Ordering::AcqRel);
                 let closed_by_user = self.native_ui.as_ref().is_some_and(|w| !w.is_visible());
                 if closed_by_plugin || closed_by_user {
                     self.close_native_ui();
@@ -1156,19 +1450,34 @@ impl Drop for ClapInstance {
                 if let Some(stop) = plugin.stop_processing {
                     unsafe { stop(self.plugin) };
                 }
+                self.processing = false;
             }
             if self.activated {
                 if let Some(deact) = plugin.deactivate {
                     unsafe { deact(self.plugin) };
                 }
+                self.activated = false;
             }
             if let Some(destroy) = plugin.destroy {
                 unsafe { destroy(self.plugin) };
             }
+            self.plugin = ptr::null();
         }
-        if let Some(deinit) = self.entry_deinit {
-            unsafe { deinit() };
+        // Free `host` and `host_state` strictly AFTER `plugin.destroy()`.
+        if !self.host.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.host));
+            }
+            self.host = ptr::null_mut();
         }
+        if !self.host_state.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.host_state));
+            }
+            self.host_state = ptr::null_mut();
+        }
+        // Release the process-wide DSO lease last (`entry.deinit()` on 1->0, then dlclose).
+        let _ = self.dso_lease.take();
     }
 }
 
@@ -1421,5 +1730,491 @@ mod tests {
         inst2.activate(48_000.0, 512).expect("activate second");
         inst2.load_state(&state).expect("load CLAP state");
         assert_eq!(inst2.get_param(42), Some(0.25));
+    }
+
+    #[test]
+    fn classify_clap_features_guards_null_and_64_entry_cap() {
+        assert_eq!(classify_clap_features(ptr::null()), PluginKind::Effect);
+
+        let inst_feats = [
+            c"audio-effect".as_ptr(),
+            c"instrument".as_ptr(),
+            ptr::null(),
+        ];
+        assert_eq!(
+            classify_clap_features(inst_feats.as_ptr()),
+            PluginKind::Instrument
+        );
+
+        // Exactly 64 non-NULL entries (no trailing NULL): must stop at i == 64 without OOB read.
+        let full_effect = [c"audio-effect".as_ptr(); MAX_CLAP_FEATURES];
+        assert_eq!(
+            classify_clap_features(full_effect.as_ptr()),
+            PluginKind::Effect
+        );
+
+        // Instrument in the 64th slot (index 63) is still detected.
+        let mut last_slot_inst = [c"audio-effect".as_ptr(); MAX_CLAP_FEATURES];
+        last_slot_inst[MAX_CLAP_FEATURES - 1] = c"synthesizer".as_ptr();
+        assert_eq!(
+            classify_clap_features(last_slot_inst.as_ptr()),
+            PluginKind::Instrument
+        );
+    }
+
+    #[test]
+    fn dso_ref_table_inits_once_and_deinits_only_on_last_release() {
+        let mut table: DsoRefTable<usize> = DsoRefTable::new();
+        let path = PathBuf::from("/Library/Audio/Plug-Ins/CLAP/Mock.clap");
+        let mut inits = 0usize;
+        let mut deinits = 0usize;
+
+        // Failed init leaves table empty and does not deinit.
+        let err = table.acquire(path.clone(), |_| Err("init failed".into()), |&v| v);
+        assert!(err.is_err());
+        table.release(&path, |_| deinits += 1);
+        assert_eq!(deinits, 0);
+
+        // 0 -> 1 initializes once.
+        let id1 = table
+            .acquire(
+                path.clone(),
+                |_| {
+                    inits += 1;
+                    Ok(inits)
+                },
+                |&v| v,
+            )
+            .unwrap();
+        assert_eq!(id1, 1);
+        assert_eq!(inits, 1);
+
+        // 1 -> 2 reuses existing DSO without calling init again.
+        let id2 = table
+            .acquire(
+                path.clone(),
+                |_| {
+                    inits += 1;
+                    Ok(inits)
+                },
+                |&v| v,
+            )
+            .unwrap();
+        assert_eq!(id2, 1);
+        assert_eq!(inits, 1);
+
+        // 2 -> 1 must NOT deinit while live instance still holds ref.
+        table.release(&path, |_| deinits += 1);
+        assert_eq!(deinits, 0);
+
+        // 1 -> 0 deinits exactly once.
+        table.release(&path, |_| deinits += 1);
+        assert_eq!(deinits, 1);
+
+        // Re-acquiring after 1 -> 0 initializes fresh again.
+        let id3 = table
+            .acquire(
+                path.clone(),
+                |_| {
+                    inits += 1;
+                    Ok(inits)
+                },
+                |&v| v,
+            )
+            .unwrap();
+        assert_eq!(id3, 2);
+        assert_eq!(inits, 2);
+    }
+
+    #[test]
+    fn clap_event_and_stream_callbacks_guard_null_ctx_and_oom() {
+        // input_events null guards
+        assert_eq!(unsafe { input_events_size(ptr::null()) }, 0);
+        assert!(unsafe { input_events_get(ptr::null(), 0) }.is_null());
+        let null_ctx_events = clap_input_events_t {
+            ctx: ptr::null_mut(),
+            size: Some(input_events_size),
+            get: Some(input_events_get),
+        };
+        assert_eq!(unsafe { input_events_size(&null_ctx_events) }, 0);
+        assert!(unsafe { input_events_get(&null_ctx_events, 0) }.is_null());
+
+        // ostream_write null / zero / overflow / max-state-size guards
+        let mut buf_vec: Vec<u8> = Vec::new();
+        let valid_out = clap_ostream_t {
+            ctx: (&mut buf_vec as *mut Vec<u8>) as *mut c_void,
+            write: Some(ostream_write),
+        };
+        let null_ctx_out = clap_ostream_t {
+            ctx: ptr::null_mut(),
+            write: Some(ostream_write),
+        };
+        let payload = [1u8, 2, 3, 4];
+        assert_eq!(
+            unsafe { ostream_write(ptr::null(), payload.as_ptr() as *const c_void, 4) },
+            -1
+        );
+        assert_eq!(
+            unsafe { ostream_write(&null_ctx_out, payload.as_ptr() as *const c_void, 4) },
+            -1
+        );
+        assert_eq!(unsafe { ostream_write(&valid_out, ptr::null(), 4) }, -1);
+        assert_eq!(
+            unsafe { ostream_write(&valid_out, payload.as_ptr() as *const c_void, 0) },
+            0
+        );
+        assert_eq!(
+            unsafe { ostream_write(&valid_out, payload.as_ptr() as *const c_void, u64::MAX) },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                ostream_write(
+                    &valid_out,
+                    payload.as_ptr() as *const c_void,
+                    (MAX_CLAP_STATE_BYTES + 1) as u64,
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe { ostream_write(&valid_out, payload.as_ptr() as *const c_void, 4) },
+            4
+        );
+        assert_eq!(buf_vec, payload);
+
+        // istream_read null / zero / EOF guards
+        let mut cursor = ReadCursor {
+            bytes: &payload,
+            pos: 0,
+        };
+        let valid_in = clap_istream_t {
+            ctx: (&mut cursor as *mut ReadCursor<'_>) as *mut c_void,
+            read: Some(istream_read),
+        };
+        let null_ctx_in = clap_istream_t {
+            ctx: ptr::null_mut(),
+            read: Some(istream_read),
+        };
+        let mut dst = [0u8; 8];
+        assert_eq!(
+            unsafe { istream_read(ptr::null(), dst.as_mut_ptr() as *mut c_void, 4) },
+            -1
+        );
+        assert_eq!(
+            unsafe { istream_read(&null_ctx_in, dst.as_mut_ptr() as *mut c_void, 4) },
+            -1
+        );
+        assert_eq!(unsafe { istream_read(&valid_in, ptr::null_mut(), 4) }, -1);
+        assert_eq!(
+            unsafe { istream_read(&valid_in, dst.as_mut_ptr() as *mut c_void, 0) },
+            0
+        );
+        assert_eq!(
+            unsafe { istream_read(&valid_in, dst.as_mut_ptr() as *mut c_void, u64::MAX) },
+            4
+        );
+        assert_eq!(&dst[..4], &payload);
+        assert_eq!(
+            unsafe { istream_read(&valid_in, dst.as_mut_ptr() as *mut c_void, 4) },
+            0
+        );
+    }
+
+    #[test]
+    fn clap_chunking_transport_flag_clamping_nan_sanitization_and_flush_rules() {
+        struct InspectState {
+            host: *const clap_host_t,
+            gain: f64,
+            flush_calls: usize,
+            param_events_in_process: usize,
+            chunk_sizes: Vec<u32>,
+            steady_times: Vec<i64>,
+            transport_flags: Vec<u32>,
+            received_notes: Vec<(u32, i16, f64)>,
+            emit_non_finite: bool,
+        }
+
+        unsafe extern "C" fn insp_params_count(_: *const clap_plugin_t) -> u32 {
+            1
+        }
+        unsafe extern "C" fn insp_params_info(
+            _: *const clap_plugin_t,
+            index: u32,
+            out: *mut clap_param_info_t,
+        ) -> bool {
+            if index != 0 {
+                return false;
+            }
+            let info = &mut *out;
+            *info = std::mem::zeroed();
+            info.id = 7;
+            // Non-NUL 256-byte name to exercise bounded `cstr_fixed`.
+            info.name = [b'P' as c_char; 256];
+            info.min_value = 0.0;
+            info.max_value = 2.0;
+            info.default_value = 1.0;
+            true
+        }
+        unsafe extern "C" fn insp_params_get(
+            plugin: *const clap_plugin_t,
+            id: clap_id,
+            out: *mut f64,
+        ) -> bool {
+            if id != 7 {
+                return false;
+            }
+            let st = &*((*plugin).plugin_data as *const InspectState);
+            *out = st.gain;
+            true
+        }
+        unsafe extern "C" fn insp_params_flush(
+            plugin: *const clap_plugin_t,
+            in_events: *const clap_input_events_t,
+            _: *const clap_output_events_t,
+        ) {
+            let st = &mut *((*plugin).plugin_data as *mut InspectState);
+            st.flush_calls += 1;
+            let n = ((*in_events).size.unwrap())(in_events);
+            for i in 0..n {
+                let hdr = ((*in_events).get.unwrap())(in_events, i);
+                if !hdr.is_null() && (*hdr).type_ == CLAP_EVENT_PARAM_VALUE {
+                    let ev = &*(hdr as *const clap_event_param_value_t);
+                    if ev.param_id == 7 {
+                        st.gain = ev.value;
+                    }
+                }
+            }
+        }
+        static INSP_PARAMS_EXT: clap_plugin_params_t = clap_plugin_params_t {
+            count: Some(insp_params_count),
+            get_info: Some(insp_params_info),
+            get_value: Some(insp_params_get),
+            value_to_text: None,
+            text_to_value: None,
+            flush: Some(insp_params_flush),
+        };
+        unsafe extern "C" fn insp_get_ext(
+            _: *const clap_plugin_t,
+            id: *const c_char,
+        ) -> *const c_void {
+            if CStr::from_ptr(id) == CLAP_EXT_PARAMS {
+                &INSP_PARAMS_EXT as *const clap_plugin_params_t as *const c_void
+            } else {
+                ptr::null()
+            }
+        }
+        unsafe extern "C" fn insp_process(
+            plugin: *const clap_plugin_t,
+            proc: *const clap_process_t,
+        ) -> i32 {
+            let st = &mut *((*plugin).plugin_data as *mut InspectState);
+            // Exercise raw `host` pointer callback stability after `ClapInstance` moved.
+            if let Some(req_cb) = (*st.host).request_callback {
+                req_cb(st.host);
+            }
+            st.chunk_sizes.push((*proc).frames_count);
+            st.steady_times.push((*proc).steady_time);
+            if !(*proc).transport.is_null() {
+                st.transport_flags.push((*(*proc).transport).flags);
+            }
+            let in_ev = (*proc).in_events;
+            let n = ((*in_ev).size.unwrap())(in_ev);
+            for i in 0..n {
+                let hdr = ((*in_ev).get.unwrap())(in_ev, i);
+                if hdr.is_null() {
+                    continue;
+                }
+                if (*hdr).type_ == CLAP_EVENT_PARAM_VALUE {
+                    let ev = &*(hdr as *const clap_event_param_value_t);
+                    st.param_events_in_process += 1;
+                    if ev.param_id == 7 {
+                        st.gain = ev.value;
+                    }
+                } else if (*hdr).type_ == CLAP_EVENT_NOTE_ON || (*hdr).type_ == CLAP_EVENT_NOTE_OFF
+                {
+                    let ev = &*(hdr as *const clap_event_note_t);
+                    st.received_notes
+                        .push((ev.header.time, ev.key, ev.velocity));
+                }
+            }
+            let frames = (*proc).frames_count as usize;
+            let out_buf = &mut *(*proc).audio_outputs;
+            for ch in 0..2 {
+                let dst = std::slice::from_raw_parts_mut(*out_buf.data32.add(ch), frames);
+                for (i, sample) in dst.iter_mut().enumerate() {
+                    if st.emit_non_finite && i == 0 {
+                        *sample = if ch == 0 { f32::NAN } else { f32::INFINITY };
+                    } else if st.emit_non_finite && i == 1 {
+                        *sample = f32::NEG_INFINITY;
+                    } else {
+                        *sample = st.gain as f32;
+                    }
+                }
+            }
+            CLAP_PROCESS_CONTINUE
+        }
+        unsafe extern "C" fn insp_destroy(plugin: *const clap_plugin_t) {
+            let p = Box::from_raw(plugin as *mut clap_plugin_t);
+            let st = Box::from_raw(p.plugin_data as *mut InspectState);
+            // `host` must still be alive during `plugin.destroy()`.
+            if let Some(req_cb) = (*st.host).request_callback {
+                req_cb(st.host);
+            }
+        }
+        unsafe extern "C" fn insp_create(
+            _: *const clap_plugin_factory_t,
+            host: *const clap_host_t,
+            _: *const c_char,
+        ) -> *const clap_plugin_t {
+            let state = Box::into_raw(Box::new(InspectState {
+                host,
+                gain: 1.0,
+                flush_calls: 0,
+                param_events_in_process: 0,
+                chunk_sizes: Vec::new(),
+                steady_times: Vec::new(),
+                transport_flags: Vec::new(),
+                received_notes: Vec::new(),
+                emit_non_finite: true,
+            }));
+            Box::into_raw(Box::new(clap_plugin_t {
+                desc: &MOCK_DESC.0,
+                plugin_data: state as *mut c_void,
+                init: Some(mock_init),
+                destroy: Some(insp_destroy),
+                activate: Some(mock_activate),
+                deactivate: None,
+                start_processing: Some(mock_start),
+                stop_processing: None,
+                reset: None,
+                process: Some(insp_process),
+                get_extension: Some(insp_get_ext),
+                on_main_thread: None,
+            }))
+        }
+        static INSP_FACTORY: clap_plugin_factory_t = clap_plugin_factory_t {
+            get_plugin_count: Some(mock_factory_count),
+            get_plugin_descriptor: Some(mock_factory_desc),
+            create_plugin: Some(insp_create),
+        };
+        unsafe extern "C" fn insp_entry_factory(id: *const c_char) -> *const c_void {
+            if CStr::from_ptr(id) == CLAP_PLUGIN_FACTORY_ID {
+                &INSP_FACTORY as *const clap_plugin_factory_t as *const c_void
+            } else {
+                ptr::null()
+            }
+        }
+
+        let entry = clap_plugin_entry_t {
+            clap_version: CLAP_VERSION_INIT,
+            init: None,
+            deinit: None,
+            get_factory: Some(insp_entry_factory),
+        };
+        let desc = PluginDescriptor {
+            id: "clap:com.maac.test.inspect".into(),
+            name: "Inspect CLAP".into(),
+            vendor: "MaaC Test".into(),
+            format: PluginFormat::Clap,
+            kind: PluginKind::Instrument,
+            path: None,
+        };
+        let mut inst = ClapInstance::from_entry(&desc, None, &entry).expect("create inspect CLAP");
+        assert_eq!(inst.params()[0].name.len(), 256);
+
+        // 1) Before activate(): deactivated process_instrument returns silence even for 4096 frames
+        //    (> default out_left capacity of 2048), and process_effect passes through safely.
+        let mut big_inst_out = vec![1.0_f64; 4_096 * 2];
+        inst.process_instrument(
+            HostBlockContext {
+                start_frame: 0,
+                frames: 4_096,
+                sample_rate_hz: 48_000.0,
+                tempo_bpm: 120.0,
+            },
+            &[],
+            2,
+            &mut big_inst_out,
+        );
+        assert!(big_inst_out.iter().all(|&s| s == 0.0));
+
+        let mut big_fx_io = vec![0.42_f64; 4_096 * 2];
+        inst.process_effect(
+            HostBlockContext {
+                start_frame: 0,
+                frames: 4_096,
+                sample_rate_hz: 48_000.0,
+                tempo_bpm: 120.0,
+            },
+            2,
+            &mut big_fx_io,
+        );
+        assert!(big_fx_io.iter().all(|&s| (s - 0.42).abs() < 1e-12));
+
+        // 2) Before activate(): set_param may flush immediately and must NOT queue a duplicate.
+        inst.set_param(7, 0.5);
+        assert_eq!(inst.get_param(7), Some(0.5));
+        assert!(inst.pending_params.is_empty());
+        let st_ref = unsafe { &*((*inst.plugin).plugin_data as *const InspectState) };
+        assert_eq!(st_ref.flush_calls, 1);
+
+        // 3) Activate with max_block_frames = 64 -> now activated && processing.
+        inst.activate(48_000.0, 64).expect("activate 64");
+
+        // Repeated set_param while active+processing must NOT call flush() and must deduplicate.
+        inst.set_param(7, 0.3);
+        inst.set_param(7, 0.75);
+        assert_eq!(inst.get_param(7), Some(0.75));
+        assert_eq!(inst.pending_params.len(), 1);
+        // Even if plugin requested a flush, poll_main_thread must NOT call flush() while active+processing.
+        inst.host_state()
+            .flush_requested
+            .store(true, Ordering::Release);
+        assert!(inst.poll_main_thread());
+        let st_ref = unsafe { &*((*inst.plugin).plugin_data as *const InspectState) };
+        assert_eq!(
+            st_ref.flush_calls, 1,
+            "must not flush on UI thread while active+processing"
+        );
+
+        // 4) Process 150 frames (> max_block_frames 64) with out-of-range note & offset.
+        let mut out = vec![0.0_f64; 150 * 2];
+        let notes = [HostNoteEvent {
+            frame_offset: 999, // clamps to 149 -> chunk 2 relative offset 149 - 128 = 21
+            is_note_on: true,
+            midi_note: 200, // clamps to 127
+            velocity: 1.5,  // clamps to 1.0
+            pitch_hz: 440.0,
+        }];
+        inst.process_instrument(
+            HostBlockContext {
+                start_frame: 10,
+                frames: 150,
+                sample_rate_hz: 48_000.0,
+                tempo_bpm: 120.0,
+            },
+            &notes,
+            2,
+            &mut out,
+        );
+
+        let st_ref = unsafe { &*((*inst.plugin).plugin_data as *const InspectState) };
+        assert_eq!(st_ref.chunk_sizes, vec![64, 64, 22]);
+        assert_eq!(st_ref.steady_times, vec![10, 74, 138]);
+        assert_eq!(st_ref.param_events_in_process, 1);
+        assert_eq!(st_ref.received_notes, vec![(21, 127, 1.0)]);
+        for &flags in &st_ref.transport_flags {
+            assert_ne!(flags & CLAP_TRANSPORT_IS_PLAYING, 0);
+            assert_eq!(flags & CLAP_TRANSPORT_IS_RECORDING, 0);
+        }
+
+        // Non-finite samples (NaN, +Inf, -Inf) emitted by plugin at chunk frames 0..2 are sanitized to 0.0.
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[1], 0.0);
+        assert_eq!(out[2], 0.0);
+        assert_eq!(out[3], 0.0);
+        assert!((out[4] - 0.75).abs() < 1e-5);
     }
 }

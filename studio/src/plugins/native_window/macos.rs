@@ -300,6 +300,9 @@ impl NativePluginWindow {
             return;
         }
         unsafe {
+            if msg0_bool(self.window, sel(c"isMiniaturized")) {
+                msg1_void_id(self.window, sel(c"deminiaturize:"), ptr::null_mut());
+            }
             msg1_void_id(self.window, sel(c"makeKeyAndOrderFront:"), ptr::null_mut());
         }
     }
@@ -308,7 +311,10 @@ impl NativePluginWindow {
         if self.window.is_null() {
             return false;
         }
-        unsafe { msg0_bool(self.window, sel(c"isVisible")) }
+        unsafe {
+            msg0_bool(self.window, sel(c"isVisible"))
+                || msg0_bool(self.window, sel(c"isMiniaturized"))
+        }
     }
 
     /// AppKit pumps the main event loop on macOS, so per-tick polling is a no-op.
@@ -323,13 +329,24 @@ impl NativePluginWindow {
             }
             self.window = ptr::null_mut();
         }
-        for obj in self.retained_objects.drain(..) {
+        release_objects_lifo(&mut self.retained_objects, |obj| {
             if !obj.is_null() {
                 unsafe {
                     msg0_void(obj, sel(c"release"));
                 }
             }
-        }
+        });
+    }
+}
+
+/// Drain and release retained objects in LIFO (reverse) order so dependent
+/// views are released before the factories/parents that own or host them.
+fn release_objects_lifo<T, F>(objects: &mut Vec<T>, mut release_fn: F)
+where
+    F: FnMut(T),
+{
+    while let Some(obj) = objects.pop() {
+        release_fn(obj);
     }
 }
 
@@ -387,6 +404,16 @@ unsafe fn try_open_custom_au_cocoa_view(
         &mut byte_size,
     );
     if st2 != 0 {
+        return None;
+    }
+    let actual_ptrs = ((byte_size as usize) / ptr_size).min(raw_ptrs.len());
+    raw_ptrs.truncate(actual_ptrs);
+    if raw_ptrs.len() < 2 {
+        for p in raw_ptrs {
+            if !p.is_null() {
+                CFRelease(p);
+            }
+        }
         return None;
     }
 
@@ -481,19 +508,33 @@ unsafe fn open_au_generic_view(
     let raw_h = frame.size.height.max(240.0);
     let win_h = raw_h.min(680.0);
 
-    let mut win = NativePluginWindow::new(title, raw_w, win_h, true)?;
+    let mut win = match NativePluginWindow::new(title, raw_w, win_h, true) {
+        Ok(win) => win,
+        Err(err) => {
+            msg0_void(view, sel(c"release"));
+            return Err(err);
+        }
+    };
     if raw_h > 680.0 {
         // Wrap tall generic parameter lists in a scrollable `NSScrollView`.
         let sv_cls = cls(c"NSScrollView");
-        let sv_alloc = msg0_id(sv_cls, sel(c"alloc"));
-        let sv_rect = NSRect {
-            origin: NSPoint { x: 0.0, y: 0.0 },
-            size: NSSize {
-                width: raw_w,
-                height: win_h,
-            },
+        let sv_alloc = if !sv_cls.is_null() {
+            msg0_id(sv_cls, sel(c"alloc"))
+        } else {
+            ptr::null_mut()
         };
-        let sv = msg1_id_rect(sv_alloc, sel(c"initWithFrame:"), sv_rect);
+        let sv = if !sv_alloc.is_null() {
+            let sv_rect = NSRect {
+                origin: NSPoint { x: 0.0, y: 0.0 },
+                size: NSSize {
+                    width: raw_w,
+                    height: win_h,
+                },
+            };
+            msg1_id_rect(sv_alloc, sel(c"initWithFrame:"), sv_rect)
+        } else {
+            ptr::null_mut()
+        };
         if !sv.is_null() {
             msg1_void_bool(sv, sel(c"setHasVerticalScroller:"), true);
             msg1_void_bool(sv, sel(c"setAutohidesScrollers:"), true);
@@ -521,4 +562,18 @@ unsafe fn open_au_generic_view(
     win.set_content_view(view);
     win.show();
     Ok(win)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_objects_lifo_releases_in_reverse_order() {
+        let mut items = vec!["factory", "view", "scroll_view"];
+        let mut released = Vec::new();
+        release_objects_lifo(&mut items, |item| released.push(item));
+        assert!(items.is_empty());
+        assert_eq!(released, vec!["scroll_view", "view", "factory"]);
+    }
 }

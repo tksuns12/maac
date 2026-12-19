@@ -305,10 +305,14 @@ impl HostRack {
         self.slots.len() != before
     }
 
-    pub fn clear(&mut self) {
+    pub fn close_all_native_uis(&mut self) {
         for slot in &mut self.slots {
             slot.instance.close_native_ui();
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.close_all_native_uis();
         self.slots.clear();
     }
 
@@ -405,6 +409,23 @@ impl HostRack {
         self.slots.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_test_instance(
+        &mut self,
+        target: SlotTarget,
+        instance: Box<dyn PluginInstance>,
+    ) -> u64 {
+        let slot_id = self.next_slot_id;
+        self.next_slot_id += 1;
+        self.slots.push(HostedSlot {
+            slot_id,
+            target,
+            bypassed: false,
+            instance,
+        });
+        slot_id
+    }
+
     pub fn to_rack_file(&self) -> rack_file::RackFile {
         let entries = self
             .slots
@@ -448,7 +469,7 @@ impl HostRack {
         file: &rack_file::RackFile,
         catalog: &[PluginDescriptor],
     ) -> Vec<String> {
-        self.slots.clear();
+        self.clear();
         let mut warnings = Vec::new();
         for rec in &file.slots {
             let Some(desc) = catalog.iter().find(|d| d.id == rec.plugin_id) else {

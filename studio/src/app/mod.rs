@@ -1116,6 +1116,27 @@ impl StudioApp {
     }
 }
 
+impl Drop for StudioApp {
+    fn drop(&mut self) {
+        // Detach playback & audio threads, then close all native plugin UIs and
+        // clear `host_rack` strictly on the UI main thread before `preview_service`
+        // or background workers can drop their `Arc<Mutex<HostRack>>` clones off-thread.
+        self.audio.set_playing(false);
+        self.audio.set_playback(None, 48_000, 2);
+        if let Some(pb) = self.playback.take() {
+            pb.set_host_processor(None);
+            drop(pb);
+        }
+        self.session = None;
+        self.preview_service.invalidate_cache();
+        let mut rack = self
+            .host_rack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rack.clear();
+    }
+}
+
 fn spawn_compile(path: PathBuf, is_reload: bool) -> Task<Message> {
     let target = path.clone();
     Task::perform(
@@ -1131,4 +1152,115 @@ fn spawn_compile(path: PathBuf, is_reload: bool) -> Task<Message> {
             result,
         },
     )
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+    use crate::plugins::{PluginFormat, PluginInstance, PluginParamDescriptor};
+    use maac::dsp::{HostBlockContext, HostNoteEvent};
+    use std::thread::ThreadId;
+
+    struct ThreadTrackedPlugin {
+        desc: PluginDescriptor,
+        ui_open: bool,
+        closed_on: Arc<Mutex<Option<ThreadId>>>,
+        dropped_on: Arc<Mutex<Option<ThreadId>>>,
+    }
+
+    impl PluginInstance for ThreadTrackedPlugin {
+        fn descriptor(&self) -> &PluginDescriptor {
+            &self.desc
+        }
+        fn activate(&mut self, _: f64, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn reset(&mut self) {}
+        fn params(&self) -> &[PluginParamDescriptor] {
+            &[]
+        }
+        fn get_param(&self, _: u32) -> Option<f32> {
+            None
+        }
+        fn set_param(&mut self, _: u32, _: f32) {}
+        fn process_instrument(
+            &mut self,
+            _: HostBlockContext,
+            _: &[HostNoteEvent],
+            _: usize,
+            _: &mut [f64],
+        ) {
+        }
+        fn process_effect(&mut self, _: HostBlockContext, _: usize, _: &mut [f64]) {}
+        fn save_state(&self) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+        fn load_state(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn is_native_ui_open(&self) -> bool {
+            self.ui_open
+        }
+        fn close_native_ui(&mut self) {
+            if self.ui_open {
+                self.ui_open = false;
+                *self.closed_on.lock().unwrap() = Some(std::thread::current().id());
+            }
+        }
+    }
+
+    impl Drop for ThreadTrackedPlugin {
+        fn drop(&mut self) {
+            self.close_native_ui();
+            *self.dropped_on.lock().unwrap() = Some(std::thread::current().id());
+        }
+    }
+
+    #[test]
+    fn studio_app_drop_closes_native_uis_and_drops_plugins_on_owner_thread() {
+        let owner_thread = std::thread::current().id();
+        let closed_on = Arc::new(Mutex::new(None));
+        let dropped_on = Arc::new(Mutex::new(None));
+
+        let (app, _) = StudioApp::new(None);
+        {
+            let mut rack = app
+                .host_rack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            rack.push_test_instance(
+                SlotTarget::MasterInsert,
+                Box::new(ThreadTrackedPlugin {
+                    desc: PluginDescriptor {
+                        id: "mock:ui".into(),
+                        name: "Mock UI".into(),
+                        vendor: "Test".into(),
+                        format: PluginFormat::Clap,
+                        kind: PluginKind::Effect,
+                        path: None,
+                    },
+                    ui_open: true,
+                    closed_on: Arc::clone(&closed_on),
+                    dropped_on: Arc::clone(&dropped_on),
+                }),
+            );
+        }
+
+        // Hold an extra Arc<Mutex<HostRack>> on a background thread that outlives `app`,
+        // mirroring `preview_service`'s background worker thread.
+        let bg_rack = Arc::clone(&app.host_rack);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let bg = std::thread::spawn(move || {
+            let _ = rx.recv();
+            drop(bg_rack);
+        });
+
+        drop(app);
+
+        assert_eq!(*closed_on.lock().unwrap(), Some(owner_thread));
+        assert_eq!(*dropped_on.lock().unwrap(), Some(owner_thread));
+
+        let _ = tx.send(());
+        let _ = bg.join();
+    }
 }

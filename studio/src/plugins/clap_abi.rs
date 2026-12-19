@@ -23,6 +23,7 @@ pub const CLAP_CORE_EVENT_SPACE_ID: u16 = 0;
 pub const CLAP_EVENT_NOTE_ON: u16 = 0;
 pub const CLAP_EVENT_NOTE_OFF: u16 = 1;
 pub const CLAP_EVENT_PARAM_VALUE: u16 = 5;
+pub const CLAP_EVENT_TRANSPORT: u16 = 9;
 
 pub const CLAP_PROCESS_ERROR: i32 = 0;
 pub const CLAP_PROCESS_CONTINUE: i32 = 1;
@@ -31,7 +32,8 @@ pub const CLAP_PROCESS_TAIL: i32 = 3;
 pub const CLAP_PROCESS_SLEEP: i32 = 4;
 
 pub const CLAP_TRANSPORT_HAS_TEMPO: u32 = 1 << 0;
-pub const CLAP_TRANSPORT_IS_PLAYING: u32 = 1 << 5;
+pub const CLAP_TRANSPORT_IS_PLAYING: u32 = 1 << 4;
+pub const CLAP_TRANSPORT_IS_RECORDING: u32 = 1 << 5;
 
 pub const CLAP_PARAM_IS_READONLY: u32 = 1 << 3;
 pub const CLAP_PARAM_IS_HIDDEN: u32 = 1 << 4;
@@ -436,4 +438,21 @@ pub struct clap_host_gui_t {
     pub request_show: Option<unsafe extern "C" fn(host: *const clap_host_t) -> bool>,
     pub request_hide: Option<unsafe extern "C" fn(host: *const clap_host_t) -> bool>,
     pub closed: Option<unsafe extern "C" fn(host: *const clap_host_t, was_destroyed: bool)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clap_1_2_transport_and_event_constants_match_spec() {
+        assert_eq!(CLAP_TRANSPORT_HAS_TEMPO, 1 << 0);
+        assert_eq!(CLAP_TRANSPORT_IS_PLAYING, 1 << 4);
+        assert_eq!(CLAP_TRANSPORT_IS_RECORDING, 1 << 5);
+        assert_ne!(CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING);
+        assert_eq!(CLAP_EVENT_NOTE_ON, 0);
+        assert_eq!(CLAP_EVENT_NOTE_OFF, 1);
+        assert_eq!(CLAP_EVENT_PARAM_VALUE, 5);
+        assert_eq!(CLAP_EVENT_TRANSPORT, 9);
+    }
 }
