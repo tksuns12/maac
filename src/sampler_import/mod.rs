@@ -65,6 +65,10 @@ pub struct ImportSummary {
     pub warnings: Vec<String>,
 }
 
+/// Cap sanitized base identifiers well below `MAX_IDENTIFIER_BYTES` (128) so
+/// generated prefixes (`s999_`) and suffixes (`_lib`, `_inst`) always fit.
+pub(crate) const MAX_SANITIZED_IDENT_BYTES: usize = 64;
+
 pub fn sanitize_maac_ident(raw: &str) -> String {
     let mut s: String = raw
         .chars()
@@ -114,5 +118,35 @@ pub fn sanitize_maac_ident(raw: &str) -> String {
     ) {
         out.push_str("_inst");
     }
+    if out.len() > MAX_SANITIZED_IDENT_BYTES {
+        let digest = crate::bundle::sha256_digest(raw.as_bytes());
+        let suffix = &digest[7..15];
+        let max_prefix = MAX_SANITIZED_IDENT_BYTES - suffix.len() - 1;
+        let prefix = out[..max_prefix].trim_end_matches('_');
+        out = format!("{prefix}_{suffix}");
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_maac_ident_caps_long_names_and_preserves_uniqueness() {
+        let long_a = format!("{}_left_channel", "grand_concert_piano_".repeat(12));
+        let long_b = format!("{}_right_channel", "grand_concert_piano_".repeat(12));
+        assert!(long_a.len() > crate::syntax::MAX_IDENTIFIER_BYTES);
+        let id_a = sanitize_maac_ident(&long_a);
+        let id_b = sanitize_maac_ident(&long_b);
+        assert!(id_a.len() <= MAX_SANITIZED_IDENT_BYTES);
+        assert!(id_b.len() <= MAX_SANITIZED_IDENT_BYTES);
+        assert!(id_a.len() + "_lib".len() <= crate::syntax::MAX_IDENTIFIER_BYTES);
+        assert!(format!("s9999_{id_a}").len() <= crate::syntax::MAX_IDENTIFIER_BYTES);
+        assert_ne!(id_a, id_b);
+        assert!(id_a.as_bytes()[0].is_ascii_alphabetic());
+        assert!(id_a
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
+    }
 }

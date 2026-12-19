@@ -2,10 +2,12 @@
 //! validated MaaC library (`imported/<slug>/<slug>.maac` + pinned samples)
 //! using `sample` declarations and `synth.sample/1`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 #[cfg(feature = "native")]
-use std::path::Path;
+use std::io::Write;
+#[cfg(feature = "native")]
+use std::path::{Path, PathBuf};
 
 #[cfg(feature = "native")]
 use tempfile::NamedTempFile;
@@ -15,6 +17,7 @@ use crate::compiler::check_bundle_artifact_with_limits;
 #[cfg(feature = "native")]
 use crate::disk_media::DiskMediaProject;
 use crate::plan::PlanLimits;
+use crate::syntax::MAX_IDENTIFIER_BYTES;
 
 use super::{sanitize_maac_ident, ImportSummary, ImportedInstrument, ImportedSample, ImportedZone};
 
@@ -23,6 +26,8 @@ const MAX_MAAC_SAMPLES: usize = 64;
 const MAX_MAAC_ZONES: usize = 128;
 /// Shared embedded WAV value budget per composition (`262,144` scalar values).
 const EMBEDDED_SAMPLE_VALUE_BUDGET: usize = 262_144;
+/// Minimum sample rate maintained when decimating for the inline WAV budget.
+const MIN_DECIMATED_RATE_HZ: u32 = 8_000;
 
 /// How imported sample audio files are emitted.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -103,64 +108,364 @@ fn normalize_channels(sample: &mut ImportedSample, target_ch: u8) {
     }
 }
 
-/// Downsample by integer factor `k` (keeping loop points scaled) when needed to
-/// stay cleanly within MaaC's 262,144-value embedded WAV budget.
+/// Downsample by up to integer `factor` (keeping loop points scaled and pitch
+/// exact) using a boxcar anti-aliasing average when needed to stay cleanly
+/// within MaaC's 262,144-value embedded WAV budget.
+///
+/// Caps the effective factor so `rate_hz / eff_factor >= 8_000` Hz (never
+/// silently clamping a lower rate back up to 8 kHz and shifting pitch sharp).
 fn decimate_sample(sample: &mut ImportedSample, factor: usize) {
-    if factor <= 1 {
+    let max_factor = (sample.rate_hz / MIN_DECIMATED_RATE_HZ).max(1) as usize;
+    let eff_factor = factor.min(max_factor);
+    if eff_factor <= 1 {
         return;
     }
     let ch = usize::from(sample.channels.max(1));
     let frames = sample.frames();
-    let new_frames = frames.div_ceil(factor).max(2);
+    let target_rate = ((u64::from(sample.rate_hz) + (eff_factor as u64 / 2)) / eff_factor as u64)
+        .max(u64::from(MIN_DECIMATED_RATE_HZ)) as u32;
+    let ratio = f64::from(sample.rate_hz) / f64::from(target_rate);
+    let new_frames = ((frames as f64) / ratio).floor() as usize;
+    if new_frames < 2 {
+        return;
+    }
+
     let mut out = Vec::with_capacity(new_frames * ch);
-    for f in (0..frames).step_by(factor) {
-        for c in 0..ch {
-            out.push(sample.samples[f * ch + c]);
+    if sample.rate_hz.is_multiple_of(eff_factor as u32) {
+        let inv = 1.0 / (eff_factor as f32);
+        for out_f in 0..new_frames {
+            let base = out_f * eff_factor;
+            for c in 0..ch {
+                let mut sum = 0.0_f32;
+                for k in 0..eff_factor {
+                    let s = sample.samples[(base + k) * ch + c];
+                    if s.is_finite() {
+                        sum += s;
+                    }
+                }
+                out.push(sum * inv);
+            }
+        }
+    } else {
+        // Area-averaged boxcar resampling keeps the exact playback rate
+        // `target_rate` with zero pitch drift even when `eff_factor` does not
+        // divide `sample.rate_hz` evenly.
+        for out_f in 0..new_frames {
+            let t0 = out_f as f64 * ratio;
+            let t1 = ((out_f + 1) as f64 * ratio).min(frames as f64);
+            let i0 = t0.floor() as usize;
+            let i1 = (t1.ceil() as usize).min(frames);
+            for c in 0..ch {
+                let mut sum = 0.0_f64;
+                let mut weight = 0.0_f64;
+                for i in i0..i1 {
+                    let lo = t0.max(i as f64);
+                    let hi = t1.min((i + 1) as f64);
+                    let w = (hi - lo).max(0.0);
+                    let s = f64::from(sample.samples[i * ch + c]);
+                    if s.is_finite() {
+                        sum += s * w;
+                        weight += w;
+                    }
+                }
+                out.push(if weight > 0.0 {
+                    (sum / weight) as f32
+                } else {
+                    0.0
+                });
+            }
         }
     }
+
     sample.samples = out;
-    sample.rate_hz = (sample.rate_hz / factor as u32).max(8_000);
+    sample.rate_hz = target_rate;
     if let Some((a, b)) = sample.loop_range {
-        let a2 = a / factor as u32;
-        let b2 = (b / factor as u32).min(sample.frames() as u32);
+        let a2 = (f64::from(a) / ratio).round() as u32;
+        let b2 = ((f64::from(b) / ratio).round() as u32).min(sample.frames() as u32);
         sample.loop_range = (b2 > a2 + 1).then_some((a2, b2));
     }
 }
 
 fn format_frac_seconds(secs: f32) -> String {
-    let ms = (secs * 1000.0).round().max(1.0) as i64;
+    let safe = if secs.is_finite() {
+        secs.clamp(0.001, 20.0)
+    } else {
+        0.005
+    };
+    let ms = (safe * 1000.0).round().max(1.0) as i64;
     format!("{ms}ms")
 }
 
 fn format_frac_unit(val: f32) -> String {
-    let num = (val.clamp(0.0, 1.0) * 100.0).round() as i64;
+    let safe = if val.is_finite() {
+        val.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let num = (safe * 100.0).round() as i64;
     format!("{num}/100")
 }
 
-pub type EmittedLibrary = (ImportSummary, String, BTreeMap<String, Vec<u8>>);
+/// Format an exact velocity clause using `/128` rationals covering MIDI
+/// velocities `0..=127` as half-open intervals `[low/128, (high+1)/128)` so
+/// narrow (including single-value like `63..=63` or `127..=127`) layers always
+/// satisfy MaaC's strict `0 <= low < high <= 1` check without collapsing.
+fn format_velocity_clause(low_vel: u8, high_vel: u8) -> String {
+    let lo = low_vel.min(127);
+    let hi = high_vel.min(127).max(lo);
+    if lo == 0 && hi == 127 {
+        return String::new();
+    }
+    let v0 = if lo == 0 {
+        "0".to_owned()
+    } else {
+        format!("{lo}/128")
+    };
+    let hi_plus = u16::from(hi) + 1;
+    let v1 = if hi_plus >= 128 {
+        "1".to_owned()
+    } else {
+        format!("{hi_plus}/128")
+    };
+    format!(" velocity = [{v0}, {v1}];")
+}
 
-/// Compile an `ImportedInstrument` into a validated in-memory inline `.maac`
-/// library + float32 `.wav` asset map without touching the filesystem (works in
-/// both native builds and `wasm32-unknown-unknown` browser playgrounds).
-pub fn emit_inline_bundle_assets(
+/// Strip `\r`, `\n`, all control characters, and Unicode line separators from
+/// generated line comments so untrusted instrument names cannot break out of
+/// `// ...` comments and inject MaaC syntax.
+fn sanitize_comment_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && c != '\u{2028}' && c != '\u{2029}')
+        .map(|c| if c == '"' { '\'' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn is_valid_maac_ident(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_IDENTIFIER_BYTES
+        && id.bytes().enumerate().all(|(i, b)| {
+            if i == 0 {
+                b.is_ascii_alphabetic() || b == b'_'
+            } else {
+                b.is_ascii_alphanumeric() || b == b'_'
+            }
+        })
+}
+
+fn pick_evenly_spaced(sorted: &[ImportedZone], cap: usize) -> Vec<ImportedZone> {
+    if cap == 0 || sorted.is_empty() {
+        return Vec::new();
+    }
+    if sorted.len() <= cap {
+        return sorted.to_vec();
+    }
+    if cap == 1 {
+        return vec![sorted[sorted.len() / 2].clone()];
+    }
+    let last = sorted.len() - 1;
+    let mut out = Vec::with_capacity(cap);
+    for i in 0..cap {
+        let idx = i * last / (cap - 1);
+        out.push(sorted[idx].clone());
+    }
+    out
+}
+
+fn close_sorted_layer_gaps(layer: &mut [ImportedZone], orig_min: u8, orig_max: u8) {
+    if layer.is_empty() {
+        return;
+    }
+    layer[0].low_key = layer[0].low_key.min(orig_min);
+    let mut covered_hi = layer[0].high_key;
+    let mut max_hi_idx = 0usize;
+    for i in 0..layer.len().saturating_sub(1) {
+        let next_lo = layer[i + 1].low_key;
+        if next_lo > covered_hi.saturating_add(1) {
+            let mid = covered_hi + (next_lo - covered_hi) / 2;
+            layer[max_hi_idx].high_key = mid;
+            layer[i + 1].low_key = mid + 1;
+        }
+        if layer[i + 1].high_key >= covered_hi {
+            covered_hi = layer[i + 1].high_key;
+            max_hi_idx = i + 1;
+        }
+    }
+    if covered_hi < orig_max {
+        layer[max_hi_idx].high_key = orig_max;
+    }
+}
+
+fn thin_zones_to_cap(
+    mut zones: Vec<ImportedZone>,
+    warnings: &mut Vec<String>,
+) -> Vec<ImportedZone> {
+    if zones.len() <= MAX_MAAC_ZONES {
+        return zones;
+    }
+    let orig_len = zones.len();
+    let mut groups: BTreeMap<(u8, u8), Vec<ImportedZone>> = BTreeMap::new();
+    for z in &zones {
+        groups
+            .entry((z.low_vel, z.high_vel))
+            .or_default()
+            .push(z.clone());
+    }
+
+    let thinned = if groups.len() <= MAX_MAAC_ZONES {
+        let mut group_vec: Vec<Vec<ImportedZone>> = groups.into_values().collect();
+        let mut budgets: Vec<usize> = group_vec
+            .iter()
+            .map(|g| (g.len() * MAX_MAAC_ZONES / orig_len).max(1).min(g.len()))
+            .collect();
+        let mut total: usize = budgets.iter().sum();
+        while total > MAX_MAAC_ZONES {
+            if let Some((idx, _)) = budgets
+                .iter()
+                .enumerate()
+                .filter(|(_, &b)| b > 1)
+                .max_by_key(|(_, &b)| b)
+            {
+                budgets[idx] -= 1;
+                total -= 1;
+            } else {
+                break;
+            }
+        }
+        while total < MAX_MAAC_ZONES {
+            if let Some((idx, _)) = budgets
+                .iter()
+                .enumerate()
+                .filter(|&(i, &b)| b < group_vec[i].len())
+                .max_by_key(|&(i, &b)| group_vec[i].len() - b)
+            {
+                budgets[idx] += 1;
+                total += 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut out = Vec::with_capacity(MAX_MAAC_ZONES);
+        for (group, cap) in group_vec.iter_mut().zip(budgets) {
+            group.sort_by_key(|z| (z.low_key, z.high_key));
+            let orig_min = group.iter().map(|z| z.low_key).min().unwrap_or(0);
+            let orig_max = group.iter().map(|z| z.high_key).max().unwrap_or(127);
+            let mut picked = pick_evenly_spaced(group, cap);
+            if picked.len() < group.len() {
+                close_sorted_layer_gaps(&mut picked, orig_min, orig_max);
+            }
+            out.extend(picked);
+        }
+        out
+    } else {
+        zones.sort_by_key(|z| (z.low_key, z.high_key, z.low_vel, z.high_vel));
+        pick_evenly_spaced(&zones, MAX_MAAC_ZONES)
+    };
+
+    warnings.push(format!(
+        "Thinned {orig_len} zones to {} to fit MaaC's 128-zone limit",
+        thinned.len()
+    ));
+    thinned
+}
+
+/// Guarantee continuous `0..=127` key coverage across `zones`, extending outer
+/// edges to `0` and `127` and closing any interior uncovered keyboard gaps so
+/// no note fails at render time with `E_RANGE`.
+fn ensure_full_keyboard_coverage(zones: &mut [ImportedZone]) {
+    if zones.is_empty() {
+        return;
+    }
+    for z in zones.iter_mut() {
+        z.low_key = z.low_key.min(127);
+        z.high_key = z.high_key.min(127).max(z.low_key);
+    }
+    let min_lo = zones.iter().map(|z| z.low_key).min().unwrap_or(0);
+    let max_hi = zones.iter().map(|z| z.high_key).max().unwrap_or(127);
+    if min_lo > 0 {
+        for z in zones.iter_mut() {
+            if z.low_key == min_lo {
+                z.low_key = 0;
+            }
+        }
+    }
+    if max_hi < 127 {
+        for z in zones.iter_mut() {
+            if z.high_key == max_hi {
+                z.high_key = 127;
+            }
+        }
+    }
+
+    let mut covered = [false; 128];
+    for z in zones.iter() {
+        for slot in &mut covered[usize::from(z.low_key)..=usize::from(z.high_key)] {
+            *slot = true;
+        }
+    }
+    let mut k = 0usize;
+    while k < 128 {
+        if covered[k] {
+            k += 1;
+            continue;
+        }
+        let gap_start = k;
+        while k < 128 && !covered[k] {
+            k += 1;
+        }
+        let gap_end = k - 1;
+        // Outer extension guarantees covered[0] and covered[127] are true.
+        let left_edge = (gap_start - 1) as u8;
+        let right_edge = (gap_end + 1) as u8;
+        let mid = left_edge + (right_edge - left_edge) / 2;
+        for z in zones.iter_mut() {
+            if z.high_key == left_edge {
+                z.high_key = mid;
+            }
+            if z.low_key == right_edge {
+                z.low_key = mid + 1;
+            }
+        }
+    }
+}
+
+struct PreparedInstrument {
+    slug: String,
+    lib_dir_rel: String,
+    lib_rel_path: String,
+    comment_name: String,
+    target_ch: u8,
+    attack_s: f32,
+    decay_s: f32,
+    sustain: f32,
+    release_s: f32,
+    kept_samples: Vec<ImportedSample>,
+    kept_zones: Vec<ImportedZone>,
+    original_zones: usize,
+    total_values: usize,
+    warnings: Vec<String>,
+}
+
+fn prepare_instrument(
     mut inst: ImportedInstrument,
     slug_override: Option<&str>,
-    limits: &PlanLimits,
-) -> Result<EmittedLibrary, String> {
+    disk_media: bool,
+) -> PreparedInstrument {
     let original_zones = inst.zones.len();
     let mut warnings = std::mem::take(&mut inst.warnings);
 
-    if inst.zones.len() > MAX_MAAC_ZONES {
-        let step = inst.zones.len().div_ceil(MAX_MAAC_ZONES);
-        let thinned: Vec<ImportedZone> = inst.zones.iter().step_by(step).cloned().collect();
-        warnings.push(format!(
-            "Thinned {} zones to {} to fit MaaC's 128-zone limit",
-            inst.zones.len(),
-            thinned.len()
-        ));
-        inst.zones = thinned;
+    for z in &mut inst.zones {
+        z.low_key = z.low_key.min(127);
+        z.high_key = z.high_key.min(127).max(z.low_key);
     }
 
+    // 1. Thin zones if exceeding MaaC's 128-zone limit, preserving velocity
+    //    layers and closing internal keyboard holes.
+    inst.zones = thin_zones_to_cap(inst.zones, &mut warnings);
+
+    // 2. Collect referenced samples (capping at 64).
     let mut used_old_to_new: BTreeMap<usize, usize> = BTreeMap::new();
     let mut kept_samples: Vec<ImportedSample> = Vec::new();
     let mut kept_zones: Vec<ImportedZone> = Vec::new();
@@ -194,267 +499,15 @@ pub fn emit_inline_bundle_assets(
         ));
     }
 
-    let raw_stereo_values: usize = kept_samples.iter().map(|s| s.frames() * 2).sum();
-    let target_ch = if inst.channels == 2 && raw_stereo_values <= EMBEDDED_SAMPLE_VALUE_BUDGET {
-        2u8
-    } else {
-        if inst.channels == 2 {
-            warnings.push("Mixed stereo samples to mono to fit inline sample budget".into());
+    // Ensure every emitted sample identifier is unique and within MAX_IDENTIFIER_BYTES.
+    let mut used_ids: BTreeSet<String> = BTreeSet::new();
+    for (idx, s) in kept_samples.iter_mut().enumerate() {
+        if !is_valid_maac_ident(&s.id) || used_ids.contains(&s.id) {
+            s.id = format!("s{}_{}", idx + 1, sanitize_maac_ident(&s.id));
         }
-        1u8
-    };
-    for s in &mut kept_samples {
-        normalize_channels(s, target_ch);
+        used_ids.insert(s.id.clone());
     }
 
-    let mut total_values: usize = kept_samples.iter().map(|s| s.samples.len()).sum();
-    if total_values > EMBEDDED_SAMPLE_VALUE_BUDGET {
-        let factor = total_values.div_ceil(EMBEDDED_SAMPLE_VALUE_BUDGET).min(4);
-        for s in &mut kept_samples {
-            decimate_sample(s, factor);
-        }
-        total_values = kept_samples.iter().map(|s| s.samples.len()).sum();
-        if total_values > EMBEDDED_SAMPLE_VALUE_BUDGET {
-            let max_per_sample = (EMBEDDED_SAMPLE_VALUE_BUDGET / kept_samples.len().max(1))
-                .max(usize::from(target_ch) * 64);
-            let max_frames = max_per_sample / usize::from(target_ch);
-            for s in &mut kept_samples {
-                if s.frames() > max_frames {
-                    s.samples.truncate(max_frames * usize::from(target_ch));
-                    if let Some((a, b)) = s.loop_range {
-                        let b2 = b.min(max_frames as u32);
-                        s.loop_range = (b2 > a + 1).then_some((a2_clamp(a, b2), b2));
-                    }
-                }
-            }
-            total_values = kept_samples.iter().map(|s| s.samples.len()).sum();
-        }
-        warnings.push(format!(
-            "Compacted samples to {total_values} values to fit MaaC's inline 262,144-value budget"
-        ));
-    }
-
-    if !kept_zones.is_empty() {
-        let min_lo = kept_zones.iter().map(|z| z.low_key).min().unwrap_or(0);
-        let max_hi = kept_zones.iter().map(|z| z.high_key).max().unwrap_or(127);
-        if min_lo > 0 {
-            for z in &mut kept_zones {
-                if z.low_key == min_lo {
-                    z.low_key = 0;
-                }
-            }
-        }
-        if max_hi < 127 {
-            for z in &mut kept_zones {
-                if z.high_key == max_hi {
-                    z.high_key = 127;
-                }
-            }
-        }
-    }
-
-    let slug = match slug_override {
-        Some(raw) if !raw.trim().is_empty() => sanitize_maac_ident(raw),
-        _ => inst.slug.clone(),
-    };
-    let lib_dir_rel = format!("imported/{slug}");
-    let lib_rel_path = format!("{lib_dir_rel}/{slug}.maac");
-
-    let mut bundle_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut sample_decls = String::new();
-    for s in &kept_samples {
-        let loop_clause = match s.loop_range {
-            Some((a, b)) => format!(" loop = [{a}frame, {b}frame];"),
-            None => String::new(),
-        };
-        let wav = encode_float32_wav(&s.samples, s.rate_hz, s.channels)?;
-        let hash = sha256_digest(&wav);
-        let rel_from_lib = format!("samples/{}.wav", s.id);
-        let rel_from_root = format!("{lib_dir_rel}/{rel_from_lib}");
-        bundle_assets.insert(rel_from_root, wav);
-        sample_decls.push_str(&format!(
-            "sample {} {{ path = \"{rel_from_lib}\"; hash = \"{hash}\"; root = key({});{loop_clause} }}\n",
-            s.id, s.root_midi
-        ));
-    }
-
-    let mut zone_entries = Vec::with_capacity(kept_zones.len());
-    for z in &kept_zones {
-        let sid = &kept_samples[z.sample_index].id;
-        let vel_clause = if z.low_vel > 0 || z.high_vel < 127 {
-            let v0 = format_frac_unit(f32::from(z.low_vel) / 127.0);
-            let v1 = if z.high_vel >= 127 {
-                "1".to_owned()
-            } else {
-                format_frac_unit((f32::from(z.high_vel) + 1.0).min(127.0) / 127.0)
-            };
-            format!(" velocity = [{v0}, {v1}];")
-        } else {
-            String::new()
-        };
-        zone_entries.push(format!(
-            "      {{ sample = &{sid}; low = key({}); high = key({});{vel_clause} }}",
-            z.low_key, z.high_key
-        ));
-    }
-
-    let ch_clause = if target_ch == 2 { " channels = 2;" } else { "" };
-    let release_str = format_frac_seconds(inst.release_s);
-    let (pan_control, shared_stage) = if target_ch == 1 {
-        (
-            "           control pan { target = &stage.stereo.params.pan; default = 0; }\n",
-            "           shared stage {\n\
-             \x20            channels = 2;\n\
-             \x20            output = &stereo:out;\n\
-             \x20            node stereo { type = \"synth.pan/1\"; params = { pan = 0; }; }\n\
-             \x20            connect input_stereo { from = &input:out; to = &stereo:in; }\n\
-             \x20          }\n",
-        )
-    } else {
-        ("", "")
-    };
-    let lib_source = format!(
-        "maac 1;\n\
-         // Imported from \"{}\" by MaaC\n\
-         library {slug}_lib {{ version = \"1.0.0\"; }}\n\n\
-         {sample_decls}\n\
-         instrument {slug} {{\n\
-           channels = 2;\n\
-           control level {{ target = &v.smp.params.level; default = 8/10; }}\n\
-           control release {{ target = &v.amp.params.release; default = {release_str}; }}\n\
-         {pan_control}\
-           voice v {{\n\
-             channels = {target_ch};\n\
-             amplitude = &amp;\n\
-             output = &smp:out;\n\
-             node amp {{ type = \"synth.adsr/1\"; params = {{ attack = {}; decay = {}; sustain = {}; release = {release_str}; }}; }}\n\
-             node smp {{ type = \"synth.sample/1\"; config = {{{ch_clause} zones = [\n\
-         {}\n\
-             ]; }}; params = {{ level = 8/10; }}; }}\n\
-           }}\n\
-         {shared_stage}\
-         }}\n",
-        inst.name.replace('"', "'"),
-        format_frac_seconds(inst.attack_s),
-        format_frac_seconds(inst.decay_s),
-        format_frac_unit(inst.sustain),
-        zone_entries.join(",\n")
-    );
-
-    let library_hash = sha256_digest(lib_source.as_bytes());
-    let test_bundle = SourceBundle {
-        entry: lib_rel_path.clone(),
-        sources: BTreeMap::from([(lib_rel_path.clone(), lib_source.clone())]),
-        assets: bundle_assets.clone(),
-    };
-    check_bundle_artifact_with_limits(&test_bundle, limits).map_err(|diags| {
-        diags
-            .iter()
-            .map(|d| d.to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
-
-    Ok((
-        ImportSummary {
-            library_rel_path: lib_rel_path,
-            library_hash,
-            alias: slug.clone(),
-            instrument_name: slug,
-            emitted_samples: kept_samples.len(),
-            emitted_zones: kept_zones.len(),
-            original_zones,
-            total_values,
-            disk_media: false,
-            warnings,
-        },
-        lib_source,
-        bundle_assets,
-    ))
-}
-
-/// Emit `imported/<slug>/<slug>.maac` + pinned inline `.wav` files under
-/// `project_root`, validate with `maac::compiler`, and return
-/// `(ImportSummary, library_source, assets)`. Overwrites existing target files.
-#[cfg(feature = "native")]
-pub fn emit_maac_library(
-    inst: ImportedInstrument,
-    project_root: &Path,
-    limits: &PlanLimits,
-) -> Result<EmittedLibrary, String> {
-    emit_maac_library_with_options(
-        inst,
-        project_root,
-        limits,
-        &EmitOptions {
-            mode: EmitMode::InlineWav,
-            force: true,
-            slug_override: None,
-        },
-    )
-}
-
-/// Emit `imported/<slug>/<slug>.maac` + pinned `.wav` (inline) or `.pcm`
-/// (`--disk-media`, full studio quality without decimation) files under
-/// `project_root`, validate the emitted library, and return its summary and
-/// source/asset payload.
-#[cfg(feature = "native")]
-pub fn emit_maac_library_with_options(
-    mut inst: ImportedInstrument,
-    project_root: &Path,
-    limits: &PlanLimits,
-    options: &EmitOptions,
-) -> Result<EmittedLibrary, String> {
-    let original_zones = inst.zones.len();
-    let mut warnings = std::mem::take(&mut inst.warnings);
-
-    // 1. Thin zones if exceeding MaaC's 128-zone or 64-sample limit.
-    if inst.zones.len() > MAX_MAAC_ZONES {
-        let step = inst.zones.len().div_ceil(MAX_MAAC_ZONES);
-        let thinned: Vec<ImportedZone> = inst.zones.iter().step_by(step).cloned().collect();
-        warnings.push(format!(
-            "Thinned {} zones to {} to fit MaaC's 128-zone limit",
-            inst.zones.len(),
-            thinned.len()
-        ));
-        inst.zones = thinned;
-    }
-
-    // Collect referenced samples (capping at 64).
-    let mut used_old_to_new: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut kept_samples: Vec<ImportedSample> = Vec::new();
-    let mut kept_zones: Vec<ImportedZone> = Vec::new();
-    for z in &inst.zones {
-        let new_idx = if let Some(&idx) = used_old_to_new.get(&z.sample_index) {
-            idx
-        } else if kept_samples.len() < MAX_MAAC_SAMPLES {
-            let idx = kept_samples.len();
-            kept_samples.push(inst.samples[z.sample_index].clone());
-            used_old_to_new.insert(z.sample_index, idx);
-            idx
-        } else {
-            let target_root = inst.samples[z.sample_index].root_midi;
-            kept_samples
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.root_midi.abs_diff(target_root))
-                .map(|(i, _)| i)
-                .unwrap_or(0)
-        };
-        kept_zones.push(ImportedZone {
-            sample_index: new_idx,
-            ..*z
-        });
-    }
-    if kept_samples.len() < inst.samples.len() {
-        warnings.push(format!(
-            "Consolidated {} source samples into {} samples (64-sample cap)",
-            inst.samples.len(),
-            kept_samples.len()
-        ));
-    }
-
-    let disk_media = options.mode == EmitMode::DiskMedia;
     let raw_stereo_values: usize = kept_samples.iter().map(|s| s.frames() * 2).sum();
     let target_ch = if inst.channels == 2
         && (disk_media || raw_stereo_values <= EMBEDDED_SAMPLE_VALUE_BUDGET)
@@ -495,114 +548,58 @@ pub fn emit_maac_library_with_options(
             total_values = kept_samples.iter().map(|s| s.samples.len()).sum();
         }
         warnings.push(format!(
-            "Compacted samples to {total_values} values to fit MaaC's inline 262,144-value budget (use --disk-media for full uncompressed quality)"
+            "Compacted samples to {total_values} values to fit MaaC's inline 262,144-value budget"
         ));
     }
 
-    // Ensure full 0..127 key coverage so no score note hits `E_RANGE`.
-    if !kept_zones.is_empty() {
-        let min_lo = kept_zones.iter().map(|z| z.low_key).min().unwrap_or(0);
-        let max_hi = kept_zones.iter().map(|z| z.high_key).max().unwrap_or(127);
-        if min_lo > 0 {
-            for z in &mut kept_zones {
-                if z.low_key == min_lo {
-                    z.low_key = 0;
-                }
-            }
-        }
-        if max_hi < 127 {
-            for z in &mut kept_zones {
-                if z.high_key == max_hi {
-                    z.high_key = 127;
-                }
-            }
-        }
-    }
+    // Ensure continuous 0..=127 key coverage so no score note hits `E_RANGE`.
+    ensure_full_keyboard_coverage(&mut kept_zones);
 
-    let slug = match &options.slug_override {
+    let slug = match slug_override {
         Some(raw) if !raw.trim().is_empty() => sanitize_maac_ident(raw),
-        _ => inst.slug.clone(),
+        _ => sanitize_maac_ident(&inst.slug),
     };
     let lib_dir_rel = format!("imported/{slug}");
     let lib_rel_path = format!("{lib_dir_rel}/{slug}.maac");
-    let full_lib_path = project_root.join(&lib_rel_path);
-    if !options.force && full_lib_path.exists() {
-        return Err(format!(
-            "E_OUTPUT_EXISTS: destination already exists at {}",
-            full_lib_path.display()
-        ));
+
+    PreparedInstrument {
+        slug,
+        lib_dir_rel,
+        lib_rel_path,
+        comment_name: sanitize_comment_text(&inst.name),
+        target_ch,
+        attack_s: inst.attack_s,
+        decay_s: inst.decay_s,
+        sustain: inst.sustain,
+        release_s: inst.release_s,
+        kept_samples,
+        kept_zones,
+        original_zones,
+        total_values,
+        warnings,
     }
+}
 
-    let full_samples_dir = project_root.join(&lib_dir_rel).join("samples");
-    std::fs::create_dir_all(&full_samples_dir)
-        .map_err(|err| format!("failed to create {}: {err}", full_samples_dir.display()))?;
-
-    let mut bundle_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut sample_decls = String::new();
-    for s in &kept_samples {
-        let loop_clause = match s.loop_range {
-            Some((a, b)) => format!(" loop = [{a}frame, {b}frame];"),
-            None => String::new(),
-        };
-        if disk_media {
-            let pcm = encode_f32le_pcm(&s.samples);
-            let hash = sha256_digest(&pcm);
-            let rel_from_lib = format!("samples/{}.pcm", s.id);
-            let rel_from_root = format!("{lib_dir_rel}/{rel_from_lib}");
-            std::fs::write(project_root.join(&rel_from_root), &pcm)
-                .map_err(|err| format!("failed to write {rel_from_root}: {err}"))?;
-            let ch_field = if s.channels == 2 {
-                " channels = 2;"
-            } else {
-                ""
-            };
-            sample_decls.push_str(&format!(
-                "sample {} {{ path = \"{rel_from_lib}\"; hash = \"{hash}\"; format = \"pcm_f32le_interleaved/1\"; rate = {}Hz;{ch_field} frames = {}; root = key({});{loop_clause} }}\n",
-                s.id,
-                s.rate_hz,
-                s.frames(),
-                s.root_midi
-            ));
-        } else {
-            let wav = encode_float32_wav(&s.samples, s.rate_hz, s.channels)?;
-            let hash = sha256_digest(&wav);
-            let rel_from_lib = format!("samples/{}.wav", s.id);
-            let rel_from_root = format!("{lib_dir_rel}/{rel_from_lib}");
-            std::fs::write(project_root.join(&rel_from_root), &wav)
-                .map_err(|err| format!("failed to write {rel_from_root}: {err}"))?;
-            bundle_assets.insert(rel_from_root, wav);
-            sample_decls.push_str(&format!(
-                "sample {} {{ path = \"{rel_from_lib}\"; hash = \"{hash}\"; root = key({});{loop_clause} }}\n",
-                s.id, s.root_midi
-            ));
-        }
-    }
-
-    let mut zone_entries = Vec::with_capacity(kept_zones.len());
-    for z in &kept_zones {
-        let sid = &kept_samples[z.sample_index].id;
-        let vel_clause = if z.low_vel > 0 || z.high_vel < 127 {
-            let v0 = format_frac_unit(f32::from(z.low_vel) / 127.0);
-            let v1 = if z.high_vel >= 127 {
-                "1".to_owned()
-            } else {
-                format_frac_unit((f32::from(z.high_vel) + 1.0).min(127.0) / 127.0)
-            };
-            format!(" velocity = [{v0}, {v1}];")
-        } else {
-            String::new()
-        };
+fn render_library_source(prep: &PreparedInstrument, sample_decls: &str) -> String {
+    let mut zone_entries = Vec::with_capacity(prep.kept_zones.len());
+    for z in &prep.kept_zones {
+        let sid = &prep.kept_samples[z.sample_index].id;
+        let vel_clause = format_velocity_clause(z.low_vel, z.high_vel);
         zone_entries.push(format!(
             "      {{ sample = &{sid}; low = key({}); high = key({});{vel_clause} }}",
             z.low_key, z.high_key
         ));
     }
 
-    let ch_clause = if target_ch == 2 { " channels = 2;" } else { "" };
-    let release_str = format_frac_seconds(inst.release_s);
+    let ch_clause = if prep.target_ch == 2 {
+        " channels = 2;"
+    } else {
+        ""
+    };
+    let release_str = format_frac_seconds(prep.release_s);
     // Always output stereo (`channels = 2`) so imported SF2/SFZ instruments drop
     // cleanly into any stereo MaaC mix bus without doubling mono sample budgets.
-    let (pan_control, shared_stage) = if target_ch == 1 {
+    let (pan_control, shared_stage) = if prep.target_ch == 1 {
         (
             "           control pan { target = &stage.stereo.params.pan; default = 0; }\n",
             "           shared stage {\n\
@@ -615,7 +612,8 @@ pub fn emit_maac_library_with_options(
     } else {
         ("", "")
     };
-    let lib_source = format!(
+    let slug = &prep.slug;
+    format!(
         "maac 1;\n\
          // Imported from \"{}\" by MaaC\n\
          library {slug}_lib {{ version = \"1.0.0\"; }}\n\n\
@@ -626,7 +624,7 @@ pub fn emit_maac_library_with_options(
            control release {{ target = &v.amp.params.release; default = {release_str}; }}\n\
          {pan_control}\
            voice v {{\n\
-             channels = {target_ch};\n\
+             channels = {};\n\
              amplitude = &amp;\n\
              output = &smp:out;\n\
              node amp {{ type = \"synth.adsr/1\"; params = {{ attack = {}; decay = {}; sustain = {}; release = {release_str}; }}; }}\n\
@@ -636,23 +634,287 @@ pub fn emit_maac_library_with_options(
            }}\n\
          {shared_stage}\
          }}\n",
-        inst.name.replace('"', "'"),
-        format_frac_seconds(inst.attack_s),
-        format_frac_seconds(inst.decay_s),
-        format_frac_unit(inst.sustain),
+        prep.comment_name,
+        prep.target_ch,
+        format_frac_seconds(prep.attack_s),
+        format_frac_seconds(prep.decay_s),
+        format_frac_unit(prep.sustain),
         zone_entries.join(",\n")
-    );
+    )
+}
 
-    std::fs::write(&full_lib_path, &lib_source)
-        .map_err(|err| format!("failed to write {}: {err}", full_lib_path.display()))?;
+pub type EmittedLibrary = (ImportSummary, String, BTreeMap<String, Vec<u8>>);
+
+/// Compile an `ImportedInstrument` into a validated in-memory inline `.maac`
+/// library + float32 `.wav` asset map without touching the filesystem (works in
+/// both native builds and `wasm32-unknown-unknown` browser playgrounds).
+pub fn emit_inline_bundle_assets(
+    inst: ImportedInstrument,
+    slug_override: Option<&str>,
+    limits: &PlanLimits,
+) -> Result<EmittedLibrary, String> {
+    let prep = prepare_instrument(inst, slug_override, false);
+
+    let mut bundle_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut sample_decls = String::new();
+    for s in &prep.kept_samples {
+        let loop_clause = match s.loop_range {
+            Some((a, b)) => format!(" loop = [{a}frame, {b}frame];"),
+            None => String::new(),
+        };
+        let wav = encode_float32_wav(&s.samples, s.rate_hz, s.channels)?;
+        let hash = sha256_digest(&wav);
+        let rel_from_lib = format!("samples/{}.wav", s.id);
+        let rel_from_root = format!("{}/{rel_from_lib}", prep.lib_dir_rel);
+        bundle_assets.insert(rel_from_root, wav);
+        sample_decls.push_str(&format!(
+            "sample {} {{ path = \"{rel_from_lib}\"; hash = \"{hash}\"; root = key({});{loop_clause} }}\n",
+            s.id, s.root_midi
+        ));
+    }
+
+    let lib_source = render_library_source(&prep, &sample_decls);
     let library_hash = sha256_digest(lib_source.as_bytes());
+    let test_bundle = SourceBundle {
+        entry: prep.lib_rel_path.clone(),
+        sources: BTreeMap::from([(prep.lib_rel_path.clone(), lib_source.clone())]),
+        assets: bundle_assets.clone(),
+    };
+    check_bundle_artifact_with_limits(&test_bundle, limits).map_err(|diags| {
+        diags
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
+
+    Ok((
+        ImportSummary {
+            library_rel_path: prep.lib_rel_path,
+            library_hash,
+            alias: prep.slug.clone(),
+            instrument_name: prep.slug,
+            emitted_samples: prep.kept_samples.len(),
+            emitted_zones: prep.kept_zones.len(),
+            original_zones: prep.original_zones,
+            total_values: prep.total_values,
+            disk_media: false,
+            warnings: prep.warnings,
+        },
+        lib_source,
+        bundle_assets,
+    ))
+}
+
+#[cfg(feature = "native")]
+fn destination_exists_no_follow(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("failed to inspect {}: {err}", path.display())),
+    }
+}
+
+#[cfg(feature = "native")]
+fn ensure_not_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing to write through symlink at {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to inspect {}: {err}", path.display())),
+    }
+}
+
+#[cfg(feature = "native")]
+fn create_dir_no_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing to write through symlinked directory at {}",
+            path.display()
+        )),
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(format!(
+            "destination directory path is not a directory: {}",
+            path.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(path)
+            .map_err(|e| format!("failed to create {}: {e}", path.display())),
+        Err(err) => Err(format!("failed to inspect {}: {err}", path.display())),
+    }
+}
+
+#[cfg(feature = "native")]
+fn stage_temp_bytes(parent: &Path, bytes: &[u8]) -> Result<NamedTempFile, String> {
+    let mut temp = NamedTempFile::new_in(parent)
+        .map_err(|err| format!("failed to create temp file in {}: {err}", parent.display()))?;
+    temp.as_file_mut()
+        .write_all(bytes)
+        .map_err(|err| format!("failed to write temp file in {}: {err}", parent.display()))?;
+    temp.as_file_mut()
+        .sync_all()
+        .map_err(|err| format!("failed to sync temp file in {}: {err}", parent.display()))?;
+    Ok(temp)
+}
+
+#[cfg(feature = "native")]
+fn stage_temp_copy(parent: &Path, src: &Path) -> Result<NamedTempFile, String> {
+    let mut reader = std::fs::File::open(src)
+        .map_err(|err| format!("failed to read staged file {}: {err}", src.display()))?;
+    let mut temp = NamedTempFile::new_in(parent)
+        .map_err(|err| format!("failed to create temp file in {}: {err}", parent.display()))?;
+    std::io::copy(&mut reader, temp.as_file_mut())
+        .map_err(|err| format!("failed to stage file in {}: {err}", parent.display()))?;
+    temp.as_file_mut()
+        .sync_all()
+        .map_err(|err| format!("failed to sync temp file in {}: {err}", parent.display()))?;
+    Ok(temp)
+}
+
+/// Emit `imported/<slug>/<slug>.maac` + pinned inline `.wav` files under
+/// `project_root`, validate with `maac::compiler`, and return
+/// `(ImportSummary, library_source, assets)`. Overwrites existing target files.
+#[cfg(feature = "native")]
+pub fn emit_maac_library(
+    inst: ImportedInstrument,
+    project_root: &Path,
+    limits: &PlanLimits,
+) -> Result<EmittedLibrary, String> {
+    emit_maac_library_with_options(
+        inst,
+        project_root,
+        limits,
+        &EmitOptions {
+            mode: EmitMode::InlineWav,
+            force: true,
+            slug_override: None,
+        },
+    )
+}
+
+/// Emit `imported/<slug>/<slug>.maac` + pinned `.wav` (inline) or `.pcm`
+/// (`--disk-media`, full studio quality without decimation) files under
+/// `project_root`, validate the emitted library, and return its summary and
+/// source/asset payload.
+#[cfg(feature = "native")]
+pub fn emit_maac_library_with_options(
+    inst: ImportedInstrument,
+    project_root: &Path,
+    limits: &PlanLimits,
+    options: &EmitOptions,
+) -> Result<EmittedLibrary, String> {
+    let disk_media = options.mode == EmitMode::DiskMedia;
+    let prep = prepare_instrument(inst, options.slug_override.as_deref(), disk_media);
+
+    let imported_dir = project_root.join("imported");
+    let full_lib_dir = project_root.join(&prep.lib_dir_rel);
+    let full_samples_dir = full_lib_dir.join("samples");
+    let full_lib_path = project_root.join(&prep.lib_rel_path);
+
+    // 1. Check destination existence via symlink_metadata (never following
+    //    dangling symlinks) and refuse any symlink along target output paths.
+    if !options.force && destination_exists_no_follow(&full_lib_path)? {
+        return Err(format!(
+            "E_OUTPUT_EXISTS: destination already exists at {}",
+            full_lib_path.display()
+        ));
+    }
+    ensure_not_symlink(&imported_dir)?;
+    ensure_not_symlink(&full_lib_dir)?;
+    ensure_not_symlink(&full_samples_dir)?;
+    ensure_not_symlink(&full_lib_path)?;
+
+    let sample_ext = if disk_media { "pcm" } else { "wav" };
+    let target_sample_paths: Vec<PathBuf> = prep
+        .kept_samples
+        .iter()
+        .map(|s| full_samples_dir.join(format!("{}.{sample_ext}", s.id)))
+        .collect();
+    for p in &target_sample_paths {
+        ensure_not_symlink(p)?;
+    }
+
+    // 2. Encode and validate completely BEFORE creating or writing any files in
+    //    `project_root` (in-memory for InlineWav, private TempDir for DiskMedia).
+    let mut bundle_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut sample_decls = String::new();
+    let mut disk_stage_dir: Option<tempfile::TempDir> = None;
+    let mut disk_staged_samples: Vec<(PathBuf, PathBuf)> = Vec::new();
 
     if disk_media {
-        validate_disk_media_library(project_root, &lib_rel_path, &library_hash, &slug, limits)?;
+        let stage = tempfile::tempdir()
+            .map_err(|err| format!("failed to create validation staging directory: {err}"))?;
+        let stage_samples_dir = stage.path().join(&prep.lib_dir_rel).join("samples");
+        std::fs::create_dir_all(&stage_samples_dir).map_err(|err| {
+            format!(
+                "failed to create staging dir {}: {err}",
+                stage_samples_dir.display()
+            )
+        })?;
+        for (s, final_path) in prep.kept_samples.iter().zip(&target_sample_paths) {
+            let loop_clause = match s.loop_range {
+                Some((a, b)) => format!(" loop = [{a}frame, {b}frame];"),
+                None => String::new(),
+            };
+            let pcm = encode_f32le_pcm(&s.samples);
+            let hash = sha256_digest(&pcm);
+            let rel_from_lib = format!("samples/{}.pcm", s.id);
+            let staged_path = stage_samples_dir.join(format!("{}.pcm", s.id));
+            std::fs::write(&staged_path, &pcm)
+                .map_err(|err| format!("failed to stage {rel_from_lib}: {err}"))?;
+            disk_staged_samples.push((staged_path, final_path.clone()));
+            let ch_field = if s.channels == 2 {
+                " channels = 2;"
+            } else {
+                ""
+            };
+            sample_decls.push_str(&format!(
+                "sample {} {{ path = \"{rel_from_lib}\"; hash = \"{hash}\"; format = \"pcm_f32le_interleaved/1\"; rate = {}Hz;{ch_field} frames = {}; root = key({});{loop_clause} }}\n",
+                s.id,
+                s.rate_hz,
+                s.frames(),
+                s.root_midi
+            ));
+        }
+        disk_stage_dir = Some(stage);
+    } else {
+        for s in &prep.kept_samples {
+            let loop_clause = match s.loop_range {
+                Some((a, b)) => format!(" loop = [{a}frame, {b}frame];"),
+                None => String::new(),
+            };
+            let wav = encode_float32_wav(&s.samples, s.rate_hz, s.channels)?;
+            let hash = sha256_digest(&wav);
+            let rel_from_lib = format!("samples/{}.wav", s.id);
+            let rel_from_root = format!("{}/{rel_from_lib}", prep.lib_dir_rel);
+            bundle_assets.insert(rel_from_root, wav);
+            sample_decls.push_str(&format!(
+                "sample {} {{ path = \"{rel_from_lib}\"; hash = \"{hash}\"; root = key({});{loop_clause} }}\n",
+                s.id, s.root_midi
+            ));
+        }
+    }
+
+    let lib_source = render_library_source(&prep, &sample_decls);
+    let library_hash = sha256_digest(lib_source.as_bytes());
+
+    if let Some(stage) = &disk_stage_dir {
+        let stage_lib_path = stage.path().join(&prep.lib_rel_path);
+        std::fs::write(&stage_lib_path, &lib_source)
+            .map_err(|err| format!("failed to stage {}: {err}", prep.lib_rel_path))?;
+        validate_disk_media_library(
+            stage.path(),
+            &prep.lib_rel_path,
+            &library_hash,
+            &prep.slug,
+            limits,
+        )?;
     } else {
         let test_bundle = SourceBundle {
-            entry: lib_rel_path.clone(),
-            sources: BTreeMap::from([(lib_rel_path.clone(), lib_source.clone())]),
+            entry: prep.lib_rel_path.clone(),
+            sources: BTreeMap::from([(prep.lib_rel_path.clone(), lib_source.clone())]),
             assets: bundle_assets.clone(),
         };
         check_bundle_artifact_with_limits(&test_bundle, limits).map_err(|diags| {
@@ -664,18 +926,82 @@ pub fn emit_maac_library_with_options(
         })?;
     }
 
+    // 3. Commit atomically to `project_root` via same-directory temp files +
+    //    rename (`persist` / `persist_noclobber`), committing `<slug>.maac` last.
+    if !destination_exists_no_follow(project_root)? {
+        std::fs::create_dir_all(project_root)
+            .map_err(|err| format!("failed to create {}: {err}", project_root.display()))?;
+    }
+    create_dir_no_symlink(&imported_dir)?;
+    create_dir_no_symlink(&full_lib_dir)?;
+    create_dir_no_symlink(&full_samples_dir)?;
+    ensure_not_symlink(&full_lib_path)?;
+    for p in &target_sample_paths {
+        ensure_not_symlink(p)?;
+    }
+
+    let mut pending_samples: Vec<(NamedTempFile, PathBuf)> =
+        Vec::with_capacity(prep.kept_samples.len());
+    if disk_media {
+        for (staged_src, final_path) in &disk_staged_samples {
+            let temp = stage_temp_copy(&full_samples_dir, staged_src)?;
+            pending_samples.push((temp, final_path.clone()));
+        }
+    } else {
+        for (s, final_path) in prep.kept_samples.iter().zip(&target_sample_paths) {
+            let rel_from_root = format!("{}/samples/{}.wav", prep.lib_dir_rel, s.id);
+            let bytes = bundle_assets
+                .get(&rel_from_root)
+                .ok_or_else(|| format!("missing encoded asset {rel_from_root}"))?;
+            let temp = stage_temp_bytes(&full_samples_dir, bytes)?;
+            pending_samples.push((temp, final_path.clone()));
+        }
+    }
+    let lib_temp = stage_temp_bytes(&full_lib_dir, lib_source.as_bytes())?;
+
+    for (temp, final_path) in pending_samples {
+        temp.persist(&final_path)
+            .map_err(|err| format!("failed to commit {}: {}", final_path.display(), err.error))?;
+    }
+    if options.force {
+        lib_temp.persist(&full_lib_path).map_err(|err| {
+            format!(
+                "failed to commit {}: {}",
+                full_lib_path.display(),
+                err.error
+            )
+        })?;
+    } else {
+        lib_temp.persist_noclobber(&full_lib_path).map_err(|err| {
+            if destination_exists_no_follow(&full_lib_path).unwrap_or(false) {
+                format!(
+                    "E_OUTPUT_EXISTS: destination already exists at {}",
+                    full_lib_path.display()
+                )
+            } else {
+                format!(
+                    "failed to commit {}: {}",
+                    full_lib_path.display(),
+                    err.error
+                )
+            }
+        })?;
+    }
+
+    drop(disk_stage_dir);
+
     Ok((
         ImportSummary {
-            library_rel_path: lib_rel_path,
+            library_rel_path: prep.lib_rel_path,
             library_hash,
-            alias: slug.clone(),
-            instrument_name: slug,
-            emitted_samples: kept_samples.len(),
-            emitted_zones: kept_zones.len(),
-            original_zones,
-            total_values,
+            alias: prep.slug.clone(),
+            instrument_name: prep.slug,
+            emitted_samples: prep.kept_samples.len(),
+            emitted_zones: prep.kept_zones.len(),
+            original_zones: prep.original_zones,
+            total_values: prep.total_values,
             disk_media,
-            warnings,
+            warnings: prep.warnings,
         },
         lib_source,
         bundle_assets,
@@ -960,5 +1286,471 @@ mod tests {
             emit_maac_library(parsed_sfz, tmp, &limits).expect("emit SFZ MaaC library");
         assert_eq!(sfz_sum.emitted_samples, 1);
         assert_eq!(sfz_sum.emitted_zones, 1);
+    }
+
+    fn estimate_sine_freq_hz(samples: &[f32], rate_hz: u32) -> f64 {
+        let mut crossings = Vec::new();
+        for i in 1..samples.len() {
+            let a = samples[i - 1];
+            let b = samples[i];
+            if a <= 0.0 && b > 0.0 {
+                let frac = f64::from(-a) / f64::from(b - a);
+                crossings.push((i - 1) as f64 + frac);
+            }
+        }
+        assert!(crossings.len() >= 4, "not enough zero crossings");
+        let avg_period =
+            (crossings.last().unwrap() - crossings.first().unwrap()) / (crossings.len() - 1) as f64;
+        f64::from(rate_hz) / avg_period
+    }
+
+    fn make_basic_instrument(
+        name: &str,
+        samples: Vec<ImportedSample>,
+        zones: Vec<ImportedZone>,
+    ) -> ImportedInstrument {
+        ImportedInstrument {
+            slug: sanitize_maac_ident(name),
+            name: name.to_owned(),
+            channels: 1,
+            attack_s: 0.005,
+            decay_s: 0.25,
+            sustain: 0.85,
+            release_s: 0.25,
+            samples,
+            zones,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn decimate_sample_preserves_exact_pitch_and_boxcar_filters_aliasing() {
+        // 1. 22,050 Hz sine at 440 Hz with requested factor=4 must cap to factor=2
+        //    (11,025 Hz), NOT clamp 5,512 Hz up to 8,000 Hz (+6.45 semitones sharp).
+        let rate_in = 22_050u32;
+        let sine: Vec<f32> = (0..4_410)
+            .map(|i| (std::f64::consts::TAU * 440.0 * i as f64 / f64::from(rate_in)).sin() as f32)
+            .collect();
+        let mut smp = ImportedSample {
+            id: "s1_sine".into(),
+            rate_hz: rate_in,
+            channels: 1,
+            root_midi: 69,
+            loop_range: Some((200, 3_600)),
+            samples: sine,
+        };
+        decimate_sample(&mut smp, 4);
+        assert_eq!(smp.rate_hz, 11_025);
+        assert_eq!(smp.frames(), 2_205);
+        assert_eq!(smp.loop_range, Some((100, 1_800)));
+        let freq = estimate_sine_freq_hz(&smp.samples, smp.rate_hz);
+        assert!(
+            (freq - 440.0).abs() < 0.5,
+            "expected ~440 Hz after decimation, got {freq} Hz"
+        );
+
+        // 2. Boxcar averaging attenuates Nyquist alternating (+1, -1) energy instead of aliasing to DC.
+        let mut nyq = ImportedSample {
+            id: "s2_nyq".into(),
+            rate_hz: 22_050,
+            channels: 1,
+            root_midi: 69,
+            loop_range: None,
+            samples: (0..200)
+                .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+                .collect(),
+        };
+        decimate_sample(&mut nyq, 2);
+        assert_eq!(nyq.rate_hz, 11_025);
+        let peak = nyq
+            .samples
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            peak < 1e-6,
+            "expected boxcar to cancel Nyquist, got peak={peak}"
+        );
+
+        // 3. 11,025 Hz sample with factor=4 cannot stay >= 8 kHz if decimated -> stays 11,025 Hz.
+        let mut low_rate = ImportedSample {
+            id: "s3_low".into(),
+            rate_hz: 11_025,
+            channels: 1,
+            root_midi: 69,
+            loop_range: None,
+            samples: vec![0.5; 512],
+        };
+        decimate_sample(&mut low_rate, 4);
+        assert_eq!(low_rate.rate_hz, 11_025);
+        assert_eq!(low_rate.frames(), 512);
+
+        // 4. Non-divisible rate (32,000 Hz, factor=3 -> 10,667 Hz) preserves exact pitch.
+        let sine32: Vec<f32> = (0..6_400)
+            .map(|i| (std::f64::consts::TAU * 440.0 * i as f64 / 32_000.0).sin() as f32)
+            .collect();
+        let mut smp32 = ImportedSample {
+            id: "s4_32k".into(),
+            rate_hz: 32_000,
+            channels: 1,
+            root_midi: 69,
+            loop_range: None,
+            samples: sine32,
+        };
+        decimate_sample(&mut smp32, 3);
+        assert_eq!(smp32.rate_hz, 10_667);
+        let freq32 = estimate_sine_freq_hz(&smp32.samples, smp32.rate_hz);
+        assert!(
+            (freq32 - 440.0).abs() < 0.5,
+            "expected ~440 Hz after non-integer boxcar decimation, got {freq32} Hz"
+        );
+    }
+
+    #[test]
+    fn thinned_zones_cover_entire_0_to_127_keyboard_continuously() {
+        let base_pcm: Vec<f32> = make_sine_i16(256, 440.0, 24_000.0)
+            .iter()
+            .map(|&v| f32::from(v) / 32768.0)
+            .collect();
+        let samples = vec![ImportedSample {
+            id: "s1_tone".into(),
+            rate_hz: 24_000,
+            channels: 1,
+            root_midi: 69,
+            loop_range: Some((16, 200)),
+            samples: base_pcm,
+        }];
+
+        // 88 keys (21..=108) x 2 velocity layers = 176 zones > 128.
+        let mut zones = Vec::new();
+        for key in 21u8..=108 {
+            zones.push(ImportedZone {
+                sample_index: 0,
+                low_key: key,
+                high_key: key,
+                low_vel: 0,
+                high_vel: 63,
+            });
+            zones.push(ImportedZone {
+                sample_index: 0,
+                low_key: key,
+                high_key: key,
+                low_vel: 64,
+                high_vel: 127,
+            });
+        }
+        let inst = make_basic_instrument("Piano176", samples, zones);
+        let prep = prepare_instrument(inst.clone(), None, false);
+        assert!(prep.kept_zones.len() <= MAX_MAAC_ZONES);
+        for key in 0u8..=127 {
+            let soft_hit = prep.kept_zones.iter().any(|z| {
+                z.low_key <= key && key <= z.high_key && z.low_vel <= 32 && 32 <= z.high_vel
+            });
+            let loud_hit = prep.kept_zones.iter().any(|z| {
+                z.low_key <= key && key <= z.high_key && z.low_vel <= 100 && 100 <= z.high_vel
+            });
+            assert!(soft_hit, "soft velocity layer missing key {key}");
+            assert!(loud_hit, "loud velocity layer missing key {key}");
+        }
+
+        // Also validate full inline emission, compilation, and rendering across
+        // interior keys (including odd/even keys that naive stride thinning drops).
+        let limits = PlanLimits::song();
+        let (summary, lib_src, lib_assets) =
+            emit_inline_bundle_assets(inst, None, &limits).expect("emit thinned 176-zone piano");
+        assert!(summary.emitted_zones <= MAX_MAAC_ZONES);
+
+        let song_src = format!(
+            "maac 1;\n\
+             project p {{ score = [0q, 2q]; rate = 48000Hz; tempo = &c; meter = &m; output = &k:out; }}\n\
+             tempo c {{ points = [(0q, 120bpm, step)]; }}\n\
+             meter m {{ points = [(0q, 4, 4)]; }}\n\
+             import p176 {{ path = \"{}\"; hash = \"{}\"; }}\n\
+             node k {{ instrument = &p176.{}; }}\n\
+             pattern pat {{ length = 2q;\n\
+               note n1 {{ at = 0q; dur = 1/2q; pitch = C#4; velocity = 3/10; }}\n\
+               note n2 {{ at = 1/2q; dur = 1/2q; pitch = D4; velocity = 8/10; }}\n\
+               note n3 {{ at = 1q; dur = 1/2q; pitch = D#4; velocity = 3/10; }}\n\
+               note n4 {{ at = 3/2q; dur = 1/2q; pitch = E4; velocity = 8/10; }}\n\
+             }}\n\
+             track t {{ target = &k:events; }}\n\
+             place pl {{ pattern = &pat; track = &t; at = 0q; }}\n",
+            summary.library_rel_path, summary.library_hash, summary.instrument_name
+        );
+        let mut sources = BTreeMap::new();
+        sources.insert("main.maac".into(), song_src);
+        sources.insert(summary.library_rel_path, lib_src);
+        let bundle = SourceBundle {
+            entry: "main.maac".into(),
+            sources,
+            assets: lib_assets,
+        };
+        let plan = crate::compiler::compile_bundle_artifact_with_limits(&bundle, &limits)
+            .expect("compile");
+        let mut engine =
+            crate::dsp::DspEngine::new_artifact_with_limits(&plan, &limits).expect("engine");
+        let mut peak = 0.0_f64;
+        engine
+            .render_span(
+                crate::dsp::RenderSpan {
+                    start: 0,
+                    end: 48_000,
+                },
+                |frame| {
+                    for &s in frame {
+                        peak = peak.max(s.abs());
+                    }
+                    Ok(())
+                },
+            )
+            .expect("render interior thinned keys without E_RANGE");
+        assert!(
+            peak > 1e-3,
+            "expected audible thinned render, got peak={peak}"
+        );
+    }
+
+    #[test]
+    fn narrow_velocity_layers_satisfy_strict_low_lt_high() {
+        let base_pcm = vec![0.25_f32; 128];
+        let samples = vec![ImportedSample {
+            id: "s1_vel".into(),
+            rate_hz: 24_000,
+            channels: 1,
+            root_midi: 60,
+            loop_range: None,
+            samples: base_pcm,
+        }];
+        // Include single-value layers 0..=0, 63..=63 (previously collapsed to [50/100, 50/100]),
+        // and 127..=127 (previously collapsed to [100/100, 1]).
+        let zones = vec![
+            ImportedZone {
+                sample_index: 0,
+                low_key: 0,
+                high_key: 127,
+                low_vel: 0,
+                high_vel: 0,
+            },
+            ImportedZone {
+                sample_index: 0,
+                low_key: 0,
+                high_key: 127,
+                low_vel: 1,
+                high_vel: 62,
+            },
+            ImportedZone {
+                sample_index: 0,
+                low_key: 0,
+                high_key: 127,
+                low_vel: 63,
+                high_vel: 63,
+            },
+            ImportedZone {
+                sample_index: 0,
+                low_key: 0,
+                high_key: 127,
+                low_vel: 64,
+                high_vel: 126,
+            },
+            ImportedZone {
+                sample_index: 0,
+                low_key: 0,
+                high_key: 127,
+                low_vel: 127,
+                high_vel: 127,
+            },
+        ];
+        let inst = make_basic_instrument("NarrowVel", samples, zones);
+        let limits = PlanLimits::song();
+        let (_, lib_src, _) =
+            emit_inline_bundle_assets(inst, None, &limits).expect("emit narrow velocity layers");
+        assert!(lib_src.contains("velocity = [0, 1/128];"), "{lib_src}");
+        assert!(
+            lib_src.contains("velocity = [63/128, 64/128];"),
+            "{lib_src}"
+        );
+        assert!(lib_src.contains("velocity = [127/128, 1];"), "{lib_src}");
+    }
+
+    #[test]
+    fn comment_newlines_and_overlong_identifiers_compile_cleanly() {
+        let long_slug = format!("{}suffix_a", "extremely_long_instrument_name_".repeat(8));
+        let long_smp_id = format!("{}sample_a", "extremely_long_sample_name_".repeat(8));
+        assert!(long_slug.len() > MAX_IDENTIFIER_BYTES);
+        assert!(long_smp_id.len() > MAX_IDENTIFIER_BYTES);
+
+        let samples = vec![ImportedSample {
+            id: long_smp_id,
+            rate_hz: 24_000,
+            channels: 1,
+            root_midi: 60,
+            loop_range: None,
+            samples: vec![0.25_f32; 128],
+        }];
+        let zones = vec![ImportedZone {
+            sample_index: 0,
+            low_key: 0,
+            high_key: 127,
+            low_vel: 0,
+            high_vel: 127,
+        }];
+        let evil_name = "Warm Pad\"\r\nproject hacked { score = [0q, 1q]; }\x07\n// tail";
+        let inst = make_basic_instrument(evil_name, samples, zones);
+        let limits = PlanLimits::song();
+        let (summary, lib_src, _) = emit_inline_bundle_assets(inst, Some(&long_slug), &limits)
+            .expect("emit sanitized comment and capped identifiers");
+
+        assert!(summary.instrument_name.len() <= crate::sampler_import::MAX_SANITIZED_IDENT_BYTES);
+        let comment_line = lib_src.lines().nth(1).expect("comment line");
+        assert!(comment_line.starts_with("// Imported from \""));
+        assert!(!comment_line.chars().any(|c| c.is_control()));
+        assert!(
+            !lib_src
+                .lines()
+                .any(|l| l.trim_start().starts_with("project hacked")),
+            "newline broke out of comment:\n{lib_src}"
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn validate_before_write_leaves_no_partial_files_on_failure() {
+        // Invalid root_midi (200 > 127) fails MaaC compiler validation in both
+        // InlineWav and DiskMedia modes.
+        let samples = vec![ImportedSample {
+            id: "s1_tone".into(),
+            rate_hz: 24_000,
+            channels: 1,
+            root_midi: 200,
+            loop_range: None,
+            samples: vec![0.25_f32; 256],
+        }];
+        let zones = vec![ImportedZone {
+            sample_index: 0,
+            low_key: 0,
+            high_key: 127,
+            low_vel: 0,
+            high_vel: 127,
+        }];
+        let inst = make_basic_instrument("AtomicFail", samples, zones);
+        let limits = PlanLimits::song();
+
+        // InlineWav mode: validation fails before any file/dir is created.
+        let inline_dir = tempfile::tempdir().unwrap();
+        let err_inline = emit_maac_library_with_options(
+            inst.clone(),
+            inline_dir.path(),
+            &limits,
+            &EmitOptions {
+                mode: EmitMode::InlineWav,
+                force: false,
+                slug_override: None,
+            },
+        )
+        .expect_err("expected inline validation failure");
+        assert!(!err_inline.is_empty());
+        assert_eq!(
+            std::fs::read_dir(inline_dir.path()).unwrap().count(),
+            0,
+            "inline validation failure must leave project_root completely clean"
+        );
+
+        // DiskMedia mode: validation fails in staging dir before touching project_root.
+        let dm_dir = tempfile::tempdir().unwrap();
+        let err_dm = emit_maac_library_with_options(
+            inst,
+            dm_dir.path(),
+            &limits,
+            &EmitOptions {
+                mode: EmitMode::DiskMedia,
+                force: false,
+                slug_override: None,
+            },
+        )
+        .expect_err("expected disk-media validation failure");
+        assert!(!err_dm.is_empty());
+        assert_eq!(
+            std::fs::read_dir(dm_dir.path()).unwrap().count(),
+            0,
+            "disk-media validation failure must leave project_root completely clean"
+        );
+    }
+
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn dangling_symlink_destination_is_never_followed_or_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_target = outside_dir.path().join("do_not_create.maac");
+
+        let lib_dir = dir.path().join("imported").join("sym_test");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let dangling_link = lib_dir.join("sym_test.maac");
+        std::os::unix::fs::symlink(&outside_target, &dangling_link).unwrap();
+        assert!(!dangling_link.exists(), "link should be dangling");
+        assert!(std::fs::symlink_metadata(&dangling_link).is_ok());
+
+        let inst = make_basic_instrument(
+            "sym_test",
+            vec![ImportedSample {
+                id: "s1_tone".into(),
+                rate_hz: 24_000,
+                channels: 1,
+                root_midi: 60,
+                loop_range: None,
+                samples: vec![0.25_f32; 128],
+            }],
+            vec![ImportedZone {
+                sample_index: 0,
+                low_key: 0,
+                high_key: 127,
+                low_vel: 0,
+                high_vel: 127,
+            }],
+        );
+        let limits = PlanLimits::song();
+
+        // force: false must detect dangling symlink via symlink_metadata and report E_OUTPUT_EXISTS.
+        let err_no_force = emit_maac_library_with_options(
+            inst.clone(),
+            dir.path(),
+            &limits,
+            &EmitOptions {
+                mode: EmitMode::InlineWav,
+                force: false,
+                slug_override: None,
+            },
+        )
+        .expect_err("dangling symlink must be rejected when force=false");
+        assert!(
+            err_no_force.starts_with("E_OUTPUT_EXISTS:"),
+            "unexpected error: {err_no_force}"
+        );
+        assert!(
+            !outside_target.exists(),
+            "dangling symlink target was created!"
+        );
+
+        // force: true must still refuse to follow/overwrite a symlink.
+        let err_force = emit_maac_library_with_options(
+            inst,
+            dir.path(),
+            &limits,
+            &EmitOptions {
+                mode: EmitMode::InlineWav,
+                force: true,
+                slug_override: None,
+            },
+        )
+        .expect_err("dangling symlink must be refused even when force=true");
+        assert!(
+            err_force.contains("symlink"),
+            "unexpected error: {err_force}"
+        );
+        assert!(
+            !outside_target.exists(),
+            "dangling symlink target was created!"
+        );
     }
 }
