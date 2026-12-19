@@ -103,6 +103,40 @@ impl CompiledScore {
             .unwrap_or("")
     }
 
+    /// True if ANY authored source file (including imported local `.maac` modules)
+    /// or local binary asset differs between two compiled scores.
+    pub fn authored_bundle_differs_from(&self, other: &Self) -> bool {
+        self.authored_bundle != other.authored_bundle
+    }
+
+    /// Return all local filesystem paths belonging to this score: the entry
+    /// `.maac`, every imported local `.maac` module and binary asset in
+    /// `authored_bundle`, plus the `<stem>.maac-artic.json` sidecar candidate.
+    pub fn watched_local_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        };
+        push_unique(self.entry_path.clone());
+        for rel in self
+            .authored_bundle
+            .sources
+            .keys()
+            .chain(self.authored_bundle.assets.keys())
+        {
+            push_unique(self.project_root.join(rel));
+        }
+        if let (Some(parent), Some(stem)) = (
+            self.entry_path.parent(),
+            self.entry_path.file_stem().and_then(|s| s.to_str()),
+        ) {
+            push_unique(parent.join(format!("{stem}.maac-artic.json")));
+        }
+        paths
+    }
+
     pub fn total_bars(&self) -> u32 {
         let bar_q = (self.meter_num.max(1) as f64) * (4.0 / self.meter_den.max(1) as f64);
         ((self.score_end_q - self.score_start_q) / bar_q)
@@ -1250,10 +1284,14 @@ pub fn extract_score_midi_data(
 /// Export either the full `CompiledScore` (`track_filter == None`) or one single
 /// track (`track_filter == Some(track_name)`) as a Format 1 `.mid` file for OS
 /// drag-and-drop into a host DAW (including MIDI CC1/CC11/CC74 & Pitch Bend).
+///
+/// In `channel_overrides`, an entry `Some(ch)` overrides the track's 0-based MIDI
+/// channel, `None` explicitly marks the track as `OFF` (excluding it from export),
+/// and an absent key falls back to `ScoreTrackInfo::default_channel`.
 pub fn export_score_to_midi(
     score: &CompiledScore,
     track_filter: Option<&str>,
-    channel_overrides: Option<&BTreeMap<String, u8>>,
+    channel_overrides: Option<&BTreeMap<String, Option<u8>>>,
 ) -> Result<MidiExportSummary, String> {
     export_score_to_midi_with_options(score, track_filter, channel_overrides, true)
 }
@@ -1263,7 +1301,7 @@ pub fn export_score_to_midi(
 pub fn export_score_to_midi_with_options(
     score: &CompiledScore,
     track_filter: Option<&str>,
-    channel_overrides: Option<&BTreeMap<String, u8>>,
+    channel_overrides: Option<&BTreeMap<String, Option<u8>>>,
     include_expression: bool,
 ) -> Result<MidiExportSummary, String> {
     export_score_to_midi_full(
@@ -1278,14 +1316,24 @@ pub fn export_score_to_midi_with_options(
 
 /// Full Format 1 `.mid` export supporting expression curves AND per-track
 /// articulation / keyswitch maps (shared by `MaaC Arranger` drag-out and `Export .mid`).
+///
+/// In `channel_overrides`, `Some(ch)` assigns explicit channel `ch`, `None` marks
+/// the track as `OFF` (excluded from export), and absent keys use `tr.default_channel`.
 pub fn export_score_to_midi_full(
     score: &CompiledScore,
     track_filter: Option<&str>,
-    channel_overrides: Option<&BTreeMap<String, u8>>,
+    channel_overrides: Option<&BTreeMap<String, Option<u8>>>,
     include_expression: bool,
     articulation_bindings: Option<&BTreeMap<String, TrackArticulationBinding>>,
     custom_articulation_maps: &[ArticulationMap],
 ) -> Result<MidiExportSummary, String> {
+    let resolved_channel = |tr: &ScoreTrackInfo| -> Option<u8> {
+        match channel_overrides.and_then(|m| m.get(&tr.name)) {
+            Some(explicit) => explicit.map(|ch| ch.min(15)),
+            None => Some(tr.default_channel.min(15)),
+        }
+    };
+
     let interchange_losses = if track_filter.is_none() {
         export_midi1_smf(&score.plan, &AdapterPolicy::default())
             .map(|ex| ex.loss_report.losses.len())
@@ -1305,10 +1353,7 @@ pub fn export_score_to_midi_full(
                 .filter(|ev| track_filter.is_none_or(|wanted| ev.track_name == wanted))
                 .filter_map(|ev| {
                     let tr = score.tracks.get(ev.track_idx)?;
-                    let ch = channel_overrides
-                        .and_then(|m| m.get(&tr.name).copied())
-                        .unwrap_or(tr.default_channel)
-                        .min(15);
+                    let ch = resolved_channel(tr)?;
                     Some(ArticulationNoteInput {
                         track_idx: ev.track_idx,
                         track_name: tr.name.as_str(),
@@ -1340,6 +1385,9 @@ pub fn export_score_to_midi_full(
                 continue;
             }
         }
+        let Some(ch) = resolved_channel(tr) else {
+            continue;
+        };
         let mut notes = Vec::new();
         let mut hits = Vec::new();
         for ev in score.events.iter().filter(|e| e.track_idx == idx) {
@@ -1396,12 +1444,9 @@ pub fn export_score_to_midi_full(
                 }
             }
         }
-        let ch = channel_overrides
-            .and_then(|m| m.get(&tr.name).copied())
-            .or(Some(tr.default_channel));
         tracks.push(MidiExportTrack {
             name: tr.name.clone(),
-            channel: ch,
+            channel: Some(ch),
             notes,
             keyswitches,
             hits,
@@ -1535,136 +1580,132 @@ pub fn insert_captured_melody_into_source(
         );
     }
 
-    // Check if an existing `melody_part` pattern and `melody` node are already present.
-    let has_existing_melody_pat = objects
-        .get("melody_part")
-        .is_some_and(|o| o.get("kind").and_then(|k| k.as_str()) == Some("pattern"));
-    let existing_melody_node = objects
-        .get("melody")
-        .is_some_and(|o| o.get("kind").and_then(|k| k.as_str()) == Some("node"));
-
-    let (node_id, pat_id) = if has_existing_melody_pat && existing_melody_node {
-        // Atomically replace `melody_part` contents cleanly while preserving wiring.
-        ops.push(Operation::DeleteObject {
-            object: vec!["melody_part".into()],
-            expect_object: None,
-        });
-        ops.push(Operation::InsertObject {
-            parent: Vec::new(),
-            id: "melody_part".into(),
-            object_value: json!({
-                "kind": "pattern",
-                "fields": {
-                    "length": quantity_q_json(pat_len_n, pat_len_d)
-                },
-                "children": Value::Object(note_children)
-            }),
-        });
-        ("melody".to_owned(), "melody_part".to_owned())
-    } else {
-        let (bus_id, bus_port) = find_sum_bus_target(objects).ok_or_else(|| {
-            "project has no `core.sum/1` mix bus to connect captured melody into".to_string()
-        })?;
-        let studio_alias = objects
-            .iter()
-            .find_map(|(id, o)| {
-                (o.get("kind").and_then(|k| k.as_str()) == Some("import")
-                    && o.pointer("/fields/builtin/v").and_then(|v| v.as_str())
-                        == Some("std/studio/1.2.0"))
-                .then(|| id.clone())
-            })
-            .unwrap_or_else(|| {
-                let a = reserve_unique(&mut reserved, "studio");
-                ops.push(Operation::InsertObject {
-                    parent: Vec::new(),
-                    id: a.clone(),
-                    object_value: json!({
-                        "kind": "import",
-                        "fields": {
-                            "builtin": { "t": "string", "v": "std/studio/1.2.0" }
-                        },
-                        "children": {}
-                    }),
+    // Check if a previously captured melody node + pattern pair already exists
+    // (including `melody_2` / `melody_2_part` when the project already had an
+    // authored `melody` node) so repeated takes replace it cleanly.
+    let (node_id, pat_id) =
+        if let Some((existing_node, existing_pat)) = find_existing_captured_melody(objects) {
+            // Atomically replace the captured pattern contents while preserving wiring.
+            ops.push(Operation::DeleteObject {
+                object: vec![existing_pat.clone()],
+                expect_object: None,
+            });
+            ops.push(Operation::InsertObject {
+                parent: Vec::new(),
+                id: existing_pat.clone(),
+                object_value: json!({
+                    "kind": "pattern",
+                    "fields": {
+                        "length": quantity_q_json(pat_len_n, pat_len_d)
+                    },
+                    "children": Value::Object(note_children)
+                }),
+            });
+            (existing_node, existing_pat)
+        } else {
+            let (bus_id, bus_port) = find_sum_bus_target(objects).ok_or_else(|| {
+                "project has no `core.sum/1` mix bus to connect captured melody into".to_string()
+            })?;
+            let studio_alias = objects
+                .iter()
+                .find_map(|(id, o)| {
+                    (o.get("kind").and_then(|k| k.as_str()) == Some("import")
+                        && o.pointer("/fields/builtin/v").and_then(|v| v.as_str())
+                            == Some("std/studio/1.2.0"))
+                    .then(|| id.clone())
+                })
+                .unwrap_or_else(|| {
+                    let a = reserve_unique(&mut reserved, "studio");
+                    ops.push(Operation::InsertObject {
+                        parent: Vec::new(),
+                        id: a.clone(),
+                        object_value: json!({
+                            "kind": "import",
+                            "fields": {
+                                "builtin": { "t": "string", "v": "std/studio/1.2.0" }
+                            },
+                            "children": {}
+                        }),
+                    });
+                    a
                 });
-                a
+
+            let node_id = reserve_unique(&mut reserved, "melody");
+            ops.push(Operation::InsertObject {
+                parent: Vec::new(),
+                id: node_id.clone(),
+                object_value: json!({
+                    "kind": "node",
+                    "fields": {
+                        "instrument": { "t": "ref", "path": [studio_alias, "piano"], "port": null },
+                        "config": {
+                            "t": "record",
+                            "fields": {
+                                "voices": { "t": "number", "n": "12", "d": "1" }
+                            }
+                        }
+                    },
+                    "children": {}
+                }),
             });
 
-        let node_id = reserve_unique(&mut reserved, "melody");
-        ops.push(Operation::InsertObject {
-            parent: Vec::new(),
-            id: node_id.clone(),
-            object_value: json!({
-                "kind": "node",
-                "fields": {
-                    "instrument": { "t": "ref", "path": [studio_alias, "piano"], "port": null },
-                    "config": {
-                        "t": "record",
-                        "fields": {
-                            "voices": { "t": "number", "n": "12", "d": "1" }
-                        }
-                    }
-                },
-                "children": {}
-            }),
-        });
+            let conn_id = reserve_unique(&mut reserved, &format!("{node_id}_mix"));
+            ops.push(Operation::InsertObject {
+                parent: Vec::new(),
+                id: conn_id,
+                object_value: json!({
+                    "kind": "connect",
+                    "fields": {
+                        "from": { "t": "ref", "path": [node_id], "port": "out" },
+                        "to": { "t": "ref", "path": [bus_id], "port": bus_port }
+                    },
+                    "children": {}
+                }),
+            });
 
-        let conn_id = reserve_unique(&mut reserved, &format!("{node_id}_mix"));
-        ops.push(Operation::InsertObject {
-            parent: Vec::new(),
-            id: conn_id,
-            object_value: json!({
-                "kind": "connect",
-                "fields": {
-                    "from": { "t": "ref", "path": [node_id], "port": "out" },
-                    "to": { "t": "ref", "path": [bus_id], "port": bus_port }
-                },
-                "children": {}
-            }),
-        });
+            let pat_id = reserve_unique(&mut reserved, &format!("{node_id}_part"));
+            ops.push(Operation::InsertObject {
+                parent: Vec::new(),
+                id: pat_id.clone(),
+                object_value: json!({
+                    "kind": "pattern",
+                    "fields": {
+                        "length": quantity_q_json(pat_len_n, pat_len_d)
+                    },
+                    "children": Value::Object(note_children)
+                }),
+            });
 
-        let pat_id = reserve_unique(&mut reserved, &format!("{node_id}_part"));
-        ops.push(Operation::InsertObject {
-            parent: Vec::new(),
-            id: pat_id.clone(),
-            object_value: json!({
-                "kind": "pattern",
-                "fields": {
-                    "length": quantity_q_json(pat_len_n, pat_len_d)
-                },
-                "children": Value::Object(note_children)
-            }),
-        });
+            let trk_id = reserve_unique(&mut reserved, &format!("{node_id}_trk"));
+            ops.push(Operation::InsertObject {
+                parent: Vec::new(),
+                id: trk_id.clone(),
+                object_value: json!({
+                    "kind": "track",
+                    "fields": {
+                        "target": { "t": "ref", "path": [node_id], "port": "events" }
+                    },
+                    "children": {}
+                }),
+            });
 
-        let trk_id = reserve_unique(&mut reserved, &format!("{node_id}_trk"));
-        ops.push(Operation::InsertObject {
-            parent: Vec::new(),
-            id: trk_id.clone(),
-            object_value: json!({
-                "kind": "track",
-                "fields": {
-                    "target": { "t": "ref", "path": [node_id], "port": "events" }
-                },
-                "children": {}
-            }),
-        });
-
-        let place_id = reserve_unique(&mut reserved, &format!("{node_id}_place"));
-        ops.push(Operation::InsertObject {
-            parent: Vec::new(),
-            id: place_id,
-            object_value: json!({
-                "kind": "place",
-                "fields": {
-                    "pattern": { "t": "ref", "path": [pat_id], "port": null },
-                    "track": { "t": "ref", "path": [trk_id], "port": null },
-                    "at": quantity_q_json(0, 1),
-                    "count": { "t": "number", "n": "1", "d": "1" }
-                },
-                "children": {}
-            }),
-        });
-        (node_id, pat_id)
-    };
+            let place_id = reserve_unique(&mut reserved, &format!("{node_id}_place"));
+            ops.push(Operation::InsertObject {
+                parent: Vec::new(),
+                id: place_id,
+                object_value: json!({
+                    "kind": "place",
+                    "fields": {
+                        "pattern": { "t": "ref", "path": [pat_id], "port": null },
+                        "track": { "t": "ref", "path": [trk_id], "port": null },
+                        "at": quantity_q_json(0, 1),
+                        "count": { "t": "number", "n": "1", "d": "1" }
+                    },
+                    "children": {}
+                }),
+            });
+            (node_id, pat_id)
+        };
 
     // Extend `project.score` end if captured melody exceeds current score end.
     if let Some(op) = extend_score_end_if_needed(objects, (pat_len_n, pat_len_d)) {
@@ -2056,6 +2097,100 @@ fn find_sum_bus_target(objects: &serde_json::Map<String, Value>) -> Option<(Stri
         .keys()
         .find(|id| is_sum(id))
         .map(|id| (id.clone(), "in".to_owned()))
+}
+
+fn is_object_kind(objects: &serde_json::Map<String, Value>, id: &str, kind: &str) -> bool {
+    objects
+        .get(id)
+        .is_some_and(|o| o.get("kind").and_then(|k| k.as_str()) == Some(kind))
+}
+
+fn captured_melody_node_rank(name: &str) -> Option<u32> {
+    if name == "melody" {
+        return Some(1);
+    }
+    name.strip_prefix("melody_")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n >= 2)
+}
+
+fn is_captured_melody_pattern_for(pat_id: &str, node_id: &str) -> bool {
+    let base = format!("{node_id}_part");
+    if pat_id == base {
+        return true;
+    }
+    pat_id
+        .strip_prefix(&format!("{base}_"))
+        .is_some_and(|s| s.parse::<u32>().is_ok_and(|n| n >= 2))
+}
+
+fn find_existing_captured_melody(
+    objects: &serde_json::Map<String, Value>,
+) -> Option<(String, String)> {
+    // 1. Prefer an explicitly wired `place -> track -> node` whose node is
+    //    `melody` / `melody_<n>` and whose pattern is `{node}_part` (or `{node}_part_<k>`).
+    let mut wired: Vec<(u32, String, String)> = Vec::new();
+    for obj in objects.values() {
+        if obj.get("kind").and_then(|k| k.as_str()) != Some("place") {
+            continue;
+        }
+        let Some(pat_id) = obj
+            .pointer("/fields/pattern/path/0")
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let Some(trk_id) = obj.pointer("/fields/track/path/0").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !is_object_kind(objects, pat_id, "pattern") {
+            continue;
+        }
+        let Some(trk_obj) = objects.get(trk_id) else {
+            continue;
+        };
+        if trk_obj.get("kind").and_then(|k| k.as_str()) != Some("track") {
+            continue;
+        }
+        let Some(node_id) = trk_obj
+            .pointer("/fields/target/path/0")
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let Some(rank) = captured_melody_node_rank(node_id) else {
+            continue;
+        };
+        if is_object_kind(objects, node_id, "node")
+            && is_captured_melody_pattern_for(pat_id, node_id)
+        {
+            wired.push((rank, node_id.to_owned(), pat_id.to_owned()));
+        }
+    }
+    wired.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    if let Some((_, node_id, pat_id)) = wired.into_iter().next() {
+        return Some((node_id, pat_id));
+    }
+
+    // 2. Fallback: paired `melody` / `melody_part` or `melody_<n>` / `melody_<n>_part`.
+    let mut paired: Vec<(u32, String, String)> = Vec::new();
+    for (id, obj) in objects {
+        if obj.get("kind").and_then(|k| k.as_str()) != Some("node") {
+            continue;
+        }
+        let Some(rank) = captured_melody_node_rank(id) else {
+            continue;
+        };
+        let pat_id = format!("{id}_part");
+        if is_object_kind(objects, &pat_id, "pattern") {
+            paired.push((rank, id.clone(), pat_id));
+        }
+    }
+    paired.sort_by_key(|(rank, _, _)| *rank);
+    paired
+        .into_iter()
+        .next()
+        .map(|(_, node_id, pat_id)| (node_id, pat_id))
 }
 
 fn reserve_unique(reserved: &mut BTreeSet<String>, base: &str) -> String {
@@ -2494,5 +2629,144 @@ mod tests {
                 ev.on_frame
             );
         }
+    }
+
+    #[test]
+    fn export_score_to_midi_excludes_off_channel_tracks() {
+        let src = create_starter_project_source("channel_off_test", 120.0);
+        let bundle = SourceBundle::new("channel_off_test.maac", src);
+        let score = compile_score_from_bundle(
+            PathBuf::from("channel_off_test.maac"),
+            PathBuf::from("."),
+            bundle,
+            None,
+        )
+        .expect("compile starter");
+        assert_eq!(score.tracks.len(), 2);
+
+        // Set `drums` to OFF (`None`), override `piano` to Ch 4 (`Some(3)`).
+        let mut overrides: BTreeMap<String, Option<u8>> = BTreeMap::new();
+        overrides.insert("drums".into(), None);
+        overrides.insert("piano".into(), Some(3));
+
+        let exported = export_score_to_midi_full(&score, None, Some(&overrides), true, None, &[])
+            .expect("export with drums OFF");
+        assert_eq!(exported.track_count, 1);
+        assert_eq!(exported.hit_count, 0);
+        assert_eq!(exported.note_count, 8);
+        let parsed = crate::midi::parse_smf(&exported.bytes).expect("parse exported smf");
+        assert_eq!(parsed.tracks.len(), 1);
+        assert_eq!(parsed.tracks[0].channel, 3);
+
+        // Explicitly exporting a track set to OFF fails cleanly instead of falling back.
+        let err =
+            export_score_to_midi_full(&score, Some("drums"), Some(&overrides), true, None, &[])
+                .unwrap_err();
+        assert!(err.contains("no MIDI notes"));
+    }
+
+    #[test]
+    fn authored_bundle_differs_detects_imported_module_edits_with_unchanged_entry() {
+        let src = create_starter_project_source("multi_diff_test", 120.0);
+        let mut b1 = SourceBundle::new("main.maac", src.clone());
+        b1.sources
+            .insert("parts/harmony.maac".into(), "maac 1;\n// v1\n".into());
+        let mut b2 = SourceBundle::new("main.maac", src);
+        b2.sources
+            .insert("parts/harmony.maac".into(), "maac 1;\n// v2\n".into());
+
+        let s1 = compile_score_from_bundle(
+            PathBuf::from("/tmp/proj/main.maac"),
+            PathBuf::from("/tmp/proj"),
+            b1,
+            None,
+        )
+        .expect("compile s1");
+        let s2 = compile_score_from_bundle(
+            PathBuf::from("/tmp/proj/main.maac"),
+            PathBuf::from("/tmp/proj"),
+            b2,
+            None,
+        )
+        .expect("compile s2");
+
+        // Entry source is identical, yet full bundle diff MUST detect the imported file edit!
+        assert_eq!(s1.authored_source(), s2.authored_source());
+        assert!(s1.authored_bundle_differs_from(&s2));
+        assert!(!s1.authored_bundle_differs_from(&s1));
+        let watched = s1.watched_local_paths();
+        assert!(watched.contains(&PathBuf::from("/tmp/proj/main.maac")));
+        assert!(watched.contains(&PathBuf::from("/tmp/proj/parts/harmony.maac")));
+        assert!(watched.contains(&PathBuf::from("/tmp/proj/main.maac-artic.json")));
+    }
+
+    #[test]
+    fn repeated_capture_replaces_melody_2_cleanly_when_authored_melody_exists() {
+        let authored = create_starter_project_source("existing_melody", 120.0)
+            .replace("node piano", "node melody")
+            .replace("&piano:out", "&melody:out")
+            .replace("&piano:events", "&melody:events");
+        let take1_notes = vec![CapturedMidiNote {
+            start_q: 0.0,
+            dur_q: 1.0,
+            midi: 60, // C4
+            velocity: 0.8,
+        }];
+        let take2_notes = vec![
+            CapturedMidiNote {
+                start_q: 0.0,
+                dur_q: 1.0,
+                midi: 67, // G4
+                velocity: 0.85,
+            },
+            CapturedMidiNote {
+                start_q: 1.0,
+                dur_q: 1.0,
+                midi: 72, // C5
+                velocity: 0.9,
+            },
+        ];
+
+        // Take 1: project already has authored `node melody`, so capture creates `melody_2`/`melody_2_part`.
+        let b0 = SourceBundle::new("existing_melody.maac", authored);
+        let (src1, node1, pat1, count1) =
+            insert_captured_melody_into_source(&b0, &take1_notes, 4, 4, 4, &PlanLimits::song())
+                .expect("take 1");
+        assert_eq!(node1, "melody_2");
+        assert_eq!(pat1, "melody_2_part");
+        assert_eq!(count1, 1);
+
+        // Take 2: must replace `melody_2_part` in place instead of spawning `melody_3`!
+        let b1 = SourceBundle::new("existing_melody.maac", src1);
+        let (src2, node2, pat2, count2) =
+            insert_captured_melody_into_source(&b1, &take2_notes, 4, 4, 4, &PlanLimits::song())
+                .expect("take 2");
+        assert_eq!(node2, "melody_2");
+        assert_eq!(pat2, "melody_2_part");
+        assert_eq!(count2, 2);
+        assert!(
+            !src2.contains("melody_3"),
+            "repeated capture must not spawn melody_3:\n{src2}"
+        );
+        assert!(src2.contains("pitch = G4;") && src2.contains("pitch = C5;"));
+
+        // Verify Take 2 result compiles cleanly with authored `melody` + replaced `melody_2`.
+        let compiled = compile_score_from_bundle(
+            PathBuf::from("existing_melody.maac"),
+            PathBuf::from("."),
+            SourceBundle::new("existing_melody.maac", src2),
+            None,
+        )
+        .expect("compile after take 2");
+        let track_names: Vec<&str> = compiled.tracks.iter().map(|t| t.name.as_str()).collect();
+        assert!(track_names.contains(&"melody"));
+        assert!(track_names.contains(&"melody_2"));
+        assert!(!track_names.contains(&"melody_3"));
+        let m2 = compiled
+            .tracks
+            .iter()
+            .find(|t| t.name == "melody_2")
+            .unwrap();
+        assert_eq!(m2.note_count, 2);
     }
 }

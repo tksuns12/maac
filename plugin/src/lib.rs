@@ -407,6 +407,12 @@ impl Plugin for MaacArranger {
 
         // 1. Drain incoming DAW MIDI events for Live Capture (`Capture MIDI -> melody`).
         let capture_armed = self.coordinator.capture_bridge.is_armed();
+        let capture_block_start_q = self.coordinator.metrics.next_capture_block_start_q(
+            capture_armed,
+            playing,
+            block_start_q,
+            (num_samples as f64) * beats_per_sample,
+        );
         while let Some(ev) = context.next_event() {
             if !capture_armed {
                 continue;
@@ -418,7 +424,7 @@ impl Plugin for MaacArranger {
                     velocity,
                     ..
                 } => {
-                    let beat_q = block_start_q + f64::from(timing) * beats_per_sample;
+                    let beat_q = capture_block_start_q + f64::from(timing) * beats_per_sample;
                     self.coordinator
                         .capture_bridge
                         .push_from_audio(RawCapturedMidiEvent {
@@ -429,7 +435,7 @@ impl Plugin for MaacArranger {
                         });
                 }
                 NoteEvent::NoteOff { timing, note, .. } => {
-                    let beat_q = block_start_q + f64::from(timing) * beats_per_sample;
+                    let beat_q = capture_block_start_q + f64::from(timing) * beats_per_sample;
                     self.coordinator
                         .capture_bridge
                         .push_from_audio(RawCapturedMidiEvent {

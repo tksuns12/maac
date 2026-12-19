@@ -248,6 +248,9 @@ pub fn create_editor(
                     .collect()
             });
             for path in dropped {
+                if crate::drag_out::is_own_drag_out_path(&path) {
+                    continue;
+                }
                 match path
                     .extension()
                     .and_then(|e| e.to_str())

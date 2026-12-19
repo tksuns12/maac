@@ -1,7 +1,103 @@
 //! Native OS file drag-out for dragging generated `.mid` files straight from
 //! the plugin UI onto host DAW tracks (REAPER, Ableton, FL Studio, Logic, Cubase).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+pub const DRAG_TEMP_DIR_NAME: &str = "maac-arranger-drag";
+
+static ACTIVE_DRAG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static DRAG_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Directory holding temporary `.mid` files generated for native OS drag-out.
+pub fn drag_temp_dir() -> PathBuf {
+    std::env::temp_dir().join(DRAG_TEMP_DIR_NAME)
+}
+
+/// Monotonic per-process sequence counter used to avoid temp `.mid` filename collisions.
+pub fn next_drag_file_seq() -> u64 {
+    DRAG_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Remember the latest file exported or dragged out by this plugin instance so
+/// accidental drops back onto our own window are ignored.
+pub fn record_drag_out_path(path: &Path) {
+    let norm = normalize_path(path);
+    if let Ok(mut slot) = ACTIVE_DRAG_PATH.lock() {
+        *slot = Some(norm);
+    }
+}
+
+/// True if `path` lives inside our own drag-out temp directory
+/// (`<temp>/maac-arranger-drag/`) or matches the currently active drag-out path.
+pub fn is_own_drag_out_path(path: &Path) -> bool {
+    let drag_dir = drag_temp_dir();
+    if path.starts_with(&drag_dir) {
+        return true;
+    }
+    let norm_path = normalize_path(path);
+    let norm_dir = normalize_path(&drag_dir);
+    if norm_path.starts_with(&norm_dir) {
+        return true;
+    }
+    if let Ok(slot) = ACTIVE_DRAG_PATH.lock() {
+        if let Some(active) = slot.as_ref() {
+            if active == path || active == &norm_path {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Best-effort cleanup of stale `.mid` drag-out files older than `max_age`
+/// inside `<temp>/maac-arranger-drag/`.
+pub fn cleanup_stale_drag_files(max_age: Duration) {
+    cleanup_stale_drag_files_in(&drag_temp_dir(), max_age);
+}
+
+fn cleanup_stale_drag_files_in(dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_mid = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mid"));
+        if !is_mid {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age >= max_age) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
 
 /// Initiate a native OS file drag session for `file_path` (must exist on disk).
 ///
@@ -13,6 +109,7 @@ pub fn start_native_file_drag(file_path: &Path) -> Result<(), String> {
     if !file_path.is_file() {
         return Err(format!("drag file does not exist: {}", file_path.display()));
     }
+    record_drag_out_path(file_path);
 
     #[cfg(target_os = "macos")]
     {
@@ -257,5 +354,63 @@ mod tests {
     fn rejects_missing_drag_file() {
         let err = start_native_file_drag(Path::new("/nonexistent/maac-drag-test.mid")).unwrap_err();
         assert!(err.contains("does not exist"));
+    }
+
+    #[test]
+    fn recognizes_own_drag_temp_paths_and_rejects_external_mid_files() {
+        let dir = drag_temp_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let own_raw = dir.join("song-piano-p1-1.mid");
+        std::fs::write(&own_raw, b"MThd").unwrap();
+        assert!(is_own_drag_out_path(&own_raw));
+
+        // Canonicalized path (e.g. /private/var/... on macOS) must also match!
+        if let Ok(canon) = std::fs::canonicalize(&own_raw) {
+            assert!(is_own_drag_out_path(&canon));
+        }
+
+        // Unrelated .mid outside drag temp dir must NOT be rejected.
+        let external_dir = std::env::temp_dir().join("maac_arranger_external_drop_test");
+        let _ = std::fs::create_dir_all(&external_dir);
+        let external_mid = external_dir.join("user_idea.mid");
+        std::fs::write(&external_mid, b"MThd").unwrap();
+        assert!(!is_own_drag_out_path(&external_mid));
+
+        // Recording an explicit active drag path also guards it.
+        let active_mid = external_dir.join("active_drag_only.mid");
+        std::fs::write(&active_mid, b"MThd").unwrap();
+        record_drag_out_path(&active_mid);
+        assert!(is_own_drag_out_path(&active_mid));
+        // Clear active path so subsequent checks stay clean.
+        if let Ok(mut slot) = ACTIVE_DRAG_PATH.lock() {
+            *slot = None;
+        }
+        assert!(!is_own_drag_out_path(&active_mid));
+
+        let _ = std::fs::remove_file(&own_raw);
+        let _ = std::fs::remove_dir_all(&external_dir);
+    }
+
+    #[test]
+    fn cleanup_stale_drag_files_only_removes_old_mid_files() {
+        let dir = std::env::temp_dir().join("maac_arranger_stale_cleanup_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fresh_mid = dir.join("fresh.mid");
+        let other_txt = dir.join("keep.txt");
+        std::fs::write(&fresh_mid, b"MThd").unwrap();
+        std::fs::write(&other_txt, b"keep").unwrap();
+
+        // With a 1-hour threshold, fresh .mid is preserved.
+        cleanup_stale_drag_files_in(&dir, Duration::from_secs(3600));
+        assert!(fresh_mid.is_file());
+        assert!(other_txt.is_file());
+
+        // With a zero threshold, .mid is cleaned up while non-.mid stays untouched.
+        cleanup_stale_drag_files_in(&dir, Duration::ZERO);
+        assert!(!fresh_mid.exists());
+        assert!(other_txt.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

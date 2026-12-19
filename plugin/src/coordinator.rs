@@ -6,7 +6,7 @@
 //! - Runs local CLI AI agents (`claude`/`agy`/`codex`/`gemini`), diffs edits, checks
 //!   the Melody Preservation Guard, and drives instant zero-stop A/B review.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -177,6 +177,9 @@ pub struct SharedAudioMetrics {
     /// across in-place `BackgroundSession::update` reloads.
     pub effective_bpm_bits: AtomicU64,
     pub total_frames: AtomicU64,
+    /// Local beat clock used when MIDI capture is armed while DAW transport is stopped.
+    capture_local_beat_bits: AtomicU64,
+    capture_clock_active: AtomicBool,
 }
 
 impl Default for SharedAudioMetrics {
@@ -190,11 +193,69 @@ impl Default for SharedAudioMetrics {
             peak_r_bits: AtomicU32::new(0),
             effective_bpm_bits: AtomicU64::new(120.0f64.to_bits()),
             total_frames: AtomicU64::new(0),
+            capture_local_beat_bits: AtomicU64::new(0.0f64.to_bits()),
+            capture_clock_active: AtomicBool::new(false),
         }
     }
 }
 
 impl SharedAudioMetrics {
+    pub fn reset_capture_clock(&self) {
+        self.capture_clock_active.store(false, Ordering::Relaxed);
+        self.capture_local_beat_bits
+            .store(0.0f64.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Compute the block start beat for live MIDI capture.
+    ///
+    /// While DAW transport is running, stamps use the host transport beat and
+    /// keep the local clock synced to `transport_block_start_q + block_beats`.
+    /// While DAW transport is stopped (`!playing`), advances a monotonic local
+    /// capture beat clock (`block_beats = num_samples * active_bpm / (60 * sr)`)
+    /// so notes played with transport stopped keep real rhythmic spacing instead
+    /// of collapsing onto a single frozen timestamp.
+    pub fn next_capture_block_start_q(
+        &self,
+        capture_armed: bool,
+        playing: bool,
+        transport_block_start_q: f64,
+        block_beats: f64,
+    ) -> f64 {
+        let transport_q = if transport_block_start_q.is_finite() && transport_block_start_q >= 0.0 {
+            transport_block_start_q
+        } else {
+            0.0
+        };
+        if !capture_armed {
+            self.capture_clock_active.store(false, Ordering::Relaxed);
+            return transport_q;
+        }
+        let step_q = if block_beats.is_finite() && block_beats > 0.0 {
+            block_beats
+        } else {
+            0.0
+        };
+        if playing {
+            self.capture_local_beat_bits
+                .store((transport_q + step_q).to_bits(), Ordering::Relaxed);
+            self.capture_clock_active.store(true, Ordering::Relaxed);
+            transport_q
+        } else {
+            let start_q = if self.capture_clock_active.swap(true, Ordering::Relaxed) {
+                let prev = f64::from_bits(self.capture_local_beat_bits.load(Ordering::Relaxed));
+                if prev.is_finite() && prev >= 0.0 {
+                    prev
+                } else {
+                    transport_q
+                }
+            } else {
+                transport_q
+            };
+            self.capture_local_beat_bits
+                .store((start_q + step_q).to_bits(), Ordering::Relaxed);
+            start_q
+        }
+    }
     pub fn host_bpm(&self) -> f64 {
         let v = f64::from_bits(self.host_bpm_bits.load(Ordering::Relaxed));
         if v.is_finite() && (20.0..=360.0).contains(&v) {
@@ -246,6 +307,7 @@ impl PluginCoordinator {
         if std::env::var_os("NIH_LOG").is_none() {
             log::set_max_level(log::LevelFilter::Warn);
         }
+        crate::drag_out::cleanup_stale_drag_files(Duration::from_secs(3600));
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let metrics = Arc::new(SharedAudioMetrics::default());
         let playback_mailbox = Arc::new(PlaybackMailbox::new());
@@ -388,11 +450,14 @@ impl PluginCoordinator {
             .and_then(|g| g.clone())
             .ok_or_else(|| "no compiled score loaded".to_string())?;
         let snap = self.snapshot();
-        let mut overrides: BTreeMap<String, u8> = BTreeMap::new();
+        let mut overrides: BTreeMap<String, Option<u8>> = BTreeMap::new();
         for tr in &score.tracks {
-            if let Some(ch) = snap.session.channel_for_track(tr) {
-                overrides.insert(tr.name.clone(), ch);
-            }
+            let ch = if track_filter.is_none() && !snap.session.is_track_audible(&tr.name) {
+                None
+            } else {
+                snap.session.channel_for_track(tr)
+            };
+            overrides.insert(tr.name.clone(), ch);
         }
         let summary = export_score_to_midi_full(
             &score,
@@ -402,16 +467,22 @@ impl PluginCoordinator {
             Some(&snap.session.track_articulations),
             &snap.session.custom_articulation_maps,
         )?;
-        let dir = std::env::temp_dir().join("maac-arranger-drag");
+        let dir = crate::drag_out::drag_temp_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create drag temp dir: {e}"))?;
+        let pid = std::process::id();
+        let seq = crate::drag_out::next_drag_file_seq();
+        if seq.is_multiple_of(32) {
+            crate::drag_out::cleanup_stale_drag_files(Duration::from_secs(3600));
+        }
         let safe_title = sanitize_filename(&score.title);
         let file_name = match track_filter {
-            Some(tr) => format!("{safe_title}-{}.mid", sanitize_filename(tr)),
-            None => format!("{safe_title}-all.mid"),
+            Some(tr) => format!("{safe_title}-{}-p{pid}-{seq}.mid", sanitize_filename(tr)),
+            None => format!("{safe_title}-all-p{pid}-{seq}.mid"),
         };
         let path = dir.join(file_name);
         std::fs::write(&path, &summary.bytes)
             .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        crate::drag_out::record_drag_out_path(&path);
         Ok(path)
     }
 }
@@ -425,6 +496,13 @@ impl Drop for PluginCoordinator {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProjectOverridePolicy {
+    Preserve,
+    ResetIfDifferentPath,
+    AlwaysReset,
 }
 
 struct AbReviewActive {
@@ -455,18 +533,21 @@ struct WorkerState {
     active_track_previews: Arc<Vec<TrackClipPreview>>,
     bg_session: Option<BackgroundSession>,
     watcher: Option<ProjectWatcher>,
-    watcher_root: Option<PathBuf>,
+    watcher_scope: Option<(PathBuf, Vec<PathBuf>)>,
     using_embedded_snapshot: bool,
     generation: u64,
 
     // Debounce state for file watching & host BPM changes.
     pending_disk_reload: Option<Instant>,
     suppress_watch_until: Option<Instant>,
-    last_file_stamp: Option<(Option<SystemTime>, u64)>,
+    last_file_stamps: BTreeMap<PathBuf, Option<(Option<SystemTime>, u64)>>,
     last_stat_poll: Instant,
     last_compiled_follow: bool,
     last_compiled_host_bpm: f64,
     pending_bpm_change: Option<(f64, Instant)>,
+    last_playback_rate_hz: Option<u32>,
+    last_playback_channels: Option<usize>,
+    last_muted_nodes: HashSet<String>,
 
     // Capture & A/B & AI state.
     capture_assembler: CaptureAssembler,
@@ -512,16 +593,19 @@ impl WorkerState {
             active_track_previews: Arc::new(Vec::new()),
             bg_session: None,
             watcher: None,
-            watcher_root: None,
+            watcher_scope: None,
             using_embedded_snapshot: false,
             generation: 0,
             pending_disk_reload: None,
             suppress_watch_until: None,
-            last_file_stamp: None,
+            last_file_stamps: BTreeMap::new(),
             last_stat_poll: Instant::now(),
             last_compiled_follow: true,
             last_compiled_host_bpm: 120.0,
             pending_bpm_change: None,
+            last_playback_rate_hz: None,
+            last_playback_channels: None,
+            last_muted_nodes: HashSet::new(),
             capture_assembler: CaptureAssembler::default(),
             ab_review: None,
             ai_running: false,
@@ -592,23 +676,19 @@ impl WorkerState {
             }
             // Lightweight metadata fallback (every 400 ms) so live reloads still
             // work reliably on DAW-sandboxed hosts or filesystems where FSEvents/
-            // inotify drops notifications.
+            // inotify drops notifications — checks ALL watched local `.maac`
+            // modules, assets, and the `.maac-artic.json` sidecar.
             if !suppressed
                 && !self.using_embedded_snapshot
                 && self.pending_disk_reload.is_none()
                 && self.last_stat_poll.elapsed() >= Duration::from_millis(400)
             {
                 self.last_stat_poll = Instant::now();
-                if let Some(entry_path) = self
-                    .active_score
-                    .as_ref()
-                    .map(|s| s.entry_path.clone())
-                    .or_else(|| self.session_state.entry_path.clone())
-                {
-                    if let Some(stamp) = file_stamp(&entry_path) {
-                        if self.last_file_stamp != Some(stamp) {
-                            self.pending_disk_reload = Some(Instant::now());
-                        }
+                let watched = self.watched_paths_for_polling();
+                if !watched.is_empty() {
+                    let stamps = collect_file_stamps(&watched);
+                    if stamps != self.last_file_stamps {
+                        self.pending_disk_reload = Some(Instant::now());
                     }
                 }
             }
@@ -704,11 +784,19 @@ impl WorkerState {
                 self.session_state = st.clone();
                 if let Some(path) = st.entry_path.clone() {
                     if path.is_file() {
-                        self.open_disk_file(path);
+                        self.open_disk_file(path, ProjectOverridePolicy::Preserve);
                         return;
                     }
                 }
                 if let Some(src) = st.source_snapshot.clone() {
+                    self.watcher = None;
+                    self.watcher_scope = None;
+                    self.ab_review = None;
+                    self.compile_error = None;
+                    self.pending_disk_reload = None;
+                    self.pending_bpm_change = None;
+                    self.last_file_stamps.clear();
+
                     let title = st
                         .source_title
                         .clone()
@@ -729,6 +817,8 @@ impl WorkerState {
                     {
                         Ok(score) => {
                             self.using_embedded_snapshot = true;
+                            self.last_compiled_follow = bpm_override.is_some();
+                            self.last_compiled_host_bpm = self.metrics.host_bpm();
                             self.install_score(score, true, false);
                             self.status_badge = "SNAPSHOT".into();
                             self.status_message =
@@ -736,13 +826,24 @@ impl WorkerState {
                                     .into();
                         }
                         Err(err) => {
+                            self.clear_active_project();
                             self.compile_error = Some(err);
                             self.status_badge = "ERROR".into();
+                            self.status_message = "Failed to compile embedded DAW snapshot.".into();
                         }
+                    }
+                } else {
+                    self.clear_active_project();
+                    if st.entry_path.is_some() {
+                        self.status_message =
+                            "Restored .maac file not found on disk and no embedded snapshot available."
+                                .into();
                     }
                 }
             }
-            CoordinatorCmd::OpenFile(path) => self.open_disk_file(path),
+            CoordinatorCmd::OpenFile(path) => {
+                self.open_disk_file(path, ProjectOverridePolicy::ResetIfDifferentPath);
+            }
             CoordinatorCmd::NewStarterFile(path) => {
                 let title = path
                     .file_stem()
@@ -753,7 +854,7 @@ impl WorkerState {
                 self.suppress_watch_until = Some(Instant::now() + Duration::from_millis(600));
                 match std::fs::write(&path, &src) {
                     Ok(()) => {
-                        self.open_disk_file(path);
+                        self.open_disk_file(path, ProjectOverridePolicy::AlwaysReset);
                         self.status_message = format!("Created starter .maac at {bpm:.0} BPM.");
                     }
                     Err(e) => {
@@ -842,6 +943,7 @@ impl WorkerState {
             }
             CoordinatorCmd::StartCapture => {
                 self.capture_assembler.reset();
+                self.metrics.reset_capture_clock();
                 self.capture_bridge.start();
                 self.status_badge = "REC".into();
                 self.status_message =
@@ -902,14 +1004,33 @@ impl WorkerState {
             }
             CoordinatorCmd::RejectAb => {
                 if let Some(ab) = self.ab_review.take() {
-                    let before_src = ab.before.authored_source().to_owned();
-                    let entry = ab.before.entry_path.clone();
-                    self.suppress_watch_until = Some(Instant::now() + Duration::from_millis(600));
-                    if let Err(e) = std::fs::write(&entry, &before_src) {
-                        self.compile_error =
-                            Some(format!("Failed to restore {}: {e}", entry.display()));
+                    if self.can_write_score_to_disk(&ab.before) {
+                        self.suppress_watch_until =
+                            Some(Instant::now() + Duration::from_millis(600));
+                        let entry = ab.before.entry_path.clone();
+                        let before_src = ab.before.authored_source().to_owned();
+                        if let Err(e) = std::fs::write(&entry, &before_src) {
+                            self.compile_error =
+                                Some(format!("Failed to restore {}: {e}", entry.display()));
+                        }
+                        for (rel, content) in &ab.before.authored_bundle.sources {
+                            if rel == &ab.before.authored_bundle.entry {
+                                continue;
+                            }
+                            if ab.after.authored_bundle.sources.get(rel) != Some(content) {
+                                let target = ab.before.project_root.join(rel);
+                                if let Err(e) = std::fs::write(&target, content) {
+                                    self.compile_error = Some(format!(
+                                        "Failed to restore {}: {e}",
+                                        target.display()
+                                    ));
+                                }
+                            }
+                        }
+                        self.last_file_stamps =
+                            collect_file_stamps(&ab.before.watched_local_paths());
+                        self.ensure_watcher_for_score(&ab.before);
                     }
-                    self.last_file_stamp = file_stamp(&entry);
                     self.install_score(ab.before, false, false);
                     self.status_badge = "EXACT".into();
                     self.status_message = "Reverted to A: Before.".into();
@@ -951,41 +1072,127 @@ impl WorkerState {
         }
     }
 
-    fn open_disk_file(&mut self, path: PathBuf) {
+    fn clear_active_project(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        let gen = self.generation;
+
+        // Publish a 0-frame silent handle before dropping `bg_session` so the
+        // audio thread retires the previous `Playback` and fades cleanly to 0.
+        if let Some(session) = &self.bg_session {
+            let cfg = PlaybackConfig {
+                lead_frames: 64,
+                chunk_frames: 64,
+                preview_preroll_frames: 0,
+                approximate_start: true,
+                render_threads: Some(1),
+                ..Default::default()
+            };
+            if let Ok(playback) = session.play(0, cfg) {
+                if let Some(score) = &self.active_score {
+                    let all_muted: HashSet<String> =
+                        score.tracks.iter().map(|t| t.name.clone()).collect();
+                    playback.set_muted_nodes(all_muted);
+                }
+                self.playback_mailbox.publish(PlaybackHandle {
+                    playback,
+                    score_rate_hz: 48_000.0,
+                    total_frames: 0,
+                    effective_bpm: 120.0,
+                    generation: gen,
+                });
+            }
+        }
+        self.bg_session = None;
+        self.active_score = None;
+        self.active_track_previews = Arc::new(Vec::new());
+        if let Ok(mut export_slot) = self.active_score_for_export.lock() {
+            *export_slot = None;
+        }
+        if let Ok(mut slot) = self.midi_timeline.lock() {
+            *slot = Some(Arc::new(MidiTimeline {
+                generation: gen,
+                ..MidiTimeline::default()
+            }));
+        }
+        self.metrics.total_frames.store(0, Ordering::Relaxed);
+        self.watcher = None;
+        self.watcher_scope = None;
+        self.using_embedded_snapshot = false;
+        self.pending_disk_reload = None;
+        self.pending_bpm_change = None;
+        self.last_file_stamps.clear();
+        self.last_playback_rate_hz = None;
+        self.last_playback_channels = None;
+        self.last_muted_nodes.clear();
+        self.ab_review = None;
+        self.compile_error = None;
+        self.capture_bridge.stop();
+        self.capture_assembler.reset();
+        self.metrics.reset_capture_clock();
+        self.status_badge = "IDLE".into();
+        self.status_message = "Open a .maac file, click New, or drop a .mid file to start.".into();
+    }
+
+    fn can_write_score_to_disk(&self, score: &CompiledScore) -> bool {
+        !self.using_embedded_snapshot
+            && score.entry_path.is_absolute()
+            && score.entry_path.is_file()
+    }
+
+    fn watched_paths_for_polling(&self) -> Vec<PathBuf> {
+        if let Some(score) = &self.active_score {
+            return score.watched_local_paths();
+        }
+        let Some(entry_path) = &self.session_state.entry_path else {
+            return Vec::new();
+        };
+        let mut paths = vec![entry_path.clone()];
+        if let (Some(parent), Some(stem)) = (
+            entry_path.parent(),
+            entry_path.file_stem().and_then(|s| s.to_str()),
+        ) {
+            paths.push(parent.join(format!("{stem}.maac-artic.json")));
+        }
+        paths
+    }
+
+    fn open_disk_file(&mut self, path: PathBuf, override_policy: ProjectOverridePolicy) {
         let bpm_override = self.current_bpm_override();
         match load_and_compile_score(&path, bpm_override) {
             Ok(score) => {
+                let should_reset_overrides = match override_policy {
+                    ProjectOverridePolicy::Preserve => false,
+                    ProjectOverridePolicy::AlwaysReset => true,
+                    ProjectOverridePolicy::ResetIfDifferentPath => {
+                        let prev_canon = self
+                            .active_score
+                            .as_ref()
+                            .map(|s| s.entry_path.clone())
+                            .or_else(|| self.session_state.entry_path.clone())
+                            .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+                        self.using_embedded_snapshot
+                            || prev_canon.as_ref() != Some(&score.entry_path)
+                    }
+                };
+                if should_reset_overrides {
+                    self.session_state.muted_tracks.clear();
+                    self.session_state.solo_tracks.clear();
+                    self.session_state.track_channels.clear();
+                    self.session_state.track_articulations.clear();
+                    self.session_state.protected_melody = None;
+                }
+
                 self.using_embedded_snapshot = false;
                 self.ab_review = None;
                 self.compile_error = None;
+                self.pending_disk_reload = None;
+                self.pending_bpm_change = None;
                 self.session_state.entry_path = Some(score.entry_path.clone());
                 self.session_state.source_title = Some(score.title.clone());
                 let mut sidecar_note: Option<String> = None;
                 if let Some(sidecar_path) = sidecar_articulation_path(&score.entry_path) {
                     if let Ok(file) = ArticulationMapFile::load_from_path(&sidecar_path) {
-                        let track_bindings = file.track_bindings();
-                        for custom in file.maps {
-                            if let Some(existing) = self
-                                .session_state
-                                .custom_articulation_maps
-                                .iter_mut()
-                                .find(|m| m.id.eq_ignore_ascii_case(&custom.id))
-                            {
-                                *existing = custom;
-                            } else {
-                                self.session_state.custom_articulation_maps.push(custom);
-                            }
-                        }
-                        let mut applied = 0usize;
-                        for (tr, b) in track_bindings {
-                            self.session_state
-                                .track_articulations
-                                .entry(tr)
-                                .or_insert_with(|| {
-                                    applied += 1;
-                                    b
-                                });
-                        }
+                        let applied = self.apply_articulation_map_file(file, false);
                         if applied > 0 {
                             sidecar_note = Some(format!(" + {applied} artic maps"));
                         }
@@ -993,8 +1200,8 @@ impl WorkerState {
                 }
                 self.last_compiled_follow = bpm_override.is_some();
                 self.last_compiled_host_bpm = self.metrics.host_bpm();
-                self.last_file_stamp = file_stamp(&score.entry_path);
-                self.ensure_watcher(&score.project_root);
+                self.last_file_stamps = collect_file_stamps(&score.watched_local_paths());
+                self.ensure_watcher_for_score(&score);
                 self.install_score(score, true, true);
                 self.status_badge = if bpm_override.is_some() {
                     "SYNC".into()
@@ -1017,7 +1224,46 @@ impl WorkerState {
         }
     }
 
+    fn apply_articulation_map_file(
+        &mut self,
+        file: ArticulationMapFile,
+        overwrite_bindings: bool,
+    ) -> usize {
+        let track_bindings = file.track_bindings();
+        for custom in file.maps {
+            if let Some(existing) = self
+                .session_state
+                .custom_articulation_maps
+                .iter_mut()
+                .find(|m| m.id.eq_ignore_ascii_case(&custom.id))
+            {
+                *existing = custom;
+            } else {
+                self.session_state.custom_articulation_maps.push(custom);
+            }
+        }
+        let mut applied = 0usize;
+        for (tr, b) in track_bindings {
+            if overwrite_bindings {
+                self.session_state.track_articulations.insert(tr, b);
+                applied += 1;
+            } else {
+                self.session_state
+                    .track_articulations
+                    .entry(tr)
+                    .or_insert_with(|| {
+                        applied += 1;
+                        b
+                    });
+            }
+        }
+        applied
+    }
+
     fn import_midi_file(&mut self, mid_path: PathBuf) {
+        if crate::drag_out::is_own_drag_out_path(&mid_path) {
+            return;
+        }
         let bytes = match std::fs::read(&mid_path) {
             Ok(b) => b,
             Err(e) => {
@@ -1040,7 +1286,7 @@ impl WorkerState {
                     self.status_badge = "ERROR".into();
                     return;
                 }
-                self.open_disk_file(out_maac);
+                self.open_disk_file(out_maac, ProjectOverridePolicy::AlwaysReset);
                 self.status_message = format!(
                     "Imported MIDI ({} tracks, {} notes @ {:.0} BPM) -> .maac",
                     res.track_count, res.note_count, res.bpm
@@ -1065,39 +1311,90 @@ impl WorkerState {
         if !entry_path.is_file() {
             return;
         }
+        let sidecar_changed = sidecar_articulation_path(&entry_path).is_some_and(|sidecar_path| {
+            let cur = file_stamp(&sidecar_path);
+            let prev = self.last_file_stamps.get(&sidecar_path).copied().flatten();
+            cur != prev
+        });
+        let had_compile_error = self.compile_error.is_some();
         let bpm_override = self.current_bpm_override();
         let prev = self.active_score.clone();
         match load_and_compile_score(&entry_path, bpm_override) {
             Ok(next) => {
                 self.compile_error = None;
                 self.using_embedded_snapshot = false;
-                self.last_file_stamp = file_stamp(&next.entry_path);
-                if let Some(before) = prev {
-                    if before.authored_source() == next.authored_source() {
-                        return;
+                let mut sidecar_reloaded = false;
+                if sidecar_changed {
+                    if let Some(sidecar_path) = sidecar_articulation_path(&next.entry_path) {
+                        if let Ok(file) = ArticulationMapFile::load_from_path(&sidecar_path) {
+                            self.apply_articulation_map_file(file, true);
+                            sidecar_reloaded = true;
+                        }
                     }
-                    if trigger_ab_if_changed {
-                        let diff =
-                            compute_line_diff(before.authored_source(), next.authored_source(), 2);
-                        let melody_guard = self
-                            .session_state
-                            .protected_melody
-                            .as_ref()
-                            .map(|(n, p)| check_melody_guard(&before, &next, n, p))
-                            .unwrap_or(MelodyGuardStatus::Intact);
-                        let summary = format!("+{} / -{} lines", diff.added, diff.removed);
-                        self.ab_review = Some(AbReviewActive {
-                            before,
-                            after: next.clone(),
-                            showing_after: true,
-                            diff,
-                            melody_guard,
-                            summary,
-                        });
+                }
+                self.last_file_stamps = collect_file_stamps(&next.watched_local_paths());
+                self.ensure_watcher_for_score(&next);
+
+                let latest_disk = self
+                    .ab_review
+                    .as_ref()
+                    .map(|ab| &ab.after)
+                    .or(prev.as_ref());
+                let bundle_changed =
+                    latest_disk.is_none_or(|cur| cur.authored_bundle_differs_from(&next));
+
+                if !bundle_changed {
+                    if sidecar_reloaded {
+                        self.refresh_routing_and_persist();
                         self.status_message =
-                            "Detected live .maac edit — A/B review ready (zero-stop reload)."
-                                .into();
+                            "Reloaded articulation sidecar (.maac-artic.json).".into();
                     }
+                    if had_compile_error {
+                        self.status_badge = if bpm_override.is_some() {
+                            "SYNC".into()
+                        } else {
+                            "EXACT".into()
+                        };
+                        if !sidecar_reloaded {
+                            self.status_message = "Reloaded .maac cleanly.".into();
+                        }
+                    }
+                    return;
+                }
+
+                if trigger_ab_if_changed {
+                    // Preserve the original A/B baseline when a second reload fires
+                    // while an A/B review is already open!
+                    let baseline = self.ab_review.as_ref().map(|ab| ab.before.clone()).or(prev);
+                    if let Some(before) = baseline {
+                        if !before.authored_bundle_differs_from(&next) {
+                            self.ab_review = None;
+                            self.status_message =
+                                "Disk .maac matches original A: Before — cleared A/B review."
+                                    .into();
+                        } else {
+                            let (diff, summary) = compute_bundle_diff(&before, &next);
+                            let melody_guard = self
+                                .session_state
+                                .protected_melody
+                                .as_ref()
+                                .map(|(n, p)| check_melody_guard(&before, &next, n, p))
+                                .unwrap_or(MelodyGuardStatus::Intact);
+                            self.ab_review = Some(AbReviewActive {
+                                before,
+                                after: next.clone(),
+                                showing_after: true,
+                                diff,
+                                melody_guard,
+                                summary,
+                            });
+                            self.status_message =
+                                "Detected live .maac edit — A/B review ready (zero-stop reload)."
+                                    .into();
+                        }
+                    }
+                } else {
+                    self.ab_review = None;
                 }
                 self.install_score(next, false, true);
                 self.status_badge = if bpm_override.is_some() {
@@ -1119,6 +1416,17 @@ impl WorkerState {
         let Some(score) = self.active_score.clone() else {
             return;
         };
+        if !self.can_write_score_to_disk(&score) {
+            self.status_badge = if self.using_embedded_snapshot {
+                "SNAPSHOT".into()
+            } else {
+                "IDLE".into()
+            };
+            self.status_message =
+                "Playing embedded DAW snapshot — open or save a .maac file on disk before syncing BPM."
+                    .into();
+            return;
+        }
         let host_bpm = self.metrics.host_bpm();
         match sync_bpm_to_source(&score.authored_bundle, host_bpm, &score.limits) {
             Ok(updated_src) => {
@@ -1143,13 +1451,20 @@ impl WorkerState {
 
     fn finish_capture_and_save(&mut self) {
         self.capture_bridge.stop();
+        self.metrics.reset_capture_clock();
         let mut raw = Vec::new();
         self.capture_bridge.drain_into(&mut raw);
         self.capture_assembler.feed(&raw);
         let captured = self.capture_assembler.finish();
 
         if captured.is_empty() {
-            self.status_badge = "EXACT".into();
+            self.status_badge = if self.using_embedded_snapshot {
+                "SNAPSHOT".into()
+            } else if self.active_score.is_some() {
+                "EXACT".into()
+            } else {
+                "IDLE".into()
+            };
             self.status_message = "Capture stopped (no MIDI notes received).".into();
             return;
         }
@@ -1161,12 +1476,23 @@ impl WorkerState {
             let path = dir.join("captured_idea.maac");
             let src = create_starter_project_source("captured_idea", self.metrics.host_bpm());
             let _ = std::fs::write(&path, src);
-            self.open_disk_file(path);
+            self.open_disk_file(path, ProjectOverridePolicy::AlwaysReset);
         }
 
         let Some(score) = self.active_score.clone() else {
             return;
         };
+        if !self.can_write_score_to_disk(&score) {
+            self.status_badge = if self.using_embedded_snapshot {
+                "SNAPSHOT".into()
+            } else {
+                "ERROR".into()
+            };
+            self.status_message =
+                "Playing embedded DAW snapshot — open or save a .maac file on disk before saving captured MIDI."
+                    .into();
+            return;
+        }
 
         let grid = self.session_state.capture_grid_subdiv;
         match insert_captured_melody_into_source(
@@ -1208,7 +1534,7 @@ impl WorkerState {
             self.status_message = "Open or create a .maac file before running AI.".into();
             return;
         };
-        if self.using_embedded_snapshot || !score.entry_path.is_file() {
+        if !self.can_write_score_to_disk(&score) {
             self.status_message =
                 "Save or open a disk .maac file so the AI CLI agent can edit it.".into();
             return;
@@ -1263,18 +1589,20 @@ impl WorkerState {
         }
     }
 
-    fn ensure_watcher(&mut self, project_root: &Path) {
-        if self.watcher_root.as_deref() == Some(project_root) && self.watcher.is_some() {
+    fn ensure_watcher_for_score(&mut self, score: &CompiledScore) {
+        let watched_files = score.watched_local_paths();
+        let scope = (score.project_root.clone(), watched_files.clone());
+        if self.watcher_scope.as_ref() == Some(&scope) && self.watcher.is_some() {
             return;
         }
-        match ProjectWatcher::watch(project_root) {
+        match ProjectWatcher::watch_scoped(&score.project_root, &watched_files) {
             Ok(w) => {
                 self.watcher = Some(w);
-                self.watcher_root = Some(project_root.to_path_buf());
+                self.watcher_scope = Some(scope);
             }
             Err(_) => {
                 self.watcher = None;
-                self.watcher_root = None;
+                self.watcher_scope = None;
             }
         }
     }
@@ -1294,11 +1622,35 @@ impl WorkerState {
             .store(score.total_frames, Ordering::Relaxed);
 
         let muted_nodes = self.session_state.effective_muted_nodes(&score.tracks);
+        let format_changed = self.last_playback_rate_hz != Some(score.sample_rate_hz)
+            || self.last_playback_channels != Some(score.channels);
+        let muted_changed = self.last_muted_nodes != muted_nodes;
 
-        let can_update_in_place = !rebuild_session && self.bg_session.is_some();
+        let can_update_in_place = !rebuild_session && self.bg_session.is_some() && !format_changed;
         if can_update_in_place {
             if let Some(session) = &self.bg_session {
                 session.update(&score.plan);
+                if muted_changed {
+                    let cfg = PlaybackConfig {
+                        lead_frames: 32_768,
+                        chunk_frames: 1_024,
+                        preview_preroll_frames: 12_000,
+                        approximate_start: true,
+                        render_threads: Some(2),
+                        ..Default::default()
+                    };
+                    if let Ok(playback) = session.play(0, cfg) {
+                        playback.set_muted_nodes(muted_nodes.clone());
+                        self.playback_mailbox.publish(PlaybackHandle {
+                            playback,
+                            score_rate_hz: f64::from(score.sample_rate_hz),
+                            total_frames: score.total_frames,
+                            effective_bpm: score.effective_bpm,
+                            generation: gen,
+                        });
+                        self.last_muted_nodes = muted_nodes;
+                    }
+                }
             }
         } else {
             let mut policy = SessionPolicy::new(48_000 * 4);
@@ -1316,7 +1668,7 @@ impl WorkerState {
                     match session.play(0, cfg) {
                         Ok(playback) => {
                             if !muted_nodes.is_empty() {
-                                playback.set_muted_nodes(muted_nodes);
+                                playback.set_muted_nodes(muted_nodes.clone());
                             }
                             self.playback_mailbox.publish(PlaybackHandle {
                                 playback,
@@ -1326,6 +1678,9 @@ impl WorkerState {
                                 generation: gen,
                             });
                             self.bg_session = Some(session);
+                            self.last_playback_rate_hz = Some(score.sample_rate_hz);
+                            self.last_playback_channels = Some(score.channels);
+                            self.last_muted_nodes = muted_nodes;
                         }
                         Err(e) => {
                             self.compile_error = Some(format!("Audio playback init error: {e}"));
@@ -1366,27 +1721,31 @@ impl WorkerState {
                 self.generation,
             ));
             self.publish_timeline(timeline);
-            // Rebuild `Playback` with updated live muted nodes (takes <2 ms and
-            // seamlessly hands off to audio thread on the next block!).
-            if let Some(session) = &self.bg_session {
-                let cfg = PlaybackConfig {
-                    lead_frames: 32_768,
-                    chunk_frames: 1_024,
-                    preview_preroll_frames: 12_000,
-                    approximate_start: true,
-                    render_threads: Some(2),
-                    ..Default::default()
-                };
-                if let Ok(playback) = session.play(0, cfg) {
-                    playback
-                        .set_muted_nodes(self.session_state.effective_muted_nodes(&score.tracks));
-                    self.playback_mailbox.publish(PlaybackHandle {
-                        playback,
-                        score_rate_hz: f64::from(score.sample_rate_hz),
-                        total_frames: score.total_frames,
-                        effective_bpm: score.effective_bpm,
-                        generation: self.generation,
-                    });
+            // Only rebuild `Playback` when the effective muted node set actually
+            // changed (MIDI channel/articulation/expression changes only affect
+            // `MidiTimeline` and shouldn't interrupt audio preview!).
+            let muted = self.session_state.effective_muted_nodes(&score.tracks);
+            if muted != self.last_muted_nodes {
+                if let Some(session) = &self.bg_session {
+                    let cfg = PlaybackConfig {
+                        lead_frames: 32_768,
+                        chunk_frames: 1_024,
+                        preview_preroll_frames: 12_000,
+                        approximate_start: true,
+                        render_threads: Some(2),
+                        ..Default::default()
+                    };
+                    if let Ok(playback) = session.play(0, cfg) {
+                        playback.set_muted_nodes(muted.clone());
+                        self.playback_mailbox.publish(PlaybackHandle {
+                            playback,
+                            score_rate_hz: f64::from(score.sample_rate_hz),
+                            total_frames: score.total_frames,
+                            effective_bpm: score.effective_bpm,
+                            generation: self.generation,
+                        });
+                        self.last_muted_nodes = muted;
+                    }
                 }
             }
         }
@@ -1505,6 +1864,66 @@ fn file_stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
     Some((meta.modified().ok(), meta.len()))
 }
 
+fn collect_file_stamps(paths: &[PathBuf]) -> BTreeMap<PathBuf, Option<(Option<SystemTime>, u64)>> {
+    paths.iter().map(|p| (p.clone(), file_stamp(p))).collect()
+}
+
+fn compute_bundle_diff(before: &CompiledScore, after: &CompiledScore) -> (DiffSummary, String) {
+    let mut non_entry_changed = false;
+    let mut keys: Vec<&String> = before
+        .authored_bundle
+        .sources
+        .keys()
+        .chain(after.authored_bundle.sources.keys())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    for k in &keys {
+        if *k == &before.authored_bundle.entry && *k == &after.authored_bundle.entry {
+            continue;
+        }
+        if before.authored_bundle.sources.get(*k) != after.authored_bundle.sources.get(*k) {
+            non_entry_changed = true;
+            break;
+        }
+    }
+
+    if !non_entry_changed {
+        if before.authored_source() != after.authored_source() {
+            let diff = compute_line_diff(before.authored_source(), after.authored_source(), 2);
+            let summary = format!("+{} / -{} lines", diff.added, diff.removed);
+            return (diff, summary);
+        }
+        let diff = compute_line_diff("", "", 0);
+        return (diff, "assets updated".into());
+    }
+
+    let mut before_joined = String::new();
+    let mut after_joined = String::new();
+    for k in keys {
+        let b_src = before
+            .authored_bundle
+            .sources
+            .get(k)
+            .map(String::as_str)
+            .unwrap_or("");
+        let a_src = after
+            .authored_bundle
+            .sources
+            .get(k)
+            .map(String::as_str)
+            .unwrap_or("");
+        if b_src == a_src {
+            continue;
+        }
+        before_joined.push_str(&format!("// --- {k} ---\n{b_src}\n"));
+        after_joined.push_str(&format!("// --- {k} ---\n{a_src}\n"));
+    }
+    let diff = compute_line_diff(&before_joined, &after_joined, 2);
+    let summary = format!("+{} / -{} lines", diff.added, diff.removed);
+    (diff, summary)
+}
+
 fn sanitize_filename(name: &str) -> String {
     let s: String = name
         .chars()
@@ -1526,6 +1945,31 @@ fn sanitize_filename(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio_engine::AudioPreviewEngine;
+    use crate::midi_out::MidiOutScheduler;
+    use maac_workbench::midi::parse_smf;
+
+    /// Serialize heavy `PluginCoordinator` integration tests so they don't spawn
+    /// dozens of simultaneous DSP render threads and starve audio-buffer timeouts
+    /// in sibling tests.
+    static COORD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_coord_test() -> std::sync::MutexGuard<'static, ()> {
+        COORD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn wait_until<F: Fn() -> bool>(timeout: Duration, cond: F) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        cond()
+    }
 
     #[test]
     fn build_track_clip_previews_handles_notes_at_score_end_without_panicking() {
@@ -1543,5 +1987,606 @@ mod tests {
                 assert!(n.end_frac >= n.start_frac);
             }
         }
+    }
+
+    #[test]
+    fn drag_out_unique_temp_paths_off_channel_exclusion_and_self_import_guard() {
+        let _guard = lock_coord_test();
+        let tmp = std::env::temp_dir().join("maac_arranger_drag_guard_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let entry = tmp.join("drag_demo.maac");
+        std::fs::write(&entry, create_starter_project_source("drag_demo", 120.0)).unwrap();
+
+        let slot = Arc::new(PersistedSessionSlot::new());
+        let coord = PluginCoordinator::start(Arc::clone(&slot));
+        coord.send(CoordinatorCmd::OpenFile(entry.clone()));
+        assert!(wait_until(Duration::from_secs(5), || {
+            coord.snapshot().generation >= 1 && coord.snapshot().tracks.len() == 2
+        }));
+
+        // 1. Consecutive drags must produce distinct unique temp file paths.
+        let p1 = coord.export_midi_to_temp(None).expect("export drag 1");
+        let p2 = coord.export_midi_to_temp(None).expect("export drag 2");
+        assert_ne!(p1, p2, "consecutive drag-out files must not collide");
+        assert!(p1.is_file() && p2.is_file());
+        assert!(crate::drag_out::is_own_drag_out_path(&p1));
+        assert!(crate::drag_out::is_own_drag_out_path(&p2));
+
+        // 2. Dropping our own drag-out temp .mid back into ImportMidiFile must be ignored!
+        let before_entry = coord.snapshot().entry_path.clone();
+        let before_gen = coord.snapshot().generation;
+        coord.send(CoordinatorCmd::ImportMidiFile(p1.clone()));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(coord.snapshot().entry_path, before_entry);
+        assert_eq!(coord.snapshot().generation, before_gen);
+        assert!(
+            !p1.with_extension("maac").exists(),
+            "self-import guard must not write .maac into drag temp dir"
+        );
+
+        // 3. Setting `drums` MIDI channel to OFF (`None`) must exclude it from drag-out export.
+        coord.send(CoordinatorCmd::SetTrackChannel("drums".into(), None));
+        assert!(wait_until(Duration::from_secs(10), || {
+            coord.snapshot().generation > before_gen
+        }));
+        let filtered_mid = coord
+            .export_midi_to_temp(None)
+            .expect("export without drums");
+        let bytes = std::fs::read(&filtered_mid).unwrap();
+        let parsed = parse_smf(&bytes).expect("parse filtered smf");
+        assert_eq!(
+            parsed.tracks.len(),
+            1,
+            "OFF-channel drums track must be excluded from drag-out MIDI"
+        );
+        assert!(coord.export_midi_to_temp(Some("drums")).is_err());
+
+        drop(coord);
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+        let _ = std::fs::remove_file(&filtered_mid);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn restore_state_clears_stale_project_and_snapshot_write_guard_blocks_cwd_writes() {
+        let _guard = lock_coord_test();
+        let tmp = std::env::temp_dir().join("maac_arranger_restore_clear_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let entry = tmp.join("loaded_song.maac");
+        let src = create_starter_project_source("loaded_song", 120.0);
+        std::fs::write(&entry, &src).unwrap();
+
+        let slot = Arc::new(PersistedSessionSlot::new());
+        let coord = PluginCoordinator::start(Arc::clone(&slot));
+        let mut audio = AudioPreviewEngine::new(Arc::clone(&coord.playback_mailbox));
+        audio.set_host_sample_rate(48_000.0);
+        let mut midi_sched = MidiOutScheduler::new();
+
+        coord.send(CoordinatorCmd::OpenFile(entry.clone()));
+        assert!(wait_until(Duration::from_secs(5), || {
+            coord.snapshot().generation >= 1 && coord.snapshot().watcher_active
+        }));
+
+        // Prime audio & MIDI with loaded project.
+        let tl1 = coord.try_clone_timeline().expect("initial timeline");
+        assert!(!tl1.events.is_empty());
+        midi_sched.set_timeline(Some(tl1));
+
+        // 1. Restore an empty state (neither entry_path nor source_snapshot) -> must clear all!
+        let g_before_clear = coord.snapshot().generation;
+        coord.send(CoordinatorCmd::RestoreState(Box::default()));
+        assert!(wait_until(Duration::from_secs(10), || {
+            let s = coord.snapshot();
+            s.generation > g_before_clear && s.tracks.is_empty()
+        }));
+        let cleared = coord.snapshot();
+        assert!(cleared.entry_path.is_none());
+        assert!(!cleared.watcher_active);
+        assert!(cleared.ab_review.is_none());
+        assert!(cleared.compile_error.is_none());
+        assert_eq!(cleared.status_badge, "IDLE");
+        assert!(coord.export_midi_to_temp(None).is_err());
+
+        // MIDI timeline published on clear has zero events so scheduler stops emitting.
+        let tl_cleared = coord.try_clone_timeline().expect("cleared timeline");
+        assert!(tl_cleared.events.is_empty());
+        midi_sched.set_timeline(Some(tl_cleared));
+        let mut emitted = Vec::new();
+        midi_sched.process_block(true, 0.0, 2.0, 512, |ev| emitted.push(ev));
+        assert!(emitted.is_empty());
+
+        // Audio preview must fade to pure silence after clear.
+        let mut out_l = vec![0.0f32; 512];
+        let mut out_r = vec![0.0f32; 512];
+        let (pl, pr) = audio.process_stereo(true, true, 1.0, 0.0, &mut out_l, &mut out_r);
+        assert_eq!((pl, pr), (0.0, 0.0));
+
+        // 2. Restore embedded snapshot with a relative fallback name (no disk file!).
+        let unique_snap_title = format!("maac_snap_no_cwd_write_{}", std::process::id());
+        let cwd_candidate = std::env::current_dir()
+            .unwrap()
+            .join(format!("{unique_snap_title}.maac"));
+        let _ = std::fs::remove_file(&cwd_candidate);
+
+        let snap_state = PluginSessionState {
+            entry_path: None,
+            source_snapshot: Some(src),
+            source_title: Some(unique_snap_title),
+            ..Default::default()
+        };
+        let g_before_snap = coord.snapshot().generation;
+        coord.send(CoordinatorCmd::RestoreState(Box::new(snap_state)));
+        assert!(wait_until(Duration::from_secs(5), || {
+            let s = coord.snapshot();
+            s.generation > g_before_snap && s.using_embedded_snapshot
+        }));
+        let snap_gen = coord.snapshot().generation;
+        assert!(!coord.snapshot().watcher_active);
+        assert!(coord.snapshot().ab_review.is_none());
+        assert!(coord.snapshot().compile_error.is_none());
+        // Wait past tempo-sync tick to verify no redundant recompile fires.
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(coord.snapshot().generation, snap_gen);
+
+        // 3. Snapshot write guard must block SyncBpmToFile and StopCaptureAndSave without touching CWD.
+        coord.metrics.set_host_bpm(136.0);
+        coord.send(CoordinatorCmd::SyncBpmToFile);
+        assert!(wait_until(Duration::from_secs(10), || {
+            coord
+                .snapshot()
+                .status_message
+                .contains("embedded DAW snapshot")
+        }));
+        assert!(
+            !cwd_candidate.exists(),
+            "SyncBpmToFile must never write snapshot into CWD"
+        );
+
+        coord.send(CoordinatorCmd::StartCapture);
+        assert!(wait_until(Duration::from_secs(10), || {
+            coord.capture_bridge.is_armed()
+        }));
+        coord.capture_bridge.push_from_audio(RawCapturedMidiEvent {
+            beat_q: 0.0,
+            note: 60,
+            velocity: 0.8,
+            is_note_on: true,
+        });
+        coord.capture_bridge.push_from_audio(RawCapturedMidiEvent {
+            beat_q: 1.0,
+            note: 60,
+            velocity: 0.0,
+            is_note_on: false,
+        });
+        coord.send(CoordinatorCmd::StopCaptureAndSave);
+        assert!(wait_until(Duration::from_secs(10), || {
+            !coord.capture_bridge.is_armed()
+                && coord
+                    .snapshot()
+                    .status_message
+                    .contains("embedded DAW snapshot")
+        }));
+        assert!(
+            !cwd_candidate.exists(),
+            "StopCaptureAndSave must never write snapshot into CWD"
+        );
+
+        drop(coord);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn open_file_clears_previous_project_track_overrides() {
+        let _guard = lock_coord_test();
+        let tmp = std::env::temp_dir().join("maac_arranger_open_reset_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let proj_a = tmp.join("proj_a.maac");
+        let proj_b = tmp.join("proj_b.maac");
+        std::fs::write(&proj_a, create_starter_project_source("proj_a", 120.0)).unwrap();
+        std::fs::write(&proj_b, create_starter_project_source("proj_b", 112.0)).unwrap();
+
+        let slot = Arc::new(PersistedSessionSlot::new());
+        let coord = PluginCoordinator::start(Arc::clone(&slot));
+        coord.send(CoordinatorCmd::OpenFile(proj_a));
+        assert!(wait_until(Duration::from_secs(5), || {
+            coord.snapshot().generation >= 1
+        }));
+
+        // Apply per-project mute, solo, channel, articulation, and melody lock on Project A.
+        coord.send(CoordinatorCmd::ToggleMute("piano".into()));
+        coord.send(CoordinatorCmd::ToggleSolo("drums".into()));
+        coord.send(CoordinatorCmd::SetTrackChannel("piano".into(), Some(7)));
+        coord.send(CoordinatorCmd::SetTrackArticulation(
+            "piano".into(),
+            Some(TrackArticulationBinding {
+                map_id: "bbcso_strings".into(),
+                fixed_articulation: Some("long".into()),
+            }),
+        ));
+        // Also create a melody lock via capture.
+        coord.send(CoordinatorCmd::StartCapture);
+        assert!(wait_until(Duration::from_secs(10), || {
+            coord.capture_bridge.is_armed()
+        }));
+        coord.capture_bridge.push_from_audio(RawCapturedMidiEvent {
+            beat_q: 0.0,
+            note: 60,
+            velocity: 0.8,
+            is_note_on: true,
+        });
+        coord.capture_bridge.push_from_audio(RawCapturedMidiEvent {
+            beat_q: 1.0,
+            note: 60,
+            velocity: 0.0,
+            is_note_on: false,
+        });
+        coord.send(CoordinatorCmd::StopCaptureAndSave);
+        assert!(wait_until(Duration::from_secs(5), || {
+            let s = coord.snapshot();
+            s.session.muted_tracks.contains("piano")
+                && s.session.solo_tracks.contains("drums")
+                && s.session.track_channels.get("piano") == Some(&Some(7))
+                && s.session.track_articulations.contains_key("piano")
+                && s.session.protected_melody.is_some()
+        }));
+
+        // Now open Project B -> all previous per-project overrides must be cleared!
+        let g_before_b = coord.snapshot().generation;
+        coord.send(CoordinatorCmd::OpenFile(proj_b));
+        assert!(wait_until(Duration::from_secs(5), || {
+            let s = coord.snapshot();
+            s.generation > g_before_b && s.title == "proj_b"
+        }));
+        let s = coord.snapshot();
+        assert!(s.session.muted_tracks.is_empty());
+        assert!(s.session.solo_tracks.is_empty());
+        assert!(s.session.track_channels.is_empty());
+        assert!(s.session.track_articulations.is_empty());
+        assert!(s.session.protected_melody.is_none());
+
+        drop(coord);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ab_review_preserves_original_before_across_two_consecutive_reloads() {
+        let _guard = lock_coord_test();
+        let tmp = std::env::temp_dir().join("maac_arranger_ab_two_reloads_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let entry = tmp.join("ab_two.maac");
+        let v0 = create_starter_project_source("ab_two", 120.0);
+        std::fs::write(&entry, &v0).unwrap();
+
+        let slot = Arc::new(PersistedSessionSlot::new());
+        let coord = PluginCoordinator::start(Arc::clone(&slot));
+        coord.send(CoordinatorCmd::OpenFile(entry.clone()));
+        assert!(wait_until(Duration::from_secs(5), || {
+            coord.snapshot().generation >= 1
+        }));
+
+        // Wait past initial self-save suppression window.
+        std::thread::sleep(Duration::from_millis(700));
+
+        // Edit 1: C4 -> D4
+        let v1 = v0.replacen("pitch = C4;", "pitch = D4;", 1);
+        std::fs::write(&entry, &v1).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            coord.snapshot().ab_review.is_some()
+        }));
+        let g1 = coord.snapshot().generation;
+
+        // Edit 2: also change G4 -> A4 while A/B review is already open!
+        let v2 = v1.replacen("pitch = G4;", "pitch = A4;", 1);
+        std::fs::write(&entry, &v2).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            coord.snapshot().generation > g1
+        }));
+
+        // Diff must still compare against original V0 (2 modified lines, not 1)!
+        let ab = coord.snapshot().ab_review.expect("ab review still active");
+        assert_eq!(ab.diff.added, 2);
+        assert_eq!(ab.diff.removed, 2);
+
+        // RejectAb must revert disk ALL THE WAY back to original V0 (not intermediate V1)!
+        coord.send(CoordinatorCmd::RejectAb);
+        assert!(wait_until(Duration::from_secs(10), || {
+            coord.snapshot().ab_review.is_none()
+        }));
+        let restored = std::fs::read_to_string(&entry).unwrap();
+        assert_eq!(restored, v0);
+
+        drop(coord);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stopped_transport_capture_clock_advances_beats_without_collapsing_notes() {
+        let metrics = SharedAudioMetrics::default();
+        let sr = 48_000.0;
+        let bpm = 120.0; // 2 beats/sec -> 24_000 samples per beat
+        let block_samples = 4_800usize; // 0.2 beats per block
+        let beats_per_sample = bpm / (60.0 * sr);
+        let block_beats = (block_samples as f64) * beats_per_sample;
+        let frozen_transport_q = 4.0;
+
+        let mut asm = CaptureAssembler::default();
+        let mut raw = Vec::new();
+
+        // Simulate 10 blocks (~2.0 beats) while DAW transport is STOPPED (`!playing`).
+        for blk in 0..10 {
+            let start_q =
+                metrics.next_capture_block_start_q(true, false, frozen_transport_q, block_beats);
+            if blk == 0 {
+                raw.push(RawCapturedMidiEvent {
+                    beat_q: start_q,
+                    note: 60,
+                    velocity: 0.85,
+                    is_note_on: true,
+                });
+            }
+            if blk == 5 {
+                // 1.0 beat later: release C4, press E4
+                raw.push(RawCapturedMidiEvent {
+                    beat_q: start_q,
+                    note: 60,
+                    velocity: 0.0,
+                    is_note_on: false,
+                });
+                raw.push(RawCapturedMidiEvent {
+                    beat_q: start_q,
+                    note: 64,
+                    velocity: 0.80,
+                    is_note_on: true,
+                });
+            }
+            if blk == 9 {
+                // 0.8 beats later: release E4
+                raw.push(RawCapturedMidiEvent {
+                    beat_q: start_q,
+                    note: 64,
+                    velocity: 0.0,
+                    is_note_on: false,
+                });
+            }
+        }
+
+        // Disarming resets the local clock so the next capture starts cleanly from transport_q.
+        let _ = metrics.next_capture_block_start_q(false, false, frozen_transport_q, block_beats);
+        let next_take_start = metrics.next_capture_block_start_q(true, false, 8.0, block_beats);
+        assert!((next_take_start - 8.0).abs() < 1e-9);
+
+        asm.feed(&raw);
+        let notes = asm.finish();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].midi, 60);
+        assert!((notes[0].start_q - 4.0).abs() < 1e-6);
+        assert!((notes[0].dur_q - 1.0).abs() < 1e-6);
+        assert_eq!(notes[1].midi, 64);
+        assert!((notes[1].start_q - 5.0).abs() < 1e-6);
+        assert!((notes[1].dur_q - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sidecar_articulation_edit_triggers_reload_and_updates_bindings() {
+        let _guard = lock_coord_test();
+        let tmp = std::env::temp_dir().join("maac_arranger_sidecar_reload_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let entry = tmp.join("sidecar_song.maac");
+        let sidecar = tmp.join("sidecar_song.maac-artic.json");
+        std::fs::write(&entry, create_starter_project_source("sidecar_song", 120.0)).unwrap();
+
+        let slot = Arc::new(PersistedSessionSlot::new());
+        let coord = PluginCoordinator::start(Arc::clone(&slot));
+        coord.send(CoordinatorCmd::OpenFile(entry));
+        assert!(wait_until(Duration::from_secs(5), || {
+            coord.snapshot().generation >= 1
+        }));
+        assert!(coord.snapshot().session.track_articulations.is_empty());
+
+        std::thread::sleep(Duration::from_millis(700));
+        std::fs::write(
+            &sidecar,
+            r#"{"maps":[],"tracks":{"piano":{"map":"bbcso_strings","articulation":"spiccato"}}}"#,
+        )
+        .unwrap();
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                coord
+                    .snapshot()
+                    .session
+                    .track_articulations
+                    .get("piano")
+                    .is_some_and(|b| {
+                        b.map_id == "bbcso_strings"
+                            && b.fixed_articulation.as_deref() == Some("spiccato")
+                    })
+            }),
+            "creating/editing .maac-artic.json sidecar must trigger reload and apply bindings"
+        );
+
+        drop(coord);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inplace_reload_syncs_muted_nodes_when_new_track_added_under_solo() {
+        let _guard = lock_coord_test();
+        let tmp = std::env::temp_dir().join("maac_arranger_inplace_mute_sync_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let entry = tmp.join("solo_sync.maac");
+
+        // `piano` is silent during beats 0..2q and plays at 2q..8q.
+        let base_src = r#"maac 1;
+
+project solo_sync {
+  score = [0q, 16q];
+  rate = 48000Hz;
+  tail = 1s;
+  tempo = &clock;
+  meter = &metre;
+  output = &mix:out;
+}
+
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+
+import studio { builtin = "std/studio/1.2.0"; }
+
+node piano { instrument = &studio.piano; config = { voices = 8; }; }
+node drums { instrument = &studio.drums; }
+node mix { type = "core.sum/1"; config = { channels = 2; }; }
+
+connect piano_mix { from = &piano:out; to = &mix:in; }
+connect drums_mix { from = &drums:out; to = &mix:in; }
+
+pattern keys_late { length = 16q;
+  note n1 { at = 2q; dur = 6q; pitch = C4; velocity = 80/100; }
+}
+
+pattern beat { length = 4q;
+  hit kick1 { at = 0q; key = "kick"; velocity = 90/100; }
+}
+
+track keys { target = &piano:events; }
+track kit { target = &drums:events; }
+
+place main_keys { pattern = &keys_late; track = &keys; at = 0q; count = 1; }
+place main_kit  { pattern = &beat;      track = &kit;  at = 0q; count = 4; }
+"#;
+        std::fs::write(&entry, base_src).unwrap();
+
+        let slot = Arc::new(PersistedSessionSlot::new());
+        let coord = PluginCoordinator::start(Arc::clone(&slot));
+        let mut audio = AudioPreviewEngine::new(Arc::clone(&coord.playback_mailbox));
+        audio.set_host_sample_rate(48_000.0);
+
+        coord.send(CoordinatorCmd::OpenFile(entry.clone()));
+        assert!(wait_until(Duration::from_secs(5), || {
+            coord.snapshot().generation >= 1
+        }));
+
+        // Solo `piano` so `drums` is muted.
+        let g_solo = coord.snapshot().generation;
+        coord.send(CoordinatorCmd::ToggleSolo("piano".into()));
+        assert!(wait_until(Duration::from_secs(10), || {
+            coord.snapshot().generation > g_solo
+        }));
+        // Consume the solo PlaybackHandle into AudioPreviewEngine.
+        let mut out_l = vec![0.0f32; 512];
+        let mut out_r = vec![0.0f32; 512];
+        audio.process_stereo(true, true, 1.0, 0.0, &mut out_l, &mut out_r);
+
+        // Wait past suppression, then add a loud `bass` track starting at 0q.
+        std::thread::sleep(Duration::from_millis(700));
+        let edited_src = format!(
+            "{base_src}\n\
+             node bass {{ instrument = &studio.piano; config = {{ voices = 8; }}; }}\n\
+             connect bass_mix {{ from = &bass:out; to = &mix:in; }}\n\
+             pattern bass_part {{ length = 4q;\n\
+               note b1 {{ at = 0q; dur = 2q; pitch = C3; velocity = 95/100; }}\n\
+             }}\n\
+             track bass_trk {{ target = &bass:events; }}\n\
+             place main_bass {{ pattern = &bass_part; track = &bass_trk; at = 0q; count = 4; }}\n"
+        );
+        std::fs::write(&entry, edited_src).unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            coord.snapshot().tracks.len() == 3
+        }));
+
+        // Confirm MIDI timeline contains only soloed `piano` (at 2q), not `drums` or `bass` (at 0q).
+        let tl = coord.try_clone_timeline().expect("timeline after reload");
+        assert!(
+            !tl.events.is_empty() && tl.events.iter().all(|e| e.start_q >= 1.9),
+            "only soloed piano (at 2q) should appear in MIDI timeline: {:?}",
+            tl.events
+        );
+
+        // Advance sequentially from 0q across [0q..3.5q]:
+        // - During [0q..1.9q], newly added `bass` plays loudly at 0q while `piano` is silent,
+        //   so audio MUST stay silent (proving `bass` is muted under solo).
+        // - Once playhead reaches 2.0q (where soloed `piano` plays), audio MUST become audible
+        //   (proving the newly published Playback actually rendered real audio!).
+        let beats_per_block = (120.0 / (60.0 * 48_000.0)) * 512.0;
+        let mut bass_peak = 0.0f32;
+        let mut piano_peak = 0.0f32;
+        // Let the freshly published Playback producer buffer from frame 0 first.
+        audio.poll_swap();
+        std::thread::sleep(Duration::from_millis(300));
+        for blk in 0..160 {
+            let beat = blk as f64 * beats_per_block;
+            let (pl, pr) = audio.process_stereo(true, true, 1.0, beat, &mut out_l, &mut out_r);
+            let peak = pl.max(pr);
+            if beat + beats_per_block < 1.95 {
+                bass_peak = bass_peak.max(peak);
+            } else if beat >= 2.0 {
+                piano_peak = piano_peak.max(peak);
+                if piano_peak > 1e-4 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            piano_peak > 1e-4,
+            "soloed piano at 2q must be audible after reload, got peak={piano_peak}"
+        );
+        assert!(
+            bass_peak < 1e-4,
+            "newly added bass track at 0q must stay muted when piano is soloed, got peak={bass_peak}"
+        );
+
+        drop(coord);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multi_file_bundle_diff_and_stat_polling_detect_imported_module_edits() {
+        let tmp = std::env::temp_dir().join("maac_arranger_multifile_diff_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("parts")).unwrap();
+        let entry = tmp.join("main.maac");
+        let imported = tmp.join("parts").join("harmony.maac");
+        let src = create_starter_project_source("multi_diff", 120.0);
+        std::fs::write(&entry, &src).unwrap();
+        std::fs::write(&imported, "maac 1;\n// module v1\n").unwrap();
+
+        let mut b1 = SourceBundle::new("main.maac", src.clone());
+        b1.sources.insert(
+            "parts/harmony.maac".into(),
+            "maac 1;\n// module v1\n".into(),
+        );
+        let mut b2 = SourceBundle::new("main.maac", src);
+        b2.sources.insert(
+            "parts/harmony.maac".into(),
+            "maac 1;\n// module v2\n".into(),
+        );
+
+        let s1 = compile_score_from_bundle(entry.clone(), tmp.clone(), b1, None).unwrap();
+        let s2 = compile_score_from_bundle(entry.clone(), tmp.clone(), b2, None).unwrap();
+
+        assert_eq!(s1.authored_source(), s2.authored_source());
+        assert!(s1.authored_bundle_differs_from(&s2));
+        let (diff, summary) = compute_bundle_diff(&s1, &s2);
+        assert_eq!(diff.added, 1);
+        assert_eq!(diff.removed, 1);
+        assert_eq!(summary, "+1 / -1 lines");
+
+        // Stat polling across `watched_local_paths()` detects edits to `parts/harmony.maac`
+        // even though `main.maac` itself was untouched.
+        let watched = s1.watched_local_paths();
+        let stamps_before = collect_file_stamps(&watched);
+        std::fs::write(&imported, "maac 1;\n// module v2 with extra length\n").unwrap();
+        let stamps_after = collect_file_stamps(&watched);
+        assert_ne!(stamps_before, stamps_after);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
