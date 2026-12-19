@@ -68,6 +68,9 @@ pub(super) struct Shared {
     pub(super) state: Mutex<State>,
     /// The latest plan not yet handed to the session, and when it arrived.
     pub(super) slot: Mutex<PlanSlot>,
+    /// Immutable compiled artifacts shared across foreground renders,
+    /// background checkpoint fills, and live playback engines.
+    pub(super) resources: Mutex<Arc<CompiledResources>>,
     /// What the session holds, copied out whenever it changes so that
     /// [`BackgroundSession::status`] never waits for a render.
     checkpoint_count: AtomicUsize,
@@ -123,6 +126,7 @@ impl BackgroundSession {
                 session: RenderSession::new(plan, limits, policy)?,
             }),
             slot: Mutex::new(PlanSlot::default()),
+            resources: Mutex::new(Arc::new(CompiledResources::default())),
             checkpoint_count: AtomicUsize::new(0),
             last_checkpoint: AtomicU64::new(0),
             last_error: Mutex::new(None),
@@ -197,7 +201,12 @@ impl BackgroundSession {
         if let Some(plan) = locked(&self.shared.slot).plan.take() {
             state.session.update(&plan);
         }
+        let shared_resources = Arc::clone(&*locked(&self.shared.resources));
+        state.session.set_resources(shared_resources);
         let result = state.session.render(start, end, callback);
+        if result.is_ok() {
+            *locked(&self.shared.resources) = state.session.resources();
+        }
         publish(&self.shared, &state.session);
         result
     }
@@ -378,7 +387,10 @@ fn pass(shared: &Arc<Shared>) -> bool {
 }
 
 fn fill(shared: &Arc<Shared>, job: PrerenderJob, stop: &dyn Fn(&Shared) -> bool) -> Result<()> {
-    let mut engine = DspEngine::new_artifact_with_limits(&job.plan, &job.limits)?;
+    let prev = Arc::clone(&*locked(&shared.resources));
+    let (mut engine, next_resources) =
+        DspEngine::new_artifact_with_resources(&job.plan, &job.limits, Some(&prev))?;
+    *locked(&shared.resources) = Arc::new(next_resources);
     if let Some(threads) = job.render_threads {
         engine.set_render_threads(threads);
     }

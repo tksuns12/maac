@@ -25,6 +25,7 @@ pub enum Reuse {
 }
 
 /// What a render scheduled: every note and hit, and every automated parameter.
+#[derive(Debug, PartialEq)]
 pub(super) struct Schedule {
     events: Vec<EventRuntime>,
     lanes: BTreeMap<(String, String), AutomationLanes>,
@@ -58,6 +59,74 @@ impl Schedule {
             score_end: engine.tempo.score_end_frame,
         }
     }
+
+    /// Extract the render schedule directly from `plan` without constructing
+    /// a [`DspEngine`] (skipping asset decoding, wavetable FFTs, JIT
+    /// compilation, processor state allocation, and redundant full plan
+    /// re-validation of an already-validated [`PlanArtifact`]).
+    pub(super) fn from_plan(plan: &PlanArtifact, limits: &PlanLimits) -> Result<Self> {
+        let view = plan.view();
+        let timing = if matches!(view.version, 3..=7) {
+            let limits = limits.bounded();
+            Some(
+                crate::plan_v3::TimingContext::new_with_limits(view.tempo, view.output, &limits)
+                    .map_err(RenderError::Plan)?,
+            )
+        } else {
+            None
+        };
+        let rate = f64::from(view.output.sample_rate_hz);
+        let tempo = TempoRuntime::new(&view, timing.as_ref())?;
+        let node_indices: HashMap<String, usize> = view
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (node.id.clone(), index))
+            .collect();
+        let automation = build_automations(&view, &node_indices, &tempo, rate, timing.as_ref())?;
+        let mut lanes = BTreeMap::new();
+        for binding in automation {
+            let node_id = view
+                .nodes
+                .get(binding.node)
+                .ok_or_else(|| RenderError::RenderState("automation node index is invalid".into()))?
+                .id
+                .clone();
+            lanes.insert((node_id, binding.parameter), binding.lane);
+        }
+        let mut events = Vec::with_capacity(view.events().len());
+        for event in view.events() {
+            let node = *node_indices.get(&event.target.node).ok_or_else(|| {
+                RenderError::RenderState(format!("event {} has no target node", event.address))
+            })?;
+            events.push(EventRuntime::from_event(
+                &event,
+                node,
+                view.output.sample_rate_hz,
+            )?);
+        }
+        let reads_lines = view
+            .nodes
+            .iter()
+            .map(|node| match node.processor {
+                ProcessorView::Core(Processor::Instrument { program, .. }) => view
+                    .instruments
+                    .and_then(|resources| resources.programs.iter().find(|p| p.id == *program))
+                    .is_some_and(|prog| {
+                        prog.voice.nodes.iter().any(|n| {
+                            matches!(n.processor, crate::graph::GraphProcessor::Bow { .. })
+                        })
+                    }),
+                _ => false,
+            })
+            .collect();
+        Ok(Self {
+            events,
+            lanes,
+            reads_lines,
+            score_end: tempo.score_end_frame,
+        })
+    }
 }
 
 /// The checkpoints of one exact render of a plan, and the plan.
@@ -80,11 +149,10 @@ impl CheckpointSet {
     /// A set with no checkpoints, to ask what an edit would affect without
     /// rendering the plan first.
     pub fn without_checkpoints(plan: &PlanArtifact, limits: &PlanLimits) -> Result<Self> {
-        let engine = DspEngine::new_artifact_with_limits(plan, limits)?;
         Ok(Self {
             plan: plan.clone(),
             limits: *limits,
-            schedule: Schedule::of(&engine),
+            schedule: Schedule::from_plan(plan, limits)?,
             checkpoints: Vec::new(),
         })
     }
@@ -137,8 +205,8 @@ impl CheckpointSet {
 
     /// What an edit to `new_plan` lets this render keep.
     pub fn reuse_for(&self, new_plan: &PlanArtifact) -> Result<Reuse> {
-        let engine = DspEngine::new_artifact_with_limits(new_plan, &self.limits)?;
-        Ok(self.reuse(&engine, new_plan))
+        let schedule = Schedule::from_plan(new_plan, &self.limits)?;
+        Ok(self.reuse_with(&schedule, new_plan))
     }
 
     /// Build the engine for `new_plan` and, when the edit allows, restore the
@@ -449,5 +517,195 @@ fn lane_differs_from(a: &AutomationRuntime, b: &AutomationRuntime, score_end: u6
         (None, true) => score_end,
         // Unequal lanes that no knot or tail explains: be safe.
         (None, false) => start,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle::SourceBundle;
+    use crate::compiler::compile_bundle_artifact_with_limits;
+
+    fn compile(source: &str) -> PlanArtifact {
+        compile_bundle_artifact_with_limits(
+            &SourceBundle::new("main.maac", source.to_string()),
+            &PlanLimits::song(),
+        )
+        .expect("compile test source")
+    }
+
+    #[test]
+    fn schedule_from_plan_matches_engine_across_notes_hits_lines_and_automations() {
+        let source = r#"maac 1;
+project p {
+  score = [0q, 8q]; rate = 48000Hz; tail = 500ms;
+  tempo = &clock; meter = &metre; output = &master:out;
+  requires = ["maac.production/1"];
+}
+tempo clock { points = [(0q, 120bpm, step), (4q, 120bpm, linear), (8q, 96bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+import studio { builtin = "std/studio/1.2.0"; }
+
+instrument bowed {
+  channels = 2;
+  voice v {
+    channels = 2; amplitude = &amp; output = &section:out;
+    node amp { type = "synth.adsr/1"; params = { sustain = 1; release = 200ms; }; }
+    node section { type = "synth.bow/1"; config = { players = 2; body = violin; channels = 2; seed = 3; }; params = { level = 1/5; }; }
+  }
+}
+
+effect warm {
+  channels = 2;
+  shared main {
+    channels = 2; output = &tone:out;
+    node tone { type = "synth.onepole/1"; config = { channels = 2; }; params = { cutoff = 6000Hz; }; }
+    connect in_tone { from = &input:out; to = &tone:in; }
+  }
+  control cutoff { target = &main.tone.params.cutoff; default = 6000Hz; }
+}
+
+node strings { instrument = &bowed; config = { voices = 4; }; }
+node keys { instrument = &studio.electric_piano; config = { voices = 8; }; }
+node drums { instrument = &studio.drums; }
+node fx_a { effect = &warm; params = { cutoff = 4000Hz; }; }
+node fx_b { effect = &warm; params = { cutoff = 8000Hz; }; }
+node mix { type = "core.sum/1"; config = { channels = 2; }; }
+node master { type = "core.fader/1"; config = { channels = 2; }; params = { level = -3dB; }; }
+
+connect s_fx { from = &strings:out; to = &fx_a:in; }
+connect k_fx { from = &keys:out; to = &fx_b:in; }
+connect fx_a_mix { from = &fx_a:out; to = &mix:in; }
+connect fx_b_mix { from = &fx_b:out; to = &mix:in; }
+connect d_mix { from = &drums:out; to = &mix:in; }
+connect m_out { from = &mix:out; to = &master:in; }
+
+pattern bow_line {
+  length = 8q;
+  note b1 { at = 0q; dur = 2q; pitch = D4; velocity = 7/10; }
+  note b2 { at = 2q; dur = 2q; pitch = F#4; velocity = 4/5; slur = true; }
+  note b3 { at = 4q; dur = 4q; pitch = A4; velocity = 3/4; slide = 100ms; }
+}
+pattern key_chords {
+  length = 8q;
+  note k1 { at = 0q; dur = 4q; pitch = D4; velocity = 3/5; }
+  note k2 { at = 1q; dur = 3q; pitch = A4; velocity = 1/2; }
+}
+pattern beats {
+  length = 4q;
+  hit h1 { at = 0q; key = "kick"; velocity = 4/5; }
+  hit h2 { at = 2q; key = "snare"; velocity = 7/10; }
+}
+track t_strings { target = &strings:events; }
+track t_keys { target = &keys:events; }
+track t_drums { target = &drums:events; }
+place p_strings { pattern = &bow_line; track = &t_strings; at = 0q; }
+place p_keys { pattern = &key_chords; track = &t_keys; at = 0q; }
+place p_drums { pattern = &beats; track = &t_drums; at = 0q; count = 2; }
+
+curve fade_a { clock = score; points = [(0q, -6dB, linear), (2q, 0dB, step)]; }
+curve fade_b { clock = score; points = [(0q, 0dB, linear), (3q, -9dB, step)]; }
+curve sweep { clock = seconds; points = [(0s, 2000Hz, exponential), (1s, 8000Hz, step)]; }
+automation auto_master_1 { target = &master.params.level; curve = &fade_a; at = 0q; }
+automation auto_master_2 { target = &master.params.level; curve = &fade_b; at = 4q; }
+automation auto_fx { target = &fx_a.params.cutoff; curve = &sweep; at = 1/2s; }
+"#;
+        let limits = PlanLimits::song();
+        let plan = compile(source);
+        let engine = DspEngine::new_artifact_with_limits(&plan, &limits).unwrap();
+        let from_plan = Schedule::from_plan(&plan, &limits).unwrap();
+        let from_engine = Schedule::of(&engine);
+        assert_eq!(from_plan, from_engine);
+        // Verify lines, hits, notes, and multi-lane + seconds automations are all present.
+        assert!(from_plan.reads_lines.iter().any(|&v| v));
+        assert!(from_plan.reads_lines.iter().any(|&v| !v));
+        assert!(from_plan
+            .events
+            .iter()
+            .any(|e| matches!(e.data, EventData::Hit { .. })));
+        assert!(from_plan
+            .events
+            .iter()
+            .any(|e| matches!(e.data, EventData::Note { .. }) && e.join.is_some()));
+        assert_eq!(from_plan.lanes.len(), 2);
+        assert_eq!(
+            from_plan.lanes[&("master".into(), "level".into())]
+                .lanes
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn compiled_resources_share_effects_and_reuse_unchanged_artifacts_across_edits() {
+        let base_source = r#"maac 1;
+project p { score = [0q, 4q]; rate = 48000Hz; tail = 200ms; tempo = &clock; meter = &metre; output = &mix:out; }
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+instrument synth_a {
+  channels = 1;
+  voice v {
+    channels = 1; amplitude = &amp; output = &osc:out;
+    node amp { type = "synth.adsr/1"; params = { release = 50ms; }; }
+    node osc { type = "synth.saw/1"; params = { level = 1/4; }; }
+  }
+}
+effect tone_fx {
+  channels = 1;
+  shared main {
+    channels = 1; output = &lp:out;
+    node lp { type = "synth.onepole/1"; config = { channels = 1; }; params = { cutoff = 2000Hz; }; }
+    connect in_lp { from = &input:out; to = &lp:in; }
+  }
+}
+node inst { instrument = &synth_a; config = { voices = 4; }; }
+node fx1 { effect = &tone_fx; }
+node fx2 { effect = &tone_fx; }
+node mix { type = "core.sum/1"; config = { channels = 1; }; }
+connect c1 { from = &inst:out; to = &fx1:in; }
+connect c2 { from = &inst:out; to = &fx2:in; }
+connect c3 { from = &fx1:out; to = &mix:in; }
+connect c4 { from = &fx2:out; to = &mix:in; }
+pattern p1 { length = 4q; note n1 { at = 0q; dur = 2q; pitch = C4; velocity = 4/5; } }
+track t1 { target = &inst:events; }
+place pl1 { pattern = &p1; track = &t1; at = 0q; }
+"#;
+        let note_edit = base_source.replace("velocity = 4/5;", "velocity = 3/5;");
+        let inst_edit = base_source.replace("synth.saw/1", "synth.square/1");
+
+        let limits = PlanLimits::song();
+        let base_plan = compile(base_source);
+        let note_plan = compile(&note_edit);
+        let inst_plan = compile(&inst_edit);
+
+        let (_e1, cache1) =
+            DspEngine::new_artifact_with_resources(&base_plan, &limits, None).unwrap();
+        let (_e2, cache2) =
+            DspEngine::new_artifact_with_resources(&note_plan, &limits, Some(&cache1)).unwrap();
+        // Unchanged instrument and effect are shared by Arc pointer identity across a note edit.
+        assert_eq!(cache1.instruments.len(), 1);
+        assert_eq!(cache1.effects.len(), 1);
+        let inst_id = cache1.instruments.keys().next().unwrap().clone();
+        let fx_id = cache1.effects.keys().next().unwrap().clone();
+        assert!(Arc::ptr_eq(
+            &cache1.instruments[&inst_id].1,
+            &cache2.instruments[&inst_id].1
+        ));
+        assert!(Arc::ptr_eq(
+            &cache1.effects[&fx_id].1,
+            &cache2.effects[&fx_id].1
+        ));
+
+        // Changing the instrument definition recompiles only the changed instrument, still sharing the effect.
+        let (_e3, cache3) =
+            DspEngine::new_artifact_with_resources(&inst_plan, &limits, Some(&cache2)).unwrap();
+        assert!(!Arc::ptr_eq(
+            &cache2.instruments[&inst_id].1,
+            &cache3.instruments[&inst_id].1
+        ));
+        assert!(Arc::ptr_eq(
+            &cache2.effects[&fx_id].1,
+            &cache3.effects[&fx_id].1
+        ));
     }
 }

@@ -33,6 +33,10 @@ pub struct CompiledInstrument {
     /// Whether the voice graph holds a `synth.bow/1` section, which plays
     /// lines.
     plays_lines: bool,
+    /// Whether the voice graph holds a heavy physical-modeling processor
+    /// (`synth.modal/1` or `synth.bow/1`) that justifies parallelizing voices
+    /// even before the first block has been timed.
+    has_heavy_voice: bool,
 }
 
 /// Mutable polyphonic state for one instrument node.
@@ -67,6 +71,24 @@ pub struct InstrumentRuntime {
     /// How long the last block took to render, to decide whether handing the
     /// next one to other threads pays. Not part of the instrument's state.
     last_fill_nanos: u64,
+    /// Estimated single-voice cost normalized to `BLOCK_FRAMES` frames, in
+    /// nanoseconds, for deciding whether parallelizing voices pays.
+    last_voice_nanos_per_block: u64,
+    /// Voice-parallel batches dispatched since the engine last read stats.
+    voice_parallel_batches: u64,
+    /// Widest voice-parallel batch dispatched since the engine last read stats.
+    voice_widest_batch: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type VoiceWorkerScratch = (Vec<[f64; 3]>, Vec<[f64; 2]>);
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// Per-worker reusable scratch for parallel voice rendering so parallel
+    /// voice blocks neither reallocate scratch nor bloat checkpoints.
+    static VOICE_WORKER_SCRATCH: std::cell::RefCell<VoiceWorkerScratch> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
 /// The most frames an instrument renders ahead at once.
@@ -333,6 +355,12 @@ impl CompiledInstrument {
                 .nodes
                 .iter()
                 .any(|node| matches!(node.processor, ProcessorCode::Bow(..))),
+            has_heavy_voice: voice.nodes.iter().any(|node| {
+                matches!(
+                    node.processor,
+                    ProcessorCode::Modal(..) | ProcessorCode::Bow(..)
+                )
+            }),
             voice,
             shared,
             controls,
@@ -428,6 +456,9 @@ impl InstrumentRuntime {
             buffered_start: 0,
             buffered_error: None,
             last_fill_nanos: 0,
+            last_voice_nanos_per_block: 0,
+            voice_parallel_batches: 0,
+            voice_widest_batch: 0,
             next_frame: 0,
             scratch: Vec::new(),
             voice_frames: Vec::new(),
@@ -777,8 +808,20 @@ impl InstrumentRuntime {
     /// frame below `horizon`. Every frame equals what frame-by-frame rendering
     /// gives, and an error is reported at the same frame.
     pub(crate) fn render_until(&mut self, frame: u64, horizon: u64) -> Result<&[f64]> {
+        self.render_until_with_threads(frame, horizon, 1)
+    }
+
+    /// As [`Self::render_until`], allowing up to `threads` threads to render
+    /// independent voices of this block side by side when the work justifies
+    /// it. Voice accumulation remains in exact ascending voice index order.
+    pub(crate) fn render_until_with_threads(
+        &mut self,
+        frame: u64,
+        horizon: u64,
+        threads: usize,
+    ) -> Result<&[f64]> {
         if self.needs_refill(frame) {
-            self.refill(frame, horizon)?;
+            self.refill(frame, horizon, threads)?;
         }
         self.output = self.buffered[(frame - self.buffered_start) as usize];
         self.next_frame = frame + 1;
@@ -793,7 +836,7 @@ impl InstrumentRuntime {
     }
 
     /// The block `render_until` renders when `frame` is not buffered.
-    fn refill(&mut self, frame: u64, horizon: u64) -> Result<()> {
+    fn refill(&mut self, frame: u64, horizon: u64, threads: usize) -> Result<()> {
         let end = self.buffered_start + self.buffered.len() as u64;
         if frame == end {
             if let Some(error) = self.buffered_error.take() {
@@ -801,7 +844,7 @@ impl InstrumentRuntime {
             }
         }
         let frames = horizon.saturating_sub(frame).clamp(1, BLOCK_FRAMES as u64) as usize;
-        self.fill(frame, frames);
+        self.fill(frame, frames, threads);
         if self.buffered.is_empty() {
             return Err(self.buffered_error.take().unwrap_or_else(|| {
                 RenderError::RenderState("instrument block rendered no frame".into())
@@ -815,12 +858,49 @@ impl InstrumentRuntime {
     /// `render_until` reports it, at the frame it belongs to. This is what
     /// lets a block be rendered on another thread, ahead of the call, with
     /// the same result as rendering it in the call.
-    pub(crate) fn prefill(&mut self, frame: u64, horizon: u64) {
+    pub(crate) fn prefill_with_threads(&mut self, frame: u64, horizon: u64, threads: usize) {
         if self.needs_refill(frame) {
-            if let Err(error) = self.refill(frame, horizon) {
+            if let Err(error) = self.refill(frame, horizon, threads) {
                 self.buffered_error = Some(error);
             }
         }
+    }
+
+    /// Drain voice-parallel batch counters since the last call.
+    pub(crate) fn take_parallel_stats(&mut self) -> (u64, usize) {
+        let batches = self.voice_parallel_batches;
+        let widest = self.voice_widest_batch;
+        self.voice_parallel_batches = 0;
+        self.voice_widest_batch = 0;
+        (batches, widest)
+    }
+
+    /// Whether rendering this instrument's active voices in parallel for a
+    /// `frames`-frame block clears the parallel work threshold.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn can_parallelize_voices(&self, frames: usize) -> bool {
+        if self.voices.len() < 2 {
+            return false;
+        }
+        let min_nanos = crate::dsp::parallel_batch_min_nanos();
+        if min_nanos == 0 {
+            return true;
+        }
+        let est_per_voice = if self.last_voice_nanos_per_block > 0 {
+            self.last_voice_nanos_per_block
+                .saturating_mul(frames as u64)
+                / BLOCK_FRAMES as u64
+        } else if self.program.has_heavy_voice && frames >= 16 {
+            min_nanos
+        } else {
+            0
+        };
+        est_per_voice.saturating_mul((self.voices.len() - 1) as u64) >= min_nanos
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn can_parallelize_voices(&self, _frames: usize) -> bool {
+        false
     }
 
     /// How long the last block took to render, in nanoseconds: a guess at
@@ -830,19 +910,134 @@ impl InstrumentRuntime {
         self.last_fill_nanos
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fill_voices_parallel(&mut self, start: u64, frames: usize, threads: usize) -> bool {
+        let voice_count = self.voices.len();
+        let job_count = threads.min(voice_count);
+        if job_count < 2 {
+            return false;
+        }
+        let stride = BLOCK_FRAMES;
+        let program = Arc::clone(&self.program);
+        let controls: Arc<[f64]> = Arc::from(self.controls.as_slice());
+        let generation = self.controls_generation;
+        let rate = self.rate;
+
+        let base = voice_count / job_count;
+        let extra = voice_count % job_count;
+        let mut firsts = Vec::with_capacity(job_count);
+        let mut drained = self.voices.drain(..);
+        let mut groups = Vec::with_capacity(job_count);
+        let mut offset = 0usize;
+        for group_index in 0..job_count {
+            let count = base + usize::from(group_index < extra);
+            firsts.push(offset);
+            offset += count;
+            let mut group = Vec::with_capacity(count);
+            for _ in 0..count {
+                group.push(drained.next().expect("exact voice count"));
+            }
+            groups.push(group);
+        }
+        drop(drained);
+
+        struct VoiceGroupDone {
+            voices: Vec<VoiceState>,
+            output: Vec<[f64; 2]>,
+            results: Vec<(usize, Option<(usize, RenderError)>)>,
+            elapsed_nanos: u64,
+            panicked: bool,
+        }
+
+        let jobs: Vec<Box<dyn FnOnce() -> VoiceGroupDone + Send + 'static>> = groups
+            .into_iter()
+            .map(|mut voices| {
+                let program = Arc::clone(&program);
+                let controls = Arc::clone(&controls);
+                Box::new(move || {
+                    let count = voices.len();
+                    let mut output = vec![[0.0; 2]; count * frames];
+                    let mut results = Vec::with_capacity(count);
+                    let job_timer = std::time::Instant::now();
+                    let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        VOICE_WORKER_SCRATCH.with(|cell| {
+                            let mut scratch = cell.borrow_mut();
+                            let (expressions, nodes) = &mut *scratch;
+                            for (slot, voice) in voices.iter_mut().enumerate() {
+                                let res = render_voice(
+                                    voice,
+                                    &program,
+                                    &controls,
+                                    generation,
+                                    start,
+                                    frames,
+                                    rate,
+                                    expressions,
+                                    nodes,
+                                    &mut output[slot * frames..(slot + 1) * frames],
+                                );
+                                results.push(res);
+                            }
+                        });
+                    }));
+                    VoiceGroupDone {
+                        voices,
+                        output,
+                        results,
+                        elapsed_nanos: job_timer.elapsed().as_nanos() as u64,
+                        panicked: rendered.is_err(),
+                    }
+                }) as Box<dyn FnOnce() -> VoiceGroupDone + Send + 'static>
+            })
+            .collect();
+
+        let done = crate::dsp::pool::map(jobs);
+        let mut total_nanos = 0u64;
+        let mut panicked = false;
+        for (first, group) in firsts.into_iter().zip(done) {
+            let Some(group) = group else {
+                panicked = true;
+                continue;
+            };
+            panicked |= group.panicked;
+            total_nanos = total_nanos.saturating_add(group.elapsed_nanos);
+            self.voices.extend(group.voices);
+            for (slot, (length, error)) in group.results.into_iter().enumerate() {
+                self.active_scratch.push(length);
+                self.voice_errors_scratch.push(error);
+                self.voice_frames[(first + slot) * stride..(first + slot) * stride + frames]
+                    .copy_from_slice(&group.output[slot * frames..(slot + 1) * frames]);
+            }
+        }
+        if panicked {
+            self.buffered.clear();
+            self.buffered_start = start;
+            self.buffered_error = Some(RenderError::RenderState(
+                "a render thread failed while rendering an instrument voice".into(),
+            ));
+            return true;
+        }
+        self.last_fill_nanos = total_nanos;
+        if frames >= 8 && voice_count > 0 {
+            self.last_voice_nanos_per_block = total_nanos.saturating_mul(BLOCK_FRAMES as u64)
+                / (frames as u64 * voice_count as u64);
+        }
+        self.voice_parallel_batches += 1;
+        self.voice_widest_batch = self.voice_widest_batch.max(job_count);
+        false
+    }
+
     /// Render `frames` frames from `start` into the buffer. Each voice graph
     /// runs node by node over the block; the voices and the shared graph are
     /// then combined frame by frame in the same order as [`Self::render`]
     /// combined them. A voice retires at the frame where pruning would have
     /// removed it.
-    fn fill(&mut self, start: u64, frames: usize) {
-        let program = Arc::clone(&self.program);
-        let graph = &program.voice;
+    fn fill(&mut self, start: u64, frames: usize, threads: usize) {
         let rate = self.rate;
         let stride = BLOCK_FRAMES;
         let scratch_len = stride
-            * program.voice.nodes.len().max(
-                program
+            * self.program.voice.nodes.len().max(
+                self.program
                     .shared
                     .as_ref()
                     .map_or(0, |shared| shared.nodes.len()),
@@ -862,27 +1057,51 @@ impl InstrumentRuntime {
         self.active_scratch.clear();
         self.voice_errors_scratch.clear();
         #[cfg(not(target_arch = "wasm32"))]
-        let timer = std::time::Instant::now();
-        for (index, voice) in self.voices.iter_mut().enumerate() {
-            let (length, error) = render_voice(
-                voice,
-                &program,
-                &self.controls,
-                self.controls_generation,
-                start,
-                frames,
-                rate,
-                &mut self.expressions,
-                &mut self.scratch,
-                &mut self.voice_frames[index * stride..(index + 1) * stride],
-            );
-            self.active_scratch.push(length);
-            self.voice_errors_scratch.push(error);
+        let ran_parallel = if threads > 1 && self.can_parallelize_voices(frames) {
+            if self.fill_voices_parallel(start, frames, threads) {
+                return;
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(target_arch = "wasm32")]
+        let ran_parallel = {
+            let _ = threads;
+            false
+        };
+        if !ran_parallel {
+            let program = &self.program;
+            #[cfg(not(target_arch = "wasm32"))]
+            let timer = std::time::Instant::now();
+            for (index, voice) in self.voices.iter_mut().enumerate() {
+                let (length, error) = render_voice(
+                    voice,
+                    program,
+                    &self.controls,
+                    self.controls_generation,
+                    start,
+                    frames,
+                    rate,
+                    &mut self.expressions,
+                    &mut self.scratch,
+                    &mut self.voice_frames[index * stride..(index + 1) * stride],
+                );
+                self.active_scratch.push(length);
+                self.voice_errors_scratch.push(error);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let elapsed = timer.elapsed().as_nanos() as u64;
+                self.last_fill_nanos = elapsed;
+                if frames >= 8 && !self.voices.is_empty() {
+                    self.last_voice_nanos_per_block = elapsed.saturating_mul(BLOCK_FRAMES as u64)
+                        / (frames as u64 * self.voices.len() as u64);
+                }
+            }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.last_fill_nanos = timer.elapsed().as_nanos() as u64;
-        }
+        let program = &self.program;
+        let graph = &program.voice;
         // Combine the voices frame by frame, in voice order.
         let voice_channels = graph.channels;
         self.sums_scratch.resize(frames, [0.0; 2]);
@@ -1143,7 +1362,7 @@ impl EffectRuntime {
     /// Process one frame of the audio at `in`. Channels beyond the input's
     /// width are ignored.
     pub fn process(&mut self, frame: u64, input: [f64; 2]) -> Result<[f64; 2]> {
-        let program = Arc::clone(&self.program);
+        let program = &self.program;
         let mut input = input;
         if program.input_channels < 2 {
             input[1] = 0.0;
@@ -5096,6 +5315,17 @@ node keys { instrument = &studio.electric_piano; }
 thread_local! {
     /// Lets a test compile the same instrument for the interpreter alone.
     static JIT_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn jit_enabled() -> bool {
+    #[cfg(feature = "jit")]
+    {
+        !jit_disabled_for_test()
+    }
+    #[cfg(not(feature = "jit"))]
+    {
+        false
+    }
 }
 
 #[cfg(feature = "jit")]

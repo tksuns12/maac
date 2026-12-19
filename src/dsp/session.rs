@@ -117,6 +117,9 @@ pub struct RenderSession {
     epoch: u64,
     /// Where the last render began: the playhead, which thinning keeps dense.
     focus: u64,
+    /// Immutable compiled artifacts (audio assets, wavetable banks, JIT
+    /// instruments, effects) reused across renders and edits.
+    resources: Arc<CompiledResources>,
 }
 
 impl RenderSession {
@@ -133,7 +136,18 @@ impl RenderSession {
             policy,
             epoch: 0,
             focus: 0,
+            resources: Arc::new(CompiledResources::default()),
         })
+    }
+
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(super) fn resources(&self) -> Arc<CompiledResources> {
+        Arc::clone(&self.resources)
+    }
+
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(super) fn set_resources(&mut self, resources: Arc<CompiledResources>) {
+        self.resources = resources;
     }
 
     /// Replace the plan to render. Nothing is built or compared until the next
@@ -172,12 +186,8 @@ impl RenderSession {
         let Some(plan) = self.pending.as_ref() else {
             return Ok(None);
         };
-        let (schedule, reuse) = {
-            let engine = DspEngine::new_artifact_with_limits(plan, &self.set.limits)?;
-            let schedule = Schedule::of(&engine);
-            let reuse = self.set.reuse_with(&schedule, plan);
-            (schedule, reuse)
-        };
+        let schedule = Schedule::from_plan(plan, &self.set.limits)?;
+        let reuse = self.set.reuse_with(&schedule, plan);
         let kept_through = match reuse {
             Reuse::Unchanged => u64::MAX,
             Reuse::From(frame) => frame,
@@ -205,8 +215,8 @@ impl RenderSession {
         let bound = match &self.pending {
             None => u64::MAX,
             Some(pending) => {
-                let engine = DspEngine::new_artifact_with_limits(pending, &self.set.limits)?;
-                match self.set.reuse_with(&Schedule::of(&engine), pending) {
+                let schedule = Schedule::from_plan(pending, &self.set.limits)?;
+                match self.set.reuse_with(&schedule, pending) {
                     Reuse::Unchanged => u64::MAX,
                     Reuse::From(frame) => frame,
                     Reuse::Full(_) => return Ok((plan.clone(), self.set.limits, None)),
@@ -308,7 +318,8 @@ impl RenderSession {
                 "render range {start}..{end} must be nonempty and end within {total} frames"
             )));
         }
-        let mut engine = DspEngine::new_artifact_with_limits(plan, &self.set.limits)?;
+        let (mut engine, next_resources) =
+            DspEngine::new_artifact_with_resources(plan, &self.set.limits, Some(&self.resources))?;
         if let Some(threads) = self.policy.render_threads {
             engine.set_render_threads(threads);
         }
@@ -382,6 +393,7 @@ impl RenderSession {
         }
         self.set.schedule = schedule;
         self.set.checkpoints = checkpoints;
+        self.resources = Arc::new(next_resources);
         Ok(RenderReport {
             reuse,
             started_at,

@@ -662,11 +662,30 @@ impl Ctx {
     }
 
     fn new_engine<'a>(&self, plan: &'a PlanArtifact, limits: &PlanLimits) -> Result<DspEngine<'a>> {
-        let mut engine = DspEngine::new_artifact_with_limits(plan, limits)?;
+        let prev = Arc::clone(&*locked(&self.shared.resources));
+        let (mut engine, next_resources) =
+            DspEngine::new_artifact_with_resources(plan, limits, Some(&prev))?;
+        *locked(&self.shared.resources) = Arc::new(next_resources);
         if let Some(threads) = self.render_threads {
             engine.set_render_threads(threads);
         }
         Ok(engine)
+    }
+
+    fn new_engine_pair<'a>(
+        &self,
+        plan: &'a PlanArtifact,
+        limits: &PlanLimits,
+    ) -> Result<(DspEngine<'a>, DspEngine<'a>)> {
+        let prev = Arc::clone(&*locked(&self.shared.resources));
+        let (mut first, mut second, next_resources) =
+            DspEngine::new_artifact_pair_with_resources(plan, limits, Some(&prev))?;
+        *locked(&self.shared.resources) = Arc::new(next_resources);
+        if let Some(threads) = self.render_threads {
+            first.set_render_threads(threads);
+            second.set_render_threads(threads);
+        }
+        Ok((first, second))
     }
 
     fn cached_loop_checkpoint(&self, generation: u64, frame: u64) -> Option<Checkpoint> {
@@ -791,6 +810,10 @@ struct Setup {
     plan: PlanArtifact,
     limits: PlanLimits,
     restore: Option<Checkpoint>,
+    /// An already-caught-up engine handed straight over from [`Caught::Swap`],
+    /// together with the frame it has reached, avoiding checkpoint + drop +
+    /// rebuild + restore.
+    ready: Option<(Box<DetachedEngine>, u64)>,
     pos: u64,
     generation: u64,
 }
@@ -801,6 +824,7 @@ impl Setup {
             plan: synced.plan,
             limits: synced.limits,
             restore: synced.checkpoint,
+            ready: None,
             pos,
             generation: synced.generation,
         }
@@ -983,7 +1007,7 @@ fn run_plan(ctx: &mut Ctx, first: Setup) -> Result<()> {
                 }
             }
         }
-        if will_start_approximately(ctx, setup.pos, &setup.restore) {
+        if setup.ready.is_none() && will_start_approximately(ctx, setup.pos, &setup.restore) {
             match start_approximately(ctx, &setup)? {
                 Next::Exit => return Ok(()),
                 Next::Again(next) => {
@@ -992,13 +1016,19 @@ fn run_plan(ctx: &mut Ctx, first: Setup) -> Result<()> {
                 }
             }
         }
-        let mut engine = ctx.new_engine(&setup.plan, &setup.limits)?;
-        let from = match setup.restore.take() {
-            Some(checkpoint) => {
-                engine.restore_from(&checkpoint)?;
-                checkpoint.frame()
+        let (mut engine, from) = match setup.ready.take() {
+            Some((detached, at)) => (detached.attach(&setup.plan), at),
+            None => {
+                let mut engine = ctx.new_engine(&setup.plan, &setup.limits)?;
+                let from = match setup.restore.take() {
+                    Some(checkpoint) => {
+                        engine.restore_from(&checkpoint)?;
+                        checkpoint.frame()
+                    }
+                    None => 0,
+                };
+                (engine, from)
             }
-            None => 0,
         };
         match play_engine(ctx, &setup, &mut engine, from)? {
             Next::Exit => return Ok(()),
@@ -1010,8 +1040,7 @@ fn run_plan(ctx: &mut Ctx, first: Setup) -> Result<()> {
 /// Start far from a checkpoint: nothing is in the ring to play meanwhile, so
 /// the catch-up has no old plan, and the sound starts with the approximate one.
 fn start_approximately(ctx: &mut Ctx, setup: &Setup) -> Result<Next> {
-    let exact = ctx.new_engine(&setup.plan, &setup.limits)?;
-    let preview = ctx.new_engine(&setup.plan, &setup.limits)?;
+    let (exact, preview) = ctx.new_engine_pair(&setup.plan, &setup.limits)?;
     let mut pos = setup.pos;
     let total = setup.plan.output().total_frames;
     let target = NewPlan {
@@ -1023,7 +1052,7 @@ fn start_approximately(ctx: &mut Ctx, setup: &Setup) -> Result<Next> {
     };
     match catch_up(ctx, None, None, &mut pos, 0, target)? {
         Caught::Swap {
-            restore,
+            ready,
             loop_checkpoint,
         } => {
             if let Some((loop_start, cp)) = loop_checkpoint {
@@ -1033,7 +1062,8 @@ fn start_approximately(ctx: &mut Ctx, setup: &Setup) -> Result<Next> {
             Ok(Next::Again(Box::new(Setup {
                 plan: setup.plan.clone(),
                 limits: setup.limits,
-                restore,
+                restore: None,
+                ready,
                 pos,
                 generation: setup.generation,
             })))
@@ -1075,6 +1105,7 @@ fn start_approximately(ctx: &mut Ctx, setup: &Setup) -> Result<Next> {
                 plan: synced.plan,
                 limits: synced.limits,
                 restore: best_restore,
+                ready: None,
                 pos: loop_start,
                 generation: synced.generation,
             })))
@@ -1139,6 +1170,7 @@ fn take_loop_resync(ctx: &mut Ctx, current_generation: u64) -> Result<Next> {
         plan: synced.plan,
         limits: synced.limits,
         restore,
+        ready: None,
         pos: target_pos,
         generation: synced.generation,
     })))
@@ -1553,6 +1585,7 @@ fn play_engine(
                     plan: synced.plan,
                     limits: synced.limits,
                     restore,
+                    ready: None,
                     pos: span.start,
                     generation: synced.generation,
                 })));
@@ -1620,6 +1653,7 @@ fn play_engine(
                     plan: synced.plan,
                     limits: synced.limits,
                     restore,
+                    ready: None,
                     pos: tail,
                     generation: synced.generation,
                 })));
@@ -1672,18 +1706,19 @@ fn play_engine(
             Wake::Edit => {
                 let synced = ctx.sync(pos)?;
                 check_format(ctx, &synced.plan)?;
-                let candidate = ctx.new_engine(&synced.plan, &synced.limits)?;
                 if synced.plan.output().total_frames <= pos {
                     // The plan is now shorter than the playhead.
                     return Ok(Next::Again(Box::new(Setup {
                         plan: synced.plan,
                         limits: synced.limits,
                         restore: None,
+                        ready: None,
                         pos,
                         generation: synced.generation,
                     })));
                 }
-                let reuse = own.reuse_with(&Schedule::of(&candidate), &synced.plan);
+                let schedule = Schedule::from_plan(&synced.plan, &synced.limits)?;
+                let reuse = own.reuse_with(&schedule, &synced.plan);
                 // Keep the cached loop-start checkpoint warm if the edit leaves
                 // everything up to it unchanged.
                 if let Some((cached_gen, cached_at, _)) = ctx.loop_cache.as_mut() {
@@ -1715,6 +1750,7 @@ fn play_engine(
                             plan: synced.plan,
                             limits: synced.limits,
                             restore,
+                            ready: None,
                             pos,
                             generation: synced.generation,
                         })));
@@ -1738,10 +1774,12 @@ fn play_engine(
                             ring.catch_up_from = Some(start.as_ref().map_or(0, Checkpoint::frame));
                         }
                         let new_total = synced.plan.output().total_frames;
-                        let preview = if ctx.preroll > 0 {
-                            Some(ctx.new_engine(&synced.plan, &synced.limits)?)
+                        let (candidate, preview) = if ctx.preroll > 0 && pos > ctx.preroll {
+                            let (candidate, preview) =
+                                ctx.new_engine_pair(&synced.plan, &synced.limits)?;
+                            (candidate, Some(preview))
                         } else {
-                            None
+                            (ctx.new_engine(&synced.plan, &synced.limits)?, None)
                         };
                         let target_plan = NewPlan {
                             engine: candidate,
@@ -1759,7 +1797,7 @@ fn play_engine(
                             target_plan,
                         )? {
                             Caught::Swap {
-                                restore,
+                                ready,
                                 loop_checkpoint,
                             } => {
                                 if let Some((loop_start, cp)) = loop_checkpoint {
@@ -1769,7 +1807,8 @@ fn play_engine(
                                 return Ok(Next::Again(Box::new(Setup {
                                     plan: synced.plan,
                                     limits: synced.limits,
-                                    restore,
+                                    restore: None,
+                                    ready,
                                     pos,
                                     generation: synced.generation,
                                 })));
@@ -1825,6 +1864,7 @@ fn play_engine(
                                     plan: latest.plan,
                                     limits: latest.limits,
                                     restore: best_restore,
+                                    ready: None,
                                     pos: loop_start,
                                     generation: latest.generation,
                                 })));
@@ -1849,10 +1889,11 @@ fn play_engine(
 }
 
 enum Caught {
-    /// The new plan is at the playhead; this is its state there, plus any
-    /// exact checkpoint taken if the chase crossed the active loop's start.
+    /// The new plan is at the playhead; this is its caught-up engine ready to
+    /// re-attach in `run_plan`, plus any exact checkpoint taken if the chase
+    /// crossed the active loop's start.
     Swap {
-        restore: Option<Checkpoint>,
+        ready: Option<(Box<DetachedEngine>, u64)>,
         loop_checkpoint: Option<(u64, Checkpoint)>,
     },
     Exit,
@@ -1937,7 +1978,7 @@ impl ChaseCancel<'_> {
 
 enum Chase {
     Ready {
-        state: Option<Checkpoint>,
+        at: u64,
         loop_checkpoint: Option<Checkpoint>,
     },
     Aborted {
@@ -1947,11 +1988,11 @@ enum Chase {
 }
 
 /// On its own thread: render the new plan forward toward `target` (the
-/// producer's position, which moves) until told to hold, and hand over its
-/// state at the target.
+/// producer's position, which moves) until told to hold, leaving `engine`
+/// caught up at `at` for direct handoff.
 #[allow(clippy::too_many_arguments)]
 fn chase(
-    mut engine: DspEngine<'_>,
+    engine: &mut DspEngine<'_>,
     mut at: u64,
     loop_start: Option<u64>,
     target: &AtomicU64,
@@ -1999,9 +2040,8 @@ fn chase(
         } else if holding {
             // The producer sets `hold` after its last move of `target`.
             if target.load(Ordering::Acquire) == at {
-                let state = (at > 0).then(|| engine.chunk_checkpoint()).transpose()?;
                 return Ok(Chase::Ready {
-                    state,
+                    at,
                     loop_checkpoint,
                 });
             }
@@ -2088,7 +2128,7 @@ fn catch_up(
     let (done, joined) = std::thread::scope(|scope| {
         let handle = scope.spawn(|| {
             chase(
-                candidate,
+                &mut candidate,
                 at,
                 chase_loop_start,
                 &target,
@@ -2168,7 +2208,7 @@ fn catch_up(
                 if *pos >= new_total {
                     // The new plan ends before the playhead: it takes over there.
                     return Ok(Done::Caught(Caught::Swap {
-                        restore: None,
+                        ready: None,
                         loop_checkpoint: None,
                     }));
                 }
@@ -2321,10 +2361,10 @@ fn catch_up(
         },
         Done::Hold => match chased? {
             Chase::Ready {
-                state,
+                at,
                 loop_checkpoint,
             } => Ok(Caught::Swap {
-                restore: state,
+                ready: Some((Box::new(candidate.detach()), at)),
                 loop_checkpoint: chase_loop_start.zip(loop_checkpoint),
             }),
             Chase::Aborted { .. } => {

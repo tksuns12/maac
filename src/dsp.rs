@@ -311,7 +311,7 @@ fn default_threads() -> usize {
 /// How much work, besides the costliest instrument's, a batch of blocks needs
 /// before it is rendered on several threads: 100 000 ns, or the number in
 /// `MAAC_PARALLEL_MIN_NANOS` (the tests set 0 to parallelise every batch).
-fn parallel_batch_min_nanos() -> u64 {
+pub(crate) fn parallel_batch_min_nanos() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
         std::env::var("MAAC_PARALLEL_MIN_NANOS")
@@ -327,7 +327,7 @@ mod checkpoint;
 mod host;
 #[cfg(feature = "native")]
 mod playback;
-mod pool;
+pub(crate) mod pool;
 mod session;
 #[cfg(feature = "native")]
 pub use background::{BackgroundSession, SessionStatus};
@@ -367,6 +367,210 @@ struct StagedSchedule {
     cut_delay_inserts: Vec<usize>,
     max_sub_block: usize,
     stages: Vec<RenderStage>,
+}
+
+/// Immutable compiled plan resources (decoded audio assets, FFT wavetable
+/// mipmaps, pitched sample playbacks, Cranelift-JIT compiled instruments, and
+/// compiled effects) that can be shared across edits whenever a resource's
+/// definition is unchanged.
+#[derive(Clone, Default)]
+pub(crate) struct CompiledResources {
+    storage_mode: AudioStorageMode,
+    kit_samples: BTreeMap<String, (AudioAssetKey, Arc<KitSample>)>,
+    table_banks: BTreeMap<String, ([u8; 32], Arc<TableBank>)>,
+    samples: BTreeMap<String, ([u8; 32], Arc<crate::sample_instrument::SamplePlayback>)>,
+    instruments: BTreeMap<String, (ProgramKey, Arc<CompiledInstrument>)>,
+    effects: BTreeMap<String, (EffectKey, Arc<CompiledEffect>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AudioAssetKey {
+    format: String,
+    rate_hz: u32,
+    channels: u8,
+    frames: u64,
+    hash: String,
+    byte_len: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProgramKey {
+    id: String,
+    voice: crate::graph::GraphProgram,
+    shared: Option<crate::graph::GraphProgram>,
+    controls: BTreeMap<String, crate::graph::Control>,
+    jit_enabled: bool,
+    table_digests: Vec<(String, [u8; 32])>,
+    sample_digests: Vec<(String, [u8; 32])>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EffectKey {
+    id: String,
+    input_channels: u8,
+    graph: crate::graph::GraphProgram,
+    controls: BTreeMap<String, crate::graph::Control>,
+}
+
+fn wavetable_digest(wavetable: &crate::wavetable::Wavetable) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"maac-wt-1\0");
+    hasher.update(wavetable.id.as_bytes());
+    hasher.update([0]);
+    hasher.update(wavetable.cycle_length.to_le_bytes());
+    hasher.update((wavetable.samples.len() as u64).to_le_bytes());
+    for &sample in &wavetable.samples {
+        hasher.update(sample.to_bits().to_le_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn sample_digest(
+    sample: &crate::sample_instrument::InstrumentSample,
+    asset_key: Option<&AudioAssetKey>,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"maac-sample-1\0");
+    hasher.update(sample.id.as_bytes());
+    hasher.update([0]);
+    hasher.update(sample.rate_hz.to_le_bytes());
+    hasher.update([sample.channels]);
+    hasher.update(sample.root_key.to_le_bytes());
+    match sample.loop_frames {
+        Some([start, end]) => {
+            hasher.update([1]);
+            hasher.update(start.to_le_bytes());
+            hasher.update(end.to_le_bytes());
+        }
+        None => hasher.update([0]),
+    }
+    hasher.update((sample.samples.len() as u64).to_le_bytes());
+    for &value in &sample.samples {
+        hasher.update(value.to_bits().to_le_bytes());
+    }
+    match (&sample.asset, asset_key) {
+        (Some(asset), Some(key)) => {
+            hasher.update([1]);
+            hasher.update(asset.id.as_bytes());
+            hasher.update([0]);
+            hasher.update(asset.frames.to_le_bytes());
+            hasher.update(key.hash.as_bytes());
+            hasher.update([0]);
+            hasher.update(key.rate_hz.to_le_bytes());
+            hasher.update([key.channels]);
+            hasher.update(key.frames.to_le_bytes());
+        }
+        _ => hasher.update([0]),
+    }
+    hasher.finalize().into()
+}
+
+fn collect_graph_dependencies(
+    graph: &crate::graph::GraphProgram,
+    tables: &mut BTreeSet<String>,
+    samples: &mut BTreeSet<String>,
+) {
+    for node in &graph.nodes {
+        match &node.processor {
+            crate::graph::GraphProcessor::Wavetable { table } => {
+                tables.insert(table.clone());
+            }
+            crate::graph::GraphProcessor::Sample { zones, .. } => {
+                for zone in zones {
+                    samples.insert(zone.sample.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Live state of a [`DspEngine`] detached from its borrowed [`PlanView`], so
+/// playback can move an already-caught-up engine alongside its owning
+/// [`PlanArtifact`] into `run_plan` and re-attach in O(1) without checkpointing,
+/// dropping, or rebuilding.
+#[cfg(feature = "native")]
+pub(crate) struct DetachedEngine {
+    limits: PlanLimits,
+    rate: f64,
+    channels: usize,
+    nodes: Vec<NodeState>,
+    node_indices: HashMap<String, usize>,
+    topo_order: Vec<usize>,
+    control_order: Vec<usize>,
+    modulations: Vec<ModulationRuntime>,
+    incoming_modulations: Vec<Vec<usize>>,
+    incoming: Vec<Vec<usize>>,
+    connections: Vec<ConnectionRuntime>,
+    events: Vec<EventRuntime>,
+    lines: Vec<Option<LinePlace>>,
+    on_events: BTreeMap<u64, Vec<usize>>,
+    off_events: BTreeMap<u64, Vec<usize>>,
+    tempo: TempoRuntime,
+    frame: Vec<f64>,
+    fixed_parameters: Vec<bool>,
+    parameters_settled: Vec<bool>,
+    parameters_valid_until: Vec<u64>,
+    event_frames: Vec<Vec<u64>>,
+    checkpoint_rule: CheckpointRule,
+    checkpoints: Vec<Checkpoint>,
+    resume_frame: Option<u64>,
+    preview_origin: Option<u64>,
+    threads: usize,
+    parallel_batches: u64,
+    widest_batch: usize,
+    checkpoint_sink: Option<CheckpointSink>,
+    live_muted: Vec<bool>,
+    live_mute_gain: Vec<f64>,
+    has_live_mutes: bool,
+    live_tainted: bool,
+    original_base_params: Option<Vec<BTreeMap<String, f64>>>,
+    output_piece: Option<usize>,
+}
+
+#[cfg(feature = "native")]
+impl DetachedEngine {
+    /// Re-attach this engine to the [`PlanArtifact`] it was built from.
+    pub(crate) fn attach<'a>(self, plan: &'a PlanArtifact) -> DspEngine<'a> {
+        DspEngine {
+            plan: plan.view(),
+            limits: self.limits,
+            rate: self.rate,
+            channels: self.channels,
+            nodes: self.nodes,
+            node_indices: self.node_indices,
+            topo_order: self.topo_order,
+            control_order: self.control_order,
+            modulations: self.modulations,
+            incoming_modulations: self.incoming_modulations,
+            incoming: self.incoming,
+            connections: self.connections,
+            events: self.events,
+            lines: self.lines,
+            on_events: self.on_events,
+            off_events: self.off_events,
+            tempo: self.tempo,
+            frame: self.frame,
+            fixed_parameters: self.fixed_parameters,
+            parameters_settled: self.parameters_settled,
+            parameters_valid_until: self.parameters_valid_until,
+            event_frames: self.event_frames,
+            checkpoint_rule: self.checkpoint_rule,
+            checkpoints: self.checkpoints,
+            resume_frame: self.resume_frame,
+            preview_origin: self.preview_origin,
+            threads: self.threads,
+            parallel_batches: self.parallel_batches,
+            widest_batch: self.widest_batch,
+            checkpoint_sink: self.checkpoint_sink,
+            live_muted: self.live_muted,
+            live_mute_gain: self.live_mute_gain,
+            has_live_mutes: self.has_live_mutes,
+            live_tainted: self.live_tainted,
+            original_base_params: self.original_base_params,
+            output_piece: self.output_piece,
+        }
+    }
 }
 
 impl<'a> DspEngine<'a> {
@@ -426,6 +630,90 @@ impl<'a> DspEngine<'a> {
         Self::new_for_view_with_storage_mode(plan.view(), limits, storage_mode)
     }
 
+    pub(crate) fn new_artifact_with_resources(
+        plan: &'a PlanArtifact,
+        limits: &PlanLimits,
+        cache: Option<&CompiledResources>,
+    ) -> Result<(Self, CompiledResources)> {
+        Self::new_for_view_with_storage_mode_and_cache(
+            plan.view(),
+            limits,
+            AudioStorageMode::Memory,
+            cache,
+        )
+    }
+
+    /// Build two [`DspEngine`] instances for the same [`PlanArtifact`] (e.g.
+    /// exact catch-up + approximate preview in live playback) while validating
+    /// the plan and compiling shared resources only once.
+    #[cfg(feature = "native")]
+    pub(crate) fn new_artifact_pair_with_resources(
+        plan: &'a PlanArtifact,
+        limits: &PlanLimits,
+        cache: Option<&CompiledResources>,
+    ) -> Result<(Self, Self, CompiledResources)> {
+        let view = plan.view();
+        let timing = view
+            .validate_and_timing(limits)
+            .map_err(RenderError::Plan)?;
+        let (first, next_cache) = Self::new_for_view_validated(
+            view,
+            limits,
+            AudioStorageMode::Memory,
+            timing.as_ref(),
+            cache,
+        )?;
+        let (second, _) = Self::new_for_view_validated(
+            view,
+            limits,
+            AudioStorageMode::Memory,
+            timing.as_ref(),
+            Some(&next_cache),
+        )?;
+        Ok((first, second, next_cache))
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn detach(self) -> DetachedEngine {
+        DetachedEngine {
+            limits: self.limits,
+            rate: self.rate,
+            channels: self.channels,
+            nodes: self.nodes,
+            node_indices: self.node_indices,
+            topo_order: self.topo_order,
+            control_order: self.control_order,
+            modulations: self.modulations,
+            incoming_modulations: self.incoming_modulations,
+            incoming: self.incoming,
+            connections: self.connections,
+            events: self.events,
+            lines: self.lines,
+            on_events: self.on_events,
+            off_events: self.off_events,
+            tempo: self.tempo,
+            frame: self.frame,
+            fixed_parameters: self.fixed_parameters,
+            parameters_settled: self.parameters_settled,
+            parameters_valid_until: self.parameters_valid_until,
+            event_frames: self.event_frames,
+            checkpoint_rule: self.checkpoint_rule,
+            checkpoints: self.checkpoints,
+            resume_frame: self.resume_frame,
+            preview_origin: self.preview_origin,
+            threads: self.threads,
+            parallel_batches: self.parallel_batches,
+            widest_batch: self.widest_batch,
+            checkpoint_sink: self.checkpoint_sink,
+            live_muted: self.live_muted,
+            live_mute_gain: self.live_mute_gain,
+            has_live_mutes: self.has_live_mutes,
+            live_tainted: self.live_tainted,
+            original_base_params: self.original_base_params,
+            output_piece: self.output_piece,
+        }
+    }
+
     pub(crate) fn new_for_view(plan: PlanView<'a>, limits: &PlanLimits) -> Result<Self> {
         Self::new_for_view_with_storage_mode(plan, limits, AudioStorageMode::Memory)
     }
@@ -435,61 +723,156 @@ impl<'a> DspEngine<'a> {
         limits: &PlanLimits,
         storage_mode: AudioStorageMode,
     ) -> Result<Self> {
+        Self::new_for_view_with_storage_mode_and_cache(plan, limits, storage_mode, None)
+            .map(|(engine, _)| engine)
+    }
+
+    fn new_for_view_with_storage_mode_and_cache(
+        plan: PlanView<'a>,
+        limits: &PlanLimits,
+        storage_mode: AudioStorageMode,
+        prev_cache: Option<&CompiledResources>,
+    ) -> Result<(Self, CompiledResources)> {
         let timing = plan
             .validate_and_timing(limits)
             .map_err(RenderError::Plan)?;
+        Self::new_for_view_validated(plan, limits, storage_mode, timing.as_ref(), prev_cache)
+    }
 
+    fn new_for_view_validated(
+        plan: PlanView<'a>,
+        limits: &PlanLimits,
+        storage_mode: AudioStorageMode,
+        timing: Option<&TimingContext>,
+        prev_cache: Option<&CompiledResources>,
+    ) -> Result<(Self, CompiledResources)> {
         let rate = f64::from(plan.output.sample_rate_hz);
         let channels = usize::from(plan.output.channels);
-        let tempo = TempoRuntime::new(&plan, timing.as_ref())?;
+        let tempo = TempoRuntime::new(&plan, timing)?;
+
+        let usable_prev = prev_cache.filter(|cache| cache.storage_mode == storage_mode);
+        let mut next_cache = CompiledResources {
+            storage_mode,
+            ..CompiledResources::default()
+        };
 
         let mut kit_samples = BTreeMap::new();
+        let mut asset_keys = BTreeMap::new();
         for asset in plan.audio_assets.unwrap_or(&[]) {
-            let buffer = match storage_mode {
-                AudioStorageMode::Memory => KitSample::from_asset(asset)?,
-                AudioStorageMode::Disk => KitSample::from_asset_disk(asset)?,
+            let key = AudioAssetKey {
+                format: asset.format.clone(),
+                rate_hz: asset.rate_hz,
+                channels: asset.channels,
+                frames: asset.frames,
+                hash: asset.hash.clone(),
+                byte_len: asset.bytes.len(),
             };
-            kit_samples.insert(asset.id.clone(), Arc::new(buffer));
+            let buffer = match usable_prev.and_then(|cache| cache.kit_samples.get(&asset.id)) {
+                Some((cached_key, cached)) if *cached_key == key => Arc::clone(cached),
+                _ => Arc::new(match storage_mode {
+                    AudioStorageMode::Memory => KitSample::from_asset(asset)?,
+                    AudioStorageMode::Disk => KitSample::from_asset_disk(asset)?,
+                }),
+            };
+            asset_keys.insert(asset.id.clone(), key.clone());
+            next_cache
+                .kit_samples
+                .insert(asset.id.clone(), (key, Arc::clone(&buffer)));
+            kit_samples.insert(asset.id.clone(), buffer);
         }
         let mut table_banks = BTreeMap::new();
+        let mut table_digests = BTreeMap::new();
         let mut instrument_programs = BTreeMap::new();
         if let Some(resources) = &plan.instruments {
             for wavetable in &resources.wavetables {
-                table_banks.insert(
-                    wavetable.id.clone(),
-                    Arc::new(TableBank::new(wavetable).map_err(RenderError::Plan)?),
-                );
+                let digest = wavetable_digest(wavetable);
+                let bank = match prev_cache.and_then(|cache| cache.table_banks.get(&wavetable.id)) {
+                    Some((cached_digest, cached)) if *cached_digest == digest => Arc::clone(cached),
+                    _ => Arc::new(TableBank::new(wavetable).map_err(RenderError::Plan)?),
+                };
+                table_digests.insert(wavetable.id.clone(), digest);
+                next_cache
+                    .table_banks
+                    .insert(wavetable.id.clone(), (digest, Arc::clone(&bank)));
+                table_banks.insert(wavetable.id.clone(), bank);
             }
             // Asset-backed samples share the plan's audio buffers, including
             // disk-backed storage; embedded samples carry their own values.
             let mut samples = BTreeMap::new();
+            let mut sample_digests = BTreeMap::new();
             for sample in &resources.samples {
-                let playback = match &sample.asset {
-                    None => crate::sample_instrument::SamplePlayback::embedded(sample.clone()),
-                    Some(asset) => {
-                        let buffer = kit_samples.get(&asset.id).cloned().ok_or_else(|| {
-                            RenderError::RenderState(format!(
-                                "sample {} asset {} is missing",
-                                sample.id, asset.id
-                            ))
-                        })?;
-                        crate::sample_instrument::SamplePlayback::from_buffer(
-                            sample.clone(),
-                            buffer,
-                        )?
+                let asset_key = sample
+                    .asset
+                    .as_ref()
+                    .and_then(|asset| asset_keys.get(&asset.id));
+                let digest = sample_digest(sample, asset_key);
+                let playback = match usable_prev.and_then(|cache| cache.samples.get(&sample.id)) {
+                    Some((cached_digest, cached)) if *cached_digest == digest => Arc::clone(cached),
+                    _ => {
+                        let built = match &sample.asset {
+                            None => {
+                                crate::sample_instrument::SamplePlayback::embedded(sample.clone())
+                            }
+                            Some(asset) => {
+                                let buffer =
+                                    kit_samples.get(&asset.id).cloned().ok_or_else(|| {
+                                        RenderError::RenderState(format!(
+                                            "sample {} asset {} is missing",
+                                            sample.id, asset.id
+                                        ))
+                                    })?;
+                                crate::sample_instrument::SamplePlayback::from_buffer(
+                                    sample.clone(),
+                                    buffer,
+                                )?
+                            }
+                        };
+                        Arc::new(built)
                     }
                 };
-                samples.insert(sample.id.clone(), Arc::new(playback));
+                sample_digests.insert(sample.id.clone(), digest);
+                next_cache
+                    .samples
+                    .insert(sample.id.clone(), (digest, Arc::clone(&playback)));
+                samples.insert(sample.id.clone(), playback);
             }
+            let jit_enabled = crate::voice::jit_enabled();
             for program in &resources.programs {
-                instrument_programs.insert(
-                    program.id.clone(),
-                    Arc::new(CompiledInstrument::compile_with_samples(
+                let mut ref_tables = BTreeSet::new();
+                let mut ref_samples = BTreeSet::new();
+                collect_graph_dependencies(&program.voice, &mut ref_tables, &mut ref_samples);
+                if let Some(shared) = &program.shared {
+                    collect_graph_dependencies(shared, &mut ref_tables, &mut ref_samples);
+                }
+                let program_key = ProgramKey {
+                    id: program.id.clone(),
+                    voice: program.voice.clone(),
+                    shared: program.shared.clone(),
+                    controls: program.controls.clone(),
+                    jit_enabled,
+                    table_digests: ref_tables
+                        .into_iter()
+                        .filter_map(|id| table_digests.get(&id).copied().map(|d| (id, d)))
+                        .collect(),
+                    sample_digests: ref_samples
+                        .into_iter()
+                        .filter_map(|id| sample_digests.get(&id).copied().map(|d| (id, d)))
+                        .collect(),
+                };
+                let compiled = match usable_prev
+                    .and_then(|cache| cache.instruments.get(&program.id))
+                {
+                    Some((cached_key, cached)) if *cached_key == program_key => Arc::clone(cached),
+                    _ => Arc::new(CompiledInstrument::compile_with_samples(
                         program,
                         &table_banks,
                         &samples,
                     )?),
-                );
+                };
+                next_cache
+                    .instruments
+                    .insert(program.id.clone(), (program_key, Arc::clone(&compiled)));
+                instrument_programs.insert(program.id.clone(), compiled);
             }
         }
 
@@ -519,7 +902,6 @@ impl<'a> DspEngine<'a> {
             let (mut state, compiled) = match node.processor {
                 ProcessorView::Lfo(config) => {
                     let context = timing
-                        .as_ref()
                         .ok_or_else(|| RenderError::RenderState("LFO timing missing".into()))?;
                     let lfo =
                         crate::core_control::prepare_lfo(config, plan.output, context, limits)?;
@@ -534,8 +916,7 @@ impl<'a> DspEngine<'a> {
                 ),
                 ProcessorView::Audio(_) | ProcessorView::WarpRate(_) => {
                     let clip = node.processor.clips()[0];
-                    let runtime =
-                        prepare_transport(clip, &kit_samples, timing.as_ref(), plan.output)?;
+                    let runtime = prepare_transport(clip, &kit_samples, timing, plan.output)?;
                     (
                         NodeState::new_audio(node.id.clone(), TransportRuntime::Single(runtime)),
                         None,
@@ -546,9 +927,7 @@ impl<'a> DspEngine<'a> {
                         .processor
                         .clips()
                         .into_iter()
-                        .map(|clip| {
-                            prepare_transport(clip, &kit_samples, timing.as_ref(), plan.output)
-                        })
+                        .map(|clip| prepare_transport(clip, &kit_samples, timing, plan.output))
                         .collect::<Result<Vec<_>>>()?;
                     let set = ClipSetRuntime::new(members, plan.output.total_frames);
                     (
@@ -649,8 +1028,26 @@ impl<'a> DspEngine<'a> {
                         tempo
                     }
                 };
+                let compiled = if let Some((_, cached)) = next_cache.effects.get(effect) {
+                    Arc::clone(cached)
+                } else {
+                    let key = EffectKey {
+                        id: program.id.clone(),
+                        input_channels: program.input_channels,
+                        graph: program.graph.clone(),
+                        controls: program.controls.clone(),
+                    };
+                    let compiled = match prev_cache.and_then(|cache| cache.effects.get(effect)) {
+                        Some((cached_key, cached)) if *cached_key == key => Arc::clone(cached),
+                        _ => Arc::new(CompiledEffect::compile_validated(program)?),
+                    };
+                    next_cache
+                        .effects
+                        .insert(effect.clone(), (key, Arc::clone(&compiled)));
+                    compiled
+                };
                 state.effect = Some(EffectRuntime::new(
-                    Arc::new(CompiledEffect::compile_validated(program)?),
+                    compiled,
                     rate,
                     &state.current_params,
                     &tempo,
@@ -729,7 +1126,7 @@ impl<'a> DspEngine<'a> {
             .into_iter()
             .filter(|i| nodes[*i].control.is_none() && nodes[*i].delay.is_none())
             .collect();
-        let automation = build_automations(&plan, &node_indices, &tempo, rate, timing.as_ref())?;
+        let automation = build_automations(&plan, &node_indices, &tempo, rate, timing)?;
         for lane in automation {
             let parameter = lane.parameter.clone();
             nodes[lane.node].automations.insert(parameter, lane);
@@ -806,44 +1203,47 @@ impl<'a> DspEngine<'a> {
             frames.dedup();
         }
         let node_count = nodes.len();
-        Ok(Self {
-            plan,
-            limits: *limits,
-            rate,
-            channels,
-            nodes,
-            node_indices,
-            topo_order,
-            control_order,
-            modulations,
-            incoming_modulations,
-            incoming,
-            connections,
-            events,
-            lines,
-            on_events,
-            off_events,
-            tempo,
-            frame: vec![0.0; channels],
-            fixed_parameters,
-            parameters_settled,
-            parameters_valid_until,
-            event_frames,
-            checkpoint_rule: CheckpointRule::Off,
-            checkpoints: Vec::new(),
-            resume_frame: None,
-            preview_origin: None,
-            threads: default_threads(),
-            parallel_batches: 0,
-            widest_batch: 0,
-            checkpoint_sink: None,
-            live_muted: vec![false; node_count],
-            live_mute_gain: vec![1.0; node_count],
-            has_live_mutes: false,
-            live_tainted: false,
-            original_base_params: None,
-            output_piece,
-        })
+        Ok((
+            Self {
+                plan,
+                limits: *limits,
+                rate,
+                channels,
+                nodes,
+                node_indices,
+                topo_order,
+                control_order,
+                modulations,
+                incoming_modulations,
+                incoming,
+                connections,
+                events,
+                lines,
+                on_events,
+                off_events,
+                tempo,
+                frame: vec![0.0; channels],
+                fixed_parameters,
+                parameters_settled,
+                parameters_valid_until,
+                event_frames,
+                checkpoint_rule: CheckpointRule::Off,
+                checkpoints: Vec::new(),
+                resume_frame: None,
+                preview_origin: None,
+                threads: default_threads(),
+                parallel_batches: 0,
+                widest_batch: 0,
+                checkpoint_sink: None,
+                live_muted: vec![false; node_count],
+                live_mute_gain: vec![1.0; node_count],
+                has_live_mutes: false,
+                live_tainted: false,
+                original_base_params: None,
+                output_piece,
+            },
+            next_cache,
+        ))
     }
 
     /// Render all frames, resetting processors and voices first.
@@ -3651,22 +4051,82 @@ impl<'a> DspEngine<'a> {
             })
             .collect();
         runtimes.sort_by_key(|(_, _, runtime)| std::cmp::Reverse(runtime.cost_hint()));
-        let job_count = threads.min(runtimes.len());
-        let mut shares: Vec<(u64, Vec<Entry>)> = (0..job_count).map(|_| (0, Vec::new())).collect();
-        for entry in runtimes {
+        // Keep total concurrency strictly within `threads` (no nested
+        // over-subscription): reserve multi-thread budgets for any dominant
+        // heavy multi-voice instrument, and pack the rest into the remaining
+        // threads.
+        let total_cost: u64 = runtimes
+            .iter()
+            .map(|(_, _, runtime)| runtime.cost_hint().max(1))
+            .sum();
+        let target_per_thread = (total_cost / threads as u64).max(1);
+        let total_entries = runtimes.len();
+        let mut shares: Vec<(usize, Vec<Entry>)> = Vec::new();
+        let mut rest: Vec<Entry> = Vec::new();
+        let mut remaining_threads = threads;
+        for (idx, entry) in runtimes.into_iter().enumerate() {
+            let remaining_after = total_entries - idx - 1;
+            let frames = entry.1.saturating_sub(frame).clamp(1, BLOCK_GRID) as usize;
             let cost = entry.2.cost_hint().max(1);
-            let share = shares
-                .iter_mut()
-                .min_by_key(|(total, _)| *total)
-                .expect("at least one job");
-            share.0 += cost;
-            share.1.push(entry);
+            let max_for_this = remaining_threads
+                .saturating_sub(usize::from(remaining_after > 0 || !rest.is_empty()));
+            if max_for_this >= 2
+                && cost > target_per_thread
+                && entry.2.can_parallelize_voices(frames)
+            {
+                let desired = ((cost + target_per_thread / 2) / target_per_thread) as usize;
+                let assigned = desired
+                    .clamp(2, entry.2.active_voice_count())
+                    .min(max_for_this);
+                remaining_threads -= assigned;
+                shares.push((assigned, vec![entry]));
+            } else {
+                rest.push(entry);
+            }
         }
-        self.widest_batch = self.widest_batch.max(job_count);
+        if !rest.is_empty() {
+            let rest_jobs = remaining_threads.max(1).min(rest.len());
+            let mut packed: Vec<(u64, usize, Vec<Entry>)> =
+                (0..rest_jobs).map(|_| (0, 1, Vec::new())).collect();
+            for entry in rest {
+                let cost = entry.2.cost_hint().max(1);
+                let share = packed
+                    .iter_mut()
+                    .min_by_key(|(total, _, _)| *total)
+                    .expect("at least one job");
+                share.0 += cost;
+                share.2.push(entry);
+            }
+            // Donate any unused thread budget to shares that can parallelize voices.
+            let mut extra = remaining_threads.saturating_sub(rest_jobs);
+            while extra > 0 {
+                let best = packed
+                    .iter_mut()
+                    .filter(|(_, share_threads, entries)| {
+                        entries.iter().any(|(_, horizon, rt)| {
+                            let frames =
+                                horizon.saturating_sub(frame).clamp(1, BLOCK_GRID) as usize;
+                            rt.can_parallelize_voices(frames)
+                                && rt.active_voice_count() > *share_threads
+                        })
+                    })
+                    .max_by_key(|(cost, share_threads, _)| *cost / (*share_threads as u64));
+                let Some(share) = best else {
+                    break;
+                };
+                share.1 += 1;
+                extra -= 1;
+            }
+            for (_, share_threads, entries) in packed {
+                shares.push((share_threads, entries));
+            }
+        }
+        let batch_width: usize = shares.iter().map(|(share_threads, _)| *share_threads).sum();
+        self.widest_batch = self.widest_batch.max(batch_width);
         type Done = Vec<(usize, InstrumentRuntime, bool)>;
         let jobs: Vec<Box<dyn FnOnce() -> Done + Send>> = shares
             .into_iter()
-            .map(|(_, share)| {
+            .map(|(share_threads, share)| {
                 Box::new(move || {
                     share
                         .into_iter()
@@ -3675,7 +4135,8 @@ impl<'a> DspEngine<'a> {
                             // back to its node.
                             let panicked =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    runtime.prefill(frame, horizon);
+                                    runtime.prefill_with_threads(frame, horizon, share_threads);
+                                    let _ = runtime.take_parallel_stats();
                                 }))
                                 .is_err();
                             (node_index, runtime, panicked)
@@ -3766,21 +4227,33 @@ impl<'a> DspEngine<'a> {
         // Instruments render first: their processor carries strings, and
         // cloning it every frame allocated.
         let horizon = self.block_horizon(node_index, frame);
+        let voice_threads = if self.threads > 1
+            && self.incoming_modulations[node_index].is_empty()
+            && self.nodes[node_index].control.is_none()
+        {
+            self.threads
+        } else {
+            1
+        };
+        let mut voice_stats = (0u64, 0usize);
         let node = &mut self.nodes[node_index];
-        let rendered = match node.processor {
-            RuntimeProcessor::Core(Processor::Instrument { .. }) => Some(
-                node.instrument
-                    .as_mut()
-                    .ok_or_else(|| {
-                        RenderError::RenderState(format!(
-                            "instrument node {} has no runtime state",
-                            node.id
-                        ))
-                    })?
-                    .render_until(frame, horizon)?,
-            ),
-            RuntimeProcessor::Core(Processor::KitInstrument { .. }) => Some(
-                node.kit_instrument
+        let output = match node.processor {
+            RuntimeProcessor::Core(Processor::Instrument { .. }) => {
+                let instrument = node.instrument.as_mut().ok_or_else(|| {
+                    RenderError::RenderState(format!(
+                        "instrument node {} has no runtime state",
+                        node.id
+                    ))
+                })?;
+                let rendered =
+                    instrument.render_until_with_threads(frame, horizon, voice_threads)?;
+                let pair = [rendered[0], rendered.get(1).copied().unwrap_or(0.0)];
+                voice_stats = instrument.take_parallel_stats();
+                Some(pair)
+            }
+            RuntimeProcessor::Core(Processor::KitInstrument { .. }) => {
+                let rendered = node
+                    .kit_instrument
                     .as_mut()
                     .ok_or_else(|| {
                         RenderError::RenderState(format!(
@@ -3788,14 +4261,16 @@ impl<'a> DspEngine<'a> {
                             node.id
                         ))
                     })?
-                    .render_until(frame, horizon)?,
-            ),
+                    .render_until(frame, horizon)?;
+                Some([rendered[0], rendered.get(1).copied().unwrap_or(0.0)])
+            }
             _ => None,
         };
-        if let Some(rendered) = rendered {
-            let output = [rendered[0], rendered.get(1).copied().unwrap_or(0.0)];
+        if let Some(output) = output {
             let channels = node.output.len();
             node.output.copy_from_slice(&output[..channels]);
+            self.parallel_batches += voice_stats.0;
+            self.widest_batch = self.widest_batch.max(voice_stats.1);
             return Ok(());
         }
         let processor = match self.nodes[node_index].processor.clone() {
