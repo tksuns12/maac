@@ -505,7 +505,8 @@ fn poll_midi_timeline_swap(
             return;
         }
     }
-    if let Some(tl) = coordinator.try_clone_timeline_if_newer(midi_scheduler.current_generation()) {
+    if let Some(tl) = coordinator.try_clone_timeline_if_changed(midi_scheduler.current_generation())
+    {
         if let Some(old) = midi_scheduler.set_timeline(Some(tl)) {
             if let Err(returned) = coordinator.try_retire_timeline(old) {
                 *pending_retired = Some(returned);
@@ -790,26 +791,38 @@ mod tests {
         let mut pending_retired: Option<Arc<MidiTimeline>> = None;
 
         let make_tl = |generation: u64| {
-            Arc::new(MidiTimeline {
-                generation,
-                score_end_q: 4.0,
-                tempo_curve: maac_workbench::score::ScoreTempoCurve::constant(120.0, 48_000.0),
-                events: vec![ScheduledMidiNote {
-                    start_q: 0.0,
-                    end_q: 1.0,
-                    midi_note: 60,
-                    velocity: 0.8,
-                    channel: 0,
-                }],
-                keyswitches: Vec::new(),
-                controls: Vec::new(),
-            })
+            Arc::new(
+                MidiTimeline {
+                    generation,
+                    score_end_q: 4.0,
+                    tempo_curve: maac_workbench::score::ScoreTempoCurve::constant(120.0, 48_000.0),
+                    events: vec![ScheduledMidiNote {
+                        start_q: 0.0,
+                        end_q: 1.0,
+                        midi_note: 60,
+                        velocity: 0.8,
+                        channel: 0,
+                    }],
+                    keyswitches: Vec::new(),
+                    controls: Vec::new(),
+                    ..Default::default()
+                }
+                .with_chase_masks(),
+            )
+        };
+        let publish_test_tl = |tl: Arc<MidiTimeline>| {
+            let gen = tl.generation;
+            *coord.midi_timeline.lock().unwrap() = Some(tl);
+            coord
+                .metrics
+                .midi_timeline_gen
+                .store(gen, std::sync::atomic::Ordering::Release);
         };
 
         // 1. Coordinator publishes gen 1; audio thread adopts it.
         let tl1 = make_tl(1);
         let probe1 = Arc::clone(&tl1);
-        *coord.midi_timeline.lock().unwrap() = Some(tl1);
+        publish_test_tl(tl1);
         poll_midi_timeline_swap(&coord, &mut sched, &mut pending_retired);
         assert_eq!(sched.current_generation(), 1);
         assert_eq!(Arc::strong_count(&probe1), 3); // probe1 + coordinator slot + scheduler
@@ -818,7 +831,7 @@ mod tests {
         //    so `sched` and `probe1` are the only owners before the audio swap.
         let tl2 = make_tl(2);
         let weak2 = Arc::downgrade(&tl2);
-        *coord.midi_timeline.lock().unwrap() = Some(tl2);
+        publish_test_tl(tl2);
         assert_eq!(Arc::strong_count(&probe1), 2);
 
         // 3. Audio thread swaps gen 1 -> gen 2. Gen 1 must NOT be dropped on the
@@ -835,7 +848,7 @@ mod tests {
         // 4. Repeat with no external strong probe on gen 2 (using `Weak`):
         //    after coordinator replaces slot with gen 3 and audio thread swaps,
         //    gen 2's sole remaining Arc stays alive in the retire queue (strong_count == 1).
-        *coord.midi_timeline.lock().unwrap() = Some(make_tl(3));
+        publish_test_tl(make_tl(3));
         assert_eq!(weak2.strong_count(), 1);
         poll_midi_timeline_swap(&coord, &mut sched, &mut pending_retired);
         assert_eq!(sched.current_generation(), 3);
@@ -856,7 +869,7 @@ mod tests {
         for gen in 4..80u64 {
             let tl = make_tl(gen);
             probes.push(Arc::clone(&tl));
-            *coord.midi_timeline.lock().unwrap() = Some(tl);
+            publish_test_tl(tl);
             poll_midi_timeline_swap(&coord, &mut sched, &mut pending_retired);
         }
         assert!(
@@ -910,14 +923,18 @@ mod tests {
                         channel: 0,
                     });
                 }
-                let tl = Arc::new(MidiTimeline {
-                    generation: 1,
-                    score_end_q: 8.0,
-                    tempo_curve: curve.clone(),
-                    events: notes,
-                    keyswitches: Vec::new(),
-                    controls: Vec::new(),
-                });
+                let tl = Arc::new(
+                    MidiTimeline {
+                        generation: 1,
+                        score_end_q: 8.0,
+                        tempo_curve: curve.clone(),
+                        events: notes,
+                        keyswitches: Vec::new(),
+                        controls: Vec::new(),
+                        ..Default::default()
+                    }
+                    .with_chase_masks(),
+                );
 
                 let mut clock = TransportClock::new();
                 let mut sched = MidiOutScheduler::new();

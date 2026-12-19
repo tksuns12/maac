@@ -21,7 +21,8 @@ use maac::bundle::SourceBundle;
 use maac::dsp::{BackgroundSession, Playback, PlaybackConfig, SessionPolicy};
 use maac::plan::PlanLimits;
 use maac_workbench::agent::{
-    copy_to_clipboard, detect_local_agents, run_cli_agent_prompt, DetectedAgent,
+    copy_to_clipboard, detect_local_agents, run_cli_agent_prompt_cancellable, DetectedAgent,
+    DEFAULT_CLI_AGENT_TIMEOUT,
 };
 use maac_workbench::code_view::{compute_line_diff, DiffSummary};
 use maac_workbench::midi::midi_bytes_to_maac_source;
@@ -196,6 +197,9 @@ pub struct SharedAudioMetrics {
     /// Local beat clock used when MIDI capture is armed while DAW transport is stopped.
     capture_local_beat_bits: AtomicU64,
     capture_clock_active: AtomicBool,
+    /// Monotonic generation bumped after each `MidiTimeline` publish so the audio
+    /// thread skips `try_lock()` and `Arc` refcount churn when unchanged.
+    pub midi_timeline_gen: AtomicU64,
 }
 
 impl Default for SharedAudioMetrics {
@@ -211,6 +215,7 @@ impl Default for SharedAudioMetrics {
             total_frames: AtomicU64::new(0),
             capture_local_beat_bits: AtomicU64::new(0.0f64.to_bits()),
             capture_clock_active: AtomicBool::new(false),
+            midi_timeline_gen: AtomicU64::new(0),
         }
     }
 }
@@ -312,6 +317,7 @@ pub struct PluginCoordinator {
     ui_snapshot: Arc<Mutex<Arc<UiSnapshot>>>,
     /// Kept in sync with the active `CompiledScore` so UI MIDI drag-out works synchronously.
     active_score_for_export: Arc<Mutex<Option<Arc<CompiledScore>>>>,
+    ai_cancel: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -332,6 +338,7 @@ impl PluginCoordinator {
         let capture_bridge = Arc::new(MidiCaptureBridge::new());
         let ui_snapshot = Arc::new(Mutex::new(Arc::new(UiSnapshot::default())));
         let active_score_for_export = Arc::new(Mutex::new(None));
+        let ai_cancel = Arc::new(AtomicBool::new(false));
 
         let coord = Arc::new(Self {
             cmd_tx,
@@ -342,6 +349,7 @@ impl PluginCoordinator {
             capture_bridge: Arc::clone(&capture_bridge),
             ui_snapshot: Arc::clone(&ui_snapshot),
             active_score_for_export: Arc::clone(&active_score_for_export),
+            ai_cancel: Arc::clone(&ai_cancel),
             worker: Mutex::new(None),
         });
 
@@ -353,6 +361,7 @@ impl PluginCoordinator {
         let w_ui = Arc::clone(&ui_snapshot);
         let w_export = Arc::clone(&active_score_for_export);
         let w_persist = Arc::clone(&persist_slot);
+        let w_ai_cancel = Arc::clone(&ai_cancel);
 
         let handle = std::thread::Builder::new()
             .name("maac-arranger-coord".into())
@@ -367,6 +376,7 @@ impl PluginCoordinator {
                     w_ui,
                     w_export,
                     w_persist,
+                    w_ai_cancel,
                 );
                 runner.run();
             })
@@ -431,6 +441,20 @@ impl PluginCoordinator {
             .and_then(|guard| guard.clone())
     }
 
+    /// Published `MidiTimeline` generation (`0` until first timeline install).
+    pub fn timeline_generation(&self) -> u64 {
+        self.metrics.midi_timeline_gen.load(Ordering::Acquire)
+    }
+
+    /// Audio-thread generation-guarded poll: skips `try_lock()` and `Arc` refcount
+    /// churn completely when the published generation matches `last_seen_gen`.
+    pub fn try_clone_timeline_if_changed(&self, last_seen_gen: u64) -> Option<Arc<MidiTimeline>> {
+        if self.timeline_generation() == last_seen_gen {
+            return None;
+        }
+        self.try_clone_timeline_if_newer(last_seen_gen)
+    }
+
     /// Audio thread non-blocking poll of latest `MidiTimeline`, cloning only
     /// when the published generation differs from `current_generation`.
     pub fn try_clone_timeline_if_newer(
@@ -471,8 +495,9 @@ impl PluginCoordinator {
             midi_timeline: Arc::new(Mutex::new(None)),
             retired_timelines: Arc::new(BoundedQueue::new(RETIRED_TIMELINE_CAP)),
             capture_bridge: Arc::new(MidiCaptureBridge::new()),
-            ui_snapshot: Arc::new(Mutex::new(UiSnapshot::default())),
+            ui_snapshot: Arc::new(Mutex::new(Arc::new(UiSnapshot::default()))),
             active_score_for_export: Arc::new(Mutex::new(None)),
+            ai_cancel: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
         })
     }
@@ -528,6 +553,7 @@ impl PluginCoordinator {
 
 impl Drop for PluginCoordinator {
     fn drop(&mut self) {
+        self.ai_cancel.store(true, Ordering::Relaxed);
         let _ = self.cmd_tx.send(CoordinatorCmd::Shutdown);
         if let Ok(mut slot) = self.worker.lock() {
             if let Some(handle) = slot.take() {
@@ -594,12 +620,23 @@ struct WorkerState {
     // Capture & A/B & AI state.
     capture_assembler: CaptureAssembler,
     ab_review: Option<AbReviewActive>,
+    ai_cancel: Arc<AtomicBool>,
+    ai_worker: Option<JoinHandle<()>>,
     ai_running: bool,
     ai_last_reply: Option<String>,
     status_badge: String,
     status_message: String,
     compile_error: Option<String>,
     detected_agents: Vec<DetectedAgent>,
+}
+
+impl Drop for WorkerState {
+    fn drop(&mut self) {
+        self.ai_cancel.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.ai_worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl WorkerState {
@@ -614,6 +651,7 @@ impl WorkerState {
         ui_snapshot: Arc<Mutex<Arc<UiSnapshot>>>,
         active_score_for_export: Arc<Mutex<Option<Arc<CompiledScore>>>>,
         persist_slot: Arc<PersistedSessionSlot>,
+        ai_cancel: Arc<AtomicBool>,
     ) -> Self {
         let (ai_tx, ai_rx) = mpsc::channel();
         let detected_agents = detect_local_agents();
@@ -653,6 +691,8 @@ impl WorkerState {
             last_muted_nodes: HashSet::new(),
             capture_assembler: CaptureAssembler::default(),
             ab_review: None,
+            ai_cancel,
+            ai_worker: None,
             ai_running: false,
             ai_last_reply: None,
             status_badge: "IDLE".into(),
@@ -1647,19 +1687,41 @@ impl WorkerState {
         );
         let project_root = score.project_root.clone();
         let tx = self.ai_tx.clone();
+        let cancel = Arc::clone(&self.ai_cancel);
+        if let Some(handle) = self.ai_worker.take() {
+            let _ = handle.join();
+        }
         self.ai_running = true;
         self.status_badge = "AI...".into();
         self.status_message = format!("Running {} on {}...", agent.kind.label(), score.title);
 
-        let _ = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("maac-arranger-ai".into())
             .spawn(move || {
-                let result = run_cli_agent_prompt(&agent, &project_root, &prompt);
+                let result = run_cli_agent_prompt_cancellable(
+                    &agent,
+                    &project_root,
+                    &prompt,
+                    DEFAULT_CLI_AGENT_TIMEOUT,
+                    Some(cancel.as_ref()),
+                );
                 let _ = tx.send(AiFinishedEvent { result });
-            });
+            }) {
+            Ok(handle) => {
+                self.ai_worker = Some(handle);
+            }
+            Err(e) => {
+                self.ai_running = false;
+                self.status_badge = "ERROR".into();
+                self.status_message = format!("Failed to spawn AI worker thread: {e}");
+            }
+        }
     }
 
     fn handle_ai_finished(&mut self, ev: AiFinishedEvent) {
+        if let Some(handle) = self.ai_worker.take() {
+            let _ = handle.join();
+        }
         self.ai_running = false;
         match ev.result {
             Ok((reply, elapsed_ms)) => {
@@ -1824,11 +1886,13 @@ impl WorkerState {
     }
 
     fn publish_timeline(&self, timeline: Arc<MidiTimeline>) {
+        let gen = timeline.generation;
         let old = self
             .midi_timeline
             .lock()
             .ok()
             .and_then(|mut slot| slot.replace(timeline));
+        self.metrics.midi_timeline_gen.store(gen, Ordering::Release);
         drop(old);
         self.drain_retired_timelines();
     }
@@ -2747,6 +2811,7 @@ place main_kit  { pattern = &beat;      track = &kit;  at = 0q; count = 4; }
         let ui_snapshot = Arc::new(Mutex::new(Arc::new(UiSnapshot::default())));
         let active_score_for_export = Arc::new(Mutex::new(None));
         let persist_slot = Arc::new(PersistedSessionSlot::new());
+        let ai_cancel = Arc::new(AtomicBool::new(false));
 
         let mut worker = WorkerState::new(
             cmd_rx,
@@ -2758,6 +2823,7 @@ place main_kit  { pattern = &beat;      track = &kit;  at = 0q; count = 4; }
             Arc::clone(&ui_snapshot),
             Arc::clone(&active_score_for_export),
             Arc::clone(&persist_slot),
+            Arc::clone(&ai_cancel),
         );
 
         worker.handle_cmd(CoordinatorCmd::OpenFile(entry.clone()));
@@ -2902,5 +2968,146 @@ place main_kit  { pattern = &beat;      track = &kit;  at = 0q; count = 4; }
         drop(engine);
         drop(worker);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn timeline_generation_guard_skips_try_lock_when_unchanged_and_picks_up_updates() {
+        let _guard = lock_coord_test();
+        let tmp =
+            std::env::temp_dir().join(format!("maac_arranger_tl_gen_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let entry = tmp.join("gen_guard_demo.maac");
+        let src = create_starter_project_source("gen_guard_demo", 120.0);
+        std::fs::write(&entry, &src).unwrap();
+
+        let slot = Arc::new(PersistedSessionSlot::new());
+        let coord = PluginCoordinator::start(Arc::clone(&slot));
+
+        // Before any timeline is published, generation is 0 and poll skips the mutex entirely.
+        {
+            let _lock = coord.midi_timeline.lock().unwrap();
+            assert_eq!(coord.timeline_generation(), 0);
+            assert!(coord.try_clone_timeline_if_changed(0).is_none());
+        }
+
+        // Open a score so coordinator installs generation 1.
+        coord.send(CoordinatorCmd::OpenFile(entry.clone()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while coord.timeline_generation() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            coord.timeline_generation() >= 1,
+            "expected coordinator to publish initial timeline"
+        );
+
+        let mut last_seen = 0u64;
+        let tl1 = coord
+            .try_clone_timeline_if_changed(last_seen)
+            .expect("must pick up initial published timeline");
+        assert_eq!(tl1.generation, coord.timeline_generation());
+        last_seen = tl1.generation;
+
+        // When unchanged, guarded poll skips try_lock and does not clone the Arc.
+        let count_before = Arc::strong_count(&tl1);
+        assert!(coord.try_clone_timeline_if_changed(last_seen).is_none());
+        assert_eq!(Arc::strong_count(&tl1), count_before);
+
+        // Even if the mutex is locked, unchanged generation still returns None immediately.
+        {
+            let _lock = coord.midi_timeline.lock().unwrap();
+            assert!(coord.try_clone_timeline_if_changed(last_seen).is_none());
+        }
+
+        // Trigger a routing update to bump the timeline generation.
+        let first_track = coord
+            .snapshot()
+            .tracks
+            .first()
+            .expect("starter score has tracks")
+            .name
+            .clone();
+        coord.send(CoordinatorCmd::ToggleMute(first_track));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while coord.timeline_generation() == last_seen && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            coord.timeline_generation() > last_seen,
+            "expected ToggleMute to bump timeline generation"
+        );
+
+        // Contended try_lock returns None without advancing caller's last_seen.
+        {
+            let _lock = coord.midi_timeline.lock().unwrap();
+            assert!(coord.try_clone_timeline_if_changed(last_seen).is_none());
+        }
+
+        // Once unlocked, guarded poll picks up the updated timeline.
+        let tl2 = coord
+            .try_clone_timeline_if_changed(last_seen)
+            .expect("must pick up bumped timeline after lock is released");
+        assert!(tl2.generation > last_seen);
+        last_seen = tl2.generation;
+        assert!(coord.try_clone_timeline_if_changed(last_seen).is_none());
+
+        drop(coord);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coordinator_drop_cancels_in_flight_ai_subprocess_promptly() {
+        let _guard = lock_coord_test();
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "maac_arranger_ai_cancel_drop_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let entry = tmp.join("cancel_demo.maac");
+        let src = create_starter_project_source("cancel_demo", 120.0);
+        std::fs::write(&entry, &src).unwrap();
+
+        let fake_agent_path = tmp.join("fake_agent.sh");
+        std::fs::write(&fake_agent_path, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_agent_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_agent_path, perms).unwrap();
+
+        let slot = Arc::new(PersistedSessionSlot::new());
+        let coord = PluginCoordinator::start(Arc::clone(&slot));
+        coord.send(CoordinatorCmd::OpenFile(entry));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while coord.snapshot().generation == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(coord.snapshot().generation >= 1);
+
+        coord.send(CoordinatorCmd::RunAiPrompt {
+            agent: DetectedAgent {
+                kind: maac_workbench::agent::AgentKind::Claude,
+                path: fake_agent_path,
+            },
+            instruction: "add drums".into(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !coord.snapshot().ai_running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(coord.snapshot().ai_running, "AI task should be in flight");
+
+        let drop_started = Instant::now();
+        drop(coord);
+        let drop_elapsed = drop_started.elapsed();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(
+            drop_elapsed < Duration::from_secs(3),
+            "dropping coordinator with sleeping AI subprocess took {drop_elapsed:?}"
+        );
     }
 }

@@ -51,6 +51,12 @@ pub struct MidiTimeline {
     pub events: Vec<ScheduledMidiNote>,
     pub keyswitches: Vec<ScheduledMidiKeyswitch>,
     pub controls: Vec<ScheduledMidiControl>,
+    /// Per-channel bitmask (`1u128 << cc`) of `(channel, cc)` pairs present
+    /// in `controls`, enabling early exit in seek chase reverse scans across all 128 CCs.
+    pub chase_cc_mask: [u128; 16],
+    /// Bitmask (`1u16 << ch`) of channels present in `keyswitches`,
+    /// enabling early exit in seek chase reverse scans.
+    pub chase_ks_mask: u16,
 }
 
 impl MidiTimeline {
@@ -172,6 +178,9 @@ impl MidiTimeline {
         });
         controls.shrink_to_fit();
 
+        let chase_cc_mask = compute_chase_cc_mask(&controls);
+        let chase_ks_mask = compute_chase_ks_mask(&keyswitches);
+
         Self {
             generation,
             score_end_q: score.score_end_q.max(0.0),
@@ -179,7 +188,16 @@ impl MidiTimeline {
             events,
             keyswitches,
             controls,
+            chase_cc_mask,
+            chase_ks_mask,
         }
+    }
+
+    /// Recompute `chase_cc_mask` and `chase_ks_mask` from `controls` and `keyswitches`.
+    pub fn with_chase_masks(mut self) -> Self {
+        self.chase_cc_mask = compute_chase_cc_mask(&self.controls);
+        self.chase_ks_mask = compute_chase_ks_mask(&self.keyswitches);
+        self
     }
 }
 
@@ -192,6 +210,149 @@ fn control_kind_order(kind: MidiExportControlKind) -> (u8, u8) {
 
 /// Max simultaneous `(channel, note)` slots across all 16 MIDI channels × 128 keys.
 const MAX_NOTE_SLOTS: usize = 16 * 128;
+
+fn compute_chase_cc_mask(controls: &[ScheduledMidiControl]) -> [u128; 16] {
+    let mut mask = [0u128; 16];
+    for c in controls {
+        if c.channel < 16 {
+            if let MidiExportControlKind::Cc { cc, .. } = c.kind {
+                mask[c.channel as usize] |= 1u128 << cc.min(127);
+            }
+        }
+    }
+    mask
+}
+
+fn compute_chase_ks_mask(keyswitches: &[ScheduledMidiKeyswitch]) -> u16 {
+    let mut mask = 0u16;
+    for k in keyswitches {
+        if k.channel < 16 {
+            mask |= 1u16 << k.channel;
+        }
+    }
+    mask
+}
+
+fn chase_controls_before<T>(
+    controls: &[ScheduledMidiControl],
+    ctrl_i: usize,
+    block_start_q: f64,
+    block_end_q: f64,
+    chase_cc_mask: &[u128; 16],
+    chase_cc_vals: &mut [[f32; 128]; 16],
+    beat_to_timing: T,
+) -> ([u128; 16], usize)
+where
+    T: Fn(f64) -> u32,
+{
+    let mut chased_mask = [0u128; 16];
+    if ctrl_i == 0 {
+        return (chased_mask, 0);
+    }
+    let mut remaining = *chase_cc_mask;
+    let mut remaining_ch = 0u16;
+    for (ch, &m) in remaining.iter().enumerate() {
+        if m != 0 {
+            remaining_ch |= 1u16 << ch;
+        }
+    }
+    if remaining_ch == 0 {
+        return (chased_mask, 0);
+    }
+    // If an event at sample 0 of this block already sets (ch, cc), skip stale chase.
+    for c in &controls[ctrl_i..] {
+        if c.at_q >= block_end_q {
+            break;
+        }
+        if c.at_q > block_start_q + 1e-6 && beat_to_timing(c.at_q) > 0 {
+            break;
+        }
+        if c.channel < 16 {
+            if let MidiExportControlKind::Cc { cc, .. } = c.kind {
+                let ch = c.channel as usize;
+                remaining[ch] &= !(1u128 << cc.min(127));
+                if remaining[ch] == 0 {
+                    remaining_ch &= !(1u16 << ch);
+                }
+            }
+        }
+    }
+    if remaining_ch == 0 {
+        return (chased_mask, 0);
+    }
+    let mut scanned = 0usize;
+    for c in controls[..ctrl_i].iter().rev() {
+        scanned += 1;
+        if c.channel >= 16 {
+            continue;
+        }
+        if let MidiExportControlKind::Cc { cc, value } = c.kind {
+            let ch = c.channel as usize;
+            let cc_u = cc.min(127);
+            let bit = 1u128 << cc_u;
+            if (remaining[ch] & bit) != 0 {
+                chase_cc_vals[ch][usize::from(cc_u)] = value.clamp(0.0, 1.0);
+                chased_mask[ch] |= bit;
+                remaining[ch] &= !bit;
+                if remaining[ch] == 0 {
+                    remaining_ch &= !(1u16 << ch);
+                    if remaining_ch == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (chased_mask, scanned)
+}
+
+fn chase_keyswitches_before<T>(
+    keyswitches: &[ScheduledMidiKeyswitch],
+    ks_i: usize,
+    block_start_q: f64,
+    block_end_q: f64,
+    chase_ks_mask: u16,
+    beat_to_timing: T,
+) -> ([Option<(u8, f32)>; 16], usize)
+where
+    T: Fn(f64) -> u32,
+{
+    let mut chased_ks: [Option<(u8, f32)>; 16] = [None; 16];
+    if ks_i == 0 || chase_ks_mask == 0 {
+        return (chased_ks, 0);
+    }
+    let mut remaining = chase_ks_mask;
+    for k in &keyswitches[ks_i..] {
+        if k.at_q >= block_end_q {
+            break;
+        }
+        if k.at_q > block_start_q + 1e-6 && beat_to_timing(k.at_q) > 0 {
+            break;
+        }
+        if k.channel < 16 {
+            remaining &= !(1u16 << k.channel);
+        }
+    }
+    if remaining == 0 {
+        return (chased_ks, 0);
+    }
+    let mut scanned = 0usize;
+    for k in keyswitches[..ks_i].iter().rev() {
+        scanned += 1;
+        if k.channel >= 16 {
+            continue;
+        }
+        let bit = 1u16 << k.channel;
+        if (remaining & bit) != 0 {
+            chased_ks[k.channel as usize] = Some((k.midi_note, k.velocity));
+            remaining &= !bit;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    (chased_ks, scanned)
+}
 
 /// Audio-thread MIDI Out state machine. Performs zero heap allocations in `process_block`.
 pub struct MidiOutScheduler {
@@ -408,37 +569,22 @@ impl MidiOutScheduler {
         self.inline_offs_buf.clear();
         let mut inline_off_mask = [0u128; 16];
 
-        // Zero-allocation full CC (`0..=127`) + Keyswitch chase on seek / transport start:
+        // Zero-allocation full CC (`0..=127`) + Keyswitch chase on seek / transport start
+        // with precomputed bitmask early exit:
         // Look backward from `ctrl_i` / `ks_i` for the most recent value of ANY CC emitted
         // by expression curves or custom articulation maps, plus the latest keyswitch per
         // channel. Chased CCs emit immediately at timing 0; chased keyswitches are merged
         // at `(timing=0, priority=Keyswitch)` so ALL controls at timing 0 precede keyswitches.
         if jumped && ctrl_i > 0 {
-            let mut skip_chase = [0u128; 16];
-            let mut chased_mask = [0u128; 16];
-            // If an event at sample 0 of this block already sets (ch, cc), skip stale chase.
-            for c in &tl.controls[ctrl_i..] {
-                if c.at_q >= block_end_q {
-                    break;
-                }
-                if c.at_q > block_start_q + 1e-6 && beat_to_timing(c.at_q) > 0 {
-                    break;
-                }
-                if let MidiExportControlKind::Cc { cc, .. } = c.kind {
-                    skip_chase[c.channel as usize] |= 1u128 << cc.min(127);
-                }
-            }
-            for c in tl.controls[..ctrl_i].iter().rev() {
-                if let MidiExportControlKind::Cc { cc, value } = c.kind {
-                    let ch = c.channel as usize;
-                    let cc_u = cc.min(127);
-                    let bit = 1u128 << cc_u;
-                    if ((skip_chase[ch] | chased_mask[ch]) & bit) == 0 {
-                        self.chase_cc_vals[ch][usize::from(cc_u)] = value.clamp(0.0, 1.0);
-                        chased_mask[ch] |= bit;
-                    }
-                }
-            }
+            let (chased_mask, _) = chase_controls_before(
+                &tl.controls,
+                ctrl_i,
+                block_start_q,
+                block_end_q,
+                &tl.chase_cc_mask,
+                &mut self.chase_cc_vals,
+                beat_to_timing,
+            );
             for (ch, &mask_init) in chased_mask.iter().enumerate() {
                 let mut mask = mask_init;
                 while mask != 0 {
@@ -454,26 +600,20 @@ impl MidiOutScheduler {
             }
         }
 
-        let mut chased_ks: [Option<(u8, f32)>; 16] = [None; 16];
+        let chased_ks = if jumped && ks_i > 0 && tl.chase_ks_mask != 0 {
+            chase_keyswitches_before(
+                &tl.keyswitches,
+                ks_i,
+                block_start_q,
+                block_end_q,
+                tl.chase_ks_mask,
+                beat_to_timing,
+            )
+            .0
+        } else {
+            [None; 16]
+        };
         let mut chased_ks_ch = 0usize;
-        if jumped && ks_i > 0 {
-            let mut skip_ks_chase = [false; 16];
-            for k in &tl.keyswitches[ks_i..] {
-                if k.at_q >= block_end_q {
-                    break;
-                }
-                if k.at_q > block_start_q + 1e-6 && beat_to_timing(k.at_q) > 0 {
-                    break;
-                }
-                skip_ks_chase[k.channel as usize] = true;
-            }
-            for k in tl.keyswitches[..ks_i].iter().rev() {
-                let ch = k.channel as usize;
-                if !skip_ks_chase[ch] && chased_ks[ch].is_none() {
-                    chased_ks[ch] = Some((k.midi_note, k.velocity));
-                }
-            }
-        }
 
         let mut note_i = tl.events.partition_point(|e| e.start_q < lower_bound);
         let mut off_i = 0usize;
@@ -890,36 +1030,40 @@ mod tests {
     use super::*;
 
     fn sample_timeline() -> Arc<MidiTimeline> {
-        Arc::new(MidiTimeline {
-            generation: 1,
-            score_end_q: 4.0,
-            tempo_curve: ScoreTempoCurve::default(),
-            events: vec![
-                ScheduledMidiNote {
-                    start_q: 0.0,
-                    end_q: 1.0,
-                    midi_note: 60,
-                    velocity: 0.8,
-                    channel: 0,
-                },
-                ScheduledMidiNote {
-                    start_q: 0.5,
-                    end_q: 0.75,
-                    midi_note: 36,
-                    velocity: 0.9,
-                    channel: 9,
-                },
-                ScheduledMidiNote {
-                    start_q: 1.0,
-                    end_q: 2.0,
-                    midi_note: 60,
-                    velocity: 0.75,
-                    channel: 0,
-                },
-            ],
-            keyswitches: Vec::new(),
-            controls: Vec::new(),
-        })
+        Arc::new(
+            MidiTimeline {
+                generation: 1,
+                score_end_q: 4.0,
+                tempo_curve: ScoreTempoCurve::default(),
+                events: vec![
+                    ScheduledMidiNote {
+                        start_q: 0.0,
+                        end_q: 1.0,
+                        midi_note: 60,
+                        velocity: 0.8,
+                        channel: 0,
+                    },
+                    ScheduledMidiNote {
+                        start_q: 0.5,
+                        end_q: 0.75,
+                        midi_note: 36,
+                        velocity: 0.9,
+                        channel: 9,
+                    },
+                    ScheduledMidiNote {
+                        start_q: 1.0,
+                        end_q: 2.0,
+                        midi_note: 60,
+                        velocity: 0.75,
+                        channel: 0,
+                    },
+                ],
+                keyswitches: Vec::new(),
+                controls: Vec::new(),
+                ..Default::default()
+            }
+            .with_chase_masks(),
+        )
     }
 
     #[test]
@@ -1049,61 +1193,65 @@ mod tests {
 
     #[test]
     fn emits_cc_before_note_on_chases_on_seek_and_recenters_pitch_bend_on_stop() {
-        let tl = Arc::new(MidiTimeline {
-            generation: 2,
-            score_end_q: 8.0,
-            tempo_curve: ScoreTempoCurve::default(),
-            events: vec![
-                ScheduledMidiNote {
-                    start_q: 0.0,
-                    end_q: 2.0,
-                    midi_note: 62,
-                    velocity: 0.9,
-                    channel: 0,
-                },
-                ScheduledMidiNote {
-                    start_q: 4.0,
-                    end_q: 6.0,
-                    midi_note: 69,
-                    velocity: 1.0,
-                    channel: 0,
-                },
-            ],
-            keyswitches: Vec::new(),
-            controls: vec![
-                ScheduledMidiControl {
-                    at_q: 0.0,
-                    channel: 0,
-                    kind: MidiExportControlKind::Cc { cc: 1, value: 0.35 },
-                },
-                ScheduledMidiControl {
-                    at_q: 0.0,
-                    channel: 0,
-                    kind: MidiExportControlKind::Cc {
-                        cc: 11,
-                        value: 0.60,
+        let tl = Arc::new(
+            MidiTimeline {
+                generation: 2,
+                score_end_q: 8.0,
+                tempo_curve: ScoreTempoCurve::default(),
+                events: vec![
+                    ScheduledMidiNote {
+                        start_q: 0.0,
+                        end_q: 2.0,
+                        midi_note: 62,
+                        velocity: 0.9,
+                        channel: 0,
                     },
-                },
-                ScheduledMidiControl {
-                    at_q: 0.0,
-                    channel: 0,
-                    kind: MidiExportControlKind::PitchBend { value: 0.75 },
-                },
-                ScheduledMidiControl {
-                    at_q: 2.0,
-                    channel: 0,
-                    kind: MidiExportControlKind::Cc { cc: 1, value: 0.92 },
-                },
-                ScheduledMidiControl {
-                    at_q: 2.0,
-                    channel: 0,
-                    kind: MidiExportControlKind::Cc {
-                        cc: 11,
-                        value: 0.95,
+                    ScheduledMidiNote {
+                        start_q: 4.0,
+                        end_q: 6.0,
+                        midi_note: 69,
+                        velocity: 1.0,
+                        channel: 0,
                     },
-                },
-            ],
-        });
+                ],
+                keyswitches: Vec::new(),
+                controls: vec![
+                    ScheduledMidiControl {
+                        at_q: 0.0,
+                        channel: 0,
+                        kind: MidiExportControlKind::Cc { cc: 1, value: 0.35 },
+                    },
+                    ScheduledMidiControl {
+                        at_q: 0.0,
+                        channel: 0,
+                        kind: MidiExportControlKind::Cc {
+                            cc: 11,
+                            value: 0.60,
+                        },
+                    },
+                    ScheduledMidiControl {
+                        at_q: 0.0,
+                        channel: 0,
+                        kind: MidiExportControlKind::PitchBend { value: 0.75 },
+                    },
+                    ScheduledMidiControl {
+                        at_q: 2.0,
+                        channel: 0,
+                        kind: MidiExportControlKind::Cc { cc: 1, value: 0.92 },
+                    },
+                    ScheduledMidiControl {
+                        at_q: 2.0,
+                        channel: 0,
+                        kind: MidiExportControlKind::Cc {
+                            cc: 11,
+                            value: 0.95,
+                        },
+                    },
+                ],
+                ..Default::default()
+            }
+            .with_chase_masks(),
+        );
 
         let mut sched = MidiOutScheduler::new();
         sched.set_timeline(Some(tl));
@@ -1204,58 +1352,62 @@ mod tests {
 
     #[test]
     fn emits_keyswitch_before_note_on_and_chases_keyswitch_and_uacc_on_seek() {
-        let tl = Arc::new(MidiTimeline {
-            generation: 3,
-            score_end_q: 8.0,
-            tempo_curve: ScoreTempoCurve::default(),
-            events: vec![
-                ScheduledMidiNote {
-                    start_q: 0.0,
-                    end_q: 2.0,
-                    midi_note: 74,
-                    velocity: 0.8,
-                    channel: 0,
-                },
-                ScheduledMidiNote {
-                    start_q: 4.0,
-                    end_q: 6.0,
-                    midi_note: 78,
-                    velocity: 0.85,
-                    channel: 0,
-                },
-                ScheduledMidiNote {
-                    start_q: 4.0,
-                    end_q: 6.0,
-                    midi_note: 60,
-                    velocity: 0.8,
-                    channel: 1,
-                },
-            ],
-            keyswitches: vec![
-                ScheduledMidiKeyswitch {
-                    at_q: 0.0,
-                    end_q: 0.0625,
-                    midi_note: 0, // BBCSO Long
-                    velocity: 0.5,
-                    channel: 0,
-                },
-                ScheduledMidiKeyswitch {
+        let tl = Arc::new(
+            MidiTimeline {
+                generation: 3,
+                score_end_q: 8.0,
+                tempo_curve: ScoreTempoCurve::default(),
+                events: vec![
+                    ScheduledMidiNote {
+                        start_q: 0.0,
+                        end_q: 2.0,
+                        midi_note: 74,
+                        velocity: 0.8,
+                        channel: 0,
+                    },
+                    ScheduledMidiNote {
+                        start_q: 4.0,
+                        end_q: 6.0,
+                        midi_note: 78,
+                        velocity: 0.85,
+                        channel: 0,
+                    },
+                    ScheduledMidiNote {
+                        start_q: 4.0,
+                        end_q: 6.0,
+                        midi_note: 60,
+                        velocity: 0.8,
+                        channel: 1,
+                    },
+                ],
+                keyswitches: vec![
+                    ScheduledMidiKeyswitch {
+                        at_q: 0.0,
+                        end_q: 0.0625,
+                        midi_note: 0, // BBCSO Long
+                        velocity: 0.5,
+                        channel: 0,
+                    },
+                    ScheduledMidiKeyswitch {
+                        at_q: 1.96875,
+                        end_q: 2.03125,
+                        midi_note: 2, // BBCSO Pizzicato
+                        velocity: 0.5,
+                        channel: 0,
+                    },
+                ],
+                controls: vec![ScheduledMidiControl {
                     at_q: 1.96875,
-                    end_q: 2.03125,
-                    midi_note: 2, // BBCSO Pizzicato
-                    velocity: 0.5,
-                    channel: 0,
-                },
-            ],
-            controls: vec![ScheduledMidiControl {
-                at_q: 1.96875,
-                channel: 1,
-                kind: MidiExportControlKind::Cc {
-                    cc: 32,
-                    value: 56.0 / 127.0,
-                },
-            }],
-        });
+                    channel: 1,
+                    kind: MidiExportControlKind::Cc {
+                        cc: 32,
+                        value: 56.0 / 127.0,
+                    },
+                }],
+                ..Default::default()
+            }
+            .with_chase_masks(),
+        );
 
         let mut sched = MidiOutScheduler::new();
         sched.set_timeline(Some(tl));
@@ -1354,64 +1506,68 @@ mod tests {
     #[test]
     fn block_boundary_events_fire_once_without_double_triggers_or_jitter_drops() {
         let block_end = 1.0_f64;
-        let tl = Arc::new(MidiTimeline {
-            generation: 4,
-            score_end_q: 4.0,
-            tempo_curve: ScoreTempoCurve::default(),
-            events: vec![
-                // Sits in `[prev_end - 1e-9, prev_end)` — previously double-triggered!
-                ScheduledMidiNote {
-                    start_q: block_end - 1e-12,
-                    end_q: 1.5,
-                    midi_note: 60,
-                    velocity: 0.8,
-                    channel: 0,
-                },
-                // Sits exactly at `prev_end` — must fire in Block 2 only.
-                ScheduledMidiNote {
-                    start_q: block_end,
-                    end_q: 1.5,
-                    midi_note: 62,
-                    velocity: 0.8,
-                    channel: 0,
-                },
-                // Sits inside small positive host jitter gap `[prev_end, prev_end + 0.002)`.
-                ScheduledMidiNote {
-                    start_q: block_end + 0.001,
-                    end_q: 1.5,
-                    midi_note: 64,
-                    velocity: 0.8,
-                    channel: 0,
-                },
-                // Sits just before second boundary `1.02 - 1e-12`.
-                ScheduledMidiNote {
-                    start_q: 1.02 - 1e-12,
-                    end_q: 1.5,
-                    midi_note: 65,
-                    velocity: 0.8,
-                    channel: 0,
-                },
-            ],
-            keyswitches: vec![ScheduledMidiKeyswitch {
-                at_q: block_end - 1e-12,
-                end_q: block_end + 0.01,
-                midi_note: 12,
-                velocity: 0.5,
-                channel: 1,
-            }],
-            controls: vec![
-                ScheduledMidiControl {
+        let tl = Arc::new(
+            MidiTimeline {
+                generation: 4,
+                score_end_q: 4.0,
+                tempo_curve: ScoreTempoCurve::default(),
+                events: vec![
+                    // Sits in `[prev_end - 1e-9, prev_end)` — previously double-triggered!
+                    ScheduledMidiNote {
+                        start_q: block_end - 1e-12,
+                        end_q: 1.5,
+                        midi_note: 60,
+                        velocity: 0.8,
+                        channel: 0,
+                    },
+                    // Sits exactly at `prev_end` — must fire in Block 2 only.
+                    ScheduledMidiNote {
+                        start_q: block_end,
+                        end_q: 1.5,
+                        midi_note: 62,
+                        velocity: 0.8,
+                        channel: 0,
+                    },
+                    // Sits inside small positive host jitter gap `[prev_end, prev_end + 0.002)`.
+                    ScheduledMidiNote {
+                        start_q: block_end + 0.001,
+                        end_q: 1.5,
+                        midi_note: 64,
+                        velocity: 0.8,
+                        channel: 0,
+                    },
+                    // Sits just before second boundary `1.02 - 1e-12`.
+                    ScheduledMidiNote {
+                        start_q: 1.02 - 1e-12,
+                        end_q: 1.5,
+                        midi_note: 65,
+                        velocity: 0.8,
+                        channel: 0,
+                    },
+                ],
+                keyswitches: vec![ScheduledMidiKeyswitch {
                     at_q: block_end - 1e-12,
-                    channel: 0,
-                    kind: MidiExportControlKind::Cc { cc: 1, value: 0.7 },
-                },
-                ScheduledMidiControl {
-                    at_q: block_end + 0.001,
-                    channel: 0,
-                    kind: MidiExportControlKind::Cc { cc: 11, value: 0.8 },
-                },
-            ],
-        });
+                    end_q: block_end + 0.01,
+                    midi_note: 12,
+                    velocity: 0.5,
+                    channel: 1,
+                }],
+                controls: vec![
+                    ScheduledMidiControl {
+                        at_q: block_end - 1e-12,
+                        channel: 0,
+                        kind: MidiExportControlKind::Cc { cc: 1, value: 0.7 },
+                    },
+                    ScheduledMidiControl {
+                        at_q: block_end + 0.001,
+                        channel: 0,
+                        kind: MidiExportControlKind::Cc { cc: 11, value: 0.8 },
+                    },
+                ],
+                ..Default::default()
+            }
+            .with_chase_masks(),
+        );
 
         let mut sched = MidiOutScheduler::new();
         sched.set_timeline(Some(tl));
@@ -1492,61 +1648,65 @@ mod tests {
         // at `1.0546875` (sample 448, scheduled in `inline_offs`). Note 4 on `(ch=0, note=64)`
         // starts at `1.03125` (sample 256) and sustains to `2.0`. Note 3's `inline_offs` entry
         // must be cancelled at sample 256!
-        let tl = Arc::new(MidiTimeline {
-            generation: 5,
-            score_end_q: 4.0,
-            tempo_curve: ScoreTempoCurve::default(),
-            events: vec![
-                ScheduledMidiNote {
-                    start_q: 0.96875,
-                    end_q: 1.046875,
-                    midi_note: 60,
-                    velocity: 0.8,
-                    channel: 0,
-                },
-                ScheduledMidiNote {
-                    start_q: 1.0078125,
-                    end_q: 1.0546875,
-                    midi_note: 64,
-                    velocity: 0.8,
-                    channel: 0,
-                },
-                ScheduledMidiNote {
-                    start_q: 1.015625,
-                    end_q: 2.0,
-                    midi_note: 60,
-                    velocity: 0.9,
-                    channel: 0,
-                },
-                ScheduledMidiNote {
-                    start_q: 1.03125,
-                    end_q: 2.0,
-                    midi_note: 64,
-                    velocity: 0.9,
-                    channel: 0,
-                },
-            ],
-            keyswitches: vec![
-                // Earlier keyswitch on ch 2 note 24 -> chased on seek to beat 3.0 with inline_off at sample 16.
-                ScheduledMidiKeyswitch {
-                    at_q: 0.5,
-                    end_q: 0.6,
-                    midi_note: 24,
-                    velocity: 0.5,
-                    channel: 2,
-                },
-                // Overlapping keyswitch on SAME `(ch=2, note=24)` at sample ~5 of the seek block `[3.0, 3.02)`
-                // sustaining into next block (`end_q = 3.5`).
-                ScheduledMidiKeyswitch {
-                    at_q: 3.0002,
-                    end_q: 3.5,
-                    midi_note: 24,
-                    velocity: 0.7,
-                    channel: 2,
-                },
-            ],
-            controls: Vec::new(),
-        });
+        let tl = Arc::new(
+            MidiTimeline {
+                generation: 5,
+                score_end_q: 4.0,
+                tempo_curve: ScoreTempoCurve::default(),
+                events: vec![
+                    ScheduledMidiNote {
+                        start_q: 0.96875,
+                        end_q: 1.046875,
+                        midi_note: 60,
+                        velocity: 0.8,
+                        channel: 0,
+                    },
+                    ScheduledMidiNote {
+                        start_q: 1.0078125,
+                        end_q: 1.0546875,
+                        midi_note: 64,
+                        velocity: 0.8,
+                        channel: 0,
+                    },
+                    ScheduledMidiNote {
+                        start_q: 1.015625,
+                        end_q: 2.0,
+                        midi_note: 60,
+                        velocity: 0.9,
+                        channel: 0,
+                    },
+                    ScheduledMidiNote {
+                        start_q: 1.03125,
+                        end_q: 2.0,
+                        midi_note: 64,
+                        velocity: 0.9,
+                        channel: 0,
+                    },
+                ],
+                keyswitches: vec![
+                    // Earlier keyswitch on ch 2 note 24 -> chased on seek to beat 3.0 with inline_off at sample 16.
+                    ScheduledMidiKeyswitch {
+                        at_q: 0.5,
+                        end_q: 0.6,
+                        midi_note: 24,
+                        velocity: 0.5,
+                        channel: 2,
+                    },
+                    // Overlapping keyswitch on SAME `(ch=2, note=24)` at sample ~5 of the seek block `[3.0, 3.02)`
+                    // sustaining into next block (`end_q = 3.5`).
+                    ScheduledMidiKeyswitch {
+                        at_q: 3.0002,
+                        end_q: 3.5,
+                        midi_note: 24,
+                        velocity: 0.7,
+                        channel: 2,
+                    },
+                ],
+                controls: Vec::new(),
+                ..Default::default()
+            }
+            .with_chase_masks(),
+        );
 
         let mut sched = MidiOutScheduler::new();
         sched.set_timeline(Some(tl));
@@ -1637,55 +1797,59 @@ mod tests {
 
     #[test]
     fn custom_articulation_cc_chased_on_seek_and_emitted_before_keyswitch_at_timing_zero() {
-        let tl = Arc::new(MidiTimeline {
-            generation: 6,
-            score_end_q: 8.0,
-            tempo_curve: ScoreTempoCurve::default(),
-            events: vec![ScheduledMidiNote {
-                start_q: 4.0,
-                end_q: 5.0,
-                midi_note: 67,
-                velocity: 0.85,
-                channel: 0,
-            }],
-            keyswitches: vec![ScheduledMidiKeyswitch {
-                at_q: 1.0,
-                end_q: 1.1,
-                midi_note: 12,
-                velocity: 0.6,
-                channel: 0,
-            }],
-            controls: vec![
-                // Custom articulation CCs outside [1, 11, 32, 74]: CC 20 and CC 64!
-                ScheduledMidiControl {
+        let tl = Arc::new(
+            MidiTimeline {
+                generation: 6,
+                score_end_q: 8.0,
+                tempo_curve: ScoreTempoCurve::default(),
+                events: vec![ScheduledMidiNote {
+                    start_q: 4.0,
+                    end_q: 5.0,
+                    midi_note: 67,
+                    velocity: 0.85,
+                    channel: 0,
+                }],
+                keyswitches: vec![ScheduledMidiKeyswitch {
                     at_q: 1.0,
+                    end_q: 1.1,
+                    midi_note: 12,
+                    velocity: 0.6,
                     channel: 0,
-                    kind: MidiExportControlKind::Cc {
-                        cc: 20,
-                        value: 0.25,
+                }],
+                controls: vec![
+                    // Custom articulation CCs outside [1, 11, 32, 74]: CC 20 and CC 64!
+                    ScheduledMidiControl {
+                        at_q: 1.0,
+                        channel: 0,
+                        kind: MidiExportControlKind::Cc {
+                            cc: 20,
+                            value: 0.25,
+                        },
                     },
-                },
-                ScheduledMidiControl {
-                    at_q: 2.0,
-                    channel: 0,
-                    kind: MidiExportControlKind::Cc {
-                        cc: 20,
-                        value: 0.75,
+                    ScheduledMidiControl {
+                        at_q: 2.0,
+                        channel: 0,
+                        kind: MidiExportControlKind::Cc {
+                            cc: 20,
+                            value: 0.75,
+                        },
                     },
-                },
-                ScheduledMidiControl {
-                    at_q: 2.5,
-                    channel: 0,
-                    kind: MidiExportControlKind::Cc { cc: 64, value: 1.0 },
-                },
-                // Fresh CC 1 right AT beat 4.0 (timing 0): must ALSO emit BEFORE chased keyswitch 12!
-                ScheduledMidiControl {
-                    at_q: 4.0,
-                    channel: 0,
-                    kind: MidiExportControlKind::Cc { cc: 1, value: 0.88 },
-                },
-            ],
-        });
+                    ScheduledMidiControl {
+                        at_q: 2.5,
+                        channel: 0,
+                        kind: MidiExportControlKind::Cc { cc: 64, value: 1.0 },
+                    },
+                    // Fresh CC 1 right AT beat 4.0 (timing 0): must ALSO emit BEFORE chased keyswitch 12!
+                    ScheduledMidiControl {
+                        at_q: 4.0,
+                        channel: 0,
+                        kind: MidiExportControlKind::Cc { cc: 1, value: 0.88 },
+                    },
+                ],
+                ..Default::default()
+            }
+            .with_chase_masks(),
+        );
 
         let mut sched = MidiOutScheduler::new();
         sched.set_timeline(Some(tl));
@@ -1806,14 +1970,18 @@ mod tests {
         }
         events.sort_by(|a, b| a.start_q.total_cmp(&b.start_q));
 
-        let tl = Arc::new(MidiTimeline {
-            generation: 7,
-            score_end_q: 4.0,
-            tempo_curve: ScoreTempoCurve::default(),
-            events,
-            keyswitches: Vec::new(),
-            controls: Vec::new(),
-        });
+        let tl = Arc::new(
+            MidiTimeline {
+                generation: 7,
+                score_end_q: 4.0,
+                tempo_curve: ScoreTempoCurve::default(),
+                events,
+                keyswitches: Vec::new(),
+                controls: Vec::new(),
+                ..Default::default()
+            }
+            .with_chase_masks(),
+        );
 
         let mut sched = MidiOutScheduler::new();
         sched.set_timeline(Some(tl));
@@ -1848,5 +2016,254 @@ mod tests {
         assert_eq!(ons_b2, 64);
         assert_eq!(offs_b2, 160 + 64);
         assert!(!sched.has_active_notes());
+    }
+
+    #[test]
+    fn chase_reverse_scan_early_exit_matches_full_reverse_scan() {
+        // Naive full reverse scan reference implementations matching full 128-CC chase.
+        fn naive_chase_cc(
+            controls: &[ScheduledMidiControl],
+            ctrl_i: usize,
+            block_start_q: f64,
+        ) -> ([u128; 16], [[f32; 128]; 16]) {
+            let mut chased_mask = [0u128; 16];
+            let mut skip = [0u128; 16];
+            let mut vals = [[0.0f32; 128]; 16];
+            for c in &controls[ctrl_i..] {
+                if c.at_q > block_start_q + 1e-6 {
+                    break;
+                }
+                if let MidiExportControlKind::Cc { cc, .. } = c.kind {
+                    skip[c.channel as usize] |= 1u128 << cc.min(127);
+                }
+            }
+            for c in controls[..ctrl_i].iter().rev() {
+                if let MidiExportControlKind::Cc { cc, value } = c.kind {
+                    let ch = c.channel as usize;
+                    let cc_u = cc.min(127);
+                    let bit = 1u128 << cc_u;
+                    if ((skip[ch] | chased_mask[ch]) & bit) == 0 {
+                        vals[ch][usize::from(cc_u)] = value.clamp(0.0, 1.0);
+                        chased_mask[ch] |= bit;
+                    }
+                }
+            }
+            (chased_mask, vals)
+        }
+
+        fn naive_chase_ks(
+            keyswitches: &[ScheduledMidiKeyswitch],
+            ks_i: usize,
+            block_start_q: f64,
+        ) -> [Option<(u8, f32)>; 16] {
+            let mut chased: [Option<(u8, f32)>; 16] = [None; 16];
+            let mut skip = [false; 16];
+            for k in &keyswitches[ks_i..] {
+                if k.at_q > block_start_q + 1e-6 {
+                    break;
+                }
+                skip[k.channel as usize] = true;
+            }
+            for k in keyswitches[..ks_i].iter().rev() {
+                let ch = k.channel as usize;
+                if !skip[ch] && chased[ch].is_none() {
+                    chased[ch] = Some((k.midi_note, k.velocity));
+                }
+            }
+            chased
+        }
+
+        // Build a large timeline: 1000 bars of dense CC1/CC11/CC64/CC74/PitchBend on ch 0 & ch 2,
+        // plus a late-entering UACC CC32 on ch 5 starting at beat 200, and keyswitches on ch 0 & ch 3.
+        let mut controls = Vec::new();
+        let mut keyswitches = Vec::new();
+        for step in 0..1000u32 {
+            let at_q = f64::from(step) * 0.5;
+            controls.push(ScheduledMidiControl {
+                at_q,
+                channel: 0,
+                kind: MidiExportControlKind::Cc {
+                    cc: 1,
+                    value: (step % 100) as f32 / 100.0,
+                },
+            });
+            controls.push(ScheduledMidiControl {
+                at_q,
+                channel: 0,
+                kind: MidiExportControlKind::Cc {
+                    cc: 11,
+                    value: ((step + 17) % 100) as f32 / 100.0,
+                },
+            });
+            controls.push(ScheduledMidiControl {
+                at_q,
+                channel: 2,
+                kind: MidiExportControlKind::Cc {
+                    cc: 74,
+                    value: ((step + 33) % 100) as f32 / 100.0,
+                },
+            });
+            controls.push(ScheduledMidiControl {
+                at_q,
+                channel: 0,
+                kind: MidiExportControlKind::Cc { cc: 64, value: 1.0 },
+            });
+            controls.push(ScheduledMidiControl {
+                at_q,
+                channel: 0,
+                kind: MidiExportControlKind::PitchBend { value: 0.55 },
+            });
+            if step >= 400 {
+                controls.push(ScheduledMidiControl {
+                    at_q,
+                    channel: 5,
+                    kind: MidiExportControlKind::Cc {
+                        cc: 32,
+                        value: ((step % 50) as f32) / 127.0,
+                    },
+                });
+            }
+            keyswitches.push(ScheduledMidiKeyswitch {
+                at_q,
+                end_q: at_q + 0.05,
+                midi_note: (step % 12) as u8,
+                velocity: 0.6,
+                channel: 0,
+            });
+            if step >= 400 {
+                keyswitches.push(ScheduledMidiKeyswitch {
+                    at_q,
+                    end_q: at_q + 0.05,
+                    midi_note: 24 + (step % 8) as u8,
+                    velocity: 0.7,
+                    channel: 3,
+                });
+            }
+        }
+
+        let tl = MidiTimeline {
+            generation: 10,
+            score_end_q: 500.0,
+            events: Vec::new(),
+            keyswitches,
+            controls,
+            ..Default::default()
+        }
+        .with_chase_masks();
+
+        // Check exact parity at start, before ch5/ch3 enter, right on event boundaries, and near end.
+        for &seek_q in &[0.0f64, 0.25, 100.0, 100.25, 200.0, 200.25, 450.0, 499.75] {
+            let lower = (seek_q - 1e-9).max(0.0);
+            let ctrl_i = tl.controls.partition_point(|c| c.at_q < lower);
+            let ks_i = tl.keyswitches.partition_point(|k| k.at_q < lower);
+
+            let mut fast_vals = [[0.0f32; 128]; 16];
+            let (fast_mask, _) = chase_controls_before(
+                &tl.controls,
+                ctrl_i,
+                seek_q,
+                seek_q + 0.05,
+                &tl.chase_cc_mask,
+                &mut fast_vals,
+                |q| if q <= seek_q + 1e-6 { 0 } else { 1 },
+            );
+            let (ref_mask, ref_vals) = naive_chase_cc(&tl.controls, ctrl_i, seek_q);
+            assert_eq!(fast_mask, ref_mask, "CC chase mask mismatch at seek_q={seek_q}");
+            assert_eq!(fast_vals, ref_vals, "CC chase vals mismatch at seek_q={seek_q}");
+
+            let (fast_ks, _) = chase_keyswitches_before(
+                &tl.keyswitches,
+                ks_i,
+                seek_q,
+                seek_q + 0.05,
+                tl.chase_ks_mask,
+                |q| if q <= seek_q + 1e-6 { 0 } else { 1 },
+            );
+            let ref_ks = naive_chase_ks(&tl.keyswitches, ks_i, seek_q);
+            assert_eq!(fast_ks, ref_ks, "KS chase mismatch at seek_q={seek_q}");
+        }
+
+        // Verify early exit at seek_q = 499.75 scans only the final handful of events instead of all N.
+        let seek_q = 499.75;
+        let ctrl_i = tl.controls.partition_point(|c| c.at_q < seek_q - 1e-9);
+        let ks_i = tl.keyswitches.partition_point(|k| k.at_q < seek_q - 1e-9);
+        let mut vals_buf = [[0.0f32; 128]; 16];
+        let (_, scanned_cc) = chase_controls_before(
+            &tl.controls,
+            ctrl_i,
+            seek_q,
+            seek_q + 0.05,
+            &tl.chase_cc_mask,
+            &mut vals_buf,
+            |q| if q <= seek_q + 1e-6 { 0 } else { 1 },
+        );
+        let (_, scanned_ks) = chase_keyswitches_before(
+            &tl.keyswitches,
+            ks_i,
+            seek_q,
+            seek_q + 0.05,
+            tl.chase_ks_mask,
+            |q| if q <= seek_q + 1e-6 { 0 } else { 1 },
+        );
+        assert!(ctrl_i > 5000);
+        assert!(ks_i > 1500);
+        assert!(
+            scanned_cc <= 12,
+            "expected CC chase early exit, scanned {scanned_cc} of {ctrl_i}"
+        );
+        assert!(
+            scanned_ks <= 4,
+            "expected KS chase early exit, scanned {scanned_ks} of {ks_i}"
+        );
+
+        // Verify exact boundary seek where all present channels/slots are already set at seek_q scans 0.
+        let boundary_q = 450.0;
+        let ctrl_i_b = tl.controls.partition_point(|c| c.at_q < boundary_q - 1e-9);
+        let ks_i_b = tl
+            .keyswitches
+            .partition_point(|k| k.at_q < boundary_q - 1e-9);
+        let (_, scanned_cc_b) = chase_controls_before(
+            &tl.controls,
+            ctrl_i_b,
+            boundary_q,
+            boundary_q + 0.05,
+            &tl.chase_cc_mask,
+            &mut vals_buf,
+            |q| if q <= boundary_q + 1e-6 { 0 } else { 1 },
+        );
+        let (_, scanned_ks_b) = chase_keyswitches_before(
+            &tl.keyswitches,
+            ks_i_b,
+            boundary_q,
+            boundary_q + 0.05,
+            tl.chase_ks_mask,
+            |q| if q <= boundary_q + 1e-6 { 0 } else { 1 },
+        );
+        assert_eq!(scanned_cc_b, 0);
+        assert_eq!(scanned_ks_b, 0);
+
+        // Verify timeline with only PitchBend (no CCs) has zero mask and scans 0 events.
+        let non_chased = MidiTimeline {
+            generation: 11,
+            score_end_q: 10.0,
+            controls: vec![ScheduledMidiControl {
+                at_q: 0.0,
+                channel: 0,
+                kind: MidiExportControlKind::PitchBend { value: 0.7 },
+            }],
+            ..Default::default()
+        }
+        .with_chase_masks();
+        assert_eq!(non_chased.chase_cc_mask, [0u128; 16]);
+        let (_, scanned_zero) = chase_controls_before(
+            &non_chased.controls,
+            non_chased.controls.len(),
+            5.0,
+            5.05,
+            &non_chased.chase_cc_mask,
+            &mut vals_buf,
+            |_| 1,
+        );
+        assert_eq!(scanned_zero, 0);
     }
 }

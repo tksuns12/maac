@@ -177,6 +177,7 @@ struct ListenUiState {
     local_notice: Option<String>,
     selected_agent_idx: usize,
     file_dialogs: FileDialogDispatcher,
+    pending_agent_selection: Option<usize>,
 }
 
 impl Default for ListenUiState {
@@ -193,6 +194,39 @@ impl Default for ListenUiState {
             local_notice: None,
             selected_agent_idx: 0,
             file_dialogs: FileDialogDispatcher::default(),
+            pending_agent_selection: None,
+        }
+    }
+}
+
+impl ListenUiState {
+    fn select_agent(&mut self, idx: usize) {
+        self.selected_agent_idx = idx;
+        self.pending_agent_selection = Some(idx);
+    }
+
+    fn sync_selected_agent(
+        &mut self,
+        snap_selected_bin: Option<&str>,
+        detected_agents: &[maac_workbench::agent::DetectedAgent],
+    ) {
+        let snap_pos = snap_selected_bin.and_then(|pref| {
+            detected_agents
+                .iter()
+                .position(|a| a.kind.binary_name() == pref)
+        });
+        if let Some(pending) = self.pending_agent_selection {
+            if pending >= detected_agents.len() {
+                self.pending_agent_selection = None;
+            } else if snap_pos == Some(pending) {
+                self.pending_agent_selection = None;
+                self.selected_agent_idx = pending;
+            }
+        } else if let Some(pos) = snap_pos {
+            self.selected_agent_idx = pos;
+        }
+        if self.selected_agent_idx >= detected_agents.len() {
+            self.selected_agent_idx = 0;
         }
     }
 }
@@ -224,18 +258,10 @@ pub fn create_editor(
                 ui_state.bus_name_synced_from = snap.state.bus_name.clone();
             }
 
-            if let Some(pref) = &snap.state.selected_agent_bin {
-                if let Some(pos) = snap
-                    .detected_agents
-                    .iter()
-                    .position(|a| a.kind.binary_name() == pref)
-                {
-                    ui_state.selected_agent_idx = pos;
-                }
-            }
-            if ui_state.selected_agent_idx >= snap.detected_agents.len() {
-                ui_state.selected_agent_idx = 0;
-            }
+            ui_state.sync_selected_agent(
+                snap.state.selected_agent_bin.as_deref(),
+                &snap.detected_agents,
+            );
 
             // Accept dropped `.wav` reference tracks anywhere on the window.
             let dropped: Vec<PathBuf> = egui_ctx.input(|i| {
@@ -1784,7 +1810,7 @@ fn render_bottom_console(
                             .selectable_label(ui_state.selected_agent_idx == idx, ag.kind.label())
                             .clicked()
                         {
-                            ui_state.selected_agent_idx = idx;
+                            ui_state.select_agent(idx);
                             coord.send(ListenCmd::SelectAgent(ag.kind.binary_name().to_owned()));
                         }
                     }
@@ -2293,6 +2319,7 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maac_workbench::agent::{AgentKind, DetectedAgent};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -2368,5 +2395,44 @@ mod tests {
         let mut notice = None;
         dispatcher.apply_pending_notices(&mut notice);
         assert!(notice.is_some());
+    }
+
+    fn sample_agents() -> Vec<DetectedAgent> {
+        vec![
+            DetectedAgent {
+                kind: AgentKind::Claude,
+                path: PathBuf::from("/usr/local/bin/claude"),
+            },
+            DetectedAgent {
+                kind: AgentKind::Codex,
+                path: PathBuf::from("/usr/local/bin/codex"),
+            },
+            DetectedAgent {
+                kind: AgentKind::Gemini,
+                path: PathBuf::from("/usr/local/bin/gemini"),
+            },
+        ]
+    }
+
+    #[test]
+    fn stale_snapshot_does_not_clobber_pending_agent_selection() {
+        let agents = sample_agents();
+        let mut ui = ListenUiState::default();
+
+        ui.sync_selected_agent(Some("claude"), &agents);
+        assert_eq!(ui.selected_agent_idx, 0);
+
+        ui.select_agent(1);
+        ui.sync_selected_agent(Some("claude"), &agents);
+        assert_eq!(ui.selected_agent_idx, 1);
+        assert_eq!(ui.pending_agent_selection, Some(1));
+
+        ui.sync_selected_agent(Some("codex"), &agents);
+        assert_eq!(ui.selected_agent_idx, 1);
+        assert_eq!(ui.pending_agent_selection, None);
+
+        // Subsequent host state restore applies once pending is cleared.
+        ui.sync_selected_agent(Some("gemini"), &agents);
+        assert_eq!(ui.selected_agent_idx, 2);
     }
 }

@@ -1,10 +1,14 @@
 //! Local CLI agent auto-detection (`claude`, `agy`, `codex`, `gemini`),
 //! non-interactive turn execution, and cross-platform clipboard copying.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Default bounded timeout for a single non-interactive local CLI agent turn.
+pub const DEFAULT_CLI_AGENT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Supported local CLI agent backends auto-detected on the user's machine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,6 +167,141 @@ pub fn run_cli_agent_prompt(
     Ok((reply_text, elapsed_ms))
 }
 
+/// Run one non-interactive prompt turn against a local agent CLI in
+/// `working_dir` with a bounded `timeout` and optional cooperative `cancel`
+/// flag, returning `(reply_text, elapsed_ms)`.
+///
+/// If `cancel` becomes `true` (e.g. plugin unload) or `timeout` elapses, the
+/// child subprocess is killed and reaped promptly so no orphan remains.
+pub fn run_cli_agent_prompt_cancellable(
+    agent: &DetectedAgent,
+    working_dir: &Path,
+    prompt: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(String, u64), String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(format!("{} cancelled before launch", agent.kind.label()));
+    }
+
+    let started = Instant::now();
+    let mut cmd = Command::new(&agent.path);
+    cmd.current_dir(working_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    match agent.kind {
+        AgentKind::Claude => {
+            cmd.args(["-p", "--permission-mode", "acceptEdits"]);
+        }
+        AgentKind::Agy => {
+            cmd.args(["-p", "--mode", "accept-edits"]);
+        }
+        AgentKind::Codex => {
+            cmd.args(["exec", "-"]);
+        }
+        AgentKind::Gemini => {
+            cmd.args(["-p"]);
+        }
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "failed to launch {} ({}): {e}",
+            agent.kind.label(),
+            agent.path.display()
+        )
+    })?;
+
+    let stdin_handle = child.stdin.take().map(|mut stdin| {
+        let prompt_bytes = prompt.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&prompt_bytes);
+        })
+    });
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{} cancelled", agent.kind.label()));
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{} timed out after {:.1}s",
+                        agent.kind.label(),
+                        timeout.as_secs_f64()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{} execution failed: {e}", agent.kind.label()));
+            }
+        }
+    };
+
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+
+    if !status.success() && stdout.is_empty() {
+        return Err(format!(
+            "{} exited with {}: {}",
+            agent.kind.label(),
+            status,
+            if stderr.is_empty() {
+                "no error output"
+            } else {
+                &stderr
+            }
+        ));
+    }
+
+    let reply_text = if !stdout.is_empty() {
+        stdout
+    } else if !stderr.is_empty() {
+        stderr
+    } else {
+        format!("{} completed.", agent.kind.label())
+    };
+    Ok((reply_text, elapsed_ms))
+}
+
 /// Extract `[RESOLVED #N]` pin IDs from an agent reply.
 pub fn extract_resolved_pin_ids(reply: &str) -> Vec<u64> {
     let mut ids = Vec::new();
@@ -203,9 +342,11 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("pbcopy unavailable: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("pbcopy write failed: {e}"))?;
+            if let Err(e) = stdin.write_all(text.as_bytes()) {
+                drop(stdin);
+                let _ = child.wait();
+                return Err(format!("pbcopy write failed: {e}"));
+            }
         }
         let st = child
             .wait()
@@ -226,6 +367,8 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
             if let Ok(mut child) = Command::new(cmd).args(args).stdin(Stdio::piped()).spawn() {
                 if let Some(mut stdin) = child.stdin.take() {
                     if stdin.write_all(text.as_bytes()).is_err() {
+                        drop(stdin);
+                        let _ = child.wait();
                         continue;
                     }
                 }
@@ -253,7 +396,8 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
                 .stdin
                 .take()
                 .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
-            if wrote && child.wait().is_ok_and(|st| st.success()) {
+            let waited_ok = child.wait().is_ok_and(|st| st.success());
+            if wrote && waited_ok {
                 return Ok(());
             }
         }
@@ -262,9 +406,11 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("clip.exe unavailable: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("clip.exe write failed: {e}"))?;
+            if let Err(e) = stdin.write_all(text.as_bytes()) {
+                drop(stdin);
+                let _ = child.wait();
+                return Err(format!("clip.exe write failed: {e}"));
+            }
         }
         let st = child
             .wait()
@@ -278,5 +424,125 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     {
         let _ = text;
         Err("clipboard copy helper is implemented for macOS, Linux, and Windows".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn write_exec_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write test script");
+        let mut perms = std::fs::metadata(&path).expect("stat script").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod script");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_agent_kills_sleeping_subprocess_promptly_on_cancel() {
+        let dir =
+            std::env::temp_dir().join(format!("maac_agent_cancel_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = write_exec_script(&dir, "fake_sleep.sh", "#!/bin/sh\nexec sleep 30\n");
+
+        let agent = DetectedAgent {
+            kind: AgentKind::Claude,
+            path: script,
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_trigger = std::sync::Arc::clone(&cancel);
+        let trigger_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+
+        let started = Instant::now();
+        let res = run_cli_agent_prompt_cancellable(
+            &agent,
+            &dir,
+            "arrange drums",
+            Duration::from_secs(30),
+            Some(cancel.as_ref()),
+        );
+        let elapsed = started.elapsed();
+        trigger_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let err = res.expect_err("cancelled subprocess must return Err");
+        assert!(
+            err.contains("cancelled"),
+            "expected cancellation error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected prompt termination on cancel, took {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_agent_enforces_timeout_and_echoes_on_success() {
+        let dir =
+            std::env::temp_dir().join(format!("maac_agent_timeout_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sleep_script = write_exec_script(&dir, "sleep.sh", "#!/bin/sh\nexec sleep 30\n");
+        let sleep_agent = DetectedAgent {
+            kind: AgentKind::Codex,
+            path: sleep_script,
+        };
+        let started = Instant::now();
+        let timeout_res = run_cli_agent_prompt_cancellable(
+            &sleep_agent,
+            &dir,
+            "hello",
+            Duration::from_millis(120),
+            None,
+        );
+        let elapsed = started.elapsed();
+        let timeout_err = timeout_res.expect_err("timed out subprocess must fail");
+        assert!(
+            timeout_err.contains("timed out"),
+            "expected timeout error, got: {timeout_err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout took unexpectedly long: {elapsed:?}"
+        );
+
+        let echo_script = write_exec_script(&dir, "echo.sh", "#!/bin/sh\ncat\n");
+        let echo_agent = DetectedAgent {
+            kind: AgentKind::Gemini,
+            path: echo_script,
+        };
+        let cancel = AtomicBool::new(false);
+        let (reply, _) = run_cli_agent_prompt_cancellable(
+            &echo_agent,
+            &dir,
+            "hello from plugin",
+            Duration::from_secs(5),
+            Some(&cancel),
+        )
+        .expect("echo script should succeed");
+        assert_eq!(reply, "hello from plugin");
+
+        cancel.store(true, Ordering::Relaxed);
+        let pre_cancelled = run_cli_agent_prompt_cancellable(
+            &echo_agent,
+            &dir,
+            "should not launch",
+            Duration::from_secs(5),
+            Some(&cancel),
+        );
+        assert!(pre_cancelled.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

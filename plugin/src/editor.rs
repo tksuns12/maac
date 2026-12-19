@@ -193,6 +193,7 @@ struct EditorUiState {
     file_dialogs: FileDialogDispatcher,
     cached_artic_ver: u64,
     cached_artic_maps: Arc<Vec<ArticulationMap>>,
+    pending_agent_selection: Option<usize>,
 }
 
 impl Default for EditorUiState {
@@ -206,6 +207,39 @@ impl Default for EditorUiState {
             file_dialogs: FileDialogDispatcher::default(),
             cached_artic_ver: u64::MAX,
             cached_artic_maps: Arc::new(Vec::new()),
+            pending_agent_selection: None,
+        }
+    }
+}
+
+impl EditorUiState {
+    fn select_agent(&mut self, idx: usize) {
+        self.selected_agent_idx = idx;
+        self.pending_agent_selection = Some(idx);
+    }
+
+    fn sync_selected_agent(
+        &mut self,
+        snap_selected_bin: Option<&str>,
+        detected_agents: &[maac_workbench::agent::DetectedAgent],
+    ) {
+        let snap_pos = snap_selected_bin.and_then(|pref| {
+            detected_agents
+                .iter()
+                .position(|a| a.kind.binary_name() == pref)
+        });
+        if let Some(pending) = self.pending_agent_selection {
+            if pending >= detected_agents.len() {
+                self.pending_agent_selection = None;
+            } else if snap_pos == Some(pending) {
+                self.pending_agent_selection = None;
+                self.selected_agent_idx = pending;
+            }
+        } else if let Some(pos) = snap_pos {
+            self.selected_agent_idx = pos;
+        }
+        if self.selected_agent_idx >= detected_agents.len() {
+            self.selected_agent_idx = 0;
         }
     }
 }
@@ -237,18 +271,10 @@ pub fn create_editor(
             let repaint_ms = if active_ui { 40 } else { 200 };
             egui_ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
 
-            if let Some(pref) = &snap.session.selected_agent_bin {
-                if let Some(pos) = snap
-                    .detected_agents
-                    .iter()
-                    .position(|a| a.kind.binary_name() == pref)
-                {
-                    ui_state.selected_agent_idx = pos;
-                }
-            }
-            if ui_state.selected_agent_idx >= snap.detected_agents.len() {
-                ui_state.selected_agent_idx = 0;
-            }
+            ui_state.sync_selected_agent(
+                snap.session.selected_agent_bin.as_deref(),
+                &snap.detected_agents,
+            );
 
             // Accept dropped `.maac` or `.mid` files anywhere on the plugin window.
             let dropped: Vec<PathBuf> = egui_ctx.input(|i| {
@@ -1368,7 +1394,7 @@ fn render_bottom_console(
                             .selectable_label(ui_state.selected_agent_idx == i, ag.kind.label())
                             .clicked()
                         {
-                            ui_state.selected_agent_idx = i;
+                            ui_state.select_agent(i);
                             coord.send(CoordinatorCmd::SetSelectedAgent(Some(
                                 ag.kind.binary_name().to_owned(),
                             )));
@@ -1430,9 +1456,7 @@ fn render_bottom_console(
 
     // Quiet monochrome hardware status rail
     ui.horizontal(|ui| {
-        let bar_q = f64::from(snap.meter_num.max(1)) * (4.0 / f64::from(snap.meter_den.max(1)));
-        let bar = (live.host_beat_q / bar_q).floor() as u64 + 1;
-        let beat = (live.host_beat_q % bar_q).floor() as u64 + 1;
+        let (bar, beat) = format_bar_beat(live.host_beat_q, snap.meter_num, snap.meter_den);
 
         let (tri_rect, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
         let p = ui.painter();
@@ -2159,6 +2183,24 @@ fn install_studio_fonts(ctx: &egui::Context) {
     }
 }
 
+fn format_bar_beat(host_beat_q: f64, meter_num: u32, meter_den: u32) -> (u64, u64) {
+    let num = meter_num.max(1);
+    let den = meter_den.max(1);
+    let beat_q = if host_beat_q.is_finite() {
+        host_beat_q.max(0.0)
+    } else {
+        0.0
+    };
+    let bar_q = f64::from(num) * (4.0 / f64::from(den));
+    let bar_idx = (beat_q / bar_q).floor();
+    let bar = (bar_idx as u64).saturating_add(1);
+    let rem_q = (beat_q - bar_idx * bar_q).max(0.0);
+    let beat = ((rem_q * (f64::from(den) / 4.0)).floor() as u64)
+        .saturating_add(1)
+        .clamp(1, u64::from(num));
+    (bar, beat)
+}
+
 fn format_artic_badge(
     binding: Option<&TrackArticulationBinding>,
     maps: &[ArticulationMap],
@@ -2197,6 +2239,7 @@ fn format_artic_badge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maac_workbench::agent::{AgentKind, DetectedAgent};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -2358,5 +2401,107 @@ mod tests {
         let mut notice = None;
         dispatcher.apply_pending_notices(&mut notice);
         assert!(notice.as_deref().is_some_and(|m| m.contains("unavailable")));
+    }
+
+    fn sample_agents() -> Vec<DetectedAgent> {
+        vec![
+            DetectedAgent {
+                kind: AgentKind::Claude,
+                path: PathBuf::from("/usr/local/bin/claude"),
+            },
+            DetectedAgent {
+                kind: AgentKind::Codex,
+                path: PathBuf::from("/usr/local/bin/codex"),
+            },
+            DetectedAgent {
+                kind: AgentKind::Gemini,
+                path: PathBuf::from("/usr/local/bin/gemini"),
+            },
+        ]
+    }
+
+    #[test]
+    fn format_bar_beat_handles_simple_and_compound_meters() {
+        // 4/4 (bar = 4 quarter notes, beat = 1 quarter note)
+        assert_eq!(format_bar_beat(0.0, 4, 4), (1, 1));
+        assert_eq!(format_bar_beat(0.99, 4, 4), (1, 1));
+        assert_eq!(format_bar_beat(1.0, 4, 4), (1, 2));
+        assert_eq!(format_bar_beat(2.5, 4, 4), (1, 3));
+        assert_eq!(format_bar_beat(3.99, 4, 4), (1, 4));
+        assert_eq!(format_bar_beat(4.0, 4, 4), (2, 1));
+
+        // 3/4 (bar = 3 quarter notes, beats 1..=3)
+        assert_eq!(format_bar_beat(0.0, 3, 4), (1, 1));
+        assert_eq!(format_bar_beat(1.0, 3, 4), (1, 2));
+        assert_eq!(format_bar_beat(2.0, 3, 4), (1, 3));
+        assert_eq!(format_bar_beat(3.0, 3, 4), (2, 1));
+        assert_eq!(format_bar_beat(5.5, 3, 4), (2, 3));
+
+        // 6/8 (bar = 3 quarter notes, 6 eighth-note beats 1..=6)
+        assert_eq!(format_bar_beat(0.0, 6, 8), (1, 1));
+        assert_eq!(format_bar_beat(0.5, 6, 8), (1, 2));
+        assert_eq!(format_bar_beat(1.0, 6, 8), (1, 3));
+        assert_eq!(format_bar_beat(1.5, 6, 8), (1, 4));
+        assert_eq!(format_bar_beat(2.0, 6, 8), (1, 5));
+        assert_eq!(format_bar_beat(2.5, 6, 8), (1, 6));
+        assert_eq!(format_bar_beat(2.999, 6, 8), (1, 6));
+        assert_eq!(format_bar_beat(3.0, 6, 8), (2, 1));
+        assert_eq!(format_bar_beat(3.5, 6, 8), (2, 2));
+
+        // 7/8 (bar = 3.5 quarter notes, 7 eighth-note beats 1..=7)
+        assert_eq!(format_bar_beat(0.0, 7, 8), (1, 1));
+        assert_eq!(format_bar_beat(0.5, 7, 8), (1, 2));
+        assert_eq!(format_bar_beat(1.5, 7, 8), (1, 4));
+        assert_eq!(format_bar_beat(3.0, 7, 8), (1, 7));
+        assert_eq!(format_bar_beat(3.49, 7, 8), (1, 7));
+        assert_eq!(format_bar_beat(3.5, 7, 8), (2, 1));
+
+        // 12/8 (bar = 6 quarter notes, 12 eighth-note beats 1..=12)
+        assert_eq!(format_bar_beat(0.0, 12, 8), (1, 1));
+        assert_eq!(format_bar_beat(0.5, 12, 8), (1, 2));
+        assert_eq!(format_bar_beat(2.5, 12, 8), (1, 6));
+        assert_eq!(format_bar_beat(5.5, 12, 8), (1, 12));
+        assert_eq!(format_bar_beat(5.999, 12, 8), (1, 12));
+        assert_eq!(format_bar_beat(6.0, 12, 8), (2, 1));
+
+        // Defensive handling of negative / non-finite / zero meter inputs
+        assert_eq!(format_bar_beat(-2.0, 6, 8), (1, 1));
+        assert_eq!(format_bar_beat(f64::NAN, 6, 8), (1, 1));
+        assert_eq!(format_bar_beat(1.0, 0, 0), (1, 1));
+    }
+
+    #[test]
+    fn stale_snapshot_does_not_clobber_pending_agent_selection() {
+        let agents = sample_agents();
+        let mut ui = EditorUiState::default();
+
+        // Initial snapshot applies cleanly.
+        ui.sync_selected_agent(Some("claude"), &agents);
+        assert_eq!(ui.selected_agent_idx, 0);
+
+        // User picks Codex (idx 1); stale frames with Claude or None must not flicker back.
+        ui.select_agent(1);
+        ui.sync_selected_agent(Some("claude"), &agents);
+        assert_eq!(ui.selected_agent_idx, 1);
+        assert_eq!(ui.pending_agent_selection, Some(1));
+
+        ui.sync_selected_agent(None, &agents);
+        assert_eq!(ui.selected_agent_idx, 1);
+        assert_eq!(ui.pending_agent_selection, Some(1));
+
+        // User switches again to Gemini (idx 2) before Codex is acknowledged.
+        ui.select_agent(2);
+        ui.sync_selected_agent(Some("codex"), &agents);
+        assert_eq!(ui.selected_agent_idx, 2);
+        assert_eq!(ui.pending_agent_selection, Some(2));
+
+        // Snapshot finally acknowledges Gemini -> pending clears.
+        ui.sync_selected_agent(Some("gemini"), &agents);
+        assert_eq!(ui.selected_agent_idx, 2);
+        assert_eq!(ui.pending_agent_selection, None);
+
+        // Subsequent external state restore applies normally.
+        ui.sync_selected_agent(Some("claude"), &agents);
+        assert_eq!(ui.selected_agent_idx, 0);
     }
 }

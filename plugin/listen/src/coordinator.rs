@@ -10,7 +10,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_queue::ArrayQueue;
-use maac_workbench::agent::{detect_local_agents, run_cli_agent_prompt, DetectedAgent};
+use maac_workbench::agent::{
+    detect_local_agents, run_cli_agent_prompt_cancellable, DetectedAgent, DEFAULT_CLI_AGENT_TIMEOUT,
+};
 use maac_workbench::listen::{
     analyze_reference_wav, build_mix_advisor_prompt_with_diff, compute_mix_diff,
     default_listen_dir, format_mix_diff_markdown, format_mix_report_markdown,
@@ -185,6 +187,7 @@ pub struct ListenCoordinator {
     pub frozen_flag: Arc<AtomicBool>,
     cmd_tx: Sender<ListenCmd>,
     ui_snapshot: Arc<Mutex<Arc<UiListenSnapshot>>>,
+    ai_cancel: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -215,12 +218,14 @@ impl ListenCoordinator {
             session_dir: session_dir.clone(),
             ..UiListenSnapshot::default()
         })));
+        let ai_cancel = Arc::new(AtomicBool::new(false));
 
         let coord = Arc::new(Self {
             tap_queue: Arc::clone(&tap_queue),
             frozen_flag: Arc::clone(&frozen_flag),
             cmd_tx,
             ui_snapshot: Arc::clone(&ui_snapshot),
+            ai_cancel: Arc::clone(&ai_cancel),
             worker: Mutex::new(None),
         });
 
@@ -228,6 +233,7 @@ impl ListenCoordinator {
         let w_frozen = Arc::clone(&frozen_flag);
         let w_ui = Arc::clone(&ui_snapshot);
         let w_persist = Arc::clone(&persist_slot);
+        let w_ai_cancel = Arc::clone(&ai_cancel);
 
         let handle = std::thread::Builder::new()
             .name("maac-listen-worker".into())
@@ -242,6 +248,7 @@ impl ListenCoordinator {
                     initial_state,
                     init_gen,
                     bus_lease,
+                    w_ai_cancel,
                 );
                 worker.run();
             })
@@ -288,6 +295,7 @@ impl ListenCoordinator {
 
 impl Drop for ListenCoordinator {
     fn drop(&mut self) {
+        self.ai_cancel.store(true, Ordering::Relaxed);
         let _ = self.cmd_tx.send(ListenCmd::Shutdown);
         if let Ok(mut slot) = self.worker.lock() {
             if let Some(handle) = slot.take() {
@@ -317,6 +325,8 @@ struct ListenWorker {
     meter: StreamingMixMeter,
     ipc_cache: ListenIpcCache,
     detected_agents: Vec<DetectedAgent>,
+    ai_cancel: Arc<AtomicBool>,
+    ai_worker: Option<JoinHandle<()>>,
     ai_running: bool,
     ai_last_reply: Option<String>,
     status_line: String,
@@ -326,6 +336,15 @@ struct ListenWorker {
     last_diff: Option<MixDiffReport>,
     dirty_audio: bool,
     dirty_ui: bool,
+}
+
+impl Drop for ListenWorker {
+    fn drop(&mut self) {
+        self.ai_cancel.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.ai_worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl ListenWorker {
@@ -340,6 +359,7 @@ impl ListenWorker {
         mut state: ListenPluginState,
         last_host_load_gen: u64,
         bus_lease: BusIdLease,
+        ai_cancel: Arc<AtomicBool>,
     ) -> Self {
         let (ai_tx, ai_rx) = mpsc::channel();
         let (ref_tx, ref_rx) = mpsc::channel();
@@ -372,6 +392,8 @@ impl ListenWorker {
             meter: StreamingMixMeter::new(48_000),
             ipc_cache: ListenIpcCache::new(),
             detected_agents,
+            ai_cancel,
+            ai_worker: None,
             ai_running: false,
             ai_last_reply: None,
             status_line: "Listening — transparent 0-latency tap active.".into(),
@@ -439,6 +461,9 @@ impl ListenWorker {
 
             // 4. Drain AI mix advisor completions.
             while let Ok(ev) = self.ai_rx.try_recv() {
+                if let Some(handle) = self.ai_worker.take() {
+                    let _ = handle.join();
+                }
                 self.ai_running = false;
                 match ev.result {
                     Ok(reply) => {
@@ -696,16 +721,37 @@ impl ListenWorker {
                 );
                 let cwd = self.session_dir.clone();
                 let tx = self.ai_tx.clone();
+                let cancel = Arc::clone(&self.ai_cancel);
+                if let Some(handle) = self.ai_worker.take() {
+                    let _ = handle.join();
+                }
                 self.ai_running = true;
                 self.error_banner = None;
                 self.status_line = format!("Asking {} about live mix...", agent.kind.label());
                 self.push_ui_snapshot();
 
-                std::thread::spawn(move || {
-                    let res =
-                        run_cli_agent_prompt(&agent, &cwd, &full_prompt).map(|(reply, _)| reply);
-                    let _ = tx.send(AiReplyEvent { result: res });
-                });
+                match std::thread::Builder::new()
+                    .name("maac-listen-ai".into())
+                    .spawn(move || {
+                        let res = run_cli_agent_prompt_cancellable(
+                            &agent,
+                            &cwd,
+                            &full_prompt,
+                            DEFAULT_CLI_AGENT_TIMEOUT,
+                            Some(cancel.as_ref()),
+                        )
+                        .map(|(reply, _)| reply);
+                        let _ = tx.send(AiReplyEvent { result: res });
+                    }) {
+                    Ok(handle) => {
+                        self.ai_worker = Some(handle);
+                    }
+                    Err(e) => {
+                        self.ai_running = false;
+                        self.error_banner = Some(format!("Failed to spawn AI worker thread: {e}"));
+                        self.push_ui_snapshot();
+                    }
+                }
             }
             ListenCmd::ClearError => {
                 self.error_banner = None;
