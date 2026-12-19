@@ -21,19 +21,107 @@ pub const DEFAULT_VORBIS_QUALITY: f32 = 0.7;
 /// Deterministic Ogg logical-bitstream serial number (`"MAAC"`).
 const OGG_SERIAL_MAAC: u32 = 0x4D41_4143;
 
-/// Encode interleaved `f64` PCM (`frames * channels`, `channels` = 1 or 2) into
-/// a complete RFC 3533 / Vorbis I `.ogg` stream.
-///
-/// When `loop_tags` is true, embeds standard `LOOPSTART=0` and
-/// `LOOPLENGTH=<frames>` Vorbis Comments in the comment header packet.
-pub fn write_f64_buffer_to_ogg<W: Write>(
+/// Encode planar `f32` PCM (`channels` vectors of equal length `frames > 0`)
+/// directly into an RFC 3533 / Vorbis I `.ogg` byte vector, dropping
+/// intermediate PCM and packet buffers as soon as each stage finishes.
+pub(crate) fn encode_planar_f32_to_ogg_bytes(
+    planar: Vec<Vec<f32>>,
+    sample_rate_hz: u32,
+    channels: u8,
+    loop_tags: bool,
+    quality: f32,
+) -> Result<(Vec<u8>, u64), ExportError> {
+    if !quality.is_finite() {
+        return Err(ExportError::Wav {
+            message: format!("Ogg Vorbis quality must be finite (got {quality})"),
+        });
+    }
+    let ch = usize::from(channels);
+    if ch == 0 || ch > 2 || planar.len() != ch {
+        return Err(ExportError::FrameShape {
+            expected: ch.clamp(1, 2),
+            actual: planar.len(),
+        });
+    }
+    let frames = planar[0].len();
+    if planar.iter().any(|plane| plane.len() != frames) {
+        return Err(ExportError::FrameShape {
+            expected: frames,
+            actual: planar
+                .iter()
+                .find(|plane| plane.len() != frames)
+                .map_or(0, Vec::len),
+        });
+    }
+    if frames == 0 {
+        return Err(ExportError::Wav {
+            message: "cannot encode empty audio stream to Ogg Vorbis".into(),
+        });
+    }
+
+    let config = StreamEncoderConfig::new(sample_rate_hz, channels)
+        .with_quality(quality.clamp(0.0, 1.0))
+        .with_serial(OGG_SERIAL_MAAC);
+    let stream = encode_pcm_to_packets(&planar, &config).map_err(|err| ExportError::Wav {
+        message: format!("Ogg Vorbis encode failed: {err}"),
+    })?;
+    drop(planar);
+
+    let comments = if loop_tags {
+        vec!["LOOPSTART=0".to_owned(), format!("LOOPLENGTH={frames}")]
+    } else {
+        Vec::new()
+    };
+    let comment_pkt = write_comment_header(&VorbisCommentHeader {
+        vendor: concat!("maac ", env!("CARGO_PKG_VERSION")).to_owned(),
+        comments,
+    })
+    .map_err(|err| ExportError::Wav {
+        message: format!("Ogg Vorbis comment header failed: {err}"),
+    })?;
+
+    let ogg_bytes = mux_vorbis_stream(
+        OGG_SERIAL_MAAC,
+        &stream.identification,
+        &comment_pkt,
+        &stream.setup,
+        &stream.audio,
+    )
+    .map_err(|err| ExportError::Wav {
+        message: format!("Ogg Vorbis mux failed: {err}"),
+    })?;
+    drop(stream);
+
+    Ok((ogg_bytes, frames as u64))
+}
+
+/// Write planar `f32` PCM (`channels` vectors of equal length `frames > 0`) as
+/// an RFC 3533 / Vorbis I `.ogg` stream.
+pub(crate) fn write_planar_f32_to_ogg<W: Write>(
     mut sink: W,
+    sample_rate_hz: u32,
+    channels: u8,
+    planar: Vec<Vec<f32>>,
+    loop_tags: bool,
+    quality: f32,
+) -> Result<u64, ExportError> {
+    let (ogg_bytes, frames) =
+        encode_planar_f32_to_ogg_bytes(planar, sample_rate_hz, channels, loop_tags, quality)?;
+    sink.write_all(&ogg_bytes).map_err(ExportError::from)?;
+    sink.flush().map_err(ExportError::from)?;
+    Ok(frames)
+}
+
+/// Encode interleaved `f64` PCM (`frames * channels`, `channels` = 1 or 2)
+/// directly into an RFC 3533 / Vorbis I `.ogg` byte vector without an extra
+/// output buffer copy.
+pub(crate) fn encode_f64_buffer_to_ogg_bytes(
     sample_rate_hz: u32,
     channels: u8,
     samples: &[f64],
     loop_tags: bool,
     quality: f32,
-) -> Result<u64, ExportError> {
+) -> Result<(Vec<u8>, u64), ExportError> {
     if !quality.is_finite() {
         return Err(ExportError::Wav {
             message: format!("Ogg Vorbis quality must be finite (got {quality})"),
@@ -67,40 +155,27 @@ pub fn write_f64_buffer_to_ogg<W: Write>(
         }
     }
 
-    let config = StreamEncoderConfig::new(sample_rate_hz, channels)
-        .with_quality(quality.clamp(0.0, 1.0))
-        .with_serial(OGG_SERIAL_MAAC);
-    let stream = encode_pcm_to_packets(&planar, &config).map_err(|err| ExportError::Wav {
-        message: format!("Ogg Vorbis encode failed: {err}"),
-    })?;
+    encode_planar_f32_to_ogg_bytes(planar, sample_rate_hz, channels, loop_tags, quality)
+}
 
-    let comments = if loop_tags {
-        vec!["LOOPSTART=0".to_owned(), format!("LOOPLENGTH={frames}")]
-    } else {
-        Vec::new()
-    };
-    let comment_pkt = write_comment_header(&VorbisCommentHeader {
-        vendor: concat!("maac ", env!("CARGO_PKG_VERSION")).to_owned(),
-        comments,
-    })
-    .map_err(|err| ExportError::Wav {
-        message: format!("Ogg Vorbis comment header failed: {err}"),
-    })?;
-
-    let ogg_bytes = mux_vorbis_stream(
-        OGG_SERIAL_MAAC,
-        &stream.identification,
-        &comment_pkt,
-        &stream.setup,
-        &stream.audio,
-    )
-    .map_err(|err| ExportError::Wav {
-        message: format!("Ogg Vorbis mux failed: {err}"),
-    })?;
-
+/// Encode interleaved `f64` PCM (`frames * channels`, `channels` = 1 or 2) into
+/// a complete RFC 3533 / Vorbis I `.ogg` stream.
+///
+/// When `loop_tags` is true, embeds standard `LOOPSTART=0` and
+/// `LOOPLENGTH=<frames>` Vorbis Comments in the comment header packet.
+pub fn write_f64_buffer_to_ogg<W: Write>(
+    mut sink: W,
+    sample_rate_hz: u32,
+    channels: u8,
+    samples: &[f64],
+    loop_tags: bool,
+    quality: f32,
+) -> Result<u64, ExportError> {
+    let (ogg_bytes, frames) =
+        encode_f64_buffer_to_ogg_bytes(sample_rate_hz, channels, samples, loop_tags, quality)?;
     sink.write_all(&ogg_bytes).map_err(ExportError::from)?;
     sink.flush().map_err(ExportError::from)?;
-    Ok(frames as u64)
+    Ok(frames)
 }
 
 #[cfg(test)]
@@ -190,5 +265,43 @@ mod tests {
             }
             assert!(out.is_empty(), "must write zero bytes on rejected quality");
         }
+    }
+
+    #[test]
+    fn planar_f32_and_direct_bytes_match_f64_ogg_byte_for_byte() {
+        let rate = 48_000u32;
+        let frames = 8_000usize;
+        let mut interleaved = Vec::with_capacity(frames * 2);
+        let mut planar = vec![Vec::with_capacity(frames), Vec::with_capacity(frames)];
+        for i in 0..frames {
+            let l = 0.45 * (std::f64::consts::TAU * 261.63 * i as f64 / f64::from(rate)).sin();
+            let r = 0.35 * (std::f64::consts::TAU * 329.63 * i as f64 / f64::from(rate)).sin();
+            interleaved.push(l);
+            interleaved.push(r);
+            planar[0].push(l as f32);
+            planar[1].push(r as f32);
+        }
+
+        let mut via_writer = Vec::new();
+        let n_writer = write_f64_buffer_to_ogg(
+            &mut via_writer,
+            rate,
+            2,
+            &interleaved,
+            true,
+            DEFAULT_VORBIS_QUALITY,
+        )
+        .unwrap();
+        let (direct_bytes, n_direct) =
+            encode_f64_buffer_to_ogg_bytes(rate, 2, &interleaved, true, DEFAULT_VORBIS_QUALITY)
+                .unwrap();
+        let (planar_bytes, n_planar) =
+            encode_planar_f32_to_ogg_bytes(planar, rate, 2, true, DEFAULT_VORBIS_QUALITY).unwrap();
+
+        assert_eq!(n_writer, frames as u64);
+        assert_eq!(n_direct, frames as u64);
+        assert_eq!(n_planar, frames as u64);
+        assert_eq!(direct_bytes, via_writer);
+        assert_eq!(planar_bytes, via_writer);
     }
 }

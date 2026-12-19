@@ -684,40 +684,63 @@ fn deliver_concrete(
         charged_work: work,
         targets: reports,
     };
-    for ((id, spool), converter) in selected.iter().zip(spools.iter_mut()).zip(&converters) {
-        let target = &delivery.targets[id];
-        let report = manifest.targets.get_mut(id).expect("selected target");
-        match export_target_mode(
-            spool.as_file_mut(),
-            converter,
-            target,
-            options,
-            id,
-            report,
-            loop_wrap,
-        ) {
-            Ok(()) => {}
-            Err(e) => {
-                if report.artifact_status == "pending" {
-                    report.artifact_status = "failed".into();
-                }
-                if report.analysis_status == "pending" {
-                    report.analysis_status = "not_completed".into();
-                }
-                if report.analysis_status != "complete" {
-                    report.checks =
-                        unavailable_checks(target.limits.as_ref(), "artifact_unavailable");
-                    report.check_status = if report.checks.is_empty() {
-                        "not_requested"
-                    } else {
-                        "fail"
-                    }
-                    .into();
-                }
-                report.error = Some(Failure {
-                    code: e.code,
-                    message: e.message,
-                });
+    let workers = crate::export::parallel_cap().min(selected.len());
+    if workers <= 1 {
+        for ((id, spool), converter) in selected.into_iter().zip(spools).zip(converters) {
+            let target = delivery.targets[&id].clone();
+            let report = manifest.targets.remove(&id).expect("selected target");
+            let (id, report) = run_target_export(
+                spool,
+                converter,
+                target,
+                options.clone(),
+                id,
+                report,
+                loop_wrap,
+            );
+            manifest.targets.insert(id, report);
+        }
+    } else {
+        let mut items: Vec<(String, NamedTempFile, Converter, data::Target, TargetReport)> =
+            selected
+                .into_iter()
+                .zip(spools)
+                .zip(converters)
+                .map(|((id, spool), converter)| {
+                    let target = delivery.targets[&id].clone();
+                    let report = manifest.targets.remove(&id).expect("selected target");
+                    (id, spool, converter, target, report)
+                })
+                .collect();
+        let chunk_size = items.len().div_ceil(workers);
+        type DeliveryBatchJob = Box<dyn FnOnce() -> Vec<(String, TargetReport)> + Send + 'static>;
+        let mut jobs: Vec<DeliveryBatchJob> = Vec::with_capacity(workers);
+        while !items.is_empty() {
+            let take = chunk_size.min(items.len());
+            let chunk: Vec<_> = items.drain(..take).collect();
+            let opts = options.clone();
+            jobs.push(Box::new(move || {
+                chunk
+                    .into_iter()
+                    .map(|(id, spool, converter, target, report)| {
+                        run_target_export(
+                            spool,
+                            converter,
+                            target,
+                            opts.clone(),
+                            id,
+                            report,
+                            loop_wrap,
+                        )
+                    })
+                    .collect()
+            }));
+        }
+        for res in crate::dsp::pool::map(jobs) {
+            let chunk_reports =
+                res.ok_or_else(|| error("E_RENDER_STATE", "delivery export worker failed"))?;
+            for (id, report) in chunk_reports {
+                manifest.targets.insert(id, report);
             }
         }
     }
@@ -926,6 +949,50 @@ fn fold_spool_tail_in_place(
     Ok(())
 }
 
+fn run_target_export(
+    mut spool: NamedTempFile,
+    converter: Converter,
+    target: data::Target,
+    options: DeliveryOptions,
+    id: String,
+    mut report: TargetReport,
+    loop_wrap: bool,
+) -> (String, TargetReport) {
+    match export_target_mode(
+        spool.as_file_mut(),
+        &converter,
+        &target,
+        &options,
+        &id,
+        &mut report,
+        loop_wrap,
+    ) {
+        Ok(()) => {}
+        Err(e) => {
+            if report.artifact_status == "pending" {
+                report.artifact_status = "failed".into();
+            }
+            if report.analysis_status == "pending" {
+                report.analysis_status = "not_completed".into();
+            }
+            if report.analysis_status != "complete" {
+                report.checks = unavailable_checks(target.limits.as_ref(), "artifact_unavailable");
+                report.check_status = if report.checks.is_empty() {
+                    "not_requested"
+                } else {
+                    "fail"
+                }
+                .into();
+            }
+            report.error = Some(Failure {
+                code: e.code,
+                message: e.message,
+            });
+        }
+    }
+    (id, report)
+}
+
 #[cfg(test)]
 fn export_target(
     spool: &mut File,
@@ -987,6 +1054,7 @@ fn export_target_with_analyzer_mode(
 ) -> Result<(), DeliveryError> {
     let format = encoding(target.encoding);
     let dither = dither(target.dither, &options.delivery_id, id);
+    let prepared_dither = dither.prepare().map_err(conversion)?;
     let mut reader = SpoolReader::new(spool, converter.channels(), converter.engine_frames());
     let mut temporary = NamedTempFile::new_in(&options.output_dir).map_err(io_error)?;
     let mut pcm_hash = Sha256::new();
@@ -998,8 +1066,14 @@ fn export_target_with_analyzer_mode(
                 let sample = converter
                     .sample(frame, channel, &mut |f, c| reader.read(f, c))
                     .map_err(conversion)?;
-                let encoded = convert::encode_sample(sample, format, &dither, frame, channel)
-                    .map_err(conversion)?;
+                let encoded = convert::encode_sample_prepared(
+                    sample,
+                    format,
+                    &prepared_dither,
+                    frame,
+                    channel,
+                )
+                .map_err(conversion)?;
                 writer
                     .write_all(&encoded.bytes[..encoded.len])
                     .map_err(io_error)?;

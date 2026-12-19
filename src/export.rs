@@ -910,6 +910,24 @@ pub fn encode_f64_buffer_to_wav_bytes(
     Ok((cursor.into_inner(), stats))
 }
 
+/// Default concurrency cap for auxiliary parallel work (`min(cores, 4)`),
+/// matching MaaC's core render thread budget.
+pub(crate) fn parallel_cap() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *CAP.get_or_init(|| {
+            std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(4)
+        })
+    }
+}
+
 /// Encode an interleaved `f64` buffer into an in-memory pure-Rust Ogg Vorbis
 /// byte vector (with optional `LOOPSTART`/`LOOPLENGTH` Vorbis Comments).
 pub fn encode_f64_buffer_to_ogg_bytes(
@@ -918,16 +936,13 @@ pub fn encode_f64_buffer_to_ogg_bytes(
     samples: &[f64],
     loop_tags: bool,
 ) -> Result<(Vec<u8>, u64), ExportError> {
-    let mut bytes = Vec::new();
-    let frames = crate::ogg_vorbis::write_f64_buffer_to_ogg(
-        &mut bytes,
+    crate::ogg_vorbis::encode_f64_buffer_to_ogg_bytes(
         sample_rate_hz,
         channels,
         samples,
         loop_tags,
         crate::ogg_vorbis::DEFAULT_VORBIS_QUALITY,
-    )?;
-    Ok((bytes, frames))
+    )
 }
 
 /// Incremental single-pass WAV writer with atomic publication, used by
@@ -1239,14 +1254,37 @@ pub(crate) fn write_f64_buffer_to_ogg_path(
     })
 }
 
-fn collect_f64_frames_with_renderer<R>(
+/// Publish planar `f32` PCM (`channels` vectors of equal length) atomically to
+/// an Ogg Vorbis (`.ogg`) file, releasing the PCM buffer as soon as Vorbis
+/// packet encoding finishes.
+pub(crate) fn write_planar_f32_to_ogg_path(
+    path: &Path,
+    sample_rate_hz: u32,
+    channels: u8,
+    force: bool,
+    planar: Vec<Vec<f32>>,
+    loop_tags: bool,
+) -> Result<u64, ExportError> {
+    publish_wav_with(path, force, |file| {
+        crate::ogg_vorbis::write_planar_f32_to_ogg(
+            file,
+            sample_rate_hz,
+            channels,
+            planar,
+            loop_tags,
+            crate::ogg_vorbis::DEFAULT_VORBIS_QUALITY,
+        )
+    })
+}
+
+fn collect_planar_f32_frames_with_renderer<R>(
     channels: u8,
     total_frames: u64,
     loop_frames: Option<u64>,
     range: Option<FrameRange>,
     render_start: u64,
     render: R,
-) -> Result<Vec<f64>, ExportError>
+) -> Result<Vec<Vec<f32>>, ExportError>
 where
     R: FnOnce(&mut dyn FnMut(&[f64]) -> dsp::Result<()>) -> dsp::Result<()>,
 {
@@ -1290,7 +1328,22 @@ where
             return Err(err);
         }
         res.map_err(ExportError::Render)?;
-        return Ok(folded);
+
+        let mut planar: Vec<Vec<f32>> = (0..ch).map(|_| Vec::with_capacity(loop_usize)).collect();
+        for (idx, frame) in folded.chunks_exact(ch).enumerate() {
+            for (c, &s) in frame.iter().enumerate() {
+                let f = s as f32;
+                if !s.is_finite() || !f.is_finite() {
+                    return Err(ExportError::Nonfinite {
+                        frame: idx as u64,
+                        channel: c,
+                    });
+                }
+                planar[c].push(f);
+            }
+        }
+        drop(folded);
+        return Ok(planar);
     }
 
     let (start_frame, end_frame) = match range {
@@ -1301,10 +1354,7 @@ where
     let out_usize = usize::try_from(out_frames).map_err(|_| ExportError::Wav {
         message: "output frame count exceeds memory addressing".into(),
     })?;
-    let cap = out_usize.checked_mul(ch).ok_or_else(|| ExportError::Wav {
-        message: "output buffer size overflowed".into(),
-    })?;
-    let mut buf = Vec::with_capacity(cap);
+    let mut planar: Vec<Vec<f32>> = (0..ch).map(|_| Vec::with_capacity(out_usize)).collect();
     let mut frame_idx = render_start;
     let mut cb_err: Option<ExportError> = None;
     let res = render(&mut |frame| {
@@ -1319,14 +1369,15 @@ where
         }
         if frame_idx >= start_frame && frame_idx < end_frame {
             for (c, &s) in frame.iter().enumerate() {
-                if !s.is_finite() {
+                let f = s as f32;
+                if !s.is_finite() || !f.is_finite() {
                     cb_err = Some(ExportError::Nonfinite {
                         frame: frame_idx,
                         channel: c,
                     });
                     return Err(RenderError::Callback("nonfinite audio sample".into()));
                 }
-                buf.push(s);
+                planar[c].push(f);
             }
         }
         frame_idx += 1;
@@ -1336,7 +1387,7 @@ where
         return Err(err);
     }
     res.map_err(ExportError::Render)?;
-    Ok(buf)
+    Ok(planar)
 }
 
 /// Render a compiled performance plan artifact directly to a pure-Rust Ogg
@@ -1368,7 +1419,7 @@ pub fn render_ogg_to_path_artifact_with_limits(
         });
     }
     let mut engine = dsp::DspEngine::new_for_view(view, limits).map_err(ExportError::Render)?;
-    let (render_start, samples) = if let Some(r) = validated_range {
+    let planar = if let Some(r) = validated_range {
         let span = dsp::RenderSpan {
             start: r.render_start(),
             end: if r.preroll_frames == 0 {
@@ -1377,7 +1428,7 @@ pub fn render_ogg_to_path_artifact_with_limits(
                 r.end_frame
             },
         };
-        let buf = collect_f64_frames_with_renderer(
+        collect_planar_f32_frames_with_renderer(
             output.channels,
             output.total_frames,
             None,
@@ -1389,26 +1440,23 @@ pub fn render_ogg_to_path_artifact_with_limits(
                 }
                 engine.render_span(span, cb)
             },
-        )?;
-        (span.start, buf)
+        )?
     } else {
-        let buf = collect_f64_frames_with_renderer(
+        collect_planar_f32_frames_with_renderer(
             output.channels,
             output.total_frames,
             loop_frames,
             None,
             0,
             |cb| engine.render(cb),
-        )?;
-        (0, buf)
+        )?
     };
-    let _ = render_start;
-    write_f64_buffer_to_ogg_path(
+    write_planar_f32_to_ogg_path(
         path,
         output.sample_rate_hz,
         output.channels,
         force,
-        &samples,
+        planar,
         loop_wrap,
     )
 }
@@ -1438,7 +1486,7 @@ pub(crate) fn render_ogg_to_path_disk_media(
             path: path.to_owned(),
         });
     }
-    let samples = if let Some(r) = validated_range {
+    let planar = if let Some(r) = validated_range {
         let span = dsp::RenderSpan {
             start: r.render_start(),
             end: if r.preroll_frames == 0 {
@@ -1447,7 +1495,7 @@ pub(crate) fn render_ogg_to_path_disk_media(
                 r.end_frame
             },
         };
-        collect_f64_frames_with_renderer(
+        collect_planar_f32_frames_with_renderer(
             output.channels,
             output.total_frames,
             None,
@@ -1461,7 +1509,7 @@ pub(crate) fn render_ogg_to_path_disk_media(
             },
         )?
     } else {
-        collect_f64_frames_with_renderer(
+        collect_planar_f32_frames_with_renderer(
             output.channels,
             output.total_frames,
             loop_frames,
@@ -1470,12 +1518,12 @@ pub(crate) fn render_ogg_to_path_disk_media(
             |cb| plan.render(cb),
         )?
     };
-    write_f64_buffer_to_ogg_path(
+    write_planar_f32_to_ogg_path(
         path,
         output.sample_rate_hz,
         output.channels,
         force,
-        &samples,
+        planar,
         loop_wrap,
     )
 }
@@ -1683,5 +1731,83 @@ mod tests {
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WAVE");
         assert!(bytes[44..].iter().any(|byte| *byte != 0));
+    }
+
+    #[test]
+    fn render_ogg_planar_matches_interleaved_f64_ogg_byte_for_byte() {
+        let src = r#"
+maac 1;
+project ogg_parity {
+  score = [0q, 2q]; rate = 48000Hz; tail = 0.25s;
+  tempo = &t; meter = &m; output = &osc:out;
+}
+tempo t { points = [(0q, 120bpm, step)]; }
+meter m { points = [(0q, 4, 4)]; }
+node osc { type = "core.sine/1"; params = { attack = 0s; release = 0s; level = 0.5; }; }
+pattern p {
+  length = 2q;
+  note n1 { at = 0q; dur = 1q; pitch = A4; velocity = 0.8; }
+}
+track tr { target = &osc:events; }
+place pl { pattern = &p; track = &tr; at = 0q; count = 1; }
+"#;
+        let limits = PlanLimits::default();
+        let plan = crate::compile_bundle_artifact_with_limits(
+            &crate::SourceBundle::new("ogg_parity.maac", src),
+            &limits,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // Direct planar non-loop-wrapped render
+        let ogg_path = dir.path().join("direct.ogg");
+        let frames =
+            render_ogg_to_path_artifact_with_limits(&plan, &ogg_path, true, false, None, &limits)
+                .unwrap();
+        let direct_bytes = fs::read(&ogg_path).unwrap();
+
+        let mut engine = dsp::DspEngine::new_for_view(plan.view(), &limits).unwrap();
+        let mut ref_pcm = Vec::new();
+        engine
+            .render(|frame| {
+                ref_pcm.extend_from_slice(frame);
+                Ok(())
+            })
+            .unwrap();
+        let (ref_bytes, ref_frames) = encode_f64_buffer_to_ogg_bytes(
+            plan.output().sample_rate_hz,
+            plan.output().channels,
+            &ref_pcm,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(frames, ref_frames);
+        assert_eq!(direct_bytes, ref_bytes);
+
+        // Loop-wrapped render (folded in f64 then converted to planar f32)
+        let loop_path = dir.path().join("loop.ogg");
+        let loop_frames =
+            render_ogg_to_path_artifact_with_limits(&plan, &loop_path, true, true, None, &limits)
+                .unwrap();
+        let loop_bytes = fs::read(&loop_path).unwrap();
+        let expected_loop_frames = score_loop_frames(plan.view(), &limits).unwrap();
+        assert_eq!(loop_frames, expected_loop_frames);
+        let ch = usize::from(plan.output().channels);
+        let mut folded = vec![0.0_f64; expected_loop_frames as usize * ch];
+        for (frame_idx, frame) in ref_pcm.chunks_exact(ch).enumerate() {
+            let base = (frame_idx % expected_loop_frames as usize) * ch;
+            for c in 0..ch {
+                folded[base + c] += frame[c];
+            }
+        }
+        let (ref_loop_bytes, _) = encode_f64_buffer_to_ogg_bytes(
+            plan.output().sample_rate_hz,
+            plan.output().channels,
+            &folded,
+            true,
+        )
+        .unwrap();
+        assert_eq!(loop_bytes, ref_loop_bytes);
     }
 }

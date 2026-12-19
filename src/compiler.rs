@@ -931,7 +931,7 @@ struct Compiler<'a> {
     plan_tempo: TempoMap,
     meter: MeterMap,
     tunings: HashMap<String, Arc<Tuning>>,
-    patterns: BTreeMap<String, PatternDef>,
+    patterns: BTreeMap<String, std::rc::Rc<PatternDef>>,
     pattern_source_paths: BTreeMap<String, Vec<String>>,
     tracks: BTreeMap<String, EventTarget>,
     track_ids: BTreeSet<String>,
@@ -3421,7 +3421,7 @@ impl<'a> Compiler<'a> {
             }
             self.patterns.insert(
                 object.id.clone(),
-                PatternDef {
+                std::rc::Rc::new(PatternDef {
                     source_path: self
                         .pattern_source_paths
                         .get(&object.id)
@@ -3430,7 +3430,7 @@ impl<'a> Compiler<'a> {
                     span: object.span,
                     length,
                     children,
-                },
+                }),
             );
         }
         Ok(())
@@ -4786,8 +4786,8 @@ impl<'a> Compiler<'a> {
             )
         })?;
         let first = self.events.len();
-        let mut phrases = Vec::new();
-        for child in pattern.children {
+        let mut phrases: Vec<&PhraseDef> = Vec::new();
+        for child in &pattern.children {
             self.expansion_work = self.expansion_work.saturating_add(1);
             if self.expansion_work > MAX_EXPANSION_WORK {
                 return Err(diagnostics(
@@ -4797,14 +4797,14 @@ impl<'a> Compiler<'a> {
                 ));
             }
             match child {
-                PatternChild::Phrase(phrase) => phrases.push(*phrase),
+                PatternChild::Phrase(phrase) => phrases.push(phrase.as_ref()),
                 PatternChild::Leaf(leaf) => {
-                    self.expand_pattern_leaf(&leaf, &pattern.source_path, state)?
+                    self.expand_pattern_leaf(leaf, &pattern.source_path, state)?
                 }
                 PatternChild::Chord(chord) => {
                     for member in self.lower_supplied_chord(
                         pattern_id,
-                        &chord,
+                        chord,
                         state.voicing.as_ref(),
                         &state.origin,
                         &state.scale,
@@ -4813,10 +4813,10 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 PatternChild::Use(use_def) => {
-                    let source = self
+                    let source_length = self
                         .patterns
                         .get(&use_def.pattern)
-                        .cloned()
+                        .map(|source| &source.length)
                         .ok_or_else(|| {
                             diagnostics(
                                 DiagnosticCode::Reference,
@@ -4836,7 +4836,7 @@ impl<'a> Compiler<'a> {
                         &use_def.transpose_cents,
                         Some(use_def.span),
                     )?;
-                    let child_span = checked_mul(&child_scale, &source.length, Some(use_def.span))?;
+                    let child_span = checked_mul(&child_scale, source_length, Some(use_def.span))?;
                     let total_use_span = checked_mul(
                         &child_span,
                         &Rational::from_integer(BigInt::from(use_def.count)),
@@ -5216,7 +5216,7 @@ impl<'a> Compiler<'a> {
     /// phrases, the later one applies first.
     fn apply_phrases(
         &mut self,
-        mut phrases: Vec<PhraseDef>,
+        mut phrases: Vec<&PhraseDef>,
         first: usize,
         state: &ExpansionState<'_>,
     ) -> CResult<()> {

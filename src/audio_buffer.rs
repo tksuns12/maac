@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const CACHE_PAGE_COUNT: usize = 2;
+const CACHE_PAGE_COUNT: usize = 32;
 const TARGET_PAGE_PAYLOAD_BYTES: usize = 16 * 1024;
 
 #[derive(Debug)]
@@ -42,8 +42,9 @@ struct DiskStorage {
 #[derive(Debug)]
 struct DiskState {
     file: File,
-    pages: [CachePage; CACHE_PAGE_COUNT],
+    pages: Box<[CachePage]>,
     next_victim: usize,
+    last_slot: usize,
 }
 
 #[derive(Debug)]
@@ -156,7 +157,7 @@ impl AudioBuffer {
         .interpolate(index, fraction, channel)
     }
 
-    fn sample(&self, frame: u64, channel: usize) -> Result<f64, PlanError> {
+    pub(crate) fn sample(&self, frame: u64, channel: usize) -> Result<f64, PlanError> {
         debug_assert!(frame < self.frames);
         debug_assert!(channel < usize::from(self.channels));
         match &self.storage {
@@ -167,6 +168,62 @@ impl AudioBuffer {
             SampleStorage::Disk(storage) => storage.sample(frame, channel).map(f64::from),
         }
     }
+
+    pub(crate) fn sample_pair(
+        &self,
+        left: Option<u64>,
+        right: Option<u64>,
+        channel: usize,
+    ) -> Result<(f64, f64), PlanError> {
+        debug_assert!(channel < usize::from(self.channels));
+        match (left, right) {
+            (None, None) => Ok((0.0, 0.0)),
+            (Some(l), None) => Ok((self.sample(l, channel)?, 0.0)),
+            (None, Some(r)) => Ok((0.0, self.sample(r, channel)?)),
+            (Some(l), Some(r)) => {
+                debug_assert!(l < self.frames);
+                debug_assert!(r < self.frames);
+                match &self.storage {
+                    SampleStorage::Memory(samples) => {
+                        let ch = usize::from(self.channels);
+                        Ok((
+                            f64::from(samples[l as usize * ch + channel]),
+                            f64::from(samples[r as usize * ch + channel]),
+                        ))
+                    }
+                    SampleStorage::Disk(storage) => storage
+                        .sample_pair(l, r, channel)
+                        .map(|(a, b)| (f64::from(a), f64::from(b))),
+                }
+            }
+        }
+    }
+}
+
+fn allocate_cache_pages(
+    total_bytes: usize,
+    page_payload_bytes: usize,
+    asset_id: &str,
+) -> Result<(usize, Box<[CachePage]>), PlanError> {
+    let allocated_page_bytes = page_payload_bytes.min(total_bytes);
+    let page_count = if total_bytes == 0 {
+        1
+    } else {
+        total_bytes
+            .div_ceil(page_payload_bytes)
+            .clamp(1, CACHE_PAGE_COUNT)
+    };
+    let mut pages = Vec::new();
+    pages.try_reserve_exact(page_count).map_err(|_| PlanError {
+        code: "E_RESOURCE_LIMIT".into(),
+        path: format!("audio_assets.{asset_id}"),
+        message: format!("cannot allocate {page_count} PCM cache page slots"),
+        span: None,
+    })?;
+    for _ in 0..page_count {
+        pages.push(CachePage::new(allocated_page_bytes, asset_id)?);
+    }
+    Ok((allocated_page_bytes, pages.into_boxed_slice()))
 }
 
 impl DiskStorage {
@@ -177,11 +234,8 @@ impl DiskStorage {
         let frame_bytes = usize::from(asset.channels) * std::mem::size_of::<f32>();
         let page_payload_bytes = (TARGET_PAGE_PAYLOAD_BYTES / frame_bytes) * frame_bytes;
         let page_frames = (page_payload_bytes / frame_bytes) as u64;
-        let allocated_page_bytes = page_payload_bytes.min(snapshot.bytes as usize);
-        let pages = [
-            CachePage::new(allocated_page_bytes, &asset.id)?,
-            CachePage::new(allocated_page_bytes, &asset.id)?,
-        ];
+        let (allocated_page_bytes, pages) =
+            allocate_cache_pages(snapshot.bytes as usize, page_payload_bytes, &asset.id)?;
         let file = snapshot.file.try_clone().map_err(|error| {
             disk_error(
                 &asset.id,
@@ -198,6 +252,7 @@ impl DiskStorage {
                 file,
                 pages,
                 next_victim: 0,
+                last_slot: 0,
             }),
         })
     }
@@ -207,11 +262,8 @@ impl DiskStorage {
         let frame_bytes = usize::from(asset.channels) * std::mem::size_of::<f32>();
         let page_payload_bytes = (TARGET_PAGE_PAYLOAD_BYTES / frame_bytes) * frame_bytes;
         let page_frames = (page_payload_bytes / frame_bytes) as u64;
-        let allocated_page_bytes = page_payload_bytes.min(asset.bytes.len());
-        let pages = [
-            CachePage::new(allocated_page_bytes, &asset.id)?,
-            CachePage::new(allocated_page_bytes, &asset.id)?,
-        ];
+        let (allocated_page_bytes, pages) =
+            allocate_cache_pages(asset.bytes.len(), page_payload_bytes, &asset.id)?;
         let mut file = tempfile::tempfile().map_err(|error| {
             disk_error(
                 &asset.id,
@@ -246,6 +298,7 @@ impl DiskStorage {
                 file,
                 pages,
                 next_victim: 0,
+                last_slot: 0,
             }),
         })
     }
@@ -258,60 +311,63 @@ impl DiskStorage {
         ))
     }
 
-    fn sample(&self, frame: u64, channel: usize) -> Result<f32, PlanError> {
+    fn read_sample_locked(
+        &self,
+        state: &mut DiskState,
+        frame: u64,
+        channel: usize,
+    ) -> Result<f32, PlanError> {
         debug_assert!(frame < self.frames);
         let page_start = (frame / self.page_frames) * self.page_frames;
-        let mut state = self.state.lock().map_err(|_| {
-            disk_error(
-                &self.asset_id,
-                "cannot lock the private PCM page cache after poisoning",
-            )
-        })?;
-        let slot = match state
+        let slot = if state.pages[state.last_slot].start_frame == Some(page_start) {
+            state.last_slot
+        } else if let Some(slot) = state
             .pages
             .iter()
             .position(|page| page.start_frame == Some(page_start))
         {
-            Some(slot) => slot,
-            None => {
-                let slot = state
-                    .pages
-                    .iter()
-                    .position(|page| page.start_frame.is_none())
-                    .unwrap_or(state.next_victim);
-                let frames_to_read = self.page_frames.min(self.frames - page_start);
-                let bytes_to_read = frames_to_read as usize * self.frame_bytes;
-                let byte_offset = page_start * self.frame_bytes as u64;
-                let DiskState {
-                    file,
-                    pages,
-                    next_victim,
-                } = &mut *state;
-                pages[slot].start_frame = None;
-                pages[slot].valid_bytes = 0;
-                #[cfg(unix)]
-                let read_result = {
-                    use std::os::unix::fs::FileExt;
-                    file.read_exact_at(&mut pages[slot].bytes[..bytes_to_read], byte_offset)
-                };
-                #[cfg(not(unix))]
-                let read_result = file.seek(SeekFrom::Start(byte_offset)).and_then(|_| {
-                    std::io::Read::read_exact(file, &mut pages[slot].bytes[..bytes_to_read])
-                });
-                read_result.map_err(|error| {
-                    disk_error(
-                        &self.asset_id,
-                        format!(
-                            "cannot read PCM snapshot bytes {byte_offset}..{}: {error}",
-                            byte_offset + bytes_to_read as u64
-                        ),
-                    )
-                })?;
-                pages[slot].start_frame = Some(page_start);
-                pages[slot].valid_bytes = bytes_to_read;
-                *next_victim = (slot + 1) % CACHE_PAGE_COUNT;
-                slot
-            }
+            state.last_slot = slot;
+            slot
+        } else {
+            let slot = state
+                .pages
+                .iter()
+                .position(|page| page.start_frame.is_none())
+                .unwrap_or(state.next_victim);
+            let frames_to_read = self.page_frames.min(self.frames - page_start);
+            let bytes_to_read = frames_to_read as usize * self.frame_bytes;
+            let byte_offset = page_start * self.frame_bytes as u64;
+            let DiskState {
+                file,
+                pages,
+                next_victim,
+                last_slot,
+            } = state;
+            pages[slot].start_frame = None;
+            pages[slot].valid_bytes = 0;
+            #[cfg(unix)]
+            let read_result = {
+                use std::os::unix::fs::FileExt;
+                file.read_exact_at(&mut pages[slot].bytes[..bytes_to_read], byte_offset)
+            };
+            #[cfg(not(unix))]
+            let read_result = file.seek(SeekFrom::Start(byte_offset)).and_then(|_| {
+                std::io::Read::read_exact(file, &mut pages[slot].bytes[..bytes_to_read])
+            });
+            read_result.map_err(|error| {
+                disk_error(
+                    &self.asset_id,
+                    format!(
+                        "cannot read PCM snapshot bytes {byte_offset}..{}: {error}",
+                        byte_offset + bytes_to_read as u64
+                    ),
+                )
+            })?;
+            pages[slot].start_frame = Some(page_start);
+            pages[slot].valid_bytes = bytes_to_read;
+            *next_victim = (slot + 1) % pages.len();
+            *last_slot = slot;
+            slot
         };
         let byte_in_page =
             (frame - page_start) as usize * self.frame_bytes + channel * std::mem::size_of::<f32>();
@@ -323,6 +379,28 @@ impl DiskStorage {
                 .try_into()
                 .unwrap(),
         ))
+    }
+
+    fn sample(&self, frame: u64, channel: usize) -> Result<f32, PlanError> {
+        let mut state = self.state.lock().map_err(|_| {
+            disk_error(
+                &self.asset_id,
+                "cannot lock the private PCM page cache after poisoning",
+            )
+        })?;
+        self.read_sample_locked(&mut state, frame, channel)
+    }
+
+    fn sample_pair(&self, left: u64, right: u64, channel: usize) -> Result<(f32, f32), PlanError> {
+        let mut state = self.state.lock().map_err(|_| {
+            disk_error(
+                &self.asset_id,
+                "cannot lock the private PCM page cache after poisoning",
+            )
+        })?;
+        let left_val = self.read_sample_locked(&mut state, left, channel)?;
+        let right_val = self.read_sample_locked(&mut state, right, channel)?;
+        Ok((left_val, right_val))
     }
 }
 
@@ -389,16 +467,15 @@ pub(crate) struct AudioSlice<'a> {
 }
 
 impl AudioSlice<'_> {
-    fn sample(&self, index: u64, channel: usize) -> Result<f64, PlanError> {
+    fn frame_at(&self, index: u64) -> Option<u64> {
         if index >= self.end - self.start {
-            return Ok(0.);
+            return None;
         }
-        let frame = if self.reverse {
+        Some(if self.reverse {
             self.end - 1 - index
         } else {
             self.start + index
-        };
-        self.buffer.sample(frame, channel)
+        })
     }
 
     /// The caller supplies a normalized fractional coordinate and valid channel.
@@ -411,11 +488,13 @@ impl AudioSlice<'_> {
     ) -> Result<f64, PlanError> {
         assert!(fraction.is_finite() && (0.0..1.0).contains(&fraction));
         assert!(channel < self.buffer.channels as usize);
-        if index >= self.end - self.start {
+        let Some(left_frame) = self.frame_at(index) else {
             return Ok(0.);
-        }
-        let left = self.sample(index, channel)?;
-        let right = self.sample(index + 1, channel)?;
+        };
+        let right_frame = self.frame_at(index + 1);
+        let (left, right) = self
+            .buffer
+            .sample_pair(Some(left_frame), right_frame, channel)?;
         Ok((1. - fraction) * left + fraction * right)
     }
 }
@@ -562,12 +641,20 @@ mod tests {
         assert_send_sync::<AudioBuffer>();
 
         let page_frames = TARGET_PAGE_PAYLOAD_BYTES / std::mem::size_of::<f32>();
-        let buffer = Arc::new(disk_buffer(1, &vec![1.; page_frames * 3 + 1]));
+        let buffer = Arc::new(disk_buffer(
+            1,
+            &vec![1.; page_frames * (CACHE_PAGE_COUNT + 1) + 1],
+        ));
         let first = buffer.owned_slice(0, buffer.frames(), false).unwrap();
         let second = buffer.owned_slice(0, buffer.frames(), true).unwrap();
         assert!(Arc::ptr_eq(&first.buffer, &second.buffer));
-        for index in [0, page_frames, page_frames * 2] {
-            assert_eq!(buffer.interpolate(index as u64, 0., 0).unwrap(), 1.);
+        for page in 0..=CACHE_PAGE_COUNT {
+            assert_eq!(
+                buffer
+                    .interpolate((page * page_frames) as u64, 0., 0)
+                    .unwrap(),
+                1.
+            );
         }
         let SampleStorage::Disk(storage) = &buffer.storage else {
             unreachable!()
@@ -633,5 +720,54 @@ mod tests {
         let empty_disk = disk_buffer(1, &[]);
         assert!(empty_disk.slice(0, 1, false).is_err());
         assert_eq!(empty_disk.interpolate(0, 0.5, 0).unwrap(), 0.);
+    }
+
+    #[test]
+    fn disk_direct_sample_pair_and_enlarged_cache_match_memory_bit_for_bit() {
+        const { assert!(CACHE_PAGE_COUNT >= 16) };
+        let frame_bytes = 2 * std::mem::size_of::<f32>();
+        let page_frames = TARGET_PAGE_PAYLOAD_BYTES / frame_bytes;
+        let page_count = 24usize;
+        let total_frames = page_frames * page_count + 7;
+        let mut values = Vec::with_capacity(total_frames * 2);
+        for f in 0..total_frames {
+            let phase = (f as f32) * 0.001_37;
+            values.push(phase.sin());
+            values.push((phase * 1.3).cos());
+        }
+        let mem = buffer(2, &values);
+        let disk = disk_buffer(2, &values);
+
+        // Interleave polyphonic reads across 24 distinct pages (each crossing page boundaries too).
+        for round in 0..3 {
+            for p in 0..page_count {
+                let frame = (p * page_frames + round * 13).min(total_frames - 1) as u64;
+                let right = ((frame + 1) < total_frames as u64).then_some(frame + 1);
+                for ch in 0..2 {
+                    assert_eq!(
+                        disk.sample(frame, ch).unwrap().to_bits(),
+                        mem.sample(frame, ch).unwrap().to_bits()
+                    );
+                    let (dl, dr) = disk.sample_pair(Some(frame), right, ch).unwrap();
+                    let (ml, mr) = mem.sample_pair(Some(frame), right, ch).unwrap();
+                    assert_eq!(dl.to_bits(), ml.to_bits());
+                    assert_eq!(dr.to_bits(), mr.to_bits());
+                    assert_eq!(
+                        disk.interpolate(frame, 0.375, ch).unwrap().to_bits(),
+                        mem.interpolate(frame, 0.375, ch).unwrap().to_bits()
+                    );
+                }
+            }
+        }
+        let SampleStorage::Disk(storage) = &disk.storage else {
+            unreachable!()
+        };
+        let state = storage.state.lock().unwrap();
+        let resident: std::collections::BTreeSet<u64> = state
+            .pages
+            .iter()
+            .filter_map(|page| page.start_frame)
+            .collect();
+        assert_eq!(resident.len(), page_count);
     }
 }

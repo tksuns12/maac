@@ -750,7 +750,7 @@ enum WavSink<'a> {
     CollectOgg {
         spec: AudioOutSpec<'a>,
         channels: u8,
-        samples: Vec<f64>,
+        planar: Vec<Vec<f32>>,
     },
     LoopWrap {
         spec: AudioOutSpec<'a>,
@@ -902,14 +902,11 @@ fn analyze_view(
                     ));
                 }
                 let ch = usize::from(view.output.channels);
-                let cap = usize::try_from(analysed_frames)
-                    .ok()
-                    .and_then(|f| f.checked_mul(ch))
-                    .unwrap_or(0);
+                let cap = usize::try_from(analysed_frames).unwrap_or(0);
                 Some(WavSink::CollectOgg {
                     spec,
                     channels: view.output.channels,
-                    samples: Vec::with_capacity(cap),
+                    planar: (0..ch).map(|_| Vec::with_capacity(cap)).collect(),
                 })
             }
         },
@@ -989,6 +986,18 @@ fn analyze_view(
     // The sections each frame lies in.
     let mut section_order: Vec<usize> = (0..sections.len()).collect();
     section_order.sort_by_key(|&index| sections[index].start_frame);
+    let section_bounds: std::sync::Arc<Vec<(usize, u64, u64)>> = std::sync::Arc::new(
+        section_order
+            .iter()
+            .map(|&index| {
+                (
+                    index,
+                    sections[index].start_frame,
+                    sections[index].end_frame,
+                )
+            })
+            .collect(),
+    );
     let mut next_section = 0;
     let mut in_sections: Vec<usize> = Vec::new();
     let mut values = vec![notes::FrameValues::default(); meters.len()];
@@ -997,6 +1006,36 @@ fn analyze_view(
         quarter_notes(&view, &frame_at, window_start, window_end)?,
         meters.len(),
     );
+    let mut pending_pitch: Vec<(usize, notes::PitchJob)> = Vec::new();
+
+    const METER_BATCH_FRAMES: usize = 1024;
+    const PITCH_BATCH_SIZE: usize = 16;
+    let use_parallel_meters = meters.len() >= 2;
+    let port_channels: Vec<usize> = sources.iter().map(|s| usize::from(s.channels)).collect();
+    let mut batch_samples: Vec<Vec<f64>> = if use_parallel_meters {
+        port_channels
+            .iter()
+            .map(|&ch| Vec::with_capacity(METER_BATCH_FRAMES * ch))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut batch_values: Vec<Vec<notes::FrameValues>> = if use_parallel_meters {
+        (0..meters.len())
+            .map(|_| Vec::with_capacity(METER_BATCH_FRAMES))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut batch_reductions: Vec<f64> = if use_parallel_meters {
+        Vec::with_capacity(METER_BATCH_FRAMES * taps.len())
+    } else {
+        Vec::new()
+    };
+    let mut batch_start_frame = 0u64;
+    let mut batch_len = 0usize;
+    let mut meter_worker_failed = false;
+
     let mut frame_index = render_start;
     let mut wav_error: Option<crate::export::ExportError> = None;
     let render_result = render(&ports, &tap_nodes, span, &mut |frame, reductions| {
@@ -1013,7 +1052,7 @@ fn analyze_view(
                     }
                 }
                 WavSink::CollectOgg {
-                    channels, samples, ..
+                    channels, planar, ..
                 } => {
                     if frame_index >= window_start {
                         let ch = usize::from(*channels);
@@ -1027,7 +1066,8 @@ fn analyze_view(
                             ));
                         }
                         for (channel, &sample) in frame[0].iter().enumerate() {
-                            if !sample.is_finite() {
+                            let f = sample as f32;
+                            if !sample.is_finite() || !f.is_finite() {
                                 wav_error = Some(crate::export::ExportError::Nonfinite {
                                     frame: frame_index,
                                     channel,
@@ -1036,7 +1076,7 @@ fn analyze_view(
                                     "nonfinite audio sample".into(),
                                 ));
                             }
-                            samples.push(sample);
+                            planar[channel].push(f);
                         }
                     }
                 }
@@ -1119,44 +1159,117 @@ fn analyze_view(
             }
         }
         if frame_index >= window_start {
-            while next_section < section_order.len()
-                && sections[section_order[next_section]].start_frame <= frame_index
-            {
-                in_sections.push(section_order[next_section]);
-                next_section += 1;
-            }
-            in_sections.retain(|&index| frame_index < sections[index].end_frame);
-            for ((meter, frame), value) in meters.iter_mut().zip(frame).zip(values.iter_mut()) {
-                *value = meter.push(frame, &in_sections);
-            }
-            for (tap, &reduction) in taps.iter_mut().zip(reductions) {
-                tap.add(values[tap.source].k, reduction, &in_sections);
-            }
-            fold.push(frame_index, values.iter().map(|value| value.mono));
-            while next_window < windows.len() && windows[next_window].start <= frame_index {
-                active.push(next_window);
-                next_window += 1;
-            }
-            active.retain(|&index| {
-                let window = &mut windows[index];
-                if frame_index >= window.end {
-                    return false;
+            let can_batch = use_parallel_meters
+                && frame.len() == port_channels.len()
+                && frame
+                    .iter()
+                    .zip(&port_channels)
+                    .all(|(f, &ch)| f.len() == ch)
+                && reductions.len() == taps.len();
+            if can_batch {
+                if batch_len == 0 {
+                    batch_start_frame = frame_index;
                 }
-                window.add(frame_index, &values);
-                true
-            });
-            while next_lead < lead_windows.len() && lead_windows[next_lead].start <= frame_index {
-                lead_active.push(next_lead);
-                next_lead += 1;
-            }
-            lead_active.retain(|&index| {
-                let window = &mut lead_windows[index];
-                if frame_index >= window.end {
-                    return false;
+                for (buf, port_frame) in batch_samples.iter_mut().zip(frame) {
+                    buf.extend_from_slice(port_frame);
                 }
-                window.add(&values);
-                true
-            });
+                batch_reductions.extend_from_slice(reductions);
+                batch_len += 1;
+                if batch_len == METER_BATCH_FRAMES {
+                    if !flush_parallel_meter_batch(
+                        &mut meters,
+                        &mut batch_samples,
+                        &mut batch_values,
+                        &mut batch_reductions,
+                        batch_start_frame,
+                        batch_len,
+                        &section_bounds,
+                        &sections,
+                        &section_order,
+                        &mut next_section,
+                        &mut in_sections,
+                        &mut values,
+                        &mut taps,
+                        &mut fold,
+                        &mut windows,
+                        &mut next_window,
+                        &mut active,
+                        &mut pending_pitch,
+                        PITCH_BATCH_SIZE,
+                        &mut lead_windows,
+                        &mut next_lead,
+                        &mut lead_active,
+                        rate,
+                    ) {
+                        meter_worker_failed = true;
+                        return Err(crate::dsp::RenderError::Callback(
+                            "parallel metering worker failed".into(),
+                        ));
+                    }
+                    batch_len = 0;
+                }
+            } else {
+                if batch_len > 0 {
+                    if !flush_parallel_meter_batch(
+                        &mut meters,
+                        &mut batch_samples,
+                        &mut batch_values,
+                        &mut batch_reductions,
+                        batch_start_frame,
+                        batch_len,
+                        &section_bounds,
+                        &sections,
+                        &section_order,
+                        &mut next_section,
+                        &mut in_sections,
+                        &mut values,
+                        &mut taps,
+                        &mut fold,
+                        &mut windows,
+                        &mut next_window,
+                        &mut active,
+                        &mut pending_pitch,
+                        PITCH_BATCH_SIZE,
+                        &mut lead_windows,
+                        &mut next_lead,
+                        &mut lead_active,
+                        rate,
+                    ) {
+                        meter_worker_failed = true;
+                        return Err(crate::dsp::RenderError::Callback(
+                            "parallel metering worker failed".into(),
+                        ));
+                    }
+                    batch_len = 0;
+                }
+                while next_section < section_order.len()
+                    && sections[section_order[next_section]].start_frame <= frame_index
+                {
+                    in_sections.push(section_order[next_section]);
+                    next_section += 1;
+                }
+                in_sections.retain(|&index| frame_index < sections[index].end_frame);
+                for ((meter, frame), value) in meters.iter_mut().zip(frame).zip(values.iter_mut()) {
+                    *value = meter.push(frame, &in_sections);
+                }
+                aggregate_metered_frame(
+                    frame_index,
+                    &values,
+                    reductions,
+                    &in_sections,
+                    &mut taps,
+                    &mut fold,
+                    &mut windows,
+                    &mut next_window,
+                    &mut active,
+                    &mut pending_pitch,
+                    PITCH_BATCH_SIZE,
+                    &mut lead_windows,
+                    &mut next_lead,
+                    &mut lead_active,
+                    rate,
+                );
+            }
         }
         frame_index += 1;
         Ok(())
@@ -1164,7 +1277,51 @@ fn analyze_view(
     if let Some(error) = wav_error {
         return Err(AnalyzeError::export(error));
     }
+    if meter_worker_failed {
+        return Err(AnalyzeError::new(
+            "E_RENDER",
+            "parallel metering worker failed",
+        ));
+    }
     render_result.map_err(|failure| AnalyzeError::new("E_RENDER", failure.to_string()))?;
+    if batch_len > 0
+        && !flush_parallel_meter_batch(
+            &mut meters,
+            &mut batch_samples,
+            &mut batch_values,
+            &mut batch_reductions,
+            batch_start_frame,
+            batch_len,
+            &section_bounds,
+            &sections,
+            &section_order,
+            &mut next_section,
+            &mut in_sections,
+            &mut values,
+            &mut taps,
+            &mut fold,
+            &mut windows,
+            &mut next_window,
+            &mut active,
+            &mut pending_pitch,
+            PITCH_BATCH_SIZE,
+            &mut lead_windows,
+            &mut next_lead,
+            &mut lead_active,
+            rate,
+        )
+    {
+        return Err(AnalyzeError::new(
+            "E_RENDER",
+            "parallel metering worker failed",
+        ));
+    }
+    for &index in &active {
+        if let Some(job) = windows[index].take_pitch_job(true) {
+            pending_pitch.push((index, job));
+        }
+    }
+    flush_pitch_jobs(&mut pending_pitch, &mut windows, rate);
     let mut blocks = Vec::with_capacity(meters.len());
     let mut section_sums = Vec::with_capacity(meters.len());
     let mut spectrograms = Vec::with_capacity(meters.len());
@@ -1286,10 +1443,10 @@ fn analyze_view(
         Some(WavSink::CollectOgg {
             spec,
             channels,
-            samples,
+            planar,
         }) => {
-            let frames = crate::export::write_f64_buffer_to_ogg_path(
-                spec.path, rate, channels, spec.force, &samples, false,
+            let frames = crate::export::write_planar_f32_to_ogg_path(
+                spec.path, rate, channels, spec.force, planar, false,
             )
             .map_err(AnalyzeError::export)?;
             Some(WrittenWav {
@@ -2311,6 +2468,207 @@ fn note_windows(
     windows
 }
 
+fn flush_pitch_jobs(
+    pending: &mut Vec<(usize, notes::PitchJob)>,
+    windows: &mut [notes::Window],
+    rate: u32,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let workers = crate::export::parallel_cap().min(pending.len());
+    if workers <= 1 {
+        for (idx, job) in pending.drain(..) {
+            let pitch = notes::estimate_pitch(job.samples, &job.ringing, rate, job.pitch_hz);
+            windows[idx].set_pitch_result(pitch);
+        }
+        return;
+    }
+    let mut batch = std::mem::take(pending);
+    let chunk_size = batch.len().div_ceil(workers);
+    type PitchBatchJob = Box<dyn FnOnce() -> Vec<(usize, Option<notes::Pitch>)> + Send + 'static>;
+    let mut jobs: Vec<PitchBatchJob> = Vec::with_capacity(workers);
+    while !batch.is_empty() {
+        let take = chunk_size.min(batch.len());
+        let chunk: Vec<(usize, notes::PitchJob)> = batch.drain(..take).collect();
+        jobs.push(Box::new(move || {
+            chunk
+                .into_iter()
+                .map(|(idx, job)| {
+                    let pitch =
+                        notes::estimate_pitch(job.samples, &job.ringing, rate, job.pitch_hz);
+                    (idx, pitch)
+                })
+                .collect()
+        }));
+    }
+    for chunk_results in crate::dsp::pool::map(jobs).into_iter().flatten() {
+        for (idx, pitch) in chunk_results {
+            windows[idx].set_pitch_result(pitch);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aggregate_metered_frame(
+    frame_index: u64,
+    values: &[notes::FrameValues],
+    reductions: &[f64],
+    in_sections: &[usize],
+    taps: &mut [dynamics::Tap],
+    fold: &mut beat::BeatFold,
+    windows: &mut [notes::Window],
+    next_window: &mut usize,
+    active: &mut Vec<usize>,
+    pending_pitch: &mut Vec<(usize, notes::PitchJob)>,
+    pitch_batch_size: usize,
+    lead_windows: &mut [lead::LeadWindow],
+    next_lead: &mut usize,
+    lead_active: &mut Vec<usize>,
+    rate: u32,
+) {
+    for (tap, &reduction) in taps.iter_mut().zip(reductions) {
+        tap.add(values[tap.source].k, reduction, in_sections);
+    }
+    fold.push(frame_index, values.iter().map(|value| value.mono));
+    while *next_window < windows.len() && windows[*next_window].start <= frame_index {
+        active.push(*next_window);
+        *next_window += 1;
+    }
+    active.retain(|&index| {
+        let window = &mut windows[index];
+        if frame_index >= window.end {
+            if let Some(job) = window.take_pitch_job(true) {
+                pending_pitch.push((index, job));
+            }
+            return false;
+        }
+        window.add(frame_index, values);
+        if let Some(job) = window.take_pitch_job(false) {
+            pending_pitch.push((index, job));
+        }
+        true
+    });
+    if pending_pitch.len() >= pitch_batch_size {
+        flush_pitch_jobs(pending_pitch, windows, rate);
+    }
+    while *next_lead < lead_windows.len() && lead_windows[*next_lead].start <= frame_index {
+        lead_active.push(*next_lead);
+        *next_lead += 1;
+    }
+    lead_active.retain(|&index| {
+        let window = &mut lead_windows[index];
+        if frame_index >= window.end {
+            return false;
+        }
+        window.add(values);
+        true
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_parallel_meter_batch(
+    meters: &mut Vec<SourceMeter>,
+    batch_samples: &mut Vec<Vec<f64>>,
+    batch_values: &mut Vec<Vec<notes::FrameValues>>,
+    batch_reductions: &mut Vec<f64>,
+    batch_start_frame: u64,
+    batch_len: usize,
+    section_bounds: &std::sync::Arc<Vec<(usize, u64, u64)>>,
+    sections: &[Section],
+    section_order: &[usize],
+    next_section: &mut usize,
+    in_sections: &mut Vec<usize>,
+    values: &mut [notes::FrameValues],
+    taps: &mut [dynamics::Tap],
+    fold: &mut beat::BeatFold,
+    windows: &mut [notes::Window],
+    next_window: &mut usize,
+    active: &mut Vec<usize>,
+    pending_pitch: &mut Vec<(usize, notes::PitchJob)>,
+    pitch_batch_size: usize,
+    lead_windows: &mut [lead::LeadWindow],
+    next_lead: &mut usize,
+    lead_active: &mut Vec<usize>,
+    rate: u32,
+) -> bool {
+    let owned_meters = std::mem::take(meters);
+    let owned_samples = std::mem::take(batch_samples);
+    let owned_values = std::mem::take(batch_values);
+    let mut items: Vec<(SourceMeter, Vec<f64>, Vec<notes::FrameValues>)> = owned_meters
+        .into_iter()
+        .zip(owned_samples)
+        .zip(owned_values)
+        .map(|((meter, samples), port_values)| (meter, samples, port_values))
+        .collect();
+    let workers = crate::export::parallel_cap().min(items.len());
+    let chunk_size = items.len().div_ceil(workers.max(1));
+    type PortBatchChunk = Vec<(SourceMeter, Vec<f64>, Vec<notes::FrameValues>)>;
+    let mut jobs: Vec<Box<dyn FnOnce() -> PortBatchChunk + Send + 'static>> =
+        Vec::with_capacity(workers);
+    while !items.is_empty() {
+        let take = chunk_size.min(items.len());
+        let mut chunk: PortBatchChunk = items.drain(..take).collect();
+        let bounds = std::sync::Arc::clone(section_bounds);
+        jobs.push(Box::new(move || {
+            for (meter, samples, port_values) in &mut chunk {
+                meter.push_batch(samples, batch_start_frame, &bounds, port_values);
+                samples.clear();
+            }
+            chunk
+        }));
+    }
+    let results = crate::dsp::pool::map(jobs);
+    for res in results {
+        let Some(chunk) = res else {
+            return false;
+        };
+        for (meter, samples, port_values) in chunk {
+            meters.push(meter);
+            batch_samples.push(samples);
+            batch_values.push(port_values);
+        }
+    }
+    let tap_count = taps.len();
+    for offset in 0..batch_len {
+        let f = batch_start_frame + offset as u64;
+        while *next_section < section_order.len()
+            && sections[section_order[*next_section]].start_frame <= f
+        {
+            in_sections.push(section_order[*next_section]);
+            *next_section += 1;
+        }
+        in_sections.retain(|&index| f < sections[index].end_frame);
+        for (port_idx, slot) in values.iter_mut().enumerate() {
+            *slot = batch_values[port_idx][offset];
+        }
+        let red_slice = if tap_count == 0 {
+            &[][..]
+        } else {
+            &batch_reductions[offset * tap_count..(offset + 1) * tap_count]
+        };
+        aggregate_metered_frame(
+            f,
+            values,
+            red_slice,
+            in_sections,
+            taps,
+            fold,
+            windows,
+            next_window,
+            active,
+            pending_pitch,
+            pitch_batch_size,
+            lead_windows,
+            next_lead,
+            lead_active,
+            rate,
+        );
+    }
+    batch_reductions.clear();
+    true
+}
+
 fn note_reports(
     windows: &[notes::Window],
     sources: &[Source],
@@ -3205,4 +3563,90 @@ fn file_stem(port: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_port_metering_and_early_pitch_finalization_match_single_port_values() {
+        let src = r#"
+maac 1;
+project p {
+  score = [0q, 4q]; rate = 48000Hz; tail = 0.2s;
+  tempo = &t; meter = &m; output = &mix:out;
+}
+tempo t { points = [(0q, 120bpm, step)]; }
+meter m { points = [(0q, 4, 4)]; }
+node lead { type = "core.sine/1"; params = { attack = 0s; release = 0s; level = 0.5; }; }
+node silent_pad { type = "core.sine/1"; params = { level = 0; }; }
+node mix { type = "core.sum/1"; config = { channels = 1; }; }
+connect c1 { from = &lead:out; to = &mix:in; }
+connect c2 { from = &silent_pad:out; to = &mix:in; }
+pattern melody {
+  length = 4q;
+  note n1 { at = 0q; dur = 1q; pitch = A4; velocity = 0.8; }
+  note n2 { at = 1q; dur = 1q; pitch = C5; velocity = 0.8; }
+  note n3 { at = 2q; dur = 1q; pitch = E5; velocity = 0.8; }
+}
+track tr { target = &lead:events; }
+place pl { pattern = &melody; track = &tr; at = 0q; count = 1; }
+"#;
+        let bundle = crate::SourceBundle::new("analyze_parity.maac", src);
+        let limits = PlanLimits::default();
+        let plan = crate::compile_bundle_artifact_with_limits(&bundle, &limits).unwrap();
+        let meter = crate::syntax::parse(src)
+            .ok()
+            .and_then(|doc| meter_of(&doc));
+
+        let multi_opts = AnalyzeOptions {
+            sections: SectionMode::Auto,
+            window: None,
+            preroll_seconds: None,
+            sources: Vec::new(),
+            images: None,
+            force: true,
+            notes: true,
+            leads: Vec::new(),
+        };
+        let multi = analyze_artifact(&plan, meter.as_ref(), &multi_opts, &limits).unwrap();
+        assert!(
+            multi.sources.len() >= 3,
+            "expected multi-port parallel metering"
+        );
+        // Output source in multi-port parallel mode must exactly match single-port mode.
+        let single_opts = AnalyzeOptions {
+            sources: vec![PortRef::new("mix", "out").unwrap()],
+            ..multi_opts.clone()
+        };
+        let single = analyze_artifact(&plan, meter.as_ref(), &single_opts, &limits).unwrap();
+        assert_eq!(single.sources.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&multi.sources[0].whole).unwrap(),
+            serde_json::to_value(&single.sources[0].whole).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&multi.sources[0].sections).unwrap(),
+            serde_json::to_value(&single.sources[0].sections).unwrap()
+        );
+        // Silent pad port should remain completely silent and active_fraction == 0.
+        let pad = multi
+            .sources
+            .iter()
+            .find(|s| s.port == "silent_pad:out")
+            .unwrap();
+        assert_eq!(pad.whole.active_fraction, 0.0);
+        assert_eq!(pad.whole.sample_peak_dbfs, None);
+        // Lone notes on `lead:out` must have resolved pitch estimates with near-zero cents error.
+        assert_eq!(multi.notes.len(), 3);
+        for note in &multi.notes {
+            assert_eq!(note.status, "ok", "note={note:?}");
+            assert!(
+                note.cents.is_some_and(|c| c.abs() < 2.0),
+                "unexpected cents: {:?}",
+                note.cents
+            );
+        }
+    }
 }

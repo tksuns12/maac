@@ -2,7 +2,7 @@
 //! batch SFX re-export, and mix telemetry feedback with zero extra crate
 //! dependencies.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,11 @@ const SETTLE_MIN_MS: u64 = 25;
 const SETTLE_MAX_MS: u64 = 50;
 const MAX_SETTLE_POLLS: usize = 6;
 const STOP_SLEEP_SLICE_MS: u64 = 25;
+/// Minimum age before a file's `(len, mtime)` metadata can be trusted to reuse
+/// its cached SHA-256 digest on idle poll ticks. Staying strictly past
+/// filesystem timestamp granularity ensures same-second edits are always
+/// re-hashed and never missed.
+const MTIME_SETTLE_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 pub enum WatchTarget {
@@ -116,6 +121,108 @@ struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
     digest: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedDigest {
+    len: u64,
+    modified: SystemTime,
+    digest: String,
+}
+
+#[derive(Default)]
+struct WatchStampCache {
+    entries: HashMap<PathBuf, CachedDigest>,
+}
+
+impl WatchStampCache {
+    fn digest_for(
+        &mut self,
+        path: &Path,
+        len: u64,
+        modified: Option<SystemTime>,
+        now: SystemTime,
+    ) -> Option<String> {
+        let settled = modified.filter(|&mtime| {
+            now.duration_since(mtime)
+                .is_ok_and(|age| age >= MTIME_SETTLE_WINDOW)
+        });
+        if let (Some(mtime), Some(cached)) = (settled, self.entries.get(path)) {
+            if cached.len == len && cached.modified == mtime {
+                return Some(cached.digest.clone());
+            }
+        }
+        let digest = fs::read(path).ok().map(|bytes| sha256_digest(&bytes));
+        match (settled, &digest) {
+            (Some(mtime), Some(hash)) => {
+                self.entries.insert(
+                    path.to_path_buf(),
+                    CachedDigest {
+                        len,
+                        modified: mtime,
+                        digest: hash.clone(),
+                    },
+                );
+            }
+            _ => {
+                self.entries.remove(path);
+            }
+        }
+        digest
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+
+    fn retain_paths(&mut self, watched_paths: &[PathBuf]) {
+        let keep: BTreeSet<&Path> = watched_paths.iter().map(PathBuf::as_path).collect();
+        self.entries.retain(|path, _| keep.contains(path.as_path()));
+    }
+}
+
+fn fingerprint_files_with_cache(
+    paths: &[PathBuf],
+    cache: &mut WatchStampCache,
+    now: SystemTime,
+) -> Vec<FileStamp> {
+    paths
+        .iter()
+        .map(|path| match fs::metadata(path) {
+            Ok(meta) => {
+                let len = meta.len();
+                if len <= MAX_HASH_WATCH_BYTES {
+                    let digest = cache.digest_for(path, len, meta.modified().ok(), now);
+                    FileStamp {
+                        path: path.clone(),
+                        exists: true,
+                        len,
+                        modified: None,
+                        digest,
+                    }
+                } else {
+                    cache.remove(path);
+                    FileStamp {
+                        path: path.clone(),
+                        exists: true,
+                        len,
+                        modified: meta.modified().ok(),
+                        digest: None,
+                    }
+                }
+            }
+            Err(_) => {
+                cache.remove(path);
+                FileStamp {
+                    path: path.clone(),
+                    exists: false,
+                    len: 0,
+                    modified: None,
+                    digest: None,
+                }
+            }
+        })
+        .collect()
 }
 
 fn fingerprint_file_with_limit(path: &Path, max_hash_bytes: u64) -> FileStamp {
@@ -1181,11 +1288,13 @@ pub fn run_watch_loop(options: &WatchOptions, limits: &PlanLimits) -> i32 {
         return if first.ok { 0 } else { 1 };
     }
 
+    let mut stamp_cache = WatchStampCache::default();
     loop {
         if !sleep_interruptible(poll) {
             return 0;
         }
-        let next_stamp = fingerprint_files(&watched_paths);
+        let next_stamp =
+            fingerprint_files_with_cache(&watched_paths, &mut stamp_cache, SystemTime::now());
         if next_stamp == last_stamp {
             continue;
         }
@@ -1200,6 +1309,7 @@ pub fn run_watch_loop(options: &WatchOptions, limits: &PlanLimits) -> i32 {
         cycle += 1;
         let (ev, stamp) = run_single_cycle(cycle, options, limits, &mut watched_paths);
         last_stamp = stamp;
+        stamp_cache.retain_paths(&watched_paths);
         emit_event(&ev, options.json);
         if stop_signal::requested() {
             return 0;
@@ -1526,5 +1636,61 @@ import esc { path = "../outside.maac"; hash = "sha256:00000000000000000000000000
             settled[0].digest.as_deref(),
             Some(sha256_digest(v2.as_bytes()).as_str())
         );
+    }
+
+    #[test]
+    fn stamp_cache_reuses_settled_digests_and_always_hashes_recent_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("song.maac");
+        fs::write(&file, b"maac 1; // v1").unwrap();
+        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+        let paths = vec![file.clone()];
+        let mut cache = WatchStampCache::default();
+
+        // Within the 2s settle window, cache must NOT retain the digest so
+        // same-second same-length edits are always re-hashed and detected.
+        let recent_now = mtime + Duration::from_millis(500);
+        let s1 = fingerprint_files_with_cache(&paths, &mut cache, recent_now);
+        assert!(cache.entries.is_empty());
+
+        fs::write(&file, b"maac 1; // v2").unwrap();
+        // Force identical mtime to simulate coarse 1-second FS granularity.
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        let s2 = fingerprint_files_with_cache(&paths, &mut cache, recent_now);
+        assert_ne!(s1[0].digest, s2[0].digest);
+        assert!(cache.entries.is_empty());
+
+        // Once strictly past the settle window (>= 2s), the first poll caches
+        // the digest and subsequent idle polls reuse it without re-reading.
+        let settled_now = mtime + Duration::from_secs(5);
+        let s3 = fingerprint_files_with_cache(&paths, &mut cache, settled_now);
+        assert_eq!(s3, s2);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(
+            cache.entries.get(&file).unwrap().digest.as_str(),
+            s3[0].digest.as_deref().unwrap()
+        );
+
+        // If mtime advances on a later edit, the cache immediately misses and re-hashes.
+        fs::write(&file, b"maac 1; // v3").unwrap();
+        let later_mtime = mtime + Duration::from_secs(6);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(later_mtime)
+            .unwrap();
+        let s4 = fingerprint_files_with_cache(
+            &paths,
+            &mut cache,
+            later_mtime + Duration::from_millis(100),
+        );
+        assert_ne!(s4[0].digest, s3[0].digest);
+        assert_eq!(s4[0].digest, Some(sha256_digest(b"maac 1; // v3")));
     }
 }

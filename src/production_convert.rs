@@ -310,6 +310,80 @@ pub enum Dither {
     },
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum PreparedDither {
+    None,
+    Tpdf { prefix: Sha256 },
+}
+
+impl PreparedDither {
+    pub(crate) fn counts(&self, frame: u64, channel: usize) -> Result<f64, ConversionError> {
+        match self {
+            Self::None => Ok(0.0),
+            Self::Tpdf { prefix } => counts_from_prefix(prefix, frame, channel),
+        }
+    }
+}
+
+#[inline]
+fn format_u64_decimal(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
+fn dither_prefix_hasher(seed: u64, delivery_id: &str, target_id: &str) -> Sha256 {
+    let mut seed_buf = [0u8; 20];
+    let mut hasher = Sha256::new();
+    hasher.update(DITHER_ID.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(format_u64_decimal(seed, &mut seed_buf));
+    hasher.update(b"\n");
+    hasher.update(delivery_id.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(target_id.as_bytes());
+    hasher.update(b"\n");
+    hasher
+}
+
+#[inline]
+fn counts_from_prefix(prefix: &Sha256, frame: u64, channel: usize) -> Result<f64, ConversionError> {
+    if channel > 1 {
+        return Err(ConversionError::Dither);
+    }
+    let mut suffix = [0u8; 32];
+    let mut frame_buf = [0u8; 20];
+    let frame_bytes = format_u64_decimal(frame, &mut frame_buf);
+    let len = frame_bytes.len();
+    suffix[..len].copy_from_slice(frame_bytes);
+    suffix[len] = b'\n';
+    suffix[len + 1] = b'0' + channel as u8;
+    suffix[len + 2] = b'\n';
+
+    let mut base = prefix.clone();
+    base.update(&suffix[..len + 3]);
+
+    let mut h0 = base.clone();
+    h0.update(b"0\n");
+    let hash0 = h0.finalize();
+    let bits0 = u64::from_be_bytes(hash0[..8].try_into().expect("digest length")) >> 11;
+    let u0 = bits0 as f64 / 9_007_199_254_740_992.0;
+
+    base.update(b"1\n");
+    let hash1 = base.finalize();
+    let bits1 = u64::from_be_bytes(hash1[..8].try_into().expect("digest length")) >> 11;
+    let u1 = bits1 as f64 / 9_007_199_254_740_992.0;
+
+    Ok(u0 - u1)
+}
+
 impl Dither {
     pub fn identity(&self) -> &'static str {
         match self {
@@ -336,6 +410,23 @@ impl Dither {
         }
         Ok(())
     }
+    pub(crate) fn prepare(&self) -> Result<PreparedDither, ConversionError> {
+        match self {
+            Self::None => Ok(PreparedDither::None),
+            Self::Tpdf {
+                seed,
+                delivery_id,
+                target_id,
+            } => {
+                if !valid_id(delivery_id) || !valid_id(target_id) {
+                    return Err(ConversionError::Dither);
+                }
+                Ok(PreparedDither::Tpdf {
+                    prefix: dither_prefix_hasher(*seed, delivery_id, target_id),
+                })
+            }
+        }
+    }
     pub fn counts(&self, frame: u64, channel: usize) -> Result<f64, ConversionError> {
         match self {
             Self::None => Ok(0.0),
@@ -347,14 +438,8 @@ impl Dither {
                 if !valid_id(delivery_id) || !valid_id(target_id) || channel > 1 {
                     return Err(ConversionError::Dither);
                 }
-                let uniform = |draw: u8| {
-                    let input = format!("{DITHER_ID}\n{seed}\n{delivery_id}\n{target_id}\n{frame}\n{channel}\n{draw}\n");
-                    let hash = Sha256::digest(input.as_bytes());
-                    let bits =
-                        u64::from_be_bytes(hash[..8].try_into().expect("digest length")) >> 11;
-                    bits as f64 / 9_007_199_254_740_992.0
-                };
-                Ok(uniform(0) - uniform(1))
+                let prefix = dither_prefix_hasher(*seed, delivery_id, target_id);
+                counts_from_prefix(&prefix, frame, channel)
             }
         }
     }
@@ -409,6 +494,20 @@ pub fn encode_sample(
     channel: usize,
 ) -> Result<EncodedSample, ConversionError> {
     dither.validate(encoding)?;
+    let prepared = dither.prepare()?;
+    encode_sample_prepared(sample, encoding, &prepared, frame, channel)
+}
+
+pub(crate) fn encode_sample_prepared(
+    sample: f64,
+    encoding: Encoding,
+    dither: &PreparedDither,
+    frame: u64,
+    channel: usize,
+) -> Result<EncodedSample, ConversionError> {
+    if encoding == Encoding::Float32 && !matches!(dither, PreparedDither::None) {
+        return Err(ConversionError::Dither);
+    }
     if channel > 1 {
         return Err(ConversionError::Channels);
     }
@@ -539,6 +638,79 @@ mod tests {
         }
         .counts(0, 0)
         .is_err());
+    }
+
+    #[test]
+    fn zero_alloc_dither_matches_reference_format_sha256_bit_for_bit() {
+        let reference = |seed: u64, delivery: &str, target: &str, frame: u64, channel: usize| {
+            let uniform = |draw: u8| {
+                let input = format!(
+                    "{DITHER_ID}\n{seed}\n{delivery}\n{target}\n{frame}\n{channel}\n{draw}\n"
+                );
+                let hash = Sha256::digest(input.as_bytes());
+                let bits = u64::from_be_bytes(hash[..8].try_into().unwrap()) >> 11;
+                bits as f64 / 9_007_199_254_740_992.0
+            };
+            uniform(0) - uniform(1)
+        };
+
+        let long_id = "a".repeat(128);
+        let id_pairs = [
+            ("d", "t"),
+            ("delivery_01", "master_pcm24"),
+            (long_id.as_str(), "target_spanning_multiple_sha256_blocks"),
+        ];
+        let seeds = [0_u64, 1, 9, 10, 42, u32::MAX as u64, u64::MAX];
+        let frames = [
+            0_u64,
+            1,
+            9,
+            10,
+            99,
+            100,
+            999_999,
+            u32::MAX as u64,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+
+        for (delivery, target) in id_pairs {
+            for seed in seeds {
+                let dither = Dither::Tpdf {
+                    seed,
+                    delivery_id: delivery.into(),
+                    target_id: target.into(),
+                };
+                let prepared = dither.prepare().unwrap();
+                for frame in frames {
+                    for channel in [0usize, 1usize] {
+                        let expected = reference(seed, delivery, target, frame, channel);
+                        let direct = dither.counts(frame, channel).unwrap();
+                        let fast = prepared.counts(frame, channel).unwrap();
+                        assert_eq!(direct.to_bits(), expected.to_bits());
+                        assert_eq!(fast.to_bits(), expected.to_bits());
+
+                        for encoding in [Encoding::Pcm16, Encoding::Pcm24] {
+                            let sample = if channel == 0 { 0.25 } else { -0.375 };
+                            let e1 =
+                                encode_sample(sample, encoding, &dither, frame, channel).unwrap();
+                            let e2 =
+                                encode_sample_prepared(sample, encoding, &prepared, frame, channel)
+                                    .unwrap();
+                            assert_eq!(e1.bytes, e2.bytes);
+                            assert_eq!(e1.len, e2.len);
+                            assert_eq!(e1.reconstructed.to_bits(), e2.reconstructed.to_bits());
+                        }
+                    }
+                    assert_eq!(dither.counts(frame, 2), Err(ConversionError::Dither));
+                    assert_eq!(prepared.counts(frame, 2), Err(ConversionError::Dither));
+                }
+                assert_eq!(
+                    encode_sample_prepared(0.0, Encoding::Float32, &prepared, 0, 0).unwrap_err(),
+                    ConversionError::Dither
+                );
+            }
+        }
     }
 
     #[test]

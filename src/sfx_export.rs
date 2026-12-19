@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use num_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
@@ -16,12 +17,13 @@ use crate::bundle::{
 };
 use crate::compiler;
 use crate::diagnostic::{Diagnostics, Span};
-use crate::dsp::DspEngine;
+use crate::dsp::{self, DspEngine, RenderSpan};
 use crate::exact::Rational;
 use crate::export::{self, ExportError, WavFormat};
 use crate::plan::{PlanError, PlanLimits};
 use crate::plan_v3::TimingContext;
 use crate::syntax::{parse, Object, Value, ValueKind};
+use crate::PlanArtifact;
 
 /// Output encoding for `maac export-sfx`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -539,7 +541,6 @@ pub fn export_sfx_bundle(
     let base_view = base_plan.view();
     let rate = base_view.output.sample_rate_hz;
     let channels = base_view.output.channels;
-    let ch = usize::from(channels);
     let total_frames = base_view.output.total_frames;
 
     let timing = TimingContext::new_with_limits(base_view.tempo, base_view.output, limits)
@@ -687,110 +688,25 @@ pub fn export_sfx_bundle(
     })?;
 
     let (_, rewritten_seeds) = rewrite_bundle_seeds(bundle, 0)?;
-    let mut clips: Vec<SfxClipReport> =
-        Vec::with_capacity(slices.len() * options.variations as usize);
-
-    for v in 0..options.variations {
-        let plan = if v == 0 || rewritten_seeds == 0 {
-            base_plan.clone()
-        } else {
-            let delta = u64::from(v) * u64::from(options.seed_stride.max(1));
-            let (variant_bundle, _) = rewrite_bundle_seeds(bundle, delta)?;
-            compiler::compile_bundle_artifact_with_limits(&variant_bundle, limits)
-                .map_err(|d| SfxExportError::from_diags(&d))?
-        };
-
-        // Render the entire score once for this variation, then slice every SFX region.
-        let mut engine = DspEngine::new_artifact_with_limits(&plan, limits)
-            .map_err(|err| SfxExportError::new(err.code(), err.to_string()))?;
-        let mut full_pcm = Vec::with_capacity((total_frames as usize) * ch);
-        engine
-            .render(|frame| {
-                full_pcm.extend_from_slice(frame);
-                Ok(())
-            })
-            .map_err(|err| SfxExportError::new(err.code(), err.to_string()))?;
-
-        for (id, start_f, end_f) in &slices {
-            let s_idx = (*start_f as usize) * ch;
-            let e_idx = ((*end_f as usize) * ch).min(full_pcm.len());
-            let mut clip_pcm = full_pcm[s_idx..e_idx].to_vec();
-
-            let (trimmed_leading, trimmed_trailing) = if options.trim_silence {
-                let (trimmed, lead, trail) = trim_clip_silence(
-                    &clip_pcm,
-                    ch,
-                    rate,
-                    options.silence_threshold_db,
-                    options.pad_ms,
-                );
-                clip_pcm = trimmed;
-                (lead, trail)
-            } else {
-                (0, 0)
-            };
-
-            let pitch_cents = deterministic_jitter_cents(id, v, options.pitch_jitter_cents);
-            if pitch_cents.abs() > 0.0 {
-                clip_pcm = resample_pitch_cents(&clip_pcm, ch, pitch_cents);
-            }
-
-            let file_name = filename_for(id, v);
-            let dest = options.output_dir.join(&file_name);
-            let written_frames = match options.format {
-                SfxFormat::Float32 => {
-                    export::write_f64_buffer_to_wav_path(
-                        &dest,
-                        rate,
-                        channels,
-                        WavFormat::Float32,
-                        options.force,
-                        &clip_pcm,
-                        false,
-                    )
-                    .map_err(SfxExportError::from_export)?
-                    .frames
-                }
-                SfxFormat::Pcm16 => {
-                    export::write_f64_buffer_to_wav_path(
-                        &dest,
-                        rate,
-                        channels,
-                        WavFormat::Pcm16,
-                        options.force,
-                        &clip_pcm,
-                        false,
-                    )
-                    .map_err(SfxExportError::from_export)?
-                    .frames
-                }
-                SfxFormat::Ogg => export::write_f64_buffer_to_ogg_path(
-                    &dest,
-                    rate,
-                    channels,
-                    options.force,
-                    &clip_pcm,
-                    false,
-                )
-                .map_err(SfxExportError::from_export)?,
-            };
-
-            clips.push(SfxClipReport {
-                id: id.clone(),
-                variation: v + 1,
-                file: file_name,
-                format: options.format.as_str(),
-                sample_rate_hz: rate,
-                channels,
-                frames: written_frames,
-                seconds: round3(written_frames as f64 / f64::from(rate)),
-                peak_dbfs: peak_dbfs(&clip_pcm),
-                trimmed_leading_frames: trimmed_leading,
-                trimmed_trailing_frames: trimmed_trailing,
-                pitch_shift_cents: pitch_cents,
-            });
-        }
-    }
+    let max_end_f = slices
+        .iter()
+        .map(|&(_, _, end_f)| end_f)
+        .max()
+        .unwrap_or(0)
+        .min(total_frames);
+    let clips = render_and_export_sfx_variations(
+        bundle,
+        base_plan,
+        &slices,
+        max_end_f,
+        rate,
+        channels,
+        rewritten_seeds,
+        options,
+        limits,
+        #[cfg(test)]
+        None,
+    )?;
 
     let manifest_file = if options.manifest {
         let name = "sfx-manifest.json".to_owned();
@@ -863,23 +779,20 @@ pub fn render_sfx_clip_pcm(
         ));
     }
 
-    let entry_source = bundle
-        .sources
-        .get(&bundle.entry)
-        .ok_or_else(|| SfxExportError::new("E_REFERENCE", "bundle entry source is missing"))?
-        .clone();
-    let (_, rewritten_seeds) = rewrite_source_seeds(&entry_source, 0)?;
+    if !bundle.sources.contains_key(&bundle.entry) {
+        return Err(SfxExportError::new(
+            "E_REFERENCE",
+            "bundle entry source is missing",
+        ));
+    }
+    let (_, rewritten_seeds) = rewrite_bundle_seeds(bundle, 0)?;
 
     let plan = if variation_index == 0 || rewritten_seeds == 0 {
         compiler::compile_bundle_artifact_with_limits(bundle, limits)
             .map_err(|d| SfxExportError::from_diags(&d))?
     } else {
         let delta = u64::from(variation_index) * u64::from(seed_stride.max(1));
-        let (variant_src, _) = rewrite_source_seeds(&entry_source, delta)?;
-        let mut variant_bundle = bundle.clone();
-        variant_bundle
-            .sources
-            .insert(bundle.entry.clone(), variant_src);
+        let (variant_bundle, _) = rewrite_bundle_seeds(bundle, delta)?;
         compiler::compile_bundle_artifact_with_limits(&variant_bundle, limits)
             .map_err(|d| SfxExportError::from_diags(&d))?
     };
@@ -922,18 +835,16 @@ pub fn render_sfx_clip_pcm(
         return Err(SfxExportError::new("E_RANGE", "SFX slice is empty"));
     }
 
-    let mut engine = DspEngine::new_artifact_with_limits(&plan, limits)
-        .map_err(|err| SfxExportError::new(err.code(), err.to_string()))?;
-    let mut full_pcm = Vec::with_capacity((total_frames as usize) * ch);
-    engine
-        .render(|frame| {
-            full_pcm.extend_from_slice(frame);
-            Ok(())
-        })
-        .map_err(|err| SfxExportError::new(err.code(), err.to_string()))?;
-
-    let s_idx = (start_f as usize) * ch;
-    let e_idx = ((end_f as usize) * ch).min(full_pcm.len());
+    let full_pcm = render_plan_prefix(
+        &plan,
+        end_f,
+        ch,
+        limits,
+        #[cfg(test)]
+        None,
+    )?;
+    let s_idx = checked_sample_offset(start_f, ch)?;
+    let e_idx = checked_sample_offset(end_f, ch)?.min(full_pcm.len());
     let mut clip_pcm = full_pcm[s_idx..e_idx].to_vec();
 
     let (trimmed_leading, trimmed_trailing) = if trim_silence {
@@ -972,6 +883,367 @@ pub fn render_sfx_clip_pcm(
         pitch_shift_cents: pitch_cents,
     };
     Ok((report, clip_pcm))
+}
+
+fn checked_sample_offset(frames: u64, ch: usize) -> Result<usize, SfxExportError> {
+    usize::try_from(frames)
+        .ok()
+        .and_then(|count| count.checked_mul(ch))
+        .ok_or_else(|| SfxExportError::new("E_RANGE", "SFX sample buffer size overflowed"))
+}
+
+fn sfx_clip_filename(id: &str, variation: u32, variations: u32, ext: &str) -> String {
+    if variations == 1 {
+        format!("{id}.{ext}")
+    } else {
+        format!("{id}_{:02}.{ext}", variation + 1)
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct RenderMetrics {
+    renders: std::sync::atomic::AtomicUsize,
+    frames_rendered: std::sync::atomic::AtomicU64,
+}
+
+fn render_plan_prefix(
+    plan: &PlanArtifact,
+    end_frame: u64,
+    ch: usize,
+    limits: &PlanLimits,
+    #[cfg(test)] metrics: Option<&RenderMetrics>,
+) -> Result<Vec<f64>, SfxExportError> {
+    let cap = checked_sample_offset(end_frame, ch)?;
+    let mut engine = DspEngine::new_artifact_with_limits(plan, limits)
+        .map_err(|err| SfxExportError::new(err.code(), err.to_string()))?;
+    let mut full_pcm = Vec::with_capacity(cap);
+    if end_frame > 0 {
+        engine
+            .render_span(
+                RenderSpan {
+                    start: 0,
+                    end: end_frame,
+                },
+                |frame| {
+                    full_pcm.extend_from_slice(frame);
+                    Ok(())
+                },
+            )
+            .map_err(|err| SfxExportError::new(err.code(), err.to_string()))?;
+    }
+    #[cfg(test)]
+    if let Some(m) = metrics {
+        m.renders.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        m.frames_rendered.fetch_add(
+            (full_pcm.len() / ch) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    Ok(full_pcm)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_single_sfx_clip(
+    full_pcm: &[f64],
+    id: &str,
+    start_f: u64,
+    end_f: u64,
+    variation: u32,
+    rate: u32,
+    channels: u8,
+    options: &SfxExportOptions,
+) -> Result<SfxClipReport, SfxExportError> {
+    let ch = usize::from(channels);
+    let s_idx = checked_sample_offset(start_f, ch)?;
+    let e_idx = checked_sample_offset(end_f, ch)?.min(full_pcm.len());
+    let mut clip_pcm = full_pcm[s_idx..e_idx].to_vec();
+
+    let (trimmed_leading, trimmed_trailing) = if options.trim_silence {
+        let (trimmed, lead, trail) = trim_clip_silence(
+            &clip_pcm,
+            ch,
+            rate,
+            options.silence_threshold_db,
+            options.pad_ms,
+        );
+        clip_pcm = trimmed;
+        (lead, trail)
+    } else {
+        (0, 0)
+    };
+
+    let pitch_cents = deterministic_jitter_cents(id, variation, options.pitch_jitter_cents);
+    if pitch_cents.abs() > 0.0 {
+        clip_pcm = resample_pitch_cents(&clip_pcm, ch, pitch_cents);
+    }
+
+    let file_name = sfx_clip_filename(
+        id,
+        variation,
+        options.variations,
+        options.format.extension(),
+    );
+    let dest = options.output_dir.join(&file_name);
+    let written_frames = match options.format {
+        SfxFormat::Float32 => {
+            export::write_f64_buffer_to_wav_path(
+                &dest,
+                rate,
+                channels,
+                WavFormat::Float32,
+                options.force,
+                &clip_pcm,
+                false,
+            )
+            .map_err(SfxExportError::from_export)?
+            .frames
+        }
+        SfxFormat::Pcm16 => {
+            export::write_f64_buffer_to_wav_path(
+                &dest,
+                rate,
+                channels,
+                WavFormat::Pcm16,
+                options.force,
+                &clip_pcm,
+                false,
+            )
+            .map_err(SfxExportError::from_export)?
+            .frames
+        }
+        SfxFormat::Ogg => export::write_f64_buffer_to_ogg_path(
+            &dest,
+            rate,
+            channels,
+            options.force,
+            &clip_pcm,
+            false,
+        )
+        .map_err(SfxExportError::from_export)?,
+    };
+
+    Ok(SfxClipReport {
+        id: id.to_owned(),
+        variation: variation + 1,
+        file: file_name,
+        format: options.format.as_str(),
+        sample_rate_hz: rate,
+        channels,
+        frames: written_frames,
+        seconds: round3(written_frames as f64 / f64::from(rate)),
+        peak_dbfs: peak_dbfs(&clip_pcm),
+        trimmed_leading_frames: trimmed_leading,
+        trimmed_trailing_frames: trimmed_trailing,
+        pitch_shift_cents: pitch_cents,
+    })
+}
+
+type SfxBatchJob = Box<dyn FnOnce() -> Result<Vec<SfxClipReport>, SfxExportError> + Send + 'static>;
+
+#[allow(clippy::too_many_arguments)]
+fn export_variation_clips(
+    full_pcm: Arc<Vec<f64>>,
+    slices: &[(String, u64, u64)],
+    variation: u32,
+    rate: u32,
+    channels: u8,
+    options: Arc<SfxExportOptions>,
+    parallel_clips: bool,
+) -> Result<Vec<SfxClipReport>, SfxExportError> {
+    let workers = if parallel_clips {
+        export::parallel_cap().min(slices.len())
+    } else {
+        1
+    };
+    if workers <= 1 {
+        let mut out = Vec::with_capacity(slices.len());
+        for (id, start_f, end_f) in slices {
+            out.push(export_single_sfx_clip(
+                &full_pcm, id, *start_f, *end_f, variation, rate, channels, &options,
+            )?);
+        }
+        return Ok(out);
+    }
+
+    let chunk_size = slices.len().div_ceil(workers);
+    let jobs: Vec<SfxBatchJob> = slices
+        .chunks(chunk_size)
+        .map(|chunk| {
+            let pcm = Arc::clone(&full_pcm);
+            let opts = Arc::clone(&options);
+            let chunk: Vec<(String, u64, u64)> = chunk.to_vec();
+            Box::new(move || {
+                let mut part = Vec::with_capacity(chunk.len());
+                for (id, start_f, end_f) in chunk {
+                    part.push(export_single_sfx_clip(
+                        &pcm, &id, start_f, end_f, variation, rate, channels, &opts,
+                    )?);
+                }
+                Ok(part)
+            }) as SfxBatchJob
+        })
+        .collect();
+    let results = dsp::pool::map(jobs);
+    let mut out = Vec::with_capacity(slices.len());
+    for res in results {
+        let mut part =
+            res.ok_or_else(|| SfxExportError::new("E_RENDER", "SFX clip export worker failed"))??;
+        out.append(&mut part);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_and_export_sfx_variations(
+    bundle: &SourceBundle,
+    base_plan: PlanArtifact,
+    slices: &[(String, u64, u64)],
+    max_end_f: u64,
+    rate: u32,
+    channels: u8,
+    rewritten_seeds: usize,
+    options: &SfxExportOptions,
+    limits: &PlanLimits,
+    #[cfg(test)] metrics: Option<Arc<RenderMetrics>>,
+) -> Result<Vec<SfxClipReport>, SfxExportError> {
+    let ch = usize::from(channels);
+    let shared_options = Arc::new(options.clone());
+
+    // When no seeds are rewritten (or only 1 variation is requested), render
+    // the score prefix once and reuse `full_pcm` across all variations/slices.
+    if rewritten_seeds == 0 || options.variations == 1 {
+        let full_pcm = Arc::new(render_plan_prefix(
+            &base_plan,
+            max_end_f,
+            ch,
+            limits,
+            #[cfg(test)]
+            metrics.as_deref(),
+        )?);
+        let total_jobs = slices.len() * options.variations as usize;
+        let workers = export::parallel_cap().min(total_jobs);
+        if workers <= 1 {
+            let mut clips = Vec::with_capacity(total_jobs);
+            for v in 0..options.variations {
+                for (id, start_f, end_f) in slices {
+                    clips.push(export_single_sfx_clip(
+                        &full_pcm, id, *start_f, *end_f, v, rate, channels, options,
+                    )?);
+                }
+            }
+            return Ok(clips);
+        }
+        let mut items: Vec<(u32, String, u64, u64)> = Vec::with_capacity(total_jobs);
+        for v in 0..options.variations {
+            for (id, start_f, end_f) in slices {
+                items.push((v, id.clone(), *start_f, *end_f));
+            }
+        }
+        let chunk_size = items.len().div_ceil(workers);
+        let jobs: Vec<SfxBatchJob> = items
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let pcm = Arc::clone(&full_pcm);
+                let opts = Arc::clone(&shared_options);
+                let chunk: Vec<(u32, String, u64, u64)> = chunk.to_vec();
+                Box::new(move || {
+                    let mut part = Vec::with_capacity(chunk.len());
+                    for (v, id, start_f, end_f) in chunk {
+                        part.push(export_single_sfx_clip(
+                            &pcm, &id, start_f, end_f, v, rate, channels, &opts,
+                        )?);
+                    }
+                    Ok(part)
+                }) as SfxBatchJob
+            })
+            .collect();
+        let results = dsp::pool::map(jobs);
+        let mut clips = Vec::with_capacity(total_jobs);
+        for res in results {
+            let mut part = res.ok_or_else(|| {
+                SfxExportError::new("E_RENDER", "SFX clip export worker failed")
+            })??;
+            clips.append(&mut part);
+        }
+        return Ok(clips);
+    }
+
+    // Multiple seed-rewritten variations are independent: compile, render up
+    // to `max_end_f`, and export each variation in parallel via the worker
+    // pool (capped at min(cores, 4)) while collecting manifest reports in
+    // deterministic variation order.
+    let shared_plan = Arc::new(base_plan);
+    let shared_bundle = Arc::new(bundle.clone());
+    let shared_slices = Arc::new(slices.to_vec());
+    let shared_limits = *limits;
+    let workers = export::parallel_cap().min(options.variations as usize);
+    let parallel_clips = (options.variations as usize) < workers && slices.len() > 1;
+    let variations: Vec<u32> = (0..options.variations).collect();
+    let chunk_size = variations.len().div_ceil(workers.max(1));
+    let jobs: Vec<SfxBatchJob> = variations
+        .chunks(chunk_size)
+        .map(|chunk| {
+            let base_plan = Arc::clone(&shared_plan);
+            let bundle = Arc::clone(&shared_bundle);
+            let slices = Arc::clone(&shared_slices);
+            let opts = Arc::clone(&shared_options);
+            let limits = shared_limits;
+            let chunk: Vec<u32> = chunk.to_vec();
+            #[cfg(test)]
+            let metrics = metrics.clone();
+            Box::new(move || {
+                let mut part = Vec::with_capacity(chunk.len() * slices.len());
+                for v in chunk {
+                    let full_pcm = if v == 0 {
+                        render_plan_prefix(
+                            &base_plan,
+                            max_end_f,
+                            ch,
+                            &limits,
+                            #[cfg(test)]
+                            metrics.as_deref(),
+                        )?
+                    } else {
+                        let delta = u64::from(v) * u64::from(opts.seed_stride.max(1));
+                        let (variant_bundle, _) = rewrite_bundle_seeds(&bundle, delta)?;
+                        let plan =
+                            compiler::compile_bundle_artifact_with_limits(&variant_bundle, &limits)
+                                .map_err(|d| SfxExportError::from_diags(&d))?;
+                        render_plan_prefix(
+                            &plan,
+                            max_end_f,
+                            ch,
+                            &limits,
+                            #[cfg(test)]
+                            metrics.as_deref(),
+                        )?
+                    };
+                    let mut variation_clips = export_variation_clips(
+                        Arc::new(full_pcm),
+                        &slices,
+                        v,
+                        rate,
+                        channels,
+                        Arc::clone(&opts),
+                        parallel_clips,
+                    )?;
+                    part.append(&mut variation_clips);
+                }
+                Ok(part)
+            }) as SfxBatchJob
+        })
+        .collect();
+
+    let results = dsp::pool::map(jobs);
+    let mut clips = Vec::with_capacity(slices.len() * options.variations as usize);
+    for res in results {
+        let mut variation_clips = res.ok_or_else(|| {
+            SfxExportError::new("E_RENDER", "SFX variation export worker failed")
+        })??;
+        clips.append(&mut variation_clips);
+    }
+    Ok(clips)
 }
 
 #[cfg(test)]
@@ -1192,5 +1464,115 @@ region hit {{ span = [0q, 1q]; }}
             v1, v3,
             "variation 1 and 3 must differ from rewritten imported seed"
         );
+    }
+
+    #[test]
+    fn rewritten_seeds_zero_renders_once_and_early_region_stops_at_max_end_f() {
+        let src = r#"
+maac 1;
+project sfx_perf {
+  score = [0q, 8q]; rate = 48000Hz; tail = 2s;
+  tempo = &t; meter = &m; output = &osc:out;
+}
+tempo t { points = [(0q, 120bpm, step)]; }
+meter m { points = [(0q, 4, 4)]; }
+node osc { type = "core.sine/1"; params = { attack = 0s; release = 0s; level = 0.5; }; }
+pattern hits {
+  length = 8q;
+  note n1 { at = 0q; dur = 1q; pitch = A4; velocity = 0.8; }
+  note n2 { at = 4q; dur = 1q; pitch = E5; velocity = 0.7; }
+}
+track tr { target = &osc:events; }
+place pl { pattern = &hits; track = &tr; at = 0q; count = 1; }
+region early { span = [0q, 2q]; }
+region late { span = [4q, 8q]; }
+"#;
+        let bundle = SourceBundle::new("sfx_perf.maac", src);
+        let limits = PlanLimits::default();
+        let plan = compiler::compile_bundle_artifact_with_limits(&bundle, &limits).unwrap();
+        let view = plan.view();
+        let rate = view.output.sample_rate_hz;
+        let channels = view.output.channels;
+        let total_frames = view.output.total_frames;
+        let early_end_f = u64::from(rate); // 2q @ 120bpm = 1.0s
+        assert!(early_end_f < total_frames);
+
+        // 1. With rewritten_seeds == 0 and 4 variations, render happens ONCE and
+        //    only up to `early_end_f` (< `total_frames`).
+        let dir = tempfile::tempdir().unwrap();
+        let opts = SfxExportOptions {
+            output_dir: dir.path().to_path_buf(),
+            format: SfxFormat::Float32,
+            regions: vec!["early".into()],
+            variations: 4,
+            seed_stride: 1,
+            pitch_jitter_cents: 15.0,
+            trim_silence: false,
+            silence_threshold_db: -60.0,
+            pad_ms: 0.0,
+            manifest: false,
+            force: true,
+            fallback_stem: "sfx".into(),
+        };
+        let metrics = Arc::new(RenderMetrics::default());
+        let slices = vec![("early".to_owned(), 0u64, early_end_f)];
+        let (_, rewritten_seeds) = rewrite_source_seeds(src, 0).unwrap();
+        assert_eq!(rewritten_seeds, 0);
+        let clips = render_and_export_sfx_variations(
+            &bundle,
+            plan.clone(),
+            &slices,
+            early_end_f,
+            rate,
+            channels,
+            rewritten_seeds,
+            &opts,
+            &limits,
+            Some(Arc::clone(&metrics)),
+        )
+        .unwrap();
+        assert_eq!(
+            metrics.renders.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "rewritten_seeds == 0 must render only once across 4 variations"
+        );
+        assert_eq!(
+            metrics
+                .frames_rendered
+                .load(std::sync::atomic::Ordering::Relaxed),
+            early_end_f,
+            "must stop rendering at max_end_f instead of total_frames"
+        );
+        assert_eq!(clips.len(), 4);
+
+        // Verify deterministic order and bit-identical WAV output against render_sfx_clip_pcm.
+        for (v, clip) in clips.iter().enumerate() {
+            assert_eq!(clip.variation, (v + 1) as u32);
+            let (ref_report, ref_pcm) = render_sfx_clip_pcm(
+                &bundle,
+                Some("early"),
+                v as u32,
+                1,
+                15.0,
+                false,
+                -60.0,
+                0.0,
+                SfxFormat::Float32,
+                &limits,
+            )
+            .unwrap();
+            assert_eq!(clip.frames, ref_report.frames);
+            assert_eq!(
+                clip.pitch_shift_cents.to_bits(),
+                ref_report.pitch_shift_cents.to_bits()
+            );
+            let mut reader = hound::WavReader::open(dir.path().join(&clip.file)).unwrap();
+            let written: Vec<f32> = reader.samples::<f32>().map(|s| s.unwrap()).collect();
+            let expected: Vec<f32> = ref_pcm.iter().map(|&s| s as f32).collect();
+            assert_eq!(written.len(), expected.len());
+            for (a, b) in written.iter().zip(&expected) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
     }
 }

@@ -384,15 +384,24 @@ impl SamplePlayback {
         &self.sample
     }
 
-    fn at(&self, index: u64, channel: usize) -> Result<f64, PlanError> {
-        if index >= self.sample.frames() {
-            return Ok(0.0);
-        }
+    fn at_pair(&self, left: u64, right: u64, channel: usize) -> Result<(f64, f64), PlanError> {
+        let frames = self.sample.frames();
+        let left_idx = (left < frames).then_some(left);
+        let right_idx = (right < frames).then_some(right);
         match &self.buffer {
-            Some(buffer) => buffer.interpolate(index, 0.0, channel),
-            None => Ok(f64::from(
-                self.sample.samples[index as usize * usize::from(self.sample.channels) + channel],
-            )),
+            Some(buffer) => buffer.sample_pair(left_idx, right_idx, channel),
+            None => {
+                let ch = usize::from(self.sample.channels);
+                let l = match left_idx {
+                    Some(i) => f64::from(self.sample.samples[i as usize * ch + channel]),
+                    None => 0.0,
+                };
+                let r = match right_idx {
+                    Some(i) => f64::from(self.sample.samples[i as usize * ch + channel]),
+                    None => 0.0,
+                };
+                Ok((l, r))
+            }
         }
     }
 
@@ -408,7 +417,8 @@ impl SamplePlayback {
             Some([start, end]) if index + 1 == end => start,
             _ => index + 1,
         };
-        Ok((1.0 - fraction) * self.at(index, channel)? + fraction * self.at(right, channel)?)
+        let (left_val, right_val) = self.at_pair(index, right, channel)?;
+        Ok((1.0 - fraction) * left_val + fraction * right_val)
     }
 
     /// Advance a playback position by a positive step, wrapping inside the
@@ -626,5 +636,82 @@ fn wav_error(source: hound::Error) -> PlanError {
             "sample.wav",
             format!("malformed WAV: {malformed}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        audio_asset::{AudioAsset, CORE_AUDIO_FORMAT},
+        audio_buffer::AudioBuffer,
+        bundle::sha256_digest,
+    };
+
+    #[test]
+    fn disk_backed_sample_playback_matches_embedded_and_reference_bit_for_bit() {
+        let frames = 4096usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for f in 0..frames {
+            let t = f as f32 / 48_000.0;
+            samples.push((std::f32::consts::TAU * 220.0 * t).sin());
+            samples.push((std::f32::consts::TAU * 330.0 * t).cos());
+        }
+        let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let asset = AudioAsset {
+            id: "stereo_loop".into(),
+            format: CORE_AUDIO_FORMAT.into(),
+            rate_hz: 48_000,
+            channels: 2,
+            frames: frames as u64,
+            hash: sha256_digest(&bytes),
+            bytes,
+            disk: None,
+        };
+        let disk_buf = Arc::new(AudioBuffer::from_asset_disk(&asset).unwrap());
+        let embedded_sample = InstrumentSample {
+            id: "stereo_loop".into(),
+            channels: 2,
+            rate_hz: 48_000,
+            root_key: 60,
+            loop_frames: Some([100, 3500]),
+            samples,
+            asset: None,
+        };
+        let disk_sample = InstrumentSample {
+            samples: Vec::new(),
+            asset: Some(SampleAsset {
+                id: "stereo_loop".into(),
+                frames: frames as u64,
+            }),
+            ..embedded_sample.clone()
+        };
+        let embedded = SamplePlayback::embedded(embedded_sample);
+        let disk = SamplePlayback::from_buffer(disk_sample, Arc::clone(&disk_buf)).unwrap();
+
+        let positions = [
+            0.0, 0.25, 99.75, 100.0, 2047.5, 2048.0, 3498.5, 3499.0, 3499.625, 4094.5, 4095.0,
+            4095.5, 4096.0,
+        ];
+        for pos in positions {
+            for ch in 0..2 {
+                let d_val = disk.value(pos, ch).unwrap();
+                let e_val = embedded.value(pos, ch).unwrap();
+                assert_eq!(d_val.to_bits(), e_val.to_bits(), "pos={pos} ch={ch}");
+                // Verify against the previous interpolate(index, 0.0, ch) reference formula.
+                let idx = pos.floor() as u64;
+                let frac = pos - pos.floor();
+                let right = if idx + 1 == 3500 { 100 } else { idx + 1 };
+                let ref_at = |i: u64| {
+                    if i >= frames as u64 {
+                        0.0
+                    } else {
+                        disk_buf.interpolate(i, 0.0, ch).unwrap()
+                    }
+                };
+                let ref_val = (1.0 - frac) * ref_at(idx) + frac * ref_at(right);
+                assert_eq!(d_val.to_bits(), ref_val.to_bits(), "ref pos={pos} ch={ch}");
+            }
+        }
     }
 }

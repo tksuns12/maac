@@ -130,6 +130,21 @@ pub(super) struct Window {
     pub target_bands: [f64; 10],
     pub mix_bands: [f64; 10],
     pub samples: Vec<f64>,
+    pitch_state: PitchState,
+}
+
+enum PitchState {
+    Pending,
+    Taken,
+    Done(Option<Pitch>),
+}
+
+/// Owned payload moved out of a finished lone-note window for YIN pitch
+/// estimation so `Window::samples` can be freed immediately during rendering.
+pub(super) struct PitchJob {
+    pub samples: Vec<f64>,
+    pub ringing: Vec<f64>,
+    pub pitch_hz: f64,
 }
 
 impl Window {
@@ -169,6 +184,11 @@ impl Window {
             target_bands: [0.0; 10],
             mix_bands: [0.0; 10],
             samples: Vec::new(),
+            pitch_state: if measured.is_some() {
+                PitchState::Pending
+            } else {
+                PitchState::Done(None)
+            },
         }
     }
 
@@ -186,10 +206,62 @@ impl Window {
                 *total += value;
             }
         }
-        if frame >= self.pitch_from && self.samples.len() < self.pitch_needed {
+        if matches!(self.pitch_state, PitchState::Pending)
+            && frame >= self.pitch_from
+            && self.samples.len() < self.pitch_needed
+        {
             self.samples.push(target.mono);
         }
     }
+
+    /// Release `samples` as soon as the window has all required samples (or
+    /// when `force` is true at window completion) so pitch estimation can run
+    /// in parallel and free sample memory immediately.
+    pub fn take_pitch_job(&mut self, force: bool) -> Option<PitchJob> {
+        if !matches!(self.pitch_state, PitchState::Pending) {
+            return None;
+        }
+        if !force && self.samples.len() < self.pitch_needed {
+            return None;
+        }
+        let samples = std::mem::take(&mut self.samples);
+        let ringing = std::mem::take(&mut self.ringing);
+        let Some(pitch_hz) = self.pitch_hz else {
+            self.pitch_state = PitchState::Done(None);
+            return None;
+        };
+        if samples.is_empty() {
+            self.pitch_state = PitchState::Done(None);
+            return None;
+        }
+        self.pitch_state = PitchState::Taken;
+        Some(PitchJob {
+            samples,
+            ringing,
+            pitch_hz,
+        })
+    }
+
+    pub fn set_pitch_result(&mut self, pitch: Option<Pitch>) {
+        self.pitch_state = PitchState::Done(pitch);
+    }
+}
+
+/// Cancel ringing tails and run rounded YIN pitch estimation on owned samples,
+/// dropping the sample buffer as soon as the estimate finishes.
+pub(super) fn estimate_pitch(
+    mut samples: Vec<f64>,
+    ringing: &[f64],
+    rate: u32,
+    hz: f64,
+) -> Option<Pitch> {
+    for &tail in ringing {
+        samples = cancel(&samples, rate, tail);
+    }
+    yin(&samples, rate, hz).map(|pitch| Pitch {
+        cents: round2(pitch.cents),
+        aperiodicity: round3(pitch.aperiodicity),
+    })
 }
 
 /// What one frame of one source adds to a note window: K-weighted energy and
@@ -203,6 +275,7 @@ pub(super) struct FrameValues {
 
 /// A pitch estimate: the deviation from the written pitch in cents and the
 /// normalized difference at the chosen lag, 0 for a perfectly periodic signal.
+#[derive(Clone, Copy)]
 pub(super) struct Pitch {
     pub cents: f64,
     pub aperiodicity: f64,
@@ -351,21 +424,13 @@ pub(super) fn outcome(window: &Window, channels: &[u8], rate: u32) -> Outcome {
             round2(10.0 * (per_channel(target, window.target) / per_channel(total, mix)).log10())
         })
     });
-    let pitch = window
-        .pitch_hz
-        .and_then(|hz| {
-            let samples = window
-                .ringing
-                .iter()
-                .fold(window.samples.clone(), |samples, &ringing| {
-                    cancel(&samples, rate, ringing)
-                });
-            yin(&samples, rate, hz)
-        })
-        .map(|pitch| Pitch {
-            cents: round2(pitch.cents),
-            aperiodicity: round3(pitch.aperiodicity),
-        });
+    let pitch = match window.pitch_state {
+        PitchState::Done(pitch) => pitch,
+        PitchState::Taken => None,
+        PitchState::Pending => window
+            .pitch_hz
+            .and_then(|hz| estimate_pitch(window.samples.clone(), &window.ringing, rate, hz)),
+    };
     Outcome {
         level_lufs: level_lufs.map(round2),
         share_db,

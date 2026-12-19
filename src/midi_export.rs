@@ -6,17 +6,17 @@
 //! Strictly offline with zero external dependencies and zero changes to MaaC's
 //! deterministic DSP renderer.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use num_traits::ToPrimitive;
 use serde::Serialize;
 
 use crate::articulation::{
     resolve_articulation_switches, ArticulationMap, ArticulationNoteInput, ArticulationTrigger,
-    SourceLabelIndex, TrackArticulationBinding,
+    ResolvedArticulationSwitch, SourceLabelIndex, TrackArticulationBinding,
 };
-use crate::interchange::{export_midi1_smf, AdapterPolicy};
-use crate::plan::{EventKind, ExpressionClock, Interpolation, PlanLimits};
+use crate::interchange::MAX_LOSS_ENTRIES;
+use crate::plan::{EventKind, ExpressionClock, Interpolation, PlanLimits, Rational};
 use crate::plan_artifact::PlanArtifact;
 use crate::syntax::{parse, ValueKind};
 
@@ -188,9 +188,7 @@ pub fn export_plan_to_midi(
     let selected_indices = select_track_indices(&extracted.tracks, options.tracks.as_deref())?;
 
     let interchange_losses = if options.tracks.is_none() {
-        export_midi1_smf(plan, &AdapterPolicy::default())
-            .map(|ex| ex.loss_report.losses.len())
-            .unwrap_or(0)
+        count_interchange_losses(plan)
     } else {
         0
     };
@@ -234,63 +232,16 @@ pub fn export_plan_to_midi(
 
     let mut req_tracks = Vec::new();
     let mut track_summaries = Vec::new();
-    for &idx in &selected_indices {
-        let tr = &extracted.tracks[idx];
-        let mut notes = Vec::new();
-        let mut hits = Vec::new();
-        for ev in extracted.events.iter().filter(|e| e.track_idx == idx) {
-            if ev.is_hit {
-                hits.push(SmfHit {
-                    start_q: ev.start_q,
-                    key: ev.hit_key.clone().unwrap_or_else(|| "snare".into()),
-                    velocity: ev.velocity,
-                });
-            } else {
-                notes.push(SmfNote {
-                    start_q: ev.start_q,
-                    end_q: ev.end_q,
-                    midi_pitch: ev.midi_note,
-                    velocity: ev.velocity,
-                });
-            }
-        }
-        if notes.is_empty() && hits.is_empty() {
+    let grouped = group_tracks_for_export(
+        &extracted,
+        &selected_indices,
+        options.include_expression,
+        &artic_switches,
+    );
+    for bucket in grouped {
+        let tr = &extracted.tracks[bucket.track_idx];
+        if bucket.notes.is_empty() && bucket.hits.is_empty() {
             continue;
-        }
-        let mut controls: Vec<SmfControl> = if options.include_expression {
-            extracted
-                .controls
-                .iter()
-                .filter(|c| c.track_idx == idx)
-                .map(|c| SmfControl {
-                    at_q: c.at_q,
-                    kind: c.kind,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut keyswitches: Vec<SmfNote> = Vec::new();
-        for sw in artic_switches.iter().filter(|s| s.track_idx == idx) {
-            match sw.trigger {
-                ArticulationTrigger::Keyswitch { note, velocity } => {
-                    keyswitches.push(SmfNote {
-                        start_q: sw.at_q,
-                        end_q: sw.end_q,
-                        midi_pitch: note,
-                        velocity: f32::from(velocity) / 127.0,
-                    });
-                }
-                ArticulationTrigger::Cc { cc, value } => {
-                    controls.push(SmfControl {
-                        at_q: sw.at_q,
-                        kind: MidiControlKind::Cc {
-                            cc,
-                            value: f32::from(value) / 127.0,
-                        },
-                    });
-                }
-            }
         }
         let ch0 = options
             .channel_overrides
@@ -302,18 +253,18 @@ pub fn export_plan_to_midi(
             name: tr.name.clone(),
             channel: ch0 + 1,
             is_drum: tr.is_drum,
-            note_count: notes.len(),
-            hit_count: hits.len(),
-            control_count: controls.len(),
-            keyswitch_count: keyswitches.len(),
+            note_count: bucket.notes.len(),
+            hit_count: bucket.hits.len(),
+            control_count: bucket.controls.len(),
+            keyswitch_count: bucket.keyswitches.len(),
         });
         req_tracks.push(SmfTrack {
             name: tr.name.clone(),
             channel: Some(ch0),
-            notes,
-            keyswitches,
-            hits,
-            controls,
+            notes: bucket.notes,
+            keyswitches: bucket.keyswitches,
+            hits: bucket.hits,
+            controls: bucket.controls,
         });
     }
 
@@ -398,63 +349,16 @@ pub fn export_plan_to_split_midi(
 
     let mut results = Vec::new();
     let mut file_index = 0usize;
-    for &idx in &selected_indices {
-        let tr = &extracted.tracks[idx];
-        let mut notes = Vec::new();
-        let mut hits = Vec::new();
-        for ev in extracted.events.iter().filter(|e| e.track_idx == idx) {
-            if ev.is_hit {
-                hits.push(SmfHit {
-                    start_q: ev.start_q,
-                    key: ev.hit_key.clone().unwrap_or_else(|| "snare".into()),
-                    velocity: ev.velocity,
-                });
-            } else {
-                notes.push(SmfNote {
-                    start_q: ev.start_q,
-                    end_q: ev.end_q,
-                    midi_pitch: ev.midi_note,
-                    velocity: ev.velocity,
-                });
-            }
-        }
-        if notes.is_empty() && hits.is_empty() {
+    let grouped = group_tracks_for_export(
+        &extracted,
+        &selected_indices,
+        options.include_expression,
+        &artic_switches,
+    );
+    for bucket in grouped {
+        let tr = &extracted.tracks[bucket.track_idx];
+        if bucket.notes.is_empty() && bucket.hits.is_empty() {
             continue;
-        }
-        let mut controls: Vec<SmfControl> = if options.include_expression {
-            extracted
-                .controls
-                .iter()
-                .filter(|c| c.track_idx == idx)
-                .map(|c| SmfControl {
-                    at_q: c.at_q,
-                    kind: c.kind,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut keyswitches: Vec<SmfNote> = Vec::new();
-        for sw in artic_switches.iter().filter(|s| s.track_idx == idx) {
-            match sw.trigger {
-                ArticulationTrigger::Keyswitch { note, velocity } => {
-                    keyswitches.push(SmfNote {
-                        start_q: sw.at_q,
-                        end_q: sw.end_q,
-                        midi_pitch: note,
-                        velocity: f32::from(velocity) / 127.0,
-                    });
-                }
-                ArticulationTrigger::Cc { cc, value } => {
-                    controls.push(SmfControl {
-                        at_q: sw.at_q,
-                        kind: MidiControlKind::Cc {
-                            cc,
-                            value: f32::from(value) / 127.0,
-                        },
-                    });
-                }
-            }
         }
         let ch0 = options
             .channel_overrides
@@ -467,10 +371,10 @@ pub fn export_plan_to_split_midi(
             name: tr.name.clone(),
             channel: ch0 + 1,
             is_drum: tr.is_drum,
-            note_count: notes.len(),
-            hit_count: hits.len(),
-            control_count: controls.len(),
-            keyswitch_count: keyswitches.len(),
+            note_count: bucket.notes.len(),
+            hit_count: bucket.hits.len(),
+            control_count: bucket.controls.len(),
+            keyswitch_count: bucket.keyswitches.len(),
         };
 
         let smf = encode_smf_format1(&SmfRequest {
@@ -482,10 +386,10 @@ pub fn export_plan_to_split_midi(
             tracks: vec![SmfTrack {
                 name: tr.name.clone(),
                 channel: Some(ch0),
-                notes,
-                keyswitches,
-                hits,
-                controls,
+                notes: bucket.notes,
+                keyswitches: bucket.keyswitches,
+                hits: bucket.hits,
+                controls: bucket.controls,
             }],
         })?;
 
@@ -502,6 +406,300 @@ pub fn export_plan_to_split_midi(
         return Err("no MIDI notes or drum hits found for export".into());
     }
     Ok(results)
+}
+
+struct GroupedTrackData {
+    track_idx: usize,
+    notes: Vec<SmfNote>,
+    hits: Vec<SmfHit>,
+    controls: Vec<SmfControl>,
+    keyswitches: Vec<SmfNote>,
+}
+
+/// Group extracted events, expression controls, and articulation switches into
+/// per-track buckets in a single pass (`O(E + C + S)` instead of `O(T * (E + C + S))`).
+fn group_tracks_for_export(
+    extracted: &ExtractedPlanMidi,
+    selected_indices: &[usize],
+    include_expression: bool,
+    artic_switches: &[ResolvedArticulationSwitch],
+) -> Vec<GroupedTrackData> {
+    let mut slot_of_track: Vec<Option<usize>> = vec![None; extracted.tracks.len()];
+    let mut buckets: Vec<GroupedTrackData> = Vec::with_capacity(selected_indices.len());
+    for (slot, &track_idx) in selected_indices.iter().enumerate() {
+        slot_of_track[track_idx] = Some(slot);
+        buckets.push(GroupedTrackData {
+            track_idx,
+            notes: Vec::new(),
+            hits: Vec::new(),
+            controls: Vec::new(),
+            keyswitches: Vec::new(),
+        });
+    }
+    for ev in &extracted.events {
+        let Some(slot) = slot_of_track.get(ev.track_idx).copied().flatten() else {
+            continue;
+        };
+        if ev.is_hit {
+            buckets[slot].hits.push(SmfHit {
+                start_q: ev.start_q,
+                key: ev.hit_key.clone().unwrap_or_else(|| "snare".into()),
+                velocity: ev.velocity,
+            });
+        } else {
+            buckets[slot].notes.push(SmfNote {
+                start_q: ev.start_q,
+                end_q: ev.end_q,
+                midi_pitch: ev.midi_note,
+                velocity: ev.velocity,
+            });
+        }
+    }
+    if include_expression {
+        for c in &extracted.controls {
+            let Some(slot) = slot_of_track.get(c.track_idx).copied().flatten() else {
+                continue;
+            };
+            buckets[slot].controls.push(SmfControl {
+                at_q: c.at_q,
+                kind: c.kind,
+            });
+        }
+    }
+    for sw in artic_switches {
+        let Some(slot) = slot_of_track.get(sw.track_idx).copied().flatten() else {
+            continue;
+        };
+        match sw.trigger {
+            ArticulationTrigger::Keyswitch { note, velocity } => {
+                buckets[slot].keyswitches.push(SmfNote {
+                    start_q: sw.at_q,
+                    end_q: sw.end_q,
+                    midi_pitch: note,
+                    velocity: f32::from(velocity) / 127.0,
+                });
+            }
+            ArticulationTrigger::Cc { cc, value } => {
+                buckets[slot].controls.push(SmfControl {
+                    at_q: sw.at_q,
+                    kind: MidiControlKind::Cc {
+                        cc,
+                        value: f32::from(value) / 127.0,
+                    },
+                });
+            }
+        }
+    }
+    buckets
+}
+
+fn interchange_midi_pitch(hz: f64) -> Option<(u8, f64)> {
+    if !hz.is_finite() || hz <= 0.0 {
+        return None;
+    }
+    let exact = 69.0 + 12.0 * (hz / 440.0).log2();
+    let nearest = exact.round();
+    if !(0.0..=127.0).contains(&nearest) {
+        return None;
+    }
+    Some((nearest as u8, (exact - nearest) * 100.0))
+}
+
+fn interchange_midi_velocity(value: &Rational) -> u8 {
+    let scaled = value * num_bigint::BigInt::from(127u8);
+    if scaled.numer().sign() == num_bigint::Sign::Minus {
+        return 0;
+    }
+    let two = num_bigint::BigInt::from(2u8);
+    let rounded = (scaled.numer() * &two + scaled.denom()) / (scaled.denom() * two);
+    rounded.to_u8().unwrap_or(127).min(127)
+}
+
+fn interchange_valid_channel_message(bytes: &[u8]) -> bool {
+    let Some(&status) = bytes.first() else {
+        return false;
+    };
+    let expected = match status >> 4 {
+        0x8 | 0x9 | 0xA | 0xB | 0xE => 3,
+        0xC | 0xD => 2,
+        _ => return false,
+    };
+    bytes.len() == expected && bytes[1..].iter().all(|value| *value < 0x80)
+}
+
+fn interchange_frame_to_tick(frame: u64, rate: u32) -> (u64, bool) {
+    let scaled = u128::from(frame) * 1000;
+    let rate = u128::from(rate);
+    let q = scaled / rate;
+    let r = scaled % rate;
+    let rounded = if r * 2 >= rate { q + 1 } else { q };
+    (u64::try_from(rounded).unwrap_or(u64::MAX), r != 0)
+}
+
+/// Count MIDI 1.0 interchange losses matching `interchange::export_midi1_smf`
+/// without validating, allocating `InterchangeLoss` strings, or encoding a
+/// redundant Format 0 SMF byte stream.
+fn count_interchange_losses(plan: &PlanArtifact) -> usize {
+    const MAX_SMF_DELTA: u64 = 0x0fff_ffff;
+    if plan.validate().is_err() {
+        return 0;
+    }
+    let view = plan.view();
+    let rate = view.output.sample_rate_hz;
+    let mut count = 0usize;
+
+    let has_events = view.events().next().is_some();
+    if has_events
+        && view
+            .tempo
+            .points
+            .iter()
+            .any(|point| point.shape != Interpolation::Step)
+    {
+        count += 1;
+    }
+    if view.nodes.iter().any(|node| node.processor.is_transport())
+        || view.audio_assets.is_some_and(|assets| !assets.is_empty())
+    {
+        count += 1;
+    }
+    if view.nodes.len() > 0 || !view.connections.is_empty() {
+        count += 1;
+    }
+    if view.automations().next().is_some() {
+        count += 1;
+    }
+
+    let mut note_intervals: HashMap<u8, Vec<(u64, u64)>> = HashMap::new();
+    let mut max_tick = 0u64;
+    let mut record_tick = |tick: u64| {
+        if tick > max_tick {
+            max_tick = tick;
+        }
+    };
+
+    for event in view.events() {
+        let (on_tick, on_loss) = interchange_frame_to_tick(event.on_frame, rate);
+        let mut timing_loss = on_loss;
+        match event.kind {
+            EventKind::Note {
+                pitch_hz,
+                velocity,
+                pitch_expression,
+                gain_expression,
+                timbre_expression,
+                pressure_expression,
+            } => {
+                let Some((key, cents)) = interchange_midi_pitch(*pitch_hz) else {
+                    count += 1;
+                    if count > MAX_LOSS_ENTRIES {
+                        return 0;
+                    }
+                    continue;
+                };
+                if cents.abs() > 1e-7 {
+                    count += 1;
+                }
+                if pitch_expression.is_some()
+                    || gain_expression.is_some()
+                    || timbre_expression.is_some()
+                    || pressure_expression.is_some()
+                {
+                    count += 1;
+                }
+                if event.join.is_some() {
+                    count += 1;
+                }
+                let Some(off_frame) = event.off_frame else {
+                    return 0;
+                };
+                let (off_tick, off_loss) = interchange_frame_to_tick(off_frame, rate);
+                timing_loss |= off_loss;
+                if interchange_midi_velocity(velocity) == 0 {
+                    count += 1;
+                    if count > MAX_LOSS_ENTRIES {
+                        return 0;
+                    }
+                    continue;
+                }
+                record_tick(on_tick);
+                record_tick(off_tick);
+                note_intervals
+                    .entry(key)
+                    .or_default()
+                    .push((event.on_frame, off_frame));
+            }
+            EventKind::Hit { .. } => {
+                count += 1;
+            }
+            EventKind::Message { protocol, bytes } => {
+                if protocol == "midi1" && interchange_valid_channel_message(bytes) {
+                    record_tick(on_tick);
+                } else {
+                    count += 1;
+                }
+            }
+        }
+        if timing_loss {
+            count += 1;
+        }
+        if count > MAX_LOSS_ENTRIES {
+            return 0;
+        }
+    }
+
+    if max_tick > MAX_SMF_DELTA {
+        let mut ticks = Vec::new();
+        for event in view.events() {
+            let (on_tick, _) = interchange_frame_to_tick(event.on_frame, rate);
+            match event.kind {
+                EventKind::Note {
+                    pitch_hz, velocity, ..
+                } => {
+                    if interchange_midi_pitch(*pitch_hz).is_none()
+                        || interchange_midi_velocity(velocity) == 0
+                    {
+                        continue;
+                    }
+                    let Some(off_frame) = event.off_frame else {
+                        return 0;
+                    };
+                    let (off_tick, _) = interchange_frame_to_tick(off_frame, rate);
+                    ticks.push(on_tick);
+                    ticks.push(off_tick);
+                }
+                EventKind::Message { protocol, bytes }
+                    if protocol == "midi1" && interchange_valid_channel_message(bytes) =>
+                {
+                    ticks.push(on_tick);
+                }
+                _ => {}
+            }
+        }
+        ticks.sort_unstable();
+        let mut last = 0u64;
+        for tick in ticks {
+            if tick.saturating_sub(last) > MAX_SMF_DELTA {
+                return 0;
+            }
+            last = tick;
+        }
+    }
+
+    for intervals in note_intervals.values_mut() {
+        intervals.sort_unstable();
+        let mut active_ends: Vec<u64> = Vec::new();
+        for &(on, off) in intervals.iter() {
+            active_ends.retain(|&prior_off| prior_off > on);
+            count += active_ends.len();
+            if count > MAX_LOSS_ENTRIES {
+                return 0;
+            }
+            active_ends.push(off);
+        }
+    }
+
+    count
 }
 
 fn select_track_indices(
@@ -638,13 +836,7 @@ fn extract_sampled_tempo_points(plan: &PlanArtifact, score_end_q: f64) -> Vec<(f
     out
 }
 
-fn eval_tempo_at_q(plan: &PlanArtifact, q: f64) -> f64 {
-    let pts: Vec<(f64, f64, Interpolation)> = plan
-        .tempo()
-        .points
-        .iter()
-        .filter_map(|pt| Some((pt.q.to_f64()?, pt.bpm.to_f64()?, pt.shape)))
-        .collect();
+fn eval_tempo_at_q(pts: &[(f64, f64, Interpolation)], q: f64) -> f64 {
     if pts.is_empty() {
         return 120.0;
     }
@@ -678,6 +870,12 @@ fn extract_plan_midi(
     let sample_rate_hz = output.sample_rate_hz.max(1);
     let total_frames = output.total_frames;
     let score_end_q = output.score_end_q.to_f64().unwrap_or(16.0).max(0.0);
+    let raw_tempo_points: Vec<(f64, f64, Interpolation)> = plan
+        .tempo()
+        .points
+        .iter()
+        .filter_map(|pt| Some((pt.q.to_f64()?, pt.bpm.to_f64()?, pt.shape)))
+        .collect();
     let tempo_points = extract_sampled_tempo_points(plan, score_end_q);
     let initial_bpm = tempo_points
         .first()
@@ -1007,7 +1205,7 @@ fn extract_plan_midi(
                                 (f64::from(prev_midi) - f64::from(m.midi_note)) * 100.0;
                             let clamped_cents =
                                 delta_cents.clamp(-PITCH_BEND_RANGE_CENTS, PITCH_BEND_RANGE_CENTS);
-                            let local_bpm = eval_tempo_at_q(plan, m.start_q);
+                            let local_bpm = eval_tempo_at_q(&raw_tempo_points, m.start_q);
                             let slide_q = (slide_s * local_bpm / 60.0).min(dur_q * 0.85).max(0.02);
                             let glide_steps =
                                 ((slide_q / (EXPR_STEP_Q * 0.5)).ceil() as usize).clamp(4, 16);
@@ -1919,5 +2117,51 @@ place pl { pattern = &p; track = &t; at = 0q; }
             first_val < 0.3 && last_val > 0.85,
             "overlapping flat automation must compose with per-note gain ramp, not overwrite it: first={first_val}, last={last_val}"
         );
+    }
+
+    #[test]
+    fn count_interchange_losses_matches_export_midi1_smf_exactly() {
+        use crate::interchange::{export_midi1_smf, AdapterPolicy};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let entry = root.join("examples/homeward/homeward.maac");
+        let bundle = load_bundle(&entry, entry.parent().unwrap()).expect("load homeward");
+        let limits = PlanLimits::song();
+        let homeward = compile_bundle_artifact_with_limits(&bundle, &limits).expect("compile");
+        let expected_homeward = export_midi1_smf(&homeward, &AdapterPolicy::default())
+            .map(|ex| ex.loss_report.losses.len())
+            .unwrap_or(0);
+        assert_eq!(count_interchange_losses(&homeward), expected_homeward);
+
+        let src = r#"
+maac 1;
+project loss_parity {
+  score = [0q, 4q]; rate = 48000Hz; tail = 0.5s;
+  tempo = &t; meter = &m; output = &mix:out;
+}
+tempo t { points = [(0q, 100bpm, linear), (4q, 140bpm, step)]; }
+meter m { points = [(0q, 4, 4)]; }
+node lead { type = "core.sine/1"; params = { attack = 0s; release = 0s; level = 0.5; }; }
+node mix { type = "core.sum/1"; config = { channels = 1; }; }
+connect c1 { from = &lead:out; to = &mix:in; }
+pattern p {
+  length = 4q;
+  note n1 { at = 0q; dur = 2q; pitch = A4; velocity = 0.8; }
+  note n2 { at = 1q; dur = 2q; pitch = A4; velocity = 0.7; }
+  note n3 { at = 2q; dur = 1q; pitch = C5; velocity = 0.8; }
+}
+track tr { target = &lead:events; }
+place pl { pattern = &p; track = &tr; at = 0q; count = 1; }
+"#;
+        let small = compile_bundle_artifact_with_limits(
+            &crate::SourceBundle::new("loss_parity.maac", src),
+            &limits,
+        )
+        .unwrap();
+        let expected_small = export_midi1_smf(&small, &AdapterPolicy::default())
+            .map(|ex| ex.loss_report.losses.len())
+            .unwrap_or(0);
+        assert_eq!(count_interchange_losses(&small), expected_small);
+        assert!(expected_small > 0);
     }
 }
