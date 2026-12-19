@@ -5,6 +5,69 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-19
+
+Minor release introducing the **zero-install WebAssembly Browser Playground &
+4-Genre Playable Game Arcade** (with in-browser `.sf2` SoundFont loading, live
+Web MIDI Out, and WAM2 plugin support), the **`maac sync-imports`** CLI for
+one-command SHA-256 pin propagation across shared libraries and seasonal/mood
+variants, and reliability fixes for `maac watch` and Linux dev test builds.
+Existing `maac 1` scores remain 100% backward-compatible with unchanged
+execution hashes and byte-identical WAV renders.
+
+### Added
+
+- **Multi-Variant SHA-256 Pin Sync (`src/sync_imports.rs`, `src/cli.rs`, `tests/sync_imports.rs`):**
+  - Added `maac sync-imports [INPUT]... [--check] [--project-root ROOT]`
+    (defaults to `.`) to recompute and update SHA-256 `hash` pins for local
+    `import`, `sample`, `wavetable`, and `asset` declarations—including empty
+    `hash = ""` placeholders on newly added imports.
+  - Processes files in bottom-up topological order so transitive library and
+    audio asset chains (`song.maac` -> `shared/theme.maac` -> `assets/bell.wav`)
+    and multi-variant soundtracks converge in a single pass.
+  - Replaces only the parser-located quoted `hash` string spans (preserving
+    comments, whitespace, and CRLF line endings byte-for-byte), re-parses every
+    edited file, uses two-phase atomic writes so failures leave all files
+    untouched, refuses import cycles and project-root escapes, and supports
+    `--check` dry-run verification (`E_HASH` on stale pins) alongside `--json`.
+- **Zero-Install WebAssembly Browser Playground & 4-Genre Game Arcade (`web/`, `.github/workflows/pages.yml`):**
+  - Added `maac-web` (`web/Cargo.toml`) compiling core `maac` with
+    `default-features = false` (no filesystem/native dependencies) to
+    `wasm32-unknown-unknown` and deploying automatically via GitHub Pages.
+  - Added the interactive **MaaC WASM Playground** (`web/site/index.html`) with
+    live `.maac` editing, embedded starter templates, seasonal diff toggle,
+    in-browser `.mid` import, `maac analyze` LUFS/peak/findings telemetry,
+    seamless `--loop-wrap` `.ogg`/`.wav`/`.mid` export, and shareable URLs.
+  - Added the **MaaC 4-Genre Game Arcade** (`web/site/demo.html` — Top-Down Cozy
+    Town RPG + 0ms Winter Diff, Rainy Midnight Café Lo-Fi Rhythm, Cyber Boss
+    Bullet-Hell Shmup, and Citadel JRPG Orchestra Battle) featuring real
+    authoring-time Studio DAW plugin loops (Spitfire BBCSO Discover, Dexed,
+    Apple DLS) alongside 1-click live WebAssembly synth editing.
+  - Added in-browser external instrument routing (`web/site/external_plugins.js`,
+    `src/sampler_import/emit_maac.rs`, `src/sampler_import/sf2.rs`): local `.sf2`
+    SoundFont parsing and per-track swapping 100% inside WebAssembly, live Web
+    MIDI Out streaming to native DAW instruments, and WebAudio Module (WAM2)
+    URL loading.
+
+### Fixed
+
+- **Prevented lost edits in `maac watch` (`src/watch.rs`):** snapshotted the
+  built input dependency digests before emitting cycle events so edits saved
+  during a rebuild are never skipped.
+- **Reduced Linux dev test binary size (`Cargo.toml`):** configured
+  `debug = "line-tables-only"` in `[profile.dev]` so Linux test executables stay
+  comfortably under the 256 MiB link limit.
+
+### Documentation
+
+- Clarified across `README.md`, `docs/plugins.md`, and `web/site/demo.html` that
+  `MaaC Arranger` and `MaaC Listen` are authoring-time DAW plugins used to
+  bounce standard `.ogg`/`.wav` loops and stems (never shipped inside game
+  builds), and highlighted code-level mixing graphs paired with `maac analyze` /
+  `MaaC Listen` telemetry.
+- Documented `maac sync-imports` in `docs/reference.md`, `README.md`, and
+  `skills/maac-audio/SKILL.md`.
+
 ## [0.13.0] — 2026-12-16
 
 Minor release completing the end-to-end offline game-audio and creator CLI
