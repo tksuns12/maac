@@ -140,7 +140,12 @@ impl Plugin for MaacListen {
             .tempo
             .filter(|t| t.is_finite() && (20.0..=400.0).contains(t))
             .unwrap_or(120.0);
-        let base_beat_q = transport.pos_beats().unwrap_or(0.0);
+        let beats_per_sample = bpm / (60.0 * f64::from(self.sample_rate));
+        let base_beat_q = resolve_base_beat_q(
+            transport.pos_beats(),
+            transport.pos_samples(),
+            beats_per_sample,
+        );
         let meter_num = transport
             .time_sig_numerator
             .map(|n| n.clamp(1, 32) as u32)
@@ -149,7 +154,6 @@ impl Plugin for MaacListen {
             .time_sig_denominator
             .map(|d| d.clamp(1, 16) as u32)
             .unwrap_or(4);
-        let beats_per_sample = bpm / (60.0 * f64::from(self.sample_rate));
 
         // Read-only tap: audio samples in `buffer` are NEVER modified.
         let slices = buffer.as_slice_immutable();
@@ -187,6 +191,19 @@ impl Plugin for MaacListen {
 
         ProcessStatus::Normal
     }
+}
+
+fn resolve_base_beat_q(
+    pos_beats: Option<f64>,
+    pos_samples: Option<i64>,
+    beats_per_sample: f64,
+) -> f64 {
+    pos_beats
+        .filter(|b| b.is_finite())
+        .or_else(|| pos_samples.map(|s| (s.max(0) as f64) * beats_per_sample))
+        .filter(|b| b.is_finite())
+        .unwrap_or(0.0)
+        .max(0.0)
 }
 
 impl ClapPlugin for MaacListen {
@@ -275,7 +292,27 @@ mod tests {
     }
 
     #[test]
+    fn resolve_base_beat_q_filters_non_finite_and_falls_back_to_samples() {
+        let bps = 120.0 / (60.0 * 48_000.0); // 2 beats per second
+        assert!((super::resolve_base_beat_q(Some(8.5), Some(0), bps) - 8.5).abs() < 1e-9);
+        assert!((super::resolve_base_beat_q(Some(f64::NAN), Some(48_000), bps) - 2.0).abs() < 1e-9);
+        assert!(
+            (super::resolve_base_beat_q(Some(f64::INFINITY), Some(24_000), bps) - 1.0).abs() < 1e-9
+        );
+        assert_eq!(
+            super::resolve_base_beat_q(Some(f64::NEG_INFINITY), None, bps),
+            0.0
+        );
+        assert_eq!(super::resolve_base_beat_q(None, Some(-512), bps), 0.0);
+        assert_eq!(
+            super::resolve_base_beat_q(Some(-4.0), Some(48_000), bps),
+            0.0
+        );
+    }
+
+    #[test]
     fn multi_bus_coordinators_detect_kick_bass_clash_and_sync_ipc_hub() {
+        let _seq_guard = crate::state::TEST_SEQ_LOCK.read().unwrap();
         let dir = std::env::temp_dir().join("maac_listen_plugin_multibus_test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

@@ -8,11 +8,15 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::{LN_2, PI, SQRT_2};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const LISTEN_SCHEMA: &str = "maac.listen-session/1";
 pub const LISTEN_BASELINE_SCHEMA: &str = "maac.listen-baseline/1";
@@ -715,6 +719,7 @@ pub struct StreamingMixMeter {
     bars: BTreeMap<u32, EnergyAccum>,
     last_bar: Option<u32>,
     last_beat_q: f64,
+    transport_reset_pending: bool,
 
     peak_hold_bands_db: [f64; 10],
     host_playing: bool,
@@ -752,6 +757,7 @@ impl StreamingMixMeter {
             bars: BTreeMap::new(),
             last_bar: None,
             last_beat_q: -1.0,
+            transport_reset_pending: false,
             peak_hold_bands_db: [FLOOR_DB; 10],
             host_playing: false,
             host_bpm: 120.0,
@@ -792,6 +798,7 @@ impl StreamingMixMeter {
         self.bars.clear();
         self.last_bar = None;
         self.last_beat_q = -1.0;
+        self.transport_reset_pending = false;
         self.peak_hold_bands_db = [FLOOR_DB; 10];
     }
 
@@ -826,16 +833,31 @@ impl StreamingMixMeter {
         self.host_bpm = bpm;
         self.meter_num = meter_num;
         self.meter_den = meter_den;
-        if playing && start_beat_q.is_finite() && start_beat_q >= 0.0 {
+        if !playing {
+            self.last_bar = None;
+            self.last_beat_q = -1.0;
+            self.transport_reset_pending = true;
+        }
+        let valid_pos = playing && start_beat_q.is_finite() && start_beat_q >= 0.0;
+        if valid_pos {
             self.host_beat_q = start_beat_q;
             self.host_bar = ((start_beat_q / beats_per_bar).floor() as u32)
                 .saturating_add(1)
                 .clamp(1, 9999);
         }
 
-        // Detect seek/loop jump so re-playing a bar refreshes its measurements cleanly.
+        // Detect seek, any backward loop jump (even < 0.75 beats), or transport restart
+        // so re-playing a bar refreshes its measurements cleanly instead of accumulating
+        // post-edit audio onto stale pre-edit bar telemetry.
+        let backward_jump =
+            valid_pos && self.last_beat_q >= 0.0 && start_beat_q + 1e-4 < self.last_beat_q;
+        let forward_jump =
+            valid_pos && self.last_beat_q >= 0.0 && (start_beat_q - self.last_beat_q) > 0.75;
         let jumped =
-            playing && self.last_beat_q >= 0.0 && (start_beat_q - self.last_beat_q).abs() > 0.75;
+            valid_pos && n > 0 && (backward_jump || forward_jump || self.transport_reset_pending);
+        if valid_pos && n > 0 {
+            self.transport_reset_pending = false;
+        }
 
         for i in 0..n {
             let l = f64::from(left[i]);
@@ -882,7 +904,7 @@ impl StreamingMixMeter {
                 self.total.add_accum(&sample_accum);
             }
 
-            if playing && start_beat_q.is_finite() && start_beat_q >= 0.0 {
+            if valid_pos {
                 let beat_q = start_beat_q + (i as f64) * beats_per_sample;
                 let bar = ((beat_q / beats_per_bar).floor() as u32)
                     .saturating_add(1)
@@ -905,12 +927,14 @@ impl StreamingMixMeter {
             }
         }
 
-        if playing && start_beat_q.is_finite() && start_beat_q >= 0.0 {
-            self.last_beat_q = start_beat_q + (n as f64) * beats_per_sample;
-            self.host_beat_q = self.last_beat_q;
-            self.host_bar = ((self.host_beat_q / beats_per_bar).floor() as u32)
-                .saturating_add(1)
-                .clamp(1, 9999);
+        if valid_pos {
+            if n > 0 {
+                self.last_beat_q = start_beat_q + (n as f64) * beats_per_sample;
+                self.host_beat_q = self.last_beat_q;
+                self.host_bar = ((self.host_beat_q / beats_per_bar).floor() as u32)
+                    .saturating_add(1)
+                    .clamp(1, 9999);
+            }
         } else {
             self.last_beat_q = -1.0;
         }
@@ -1075,13 +1099,36 @@ fn bs1770_integrated(gated_400ms: &[f64], total: &EnergyAccum) -> f64 {
 }
 
 fn compute_lra(short_term: &[f64]) -> f64 {
-    if short_term.len() < 4 {
+    // EBU Tech 3342 Loudness Range (LRA):
+    // 1. Absolute gate at -70 LUFS.
+    let mut abs_gated: Vec<f64> = short_term
+        .iter()
+        .copied()
+        .filter(|&v| v.is_finite() && v > GATE_LUFS)
+        .collect();
+    if abs_gated.len() < 4 {
         return 0.0;
     }
-    let mut sorted = short_term.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let lo = sorted[(sorted.len() as f64 * 0.10) as usize];
-    let hi = sorted[((sorted.len() - 1) as f64 * 0.95) as usize];
+
+    // 2. Ungated mean linear power of blocks > -70 LUFS, then -20 LU relative gate.
+    let mean_power = abs_gated
+        .iter()
+        .map(|&lufs| 10.0_f64.powf(lufs / 10.0))
+        .sum::<f64>()
+        / abs_gated.len() as f64;
+    if !mean_power.is_finite() || mean_power <= 0.0 {
+        return 0.0;
+    }
+    let rel_threshold = 10.0 * mean_power.log10() - 20.0;
+    abs_gated.retain(|&lufs| lufs >= rel_threshold);
+    if abs_gated.len() < 4 {
+        return 0.0;
+    }
+
+    // 3. Difference between 95th and 10th percentiles of relative-gated blocks.
+    abs_gated.sort_by(|a, b| a.total_cmp(b));
+    let lo = abs_gated[((abs_gated.len() - 1) as f64 * 0.10).round() as usize];
+    let hi = abs_gated[((abs_gated.len() - 1) as f64 * 0.95).round() as usize];
     (hi - lo).max(0.0)
 }
 
@@ -1100,10 +1147,19 @@ pub fn analyze_reference_wav(path: &Path) -> Result<ReferenceProfile, String> {
 
     let mut meter = StreamingMixMeter::new(sample_rate);
     const CHUNK: usize = 4096;
+    let beats_per_sample = 120.0 / (60.0 * f64::from(sample_rate));
     let mut off = 0usize;
     while off < left.len() {
         let end = (off + CHUNK).min(left.len());
-        meter.push_block(&left[off..end], &right[off..end], true, 0.0, 120.0, 4, 4);
+        meter.push_block(
+            &left[off..end],
+            &right[off..end],
+            true,
+            off as f64 * beats_per_sample,
+            120.0,
+            4,
+            4,
+        );
         off = end;
     }
     meter.flush_tail();
@@ -1636,31 +1692,52 @@ pub fn remove_bus_snapshot(session_dir: &Path, bus_id: &str) {
     }
 }
 
-/// Read all active buses in `session_dir/buses/` (pruning stale files older than
-/// `max_age_ms`) and compute the unified `MixSessionReport`.
+/// Read all active buses in `session_dir/buses/` (unlinking stale files older
+/// than `max_age_ms` and deduplicating by `bus_id`) and compute the unified
+/// `MixSessionReport`.
 pub fn load_live_session_from_dir(
     session_dir: &Path,
     max_age_ms: u64,
 ) -> Result<MixSessionReport, String> {
     let buses_dir = session_dir.join("buses");
     let now = now_epoch_ms();
-    let mut buses = Vec::new();
+    let orphan_tmp_age = Duration::from_millis(max_age_ms.max(BUS_STALE_MS).saturating_mul(3));
+    let mut by_bus_id: BTreeMap<String, BusTelemetrySnapshot> = BTreeMap::new();
     if let Ok(entries) = fs::read_dir(&buses_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(raw) = fs::read_to_string(&path) {
-                if let Ok(snap) = serde_json::from_str::<BusTelemetrySnapshot>(&raw) {
-                    if now.saturating_sub(snap.updated_epoch_ms) <= max_age_ms {
-                        buses.push(snap);
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("json") => {
+                    if let Ok(raw) = fs::read_to_string(&path) {
+                        if let Ok(snap) = serde_json::from_str::<BusTelemetrySnapshot>(&raw) {
+                            if now.saturating_sub(snap.updated_epoch_ms) <= max_age_ms {
+                                match by_bus_id.get(&snap.bus_id) {
+                                    Some(existing)
+                                        if existing.updated_epoch_ms > snap.updated_epoch_ms => {}
+                                    _ => {
+                                        by_bus_id.insert(snap.bus_id.clone(), snap);
+                                    }
+                                }
+                            } else {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
                     }
                 }
+                Some("tmp") => {
+                    if let Ok(meta) = entry.metadata() {
+                        if let Ok(modified) = meta.modified() {
+                            if modified.elapsed().is_ok_and(|age| age > orphan_tmp_age) {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
-    Ok(compute_mix_session(buses))
+    Ok(compute_mix_session(by_bus_id.into_values().collect()))
 }
 
 /// Read the latest merged session file (`mix-session.json`), falling back to
@@ -1679,12 +1756,60 @@ pub fn read_session_report(session_dir: &Path) -> Result<MixSessionReport, Strin
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let json = serde_json::to_string_pretty(value).map_err(|e| format!("serialize failed: {e}"))?;
-    let tmp = path.with_extension(format!("tmp.{}.json", std::process::id()));
-    fs::write(&tmp, json).map_err(|e| format!("write {} failed: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| {
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(
+        path.file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("listen")),
+    );
+    tmp_name.push(format!(".{pid}.{seq}.tmp"));
+    let tmp = match path.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+    if let Err(e) = fs::write(&tmp, json) {
         let _ = fs::remove_file(&tmp);
-        format!("rename {} -> {} failed: {e}", tmp.display(), path.display())
-    })
+        return Err(format!("write {} failed: {e}", tmp.display()));
+    }
+    if let Err(first_err) = fs::rename(&tmp, path) {
+        #[cfg(windows)]
+        {
+            let mut last_err = first_err;
+            let mut renamed = false;
+            for _ in 0..3 {
+                let _ = fs::remove_file(path);
+                match fs::rename(&tmp, path) {
+                    Ok(()) => {
+                        renamed = true;
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = err;
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+            if !renamed {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!(
+                    "rename {} -> {} failed: {last_err}",
+                    tmp.display(),
+                    path.display()
+                ));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "rename {} -> {} failed: {first_err}",
+                tmp.display(),
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_id(raw: &str) -> String {
@@ -2651,5 +2776,235 @@ mod tests {
         assert!(remove_baseline_snapshot(&dir, None).unwrap());
         assert!(!remove_baseline_snapshot(&dir, None).unwrap());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_json_atomic_concurrent_writes_stay_valid_and_avoid_json_temp_files() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering as AtomicOrdering},
+            Arc,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "maac_listen_atomic_concurrent_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("buses")).unwrap();
+
+        let rate = 48_000u32;
+        let n = rate as usize / 2;
+        let tone = sine_block(63.0, 0.35, rate, n);
+        let mut meter = StreamingMixMeter::new(rate);
+        meter.push_block(&tone, &tone, true, 0.0, 120.0, 4, 4);
+        meter.flush_tail();
+        let template_snap = meter.snapshot("kick-shared", "Kick", BusRole::Bus, false, None);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_dir = dir.clone();
+        let reader_done = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            while !reader_done.load(AtomicOrdering::Relaxed) {
+                if let Ok(entries) = fs::read_dir(reader_dir.join("buses")) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        assert!(
+                            !(name.contains(".tmp") && name.ends_with(".json")),
+                            "in-flight temp file must never end with .json: {name}"
+                        );
+                    }
+                }
+                let report = load_live_session_from_dir(&reader_dir, BUS_STALE_MS)
+                    .expect("load live session");
+                let mut seen = std::collections::HashSet::new();
+                for bus in &report.buses {
+                    assert!(
+                        seen.insert(bus.bus_id.clone()),
+                        "duplicate bus_id in loaded session: {}",
+                        bus.bus_id
+                    );
+                }
+                assert!(
+                    !report
+                        .findings
+                        .iter()
+                        .any(|f| f.category == FindingCategory::Masking),
+                    "single bus must never self-clash during concurrent atomic writes: {:?}",
+                    report.findings
+                );
+            }
+        });
+
+        let mut writers = Vec::new();
+        for t in 0..6u64 {
+            let w_dir = dir.clone();
+            let mut snap = template_snap.clone();
+            writers.push(std::thread::spawn(move || {
+                for iter in 0..35u64 {
+                    snap.updated_epoch_ms = now_epoch_ms();
+                    snap.frames_measured = (t * 1000 + iter + 1) * 512;
+                    publish_and_merge_session(&w_dir, &snap)
+                        .expect("concurrent publish_and_merge_session should succeed");
+                }
+            }));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, AtomicOrdering::Relaxed);
+        reader.join().unwrap();
+
+        // Merged mix-session.json must be valid JSON after heavy concurrent writes.
+        let final_report = read_session_report(&dir).expect("valid merged mix-session.json");
+        assert_eq!(final_report.buses.len(), 1);
+        assert_eq!(final_report.buses[0].bus_id, "kick-shared");
+
+        // Defense-in-depth: two distinct .json files containing the same bus_id
+        // must deduplicate to the newest updated_epoch_ms with zero self-clashes.
+        let mut older = template_snap.clone();
+        older.updated_epoch_ms = now_epoch_ms().saturating_sub(2_000);
+        older.bus_name = "OldKick".into();
+        let mut newer = template_snap;
+        newer.updated_epoch_ms = now_epoch_ms();
+        newer.bus_name = "NewKick".into();
+        write_json_atomic(&dir.join("buses").join("dup_a.json"), &older).unwrap();
+        write_json_atomic(&dir.join("buses").join("dup_b.json"), &newer).unwrap();
+        let deduped = load_live_session_from_dir(&dir, BUS_STALE_MS).unwrap();
+        assert_eq!(deduped.buses.len(), 1);
+        assert_eq!(deduped.buses[0].bus_name, "NewKick");
+        assert!(deduped
+            .findings
+            .iter()
+            .all(|f| f.category != FindingCategory::Masking));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_live_session_unlinks_stale_bus_files() {
+        let dir =
+            std::env::temp_dir().join(format!("maac_listen_stale_cleanup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("buses")).unwrap();
+
+        let now = now_epoch_ms();
+        let fresh = BusTelemetrySnapshot {
+            bus_id: "fresh-master".into(),
+            bus_name: "Master".into(),
+            role: BusRole::Master,
+            updated_epoch_ms: now,
+            ..BusTelemetrySnapshot::default()
+        };
+        let stale = BusTelemetrySnapshot {
+            bus_id: "crashed-bass".into(),
+            bus_name: "Bass".into(),
+            role: BusRole::Bus,
+            updated_epoch_ms: now.saturating_sub(BUS_STALE_MS + 5_000),
+            ..BusTelemetrySnapshot::default()
+        };
+
+        let fresh_path = dir.join("buses").join("fresh-master.json");
+        let stale_path = dir.join("buses").join("crashed-bass.json");
+        write_json_atomic(&fresh_path, &fresh).unwrap();
+        write_json_atomic(&stale_path, &stale).unwrap();
+        assert!(fresh_path.is_file());
+        assert!(stale_path.is_file());
+
+        let report = load_live_session_from_dir(&dir, BUS_STALE_MS).unwrap();
+        assert_eq!(report.buses.len(), 1);
+        assert_eq!(report.buses[0].bus_id, "fresh-master");
+        assert!(fresh_path.is_file(), "fresh bus file must remain");
+        assert!(!stale_path.exists(), "stale bus file must be unlinked");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_meter_resets_same_bar_on_stop_play_and_short_backward_loop() {
+        let rate = 48_000u32;
+        let half_sec = rate as usize / 2; // 1.0 beat at 120 BPM
+        let quarter_sec = rate as usize / 4; // 0.5 beat at 120 BPM (< 0.75 beat threshold!)
+
+        // 1. Stop -> Play starting mid-bar on the SAME Bar 1 must reset stale pre-EQ bar data.
+        let mut meter = StreamingMixMeter::new(rate);
+        let pre_eq_63hz = sine_block(63.0, 0.50, rate, half_sec);
+        let silence = vec![0.0f32; 512];
+        let post_eq_1khz = sine_block(1000.0, 0.30, rate, half_sec);
+
+        // Play beats 0.0..1.0 (Bar 1) with heavy 63 Hz.
+        meter.push_block(&pre_eq_63hz, &pre_eq_63hz, true, 0.0, 120.0, 4, 4);
+        let before = meter.snapshot("m", "Master", BusRole::Master, false, None);
+        assert_eq!(before.bars.len(), 1);
+        assert!(
+            before.bars[0].bands_db[1] > before.bars[0].bands_db[5] + 15.0,
+            "pre-EQ bar should be dominated by 63 Hz: {:?}",
+            before.bars[0].bands_db
+        );
+
+        // Stop transport, then start playing again mid-bar inside Bar 1 (beat 1.5, bar_frac = 0.375).
+        meter.push_block(&silence, &silence, false, 1.0, 120.0, 4, 4);
+        meter.push_block(&post_eq_1khz, &post_eq_1khz, true, 1.5, 120.0, 4, 4);
+        let after_stop_play = meter.snapshot("m", "Master", BusRole::Master, false, None);
+        assert_eq!(after_stop_play.bars.len(), 1);
+        assert_eq!(
+            after_stop_play.bars[0].frames, half_sec as u64,
+            "Stop->Play on same bar must reset bar frame counter cleanly"
+        );
+        assert!(
+            after_stop_play.bars[0].bands_db[5] > after_stop_play.bars[0].bands_db[1] + 15.0,
+            "Stop->Play on same bar must discard stale 63 Hz energy: {:?}",
+            after_stop_play.bars[0].bands_db
+        );
+
+        // 2. Short backward loop (< 0.75 beats, e.g. 0.5-beat loop beat 1.0..1.5 -> 1.0) must reset Bar 1.
+        let mut loop_meter = StreamingMixMeter::new(rate);
+        let loop_63hz = sine_block(63.0, 0.50, rate, quarter_sec);
+        let loop_1khz = sine_block(1000.0, 0.30, rate, quarter_sec);
+
+        loop_meter.push_block(&loop_63hz, &loop_63hz, true, 1.0, 120.0, 4, 4);
+        let first_pass = loop_meter.snapshot("m", "Master", BusRole::Master, false, None);
+        assert_eq!(first_pass.bars[0].frames, quarter_sec as u64);
+        assert!(
+            first_pass.bars[0].bands_db[1] > first_pass.bars[0].bands_db[5] + 15.0,
+            "first loop pass should be dominated by 63 Hz"
+        );
+
+        // Jump backward by 0.5 beats (1.5 -> 1.0, strictly < 0.75 beats).
+        loop_meter.push_block(&loop_1khz, &loop_1khz, true, 1.0, 120.0, 4, 4);
+        let second_pass = loop_meter.snapshot("m", "Master", BusRole::Master, false, None);
+        assert_eq!(
+            second_pass.bars[0].frames, quarter_sec as u64,
+            "short backward loop (<0.75q) must reset bar frame counter cleanly"
+        );
+        assert!(
+            second_pass.bars[0].bands_db[5] > second_pass.bars[0].bands_db[1] + 12.0,
+            "short backward loop (<0.75q) must reset bar telemetry: {:?}",
+            second_pass.bars[0].bands_db
+        );
+    }
+
+    #[test]
+    fn compute_lra_applies_ebu_tech_3342_minus_20_lu_relative_gate() {
+        // Quiet intro/outro blocks at -55 LUFS are above the -70 LUFS absolute gate,
+        // but must be excluded by EBU Tech 3342's -20 LU relative gate when the main
+        // program sits at -14..-10 LUFS.
+        let mut blocks = Vec::new();
+        blocks.extend(std::iter::repeat_n(-55.0_f64, 12));
+        blocks.extend(std::iter::repeat_n(-14.0_f64, 10));
+        blocks.extend(std::iter::repeat_n(-10.0_f64, 10));
+        blocks.extend(std::iter::repeat_n(-55.0_f64, 12));
+        // Also include blocks below absolute gate (-70 LUFS) and NaN.
+        blocks.push(-75.0);
+        blocks.push(f64::NAN);
+
+        let lra = compute_lra(&blocks);
+        assert!(
+            (lra - 4.0).abs() < 0.2,
+            "expected EBU Tech 3342 relative-gated LRA near 4.0 LU (ignoring -55 LUFS intro/outro), got {lra:.2}"
+        );
+
+        // Constant program loudness has 0.0 LU range.
+        let steady = vec![-14.0_f64; 16];
+        assert_eq!(compute_lra(&steady), 0.0);
     }
 }
