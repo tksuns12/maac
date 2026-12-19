@@ -1235,7 +1235,7 @@ impl<'a> Parser<'a> {
         self.ensure_nesting(depth, open.span)?;
         let mut fields = BTreeMap::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
-            let Some(field) = self.parse_field(depth) else {
+            let Some(field) = self.parse_field(depth + 1) else {
                 self.recover_member();
                 continue;
             };

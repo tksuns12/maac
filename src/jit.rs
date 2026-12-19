@@ -24,9 +24,18 @@ pub struct JitExpressionInput {
     pub pressure: f64,
 }
 
+impl JitExpressionInput {
+    const OFF_PITCH_HZ: usize = std::mem::offset_of!(Self, pitch_hz);
+    const OFF_TIMBRE: usize = std::mem::offset_of!(Self, timbre);
+    const OFF_PRESSURE: usize = std::mem::offset_of!(Self, pressure);
+}
+
 #[repr(C)]
 pub struct JitBlockContext {
-    pub runtime_nodes_ptr: *const *mut c_void,
+    /// Per-node pointers to disjoint `ProcessorState` storage (never aliased
+    /// with `runtime_params_ptr`).
+    pub runtime_states_ptr: *const *mut c_void,
+    /// Per-node pointers to the `[f64]` parameter buffers owned by each node.
     pub runtime_params_ptr: *const *mut f64,
     pub inline_state_ptr: *mut u64,
     pub compiled_nodes_ptr: *const *const c_void,
@@ -40,6 +49,23 @@ pub struct JitBlockContext {
     pub frames: usize,
     pub rate: f64,
     pub settled: u8,
+}
+
+impl JitBlockContext {
+    const OFF_RUNTIME_STATES: usize = std::mem::offset_of!(Self, runtime_states_ptr);
+    const OFF_RUNTIME_PARAMS: usize = std::mem::offset_of!(Self, runtime_params_ptr);
+    const OFF_INLINE_STATE: usize = std::mem::offset_of!(Self, inline_state_ptr);
+    const OFF_COMPILED_NODES: usize = std::mem::offset_of!(Self, compiled_nodes_ptr);
+    const OFF_CONTROLS: usize = std::mem::offset_of!(Self, controls_ptr);
+    const OFF_CONTROLS_LEN: usize = std::mem::offset_of!(Self, controls_len);
+    const OFF_EXPRESSIONS: usize = std::mem::offset_of!(Self, expressions_ptr);
+    const OFF_INPUT: usize = std::mem::offset_of!(Self, input_ptr);
+    const OFF_OUTPUT: usize = std::mem::offset_of!(Self, output_ptr);
+    const OFF_ERROR_OUT: usize = std::mem::offset_of!(Self, error_out);
+    const OFF_START_FRAME: usize = std::mem::offset_of!(Self, start_frame);
+    const OFF_FRAMES: usize = std::mem::offset_of!(Self, frames);
+    const OFF_RATE: usize = std::mem::offset_of!(Self, rate);
+    const OFF_SETTLED: usize = std::mem::offset_of!(Self, settled);
 }
 
 pub type JitRenderBlockFn = unsafe extern "C" fn(*mut JitBlockContext) -> usize;
@@ -119,10 +145,10 @@ pub struct JitNodeSpec {
     pub bounds: Vec<JitBoundSpec>,
     /// Offset in `u64` words into `inline_state_ptr` for this node's packed state.
     pub inline_state_offset: usize,
-    /// Function pointer: `extern "C" fn(compiled_node, runtime_node, frame, rate, pitch_hz, timbre, pressure, in_l, in_r, out_l, out_r, error_out) -> u8`
+    /// Function pointer: `extern "C" fn(compiled_node, runtime_state, runtime_params, frame, rate, pitch_hz, timbre, pressure, in_l, in_r, out_l, out_r, error_out) -> u8`
     pub eval_fn: usize,
     /// Function pointer for `!settled && !has_sample_modulations` static param setup at frame 0:
-    /// `extern "C" fn(compiled_node, runtime_node, controls, controls_len, error_out) -> u8`
+    /// `extern "C" fn(compiled_node, runtime_params, controls, controls_len, error_out) -> u8`
     pub setup_static_fn: usize,
 }
 
@@ -254,6 +280,9 @@ pub fn compile_graph_jit(
     let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     let mut module = JITModule::new(builder);
     let ptr_type = module.target_config().pointer_type();
+    if ptr_type.bytes() as usize != std::mem::size_of::<usize>() {
+        return None;
+    }
 
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(ptr_type)); // *mut JitBlockContext
@@ -269,8 +298,8 @@ pub fn compile_graph_jit(
 
     // Helper signatures
     let mut eval_sig = module.make_signature();
-    for _ in 0..2 {
-        eval_sig.params.push(AbiParam::new(ptr_type)); // compiled_node, runtime_node
+    for _ in 0..3 {
+        eval_sig.params.push(AbiParam::new(ptr_type)); // compiled_node, runtime_state, runtime_params
     }
     eval_sig.params.push(AbiParam::new(I64)); // frame
     for _ in 0..6 {
@@ -283,7 +312,7 @@ pub fn compile_graph_jit(
 
     let mut setup_sig = module.make_signature();
     for _ in 0..3 {
-        setup_sig.params.push(AbiParam::new(ptr_type)); // compiled_node, runtime_node, controls
+        setup_sig.params.push(AbiParam::new(ptr_type)); // compiled_node, runtime_params, controls
     }
     setup_sig.params.push(AbiParam::new(ptr_type)); // controls_len
     setup_sig.params.push(AbiParam::new(ptr_type)); // error_out
@@ -291,7 +320,7 @@ pub fn compile_graph_jit(
 
     let mut update_mod_sig = module.make_signature();
     for _ in 0..3 {
-        update_mod_sig.params.push(AbiParam::new(ptr_type)); // compiled_node, runtime_node, controls
+        update_mod_sig.params.push(AbiParam::new(ptr_type)); // compiled_node, runtime_params, controls
     }
     update_mod_sig.params.push(AbiParam::new(ptr_type)); // controls_len
     update_mod_sig.params.push(AbiParam::new(ptr_type)); // mod_values
@@ -343,24 +372,26 @@ pub fn compile_graph_jit(
         let ctx_ptr = fb.block_params(entry)[0];
         let mem = MemFlagsData::new();
 
-        // JitBlockContext field offsets (all pointer/u64/f64 sized on 64-bit)
-        let ptr_bytes = ptr_type.bytes() as i32;
-        let off_runtime_nodes = 0;
-        let off_runtime_params = ptr_bytes;
-        let off_inline_state = ptr_bytes * 2;
-        let off_compiled_nodes = ptr_bytes * 3;
-        let off_controls = ptr_bytes * 4;
-        let off_controls_len = ptr_bytes * 5;
-        let off_expressions = ptr_bytes * 6;
-        let off_input = ptr_bytes * 7;
-        let off_output = ptr_bytes * 8;
-        let off_error_out = ptr_bytes * 9;
-        let off_start_frame = ptr_bytes * 10;
-        let off_frames = off_start_frame + 8;
-        let off_rate = off_frames + ptr_bytes;
-        let off_settled = off_rate + 8;
+        // Compute JitBlockContext field offsets directly from #[repr(C)] layout
+        // so targets with alignment padding (e.g. 32-bit targets with 8-byte
+        // f64/u64 alignment) match the host ABI exactly.
+        let ptr_bytes = std::mem::size_of::<*const c_void>() as i32;
+        let off_runtime_states = JitBlockContext::OFF_RUNTIME_STATES as i32;
+        let off_runtime_params = JitBlockContext::OFF_RUNTIME_PARAMS as i32;
+        let off_inline_state = JitBlockContext::OFF_INLINE_STATE as i32;
+        let off_compiled_nodes = JitBlockContext::OFF_COMPILED_NODES as i32;
+        let off_controls = JitBlockContext::OFF_CONTROLS as i32;
+        let off_controls_len = JitBlockContext::OFF_CONTROLS_LEN as i32;
+        let off_expressions = JitBlockContext::OFF_EXPRESSIONS as i32;
+        let off_input = JitBlockContext::OFF_INPUT as i32;
+        let off_output = JitBlockContext::OFF_OUTPUT as i32;
+        let off_error_out = JitBlockContext::OFF_ERROR_OUT as i32;
+        let off_start_frame = JitBlockContext::OFF_START_FRAME as i32;
+        let off_frames = JitBlockContext::OFF_FRAMES as i32;
+        let off_rate = JitBlockContext::OFF_RATE as i32;
+        let off_settled = JitBlockContext::OFF_SETTLED as i32;
 
-        let runtime_nodes_ptr = fb.ins().load(ptr_type, mem, ctx_ptr, off_runtime_nodes);
+        let runtime_states_ptr = fb.ins().load(ptr_type, mem, ctx_ptr, off_runtime_states);
         let runtime_params_ptr = fb.ins().load(ptr_type, mem, ctx_ptr, off_runtime_params);
         let inline_state_ptr = fb.ins().load(ptr_type, mem, ctx_ptr, off_inline_state);
         let compiled_nodes_ptr = fb.ins().load(ptr_type, mem, ctx_ptr, off_compiled_nodes);
@@ -452,11 +483,15 @@ pub fn compile_graph_jit(
 
             fb.switch_to_block(load_in_blk);
             fb.seal_block(load_in_blk);
-            let sixteen = fb.ins().iconst(ptr_type, 16);
-            let in_off = fb.ins().imul(offset, sixteen);
+            let frame_pair_stride = fb
+                .ins()
+                .iconst(ptr_type, std::mem::size_of::<[f64; 2]>() as i64);
+            let in_off = fb.ins().imul(offset, frame_pair_stride);
             let in_elem = fb.ins().iadd(input_ptr, in_off);
             let loaded_in_l = fb.ins().load(F64, mem, in_elem, 0);
-            let loaded_in_r = fb.ins().load(F64, mem, in_elem, 8);
+            let loaded_in_r = fb
+                .ins()
+                .load(F64, mem, in_elem, std::mem::size_of::<f64>() as i32);
             fb.ins()
                 .jump(after_in_blk, &[loaded_in_l.into(), loaded_in_r.into()]);
 
@@ -470,13 +505,21 @@ pub fn compile_graph_jit(
             let ext_in_l = fb.block_params(after_in_blk)[0];
             let ext_in_r = fb.block_params(after_in_blk)[1];
 
-            // Load expressions[offset] (24 bytes per JitExpressionInput)
-            let twenty_four = fb.ins().iconst(ptr_type, 24);
-            let expr_off = fb.ins().imul(offset, twenty_four);
+            // Load expressions[offset] using JitExpressionInput's #[repr(C)] layout.
+            let expr_stride = fb
+                .ins()
+                .iconst(ptr_type, std::mem::size_of::<JitExpressionInput>() as i64);
+            let expr_off = fb.ins().imul(offset, expr_stride);
             let expr_elem = fb.ins().iadd(expressions_ptr, expr_off);
-            let pitch_hz = fb.ins().load(F64, mem, expr_elem, 0);
-            let timbre = fb.ins().load(F64, mem, expr_elem, 8);
-            let pressure = fb.ins().load(F64, mem, expr_elem, 16);
+            let pitch_hz =
+                fb.ins()
+                    .load(F64, mem, expr_elem, JitExpressionInput::OFF_PITCH_HZ as i32);
+            let timbre = fb
+                .ins()
+                .load(F64, mem, expr_elem, JitExpressionInput::OFF_TIMBRE as i32);
+            let pressure =
+                fb.ins()
+                    .load(F64, mem, expr_elem, JitExpressionInput::OFF_PRESSURE as i32);
 
             let offset_i64 = if ptr_type == I64 {
                 offset
@@ -489,7 +532,6 @@ pub fn compile_graph_jit(
                 let node = &spec.nodes[node_idx];
                 let byte_off = (node_idx * ptr_bytes as usize) as i32;
                 let compiled_node = fb.ins().load(ptr_type, mem, compiled_nodes_ptr, byte_off);
-                let runtime_node = fb.ins().load(ptr_type, mem, runtime_nodes_ptr, byte_off);
 
                 // Frame-0 peeled static parameter setup in exact topological order.
                 if peel_static_setup && !node.has_sample_modulations {
@@ -506,13 +548,14 @@ pub fn compile_graph_jit(
 
                     fb.switch_to_block(do_setup_blk);
                     fb.seal_block(do_setup_blk);
+                    let params_ptr = fb.ins().load(ptr_type, mem, runtime_params_ptr, byte_off);
                     let setup_callee = fb.ins().iconst(ptr_type, node.setup_static_fn as i64);
                     let setup_call = fb.ins().call_indirect(
                         setup_sig_ref,
                         setup_callee,
                         &[
                             compiled_node,
-                            runtime_node,
+                            params_ptr,
                             controls_ptr,
                             controls_len,
                             error_out,
@@ -1386,14 +1429,19 @@ pub fn compile_graph_jit(
                         node_r[node_idx] = out_lr[1];
                     }
                     JitNodeKind::Helper => {
-                        // Direct call to node's specialized `eval_fn`
+                        // Direct call to node's specialized `eval_fn` with disjoint state/params pointers
+                        let runtime_state =
+                            fb.ins().load(ptr_type, mem, runtime_states_ptr, byte_off);
+                        let runtime_params =
+                            fb.ins().load(ptr_type, mem, runtime_params_ptr, byte_off);
                         let eval_callee = fb.ins().iconst(ptr_type, node.eval_fn as i64);
                         let call = fb.ins().call_indirect(
                             eval_sig_ref,
                             eval_callee,
                             &[
                                 compiled_node,
-                                runtime_node,
+                                runtime_state,
+                                runtime_params,
                                 frame,
                                 rate,
                                 pitch_hz,
@@ -1430,11 +1478,18 @@ pub fn compile_graph_jit(
             }
 
             // Write graph output to output_ptr[offset]
-            let sixteen = fb.ins().iconst(ptr_type, 16);
-            let out_off = fb.ins().imul(offset, sixteen);
+            let frame_pair_stride = fb
+                .ins()
+                .iconst(ptr_type, std::mem::size_of::<[f64; 2]>() as i64);
+            let out_off = fb.ins().imul(offset, frame_pair_stride);
             let out_elem = fb.ins().iadd(output_ptr, out_off);
             fb.ins().store(mem, node_l[spec.output_node], out_elem, 0);
-            fb.ins().store(mem, node_r[spec.output_node], out_elem, 8);
+            fb.ins().store(
+                mem,
+                node_r[spec.output_node],
+                out_elem,
+                std::mem::size_of::<f64>() as i32,
+            );
         };
 
         // Frame 0 (peeled)
@@ -1506,7 +1561,7 @@ mod tests {
     }
     unsafe extern "C" fn dummy_setup(
         _compiled: *const c_void,
-        _runtime: *mut c_void,
+        _params: *mut f64,
         _controls: *const f64,
         _controls_len: usize,
         _err: *mut c_void,
@@ -1515,7 +1570,8 @@ mod tests {
     }
     unsafe extern "C" fn dummy_eval(
         _compiled: *const c_void,
-        _runtime: *mut c_void,
+        _state: *mut c_void,
+        _params: *const f64,
         frame: u64,
         _rate: f64,
         _pitch: f64,
@@ -1532,6 +1588,200 @@ mod tests {
             *out_r = in_r - frame as f64;
         }
         0
+    }
+
+    #[test]
+    fn jit_block_context_and_expression_layout_invariants() {
+        use std::mem::{align_of, offset_of, size_of, MaybeUninit};
+
+        const fn align_up(offset: usize, align: usize) -> usize {
+            (offset + align - 1) & !(align - 1)
+        }
+
+        // Verify constants match std::mem::offset_of! and actual C-layout addresses.
+        let uninit = MaybeUninit::<JitBlockContext>::uninit();
+        let base = uninit.as_ptr().cast::<u8>() as usize;
+        let ptr = uninit.as_ptr();
+        let actual_offset = |field_ptr: *const u8| field_ptr as usize - base;
+
+        let fields: [(&str, usize, usize, usize, usize); 14] = [
+            (
+                "runtime_states_ptr",
+                JitBlockContext::OFF_RUNTIME_STATES,
+                offset_of!(JitBlockContext, runtime_states_ptr),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).runtime_states_ptr) }.cast()),
+                size_of::<*const *mut c_void>(),
+            ),
+            (
+                "runtime_params_ptr",
+                JitBlockContext::OFF_RUNTIME_PARAMS,
+                offset_of!(JitBlockContext, runtime_params_ptr),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).runtime_params_ptr) }.cast()),
+                size_of::<*const *mut f64>(),
+            ),
+            (
+                "inline_state_ptr",
+                JitBlockContext::OFF_INLINE_STATE,
+                offset_of!(JitBlockContext, inline_state_ptr),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).inline_state_ptr) }.cast()),
+                size_of::<*mut u64>(),
+            ),
+            (
+                "compiled_nodes_ptr",
+                JitBlockContext::OFF_COMPILED_NODES,
+                offset_of!(JitBlockContext, compiled_nodes_ptr),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).compiled_nodes_ptr) }.cast()),
+                size_of::<*const *const c_void>(),
+            ),
+            (
+                "controls_ptr",
+                JitBlockContext::OFF_CONTROLS,
+                offset_of!(JitBlockContext, controls_ptr),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).controls_ptr) }.cast()),
+                size_of::<*const f64>(),
+            ),
+            (
+                "controls_len",
+                JitBlockContext::OFF_CONTROLS_LEN,
+                offset_of!(JitBlockContext, controls_len),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).controls_len) }.cast()),
+                size_of::<usize>(),
+            ),
+            (
+                "expressions_ptr",
+                JitBlockContext::OFF_EXPRESSIONS,
+                offset_of!(JitBlockContext, expressions_ptr),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).expressions_ptr) }.cast()),
+                size_of::<*const JitExpressionInput>(),
+            ),
+            (
+                "input_ptr",
+                JitBlockContext::OFF_INPUT,
+                offset_of!(JitBlockContext, input_ptr),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).input_ptr) }.cast()),
+                size_of::<*const [f64; 2]>(),
+            ),
+            (
+                "output_ptr",
+                JitBlockContext::OFF_OUTPUT,
+                offset_of!(JitBlockContext, output_ptr),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).output_ptr) }.cast()),
+                size_of::<*mut [f64; 2]>(),
+            ),
+            (
+                "error_out",
+                JitBlockContext::OFF_ERROR_OUT,
+                offset_of!(JitBlockContext, error_out),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).error_out) }.cast()),
+                size_of::<*mut c_void>(),
+            ),
+            (
+                "start_frame",
+                JitBlockContext::OFF_START_FRAME,
+                offset_of!(JitBlockContext, start_frame),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).start_frame) }.cast()),
+                size_of::<u64>(),
+            ),
+            (
+                "frames",
+                JitBlockContext::OFF_FRAMES,
+                offset_of!(JitBlockContext, frames),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).frames) }.cast()),
+                size_of::<usize>(),
+            ),
+            (
+                "rate",
+                JitBlockContext::OFF_RATE,
+                offset_of!(JitBlockContext, rate),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).rate) }.cast()),
+                size_of::<f64>(),
+            ),
+            (
+                "settled",
+                JitBlockContext::OFF_SETTLED,
+                offset_of!(JitBlockContext, settled),
+                actual_offset(unsafe { std::ptr::addr_of!((*ptr).settled) }.cast()),
+                size_of::<u8>(),
+            ),
+        ];
+
+        let aligns = [
+            align_of::<*const *mut c_void>(),
+            align_of::<*const *mut f64>(),
+            align_of::<*mut u64>(),
+            align_of::<*const *const c_void>(),
+            align_of::<*const f64>(),
+            align_of::<usize>(),
+            align_of::<*const JitExpressionInput>(),
+            align_of::<*const [f64; 2]>(),
+            align_of::<*mut [f64; 2]>(),
+            align_of::<*mut c_void>(),
+            align_of::<u64>(),
+            align_of::<usize>(),
+            align_of::<f64>(),
+            align_of::<u8>(),
+        ];
+
+        let mut expected_cursor = 0usize;
+        for ((name, const_off, macro_off, addr_off, size), align) in fields.into_iter().zip(aligns)
+        {
+            expected_cursor = align_up(expected_cursor, align);
+            assert_eq!(const_off, macro_off, "{name}: const vs offset_of!");
+            assert_eq!(const_off, addr_off, "{name}: const vs addr_of!");
+            assert_eq!(
+                const_off, expected_cursor,
+                "{name}: expected C-ABI aligned offset"
+            );
+            assert_eq!(
+                const_off % align,
+                0,
+                "{name}: offset must satisfy alignment"
+            );
+            assert!(
+                const_off <= i32::MAX as usize,
+                "{name}: offset must fit in Cranelift i32 immediate"
+            );
+            expected_cursor += size;
+        }
+        assert_eq!(
+            align_up(expected_cursor, align_of::<JitBlockContext>()),
+            size_of::<JitBlockContext>()
+        );
+
+        // Specifically verify `frames -> rate` padding rule on both 32-bit and 64-bit ABIs.
+        assert_eq!(
+            JitBlockContext::OFF_RATE,
+            align_up(
+                JitBlockContext::OFF_FRAMES + size_of::<usize>(),
+                align_of::<f64>()
+            )
+        );
+        assert_eq!(
+            JitBlockContext::OFF_SETTLED,
+            JitBlockContext::OFF_RATE + size_of::<f64>()
+        );
+
+        // Verify JitExpressionInput layout matches [f64; 3] (used by voice.rs cast).
+        assert_eq!(size_of::<JitExpressionInput>(), size_of::<[f64; 3]>());
+        assert_eq!(align_of::<JitExpressionInput>(), align_of::<[f64; 3]>());
+        assert_eq!(JitExpressionInput::OFF_PITCH_HZ, 0);
+        assert_eq!(JitExpressionInput::OFF_TIMBRE, size_of::<f64>());
+        assert_eq!(JitExpressionInput::OFF_PRESSURE, 2 * size_of::<f64>());
+        let expr_uninit = MaybeUninit::<JitExpressionInput>::uninit();
+        let expr_base = expr_uninit.as_ptr().cast::<u8>() as usize;
+        let expr_ptr = expr_uninit.as_ptr();
+        assert_eq!(
+            unsafe { std::ptr::addr_of!((*expr_ptr).pitch_hz) }.cast::<u8>() as usize - expr_base,
+            JitExpressionInput::OFF_PITCH_HZ
+        );
+        assert_eq!(
+            unsafe { std::ptr::addr_of!((*expr_ptr).timbre) }.cast::<u8>() as usize - expr_base,
+            JitExpressionInput::OFF_TIMBRE
+        );
+        assert_eq!(
+            unsafe { std::ptr::addr_of!((*expr_ptr).pressure) }.cast::<u8>() as usize - expr_base,
+            JitExpressionInput::OFF_PRESSURE
+        );
     }
 
     #[test]
@@ -1567,14 +1817,14 @@ mod tests {
         };
         let compiled =
             compile_graph_jit(&spec, errors).expect("Cranelift JIT should compile on this host");
-        let mut rt = std::ptr::null_mut();
+        let mut rs = std::ptr::null_mut();
         let mut rp = std::ptr::null_mut();
         let mut cp = std::ptr::null();
         let exprs = [JitExpressionInput::default(); 4];
         let inputs = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]];
         let mut outputs = [[0.0; 2]; 4];
         let mut ctx = JitBlockContext {
-            runtime_nodes_ptr: &mut rt,
+            runtime_states_ptr: &mut rs,
             runtime_params_ptr: &mut rp,
             inline_state_ptr: std::ptr::null_mut(),
             compiled_nodes_ptr: &mut cp,
@@ -1595,5 +1845,160 @@ mod tests {
             outputs,
             [[11.0, -8.0], [14.0, -7.0], [17.0, -6.0], [20.0, -5.0]]
         );
+    }
+
+    #[test]
+    fn jit_static_setup_and_modulated_helper_use_disjoint_state_and_params() {
+        unsafe extern "C" fn setup_gain_param(
+            _compiled: *const c_void,
+            params: *mut f64,
+            controls: *const f64,
+            controls_len: usize,
+            _err: *mut c_void,
+        ) -> u8 {
+            assert_eq!(controls_len, 1);
+            let gain = unsafe { *controls };
+            let slice = unsafe { std::slice::from_raw_parts_mut(params, 1) };
+            slice[0] = gain;
+            0
+        }
+
+        unsafe extern "C" fn eval_state_and_params(
+            _compiled: *const c_void,
+            state: *mut c_void,
+            params: *const f64,
+            _frame: u64,
+            rate: f64,
+            pitch: f64,
+            timbre: f64,
+            pressure: f64,
+            in_l: f64,
+            _in_r: f64,
+            out_l: *mut f64,
+            out_r: *mut f64,
+            _err: *mut c_void,
+        ) -> u8 {
+            assert_eq!(rate, 48_000.0);
+            let counter = unsafe { &mut *state.cast::<u64>() };
+            *counter += 1;
+            let param_slice = unsafe { std::slice::from_raw_parts(params, 1) };
+            unsafe {
+                *out_l = in_l + param_slice[0] + (*counter as f64);
+                *out_r = pitch + timbre * 10.0 + pressure * 100.0;
+            }
+            0
+        }
+
+        let spec = JitGraphSpec {
+            order: vec![0, 1],
+            nodes: vec![
+                // Node 0: inline Gain whose static param is initialized by setup_static_fn
+                // at frame 0 when settled == 0, then read by Cranelift for every frame.
+                JitNodeSpec {
+                    kind: JitNodeKind::Gain { channels: 1 },
+                    has_sample_modulations: false,
+                    reads_input_later: false,
+                    incoming: vec![JitSource::Input],
+                    mod_sources: vec![],
+                    base_params: vec![0.0],
+                    sample_controls: vec![],
+                    sample_mods: vec![],
+                    bounds: vec![],
+                    inline_state_offset: 0,
+                    eval_fn: dummy_eval as *const () as usize,
+                    setup_static_fn: setup_gain_param as *const () as usize,
+                },
+                // Node 1: modulated Helper whose params are written by Cranelift each frame
+                // and read alongside disjoint mutable state in eval_state_and_params.
+                JitNodeSpec {
+                    kind: JitNodeKind::Helper,
+                    has_sample_modulations: true,
+                    reads_input_later: false,
+                    incoming: vec![JitSource::Node(0)],
+                    mod_sources: vec![JitSource::Node(0)],
+                    base_params: vec![10.0],
+                    sample_controls: vec![],
+                    sample_mods: vec![JitModSpec {
+                        mod_index: 0,
+                        parameter: 0,
+                        source: JitSource::Node(0),
+                        depth: 0.5,
+                    }],
+                    bounds: vec![],
+                    inline_state_offset: 0,
+                    eval_fn: eval_state_and_params as *const () as usize,
+                    setup_static_fn: dummy_setup as *const () as usize,
+                },
+            ],
+            output_node: 1,
+            inline_state_words: 0,
+        };
+        let errors = JitErrorCallbacks {
+            nonfinite_incoming: dummy_nonfinite,
+            nonfinite_output: dummy_nonfinite,
+            mod_product_nonfinite: dummy_indexed,
+            mod_sum_nonfinite: dummy_indexed,
+            param_out_of_range: dummy_indexed,
+            onepole_invalid: dummy_nonfinite,
+            svf_cutoff_invalid: dummy_svf,
+            svf_q_invalid: dummy_svf,
+        };
+        let compiled =
+            compile_graph_jit(&spec, errors).expect("Cranelift JIT should compile on this host");
+
+        let mut node0_params = vec![0.0];
+        let mut node1_params = vec![0.0];
+        let mut node1_state: u64 = 0;
+        let state_ptrs = [
+            std::ptr::null_mut(),
+            std::ptr::from_mut(&mut node1_state).cast::<c_void>(),
+        ];
+        let params_ptrs = [node0_params.as_mut_ptr(), node1_params.as_mut_ptr()];
+        let compiled_ptrs = [std::ptr::null(); 2];
+        let controls = [2.0_f64];
+        let exprs = [
+            JitExpressionInput {
+                pitch_hz: 1.0,
+                timbre: 0.2,
+                pressure: 0.3,
+            },
+            JitExpressionInput {
+                pitch_hz: 2.0,
+                timbre: 0.4,
+                pressure: 0.5,
+            },
+            JitExpressionInput {
+                pitch_hz: 3.0,
+                timbre: 0.6,
+                pressure: 0.7,
+            },
+        ];
+        let inputs = [[1.0, 0.0], [2.0, 0.0], [4.0, 0.0]];
+        let mut outputs = [[0.0; 2]; 3];
+        let mut ctx = JitBlockContext {
+            runtime_states_ptr: state_ptrs.as_ptr(),
+            runtime_params_ptr: params_ptrs.as_ptr(),
+            inline_state_ptr: std::ptr::null_mut(),
+            compiled_nodes_ptr: compiled_ptrs.as_ptr(),
+            controls_ptr: controls.as_ptr(),
+            controls_len: controls.len(),
+            expressions_ptr: exprs.as_ptr(),
+            input_ptr: inputs.as_ptr(),
+            output_ptr: outputs.as_mut_ptr(),
+            error_out: std::ptr::null_mut(),
+            start_frame: 0,
+            frames: 3,
+            rate: 48_000.0,
+            settled: 0,
+        };
+        let done = unsafe { compiled.call(&mut ctx) };
+        assert_eq!(done, 3);
+        assert_eq!(node1_state, 3);
+        assert_eq!(node0_params, vec![2.0]);
+        assert_eq!(node1_params, vec![14.0]);
+        // Frame 0: in=1 -> node0=2 -> mod param=10+1=11 -> out_l=2+11+1=14, out_r=1+2+30=33
+        // Frame 1: in=2 -> node0=4 -> mod param=10+2=12 -> out_l=4+12+2=18, out_r=2+4+50=56
+        // Frame 2: in=4 -> node0=8 -> mod param=10+4=14 -> out_l=8+14+3=25, out_r=3+6+70=79
+        assert_eq!(outputs, [[14.0, 33.0], [18.0, 56.0], [25.0, 79.0]]);
     }
 }

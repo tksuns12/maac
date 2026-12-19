@@ -3354,17 +3354,23 @@ mod jit_bridge {
         };
         pack_inline_state(graph, nodes, inline_buf);
 
-        let mut runtime_ptrs = [std::ptr::null_mut::<c_void>(); MAX_GRAPH_NODES];
+        assert_eq!(nodes.len(), graph.nodes.len());
+        assert!(nodes.len() <= MAX_GRAPH_NODES);
+        // Split each RuntimeNode into disjoint pointers to `state` and the
+        // heap parameter buffer `params` so JIT callbacks never reconstruct
+        // `&mut RuntimeNode` while `params_ptrs` remain live for Cranelift.
+        let mut state_ptrs = [std::ptr::null_mut::<c_void>(); MAX_GRAPH_NODES];
         let mut params_ptrs = [std::ptr::null_mut::<f64>(); MAX_GRAPH_NODES];
         let mut compiled_ptrs = [std::ptr::null::<c_void>(); MAX_GRAPH_NODES];
         for (i, (rt, comp)) in nodes.iter_mut().zip(graph.nodes.iter()).enumerate() {
+            assert_eq!(rt.params.len(), comp.base_params.len());
+            state_ptrs[i] = std::ptr::from_mut(&mut rt.state).cast::<c_void>();
             params_ptrs[i] = rt.params.as_mut_ptr();
-            runtime_ptrs[i] = (rt as *mut RuntimeNode).cast::<c_void>();
-            compiled_ptrs[i] = (comp as *const CompiledNode).cast::<c_void>();
+            compiled_ptrs[i] = std::ptr::from_ref(comp).cast::<c_void>();
         }
         let mut error_out: Option<RenderError> = None;
         let mut ctx = JitBlockContext {
-            runtime_nodes_ptr: runtime_ptrs.as_ptr(),
+            runtime_states_ptr: state_ptrs.as_ptr(),
             runtime_params_ptr: params_ptrs.as_ptr(),
             inline_state_ptr: inline_buf.as_mut_ptr(),
             compiled_nodes_ptr: compiled_ptrs.as_ptr(),
@@ -3373,7 +3379,7 @@ mod jit_bridge {
             expressions_ptr: expressions.as_ptr().cast::<JitExpressionInput>(),
             input_ptr: input.map_or(std::ptr::null(), |s| s.as_ptr()),
             output_ptr: output.as_mut_ptr(),
-            error_out: (&mut error_out as *mut Option<RenderError>).cast::<c_void>(),
+            error_out: std::ptr::from_mut(&mut error_out).cast::<c_void>(),
             start_frame: start,
             frames,
             rate,
@@ -3519,26 +3525,25 @@ mod jit_bridge {
 
     unsafe extern "C" fn jit_setup_static_node(
         compiled_node: *const c_void,
-        runtime_node: *mut c_void,
+        runtime_params: *mut f64,
         controls_ptr: *const f64,
         controls_len: usize,
         error_out: *mut c_void,
     ) -> u8 {
         let compiled = unsafe { &*compiled_node.cast::<CompiledNode>() };
-        let runtime = unsafe { &mut *runtime_node.cast::<RuntimeNode>() };
+        let params = if compiled.base_params.is_empty() {
+            &mut [][..]
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(runtime_params, compiled.base_params.len()) }
+        };
         let controls = if controls_len == 0 || controls_ptr.is_null() {
             &[][..]
         } else {
             unsafe { std::slice::from_raw_parts(controls_ptr, controls_len) }
         };
-        runtime.params.clone_from_slice(&compiled.base_params);
-        apply_controls(
-            compiled,
-            controls,
-            ParameterRate::Sample,
-            &mut runtime.params,
-        );
-        if let Err(failure) = validate_params(compiled, &runtime.params) {
+        params.clone_from_slice(&compiled.base_params);
+        apply_controls(compiled, controls, ParameterRate::Sample, params);
+        if let Err(failure) = validate_params(compiled, params) {
             let slot = unsafe { &mut *error_out.cast::<Option<RenderError>>() };
             *slot = Some(failure);
             1
@@ -3548,10 +3553,11 @@ mod jit_bridge {
     }
 
     macro_rules! def_eval_fn {
-        ($name:ident, |$compiled:ident, $runtime:ident, $frame:ident, $rate:ident, $pitch:ident, $timbre:ident, $pressure:ident, $in_l:ident, $in_r:ident| $body:block) => {
+        ($name:ident, |$compiled:ident, $state:ident, $params:ident, $frame:ident, $rate:ident, $pitch:ident, $timbre:ident, $pressure:ident, $in_l:ident, $in_r:ident| $body:block) => {
             unsafe extern "C" fn $name(
                 compiled_node: *const c_void,
-                runtime_node: *mut c_void,
+                runtime_state: *mut c_void,
+                runtime_params: *const f64,
                 $frame: u64,
                 $rate: f64,
                 $pitch: f64,
@@ -3564,7 +3570,14 @@ mod jit_bridge {
                 error_out: *mut c_void,
             ) -> u8 {
                 let $compiled = unsafe { &*compiled_node.cast::<CompiledNode>() };
-                let $runtime = unsafe { &mut *runtime_node.cast::<RuntimeNode>() };
+                let $state = unsafe { &mut *runtime_state.cast::<ProcessorState>() };
+                let $params = if $compiled.base_params.is_empty() {
+                    &[][..]
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(runtime_params, $compiled.base_params.len())
+                    }
+                };
                 #[allow(unused_mut)]
                 let mut eval_inner = || -> Result<[f64; 2]> { $body };
                 let res = eval_inner();
@@ -3575,13 +3588,13 @@ mod jit_bridge {
 
     def_eval_fn!(
         jit_eval_oscillator,
-        |compiled, runtime, _frame, rate, pitch_hz, _timbre, _pressure, _in_l, _in_r| {
-            if let ProcessorState::Oscillator(osc) = &mut runtime.state {
-                let frequency = pitch_hz * runtime.params[slot::OSCILLATOR_RATIO]
-                    + runtime.params[slot::OSCILLATOR_FREQUENCY];
+        |compiled, state, params, _frame, rate, pitch_hz, _timbre, _pressure, _in_l, _in_r| {
+            if let ProcessorState::Oscillator(osc) = state {
+                let frequency =
+                    pitch_hz * params[slot::OSCILLATOR_RATIO] + params[slot::OSCILLATOR_FREQUENCY];
                 validate_frequency(frequency)?;
                 Ok([
-                    osc.sample(frequency, rate)? * runtime.params[slot::OSCILLATOR_LEVEL],
+                    osc.sample(frequency, rate)? * params[slot::OSCILLATOR_LEVEL],
                     0.0,
                 ])
             } else {
@@ -3594,7 +3607,8 @@ mod jit_bridge {
     );
 
     def_eval_fn!(jit_eval_lfo, |compiled,
-                                runtime,
+                                state,
+                                params,
                                 _frame,
                                 rate,
                                 _pitch,
@@ -3602,10 +3616,9 @@ mod jit_bridge {
                                 _pressure,
                                 _in_l,
                                 _in_r| {
-        if let ProcessorState::Lfo(osc) = &mut runtime.state {
+        if let ProcessorState::Lfo(osc) = state {
             Ok([
-                osc.sample(runtime.params[slot::LFO_FREQUENCY], rate)?
-                    * runtime.params[slot::LFO_LEVEL],
+                osc.sample(params[slot::LFO_FREQUENCY], rate)? * params[slot::LFO_LEVEL],
                 0.0,
             ])
         } else {
@@ -3617,7 +3630,8 @@ mod jit_bridge {
     });
 
     def_eval_fn!(jit_eval_adsr, |compiled,
-                                 runtime,
+                                 state,
+                                 _params,
                                  frame,
                                  rate,
                                  _pitch,
@@ -3625,7 +3639,7 @@ mod jit_bridge {
                                  _pressure,
                                  _in_l,
                                  _in_r| {
-        if let ProcessorState::Adsr(env) = &runtime.state {
+        if let ProcessorState::Adsr(env) = state {
             Ok([env.value(frame, rate)?, 0.0])
         } else {
             Err(RenderError::RenderState(format!(
@@ -3636,7 +3650,8 @@ mod jit_bridge {
     });
 
     def_eval_fn!(jit_eval_drive, |compiled,
-                                  runtime,
+                                  state,
+                                  params,
                                   _frame,
                                   _rate,
                                   _pitch,
@@ -3645,11 +3660,9 @@ mod jit_bridge {
                                   in_l,
                                   in_r| {
         if let (ProcessorCode::Drive(channels), ProcessorState::Drive(states)) =
-            (&compiled.processor, &mut runtime.state)
+            (&compiled.processor, state)
         {
-            if runtime.params[slot::DRIVE_REFERENCE] > 0.0
-                && runtime.params[slot::DRIVE_DRIVE] == 0.0
-            {
+            if params[slot::DRIVE_REFERENCE] > 0.0 && params[slot::DRIVE_DRIVE] == 0.0 {
                 return Err(RenderError::Nonfinite(format!(
                     "drive node {} needs a positive drive when reference is set",
                     compiled.id
@@ -3660,10 +3673,10 @@ mod jit_bridge {
             for ch in 0..*channels {
                 let (value, after) = states[ch].sample(
                     audio_input[ch],
-                    runtime.params[slot::DRIVE_DRIVE],
-                    runtime.params[slot::DRIVE_BIAS],
-                    runtime.params[slot::DRIVE_LEVEL],
-                    runtime.params[slot::DRIVE_REFERENCE],
+                    params[slot::DRIVE_DRIVE],
+                    params[slot::DRIVE_BIAS],
+                    params[slot::DRIVE_LEVEL],
+                    params[slot::DRIVE_REFERENCE],
                 );
                 out[ch] = value;
                 states[ch] = after;
@@ -3679,19 +3692,16 @@ mod jit_bridge {
 
     def_eval_fn!(
         jit_eval_wavetable,
-        |compiled, runtime, _frame, rate, pitch_hz, _timbre, _pressure, _in_l, _in_r| {
+        |compiled, state, params, _frame, rate, pitch_hz, _timbre, _pressure, _in_l, _in_r| {
             if let (ProcessorCode::Wavetable(table), ProcessorState::Wavetable { phase }) =
-                (&compiled.processor, &mut runtime.state)
+                (&compiled.processor, state)
             {
-                let frequency = pitch_hz * runtime.params[slot::WAVETABLE_RATIO]
-                    + runtime.params[slot::WAVETABLE_FREQUENCY];
+                let frequency =
+                    pitch_hz * params[slot::WAVETABLE_RATIO] + params[slot::WAVETABLE_FREQUENCY];
                 validate_frequency(frequency)?;
-                let out = table.sample(
-                    *phase,
-                    runtime.params[slot::WAVETABLE_POSITION],
-                    frequency,
-                    rate,
-                )? * runtime.params[slot::WAVETABLE_LEVEL];
+                let out =
+                    table.sample(*phase, params[slot::WAVETABLE_POSITION], frequency, rate)?
+                        * params[slot::WAVETABLE_LEVEL];
                 *phase = (*phase + frequency / rate).rem_euclid(1.0);
                 Ok([out, 0.0])
             } else {
@@ -3704,7 +3714,8 @@ mod jit_bridge {
     );
 
     def_eval_fn!(jit_eval_pluck, |compiled,
-                                  runtime,
+                                  state,
+                                  params,
                                   _frame,
                                   _rate,
                                   pitch_hz,
@@ -3712,14 +3723,14 @@ mod jit_bridge {
                                   _pressure,
                                   _in_l,
                                   _in_r| {
-        if let ProcessorState::Pluck(pluck) = &mut runtime.state {
+        if let ProcessorState::Pluck(pluck) = state {
             Ok([
                 pluck.sample(
-                    pitch_hz * runtime.params[slot::PLUCK_RATIO],
-                    runtime.params[slot::PLUCK_DECAY],
-                    runtime.params[slot::PLUCK_DAMPING],
-                    runtime.params[slot::PLUCK_LEVEL],
-                    runtime.params[slot::PLUCK_PICKUP],
+                    pitch_hz * params[slot::PLUCK_RATIO],
+                    params[slot::PLUCK_DECAY],
+                    params[slot::PLUCK_DAMPING],
+                    params[slot::PLUCK_LEVEL],
+                    params[slot::PLUCK_PICKUP],
                 )?,
                 0.0,
             ])
@@ -3732,7 +3743,8 @@ mod jit_bridge {
     });
 
     def_eval_fn!(jit_eval_modal, |compiled,
-                                  runtime,
+                                  state,
+                                  params,
                                   _frame,
                                   _rate,
                                   pitch_hz,
@@ -3740,19 +3752,16 @@ mod jit_bridge {
                                   _pressure,
                                   in_l,
                                   _in_r| {
-        if let ProcessorState::Modal(bank) = &mut runtime.state {
+        if let ProcessorState::Modal(bank) = state {
             let shape = crate::modal::ModalShape {
-                frequency_hz: pitch_hz * runtime.params[slot::MODAL_RATIO],
-                stretch: runtime.params[slot::MODAL_STRETCH],
-                decay: runtime.params[slot::MODAL_DECAY],
-                damping: runtime.params[slot::MODAL_DAMPING],
-                position: runtime.params[slot::MODAL_POSITION],
-                detune_cents: runtime.params[slot::MODAL_DETUNE],
+                frequency_hz: pitch_hz * params[slot::MODAL_RATIO],
+                stretch: params[slot::MODAL_STRETCH],
+                decay: params[slot::MODAL_DECAY],
+                damping: params[slot::MODAL_DAMPING],
+                position: params[slot::MODAL_POSITION],
+                detune_cents: params[slot::MODAL_DETUNE],
             };
-            Ok([
-                bank.sample(&shape, runtime.params[slot::MODAL_LEVEL], in_l)?,
-                0.0,
-            ])
+            Ok([bank.sample(&shape, params[slot::MODAL_LEVEL], in_l)?, 0.0])
         } else {
             Err(RenderError::RenderState(format!(
                 "instrument graph node {} has mismatched compiled state",
@@ -3762,7 +3771,8 @@ mod jit_bridge {
     });
 
     def_eval_fn!(jit_eval_bow, |compiled,
-                                runtime,
+                                state,
+                                params,
                                 frame,
                                 _rate,
                                 pitch_hz,
@@ -3770,21 +3780,21 @@ mod jit_bridge {
                                 _pressure,
                                 _in_l,
                                 _in_r| {
-        if let ProcessorState::Bow(bow) = &mut runtime.state {
-            let params = crate::bow::BowParams {
-                ratio: runtime.params[slot::BOW_RATIO],
-                dynamics: runtime.params[slot::BOW_DYNAMICS],
-                position: runtime.params[slot::BOW_POSITION],
-                vibrato: runtime.params[slot::BOW_VIBRATO],
-                rate: runtime.params[slot::BOW_RATE],
-                attack: runtime.params[slot::BOW_ATTACK],
-                timing: runtime.params[slot::BOW_TIMING],
-                spread: runtime.params[slot::BOW_SPREAD],
-                width: runtime.params[slot::BOW_WIDTH],
-                pan: runtime.params[slot::BOW_PAN],
-                level: runtime.params[slot::BOW_LEVEL],
+        if let ProcessorState::Bow(bow) = state {
+            let bow_params = crate::bow::BowParams {
+                ratio: params[slot::BOW_RATIO],
+                dynamics: params[slot::BOW_DYNAMICS],
+                position: params[slot::BOW_POSITION],
+                vibrato: params[slot::BOW_VIBRATO],
+                rate: params[slot::BOW_RATE],
+                attack: params[slot::BOW_ATTACK],
+                timing: params[slot::BOW_TIMING],
+                spread: params[slot::BOW_SPREAD],
+                width: params[slot::BOW_WIDTH],
+                pan: params[slot::BOW_PAN],
+                level: params[slot::BOW_LEVEL],
             };
-            bow.sample(frame, &params, pitch_hz)
+            bow.sample(frame, &bow_params, pitch_hz)
         } else {
             Err(RenderError::RenderState(format!(
                 "instrument graph node {} has mismatched compiled state",
@@ -3794,7 +3804,8 @@ mod jit_bridge {
     });
 
     def_eval_fn!(jit_eval_sample, |compiled,
-                                   runtime,
+                                   state,
+                                   params,
                                    _frame,
                                    rate,
                                    pitch_hz,
@@ -3804,8 +3815,8 @@ mod jit_bridge {
                                    _in_r| {
         process_graph_node(
             compiled,
-            &mut runtime.state,
-            &runtime.params,
+            state,
+            params,
             0,
             rate,
             pitch_hz,
@@ -3818,11 +3829,11 @@ mod jit_bridge {
 
     def_eval_fn!(
         jit_eval_fallback,
-        |compiled, runtime, frame, rate, pitch_hz, timbre, pressure, in_l, in_r| {
+        |compiled, state, params, frame, rate, pitch_hz, timbre, pressure, in_l, in_r| {
             process_graph_node(
                 compiled,
-                &mut runtime.state,
-                &runtime.params,
+                state,
+                params,
                 frame,
                 rate,
                 pitch_hz,

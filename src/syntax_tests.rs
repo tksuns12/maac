@@ -172,6 +172,64 @@ fn deeply_nested_objects_fail_with_a_bounded_diagnostic() {
 }
 
 #[test]
+fn deeply_nested_records_fail_with_a_bounded_diagnostic() {
+    let nested_record = |levels: usize| {
+        let mut source = String::from("maac 1; project p { a = ");
+        for _ in 0..levels {
+            source.push_str("{ a = ");
+        }
+        source.push('1');
+        for _ in 0..levels {
+            source.push_str("; }");
+        }
+        source.push_str("; }");
+        source
+    };
+
+    // Exactly MAX_NESTING_DEPTH (64) record levels stay within the limit.
+    parse(&nested_record(64)).expect("64 nested records should fit within max_nesting_depth");
+
+    // 65 and 80 nested records exceed max_nesting_depth without overflowing the stack.
+    for depth in [65, 80] {
+        let diagnostics = parse(&nested_record(depth)).unwrap_err();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::ResourceLimit),
+            "expected ResourceLimit diagnostic for {depth}-deep nested records, got {diagnostics:?}"
+        );
+    }
+
+    // Unclosed 80-deep nested records also fail cleanly without overflowing the stack.
+    let unclosed = format!("maac 1; project p {{ a = {}", "{ a = ".repeat(80));
+    let diagnostics = parse(&unclosed).unwrap_err();
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.code == DiagnosticCode::ResourceLimit));
+
+    // Tuples and constructor calls also enforce max_nesting_depth.
+    let nested_tuples = format!(
+        "maac 1; project p {{ a = {}1{}; }}",
+        "(".repeat(80),
+        ", 0)".repeat(80)
+    );
+    let diagnostics = parse(&nested_tuples).unwrap_err();
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.code == DiagnosticCode::ResourceLimit));
+
+    let nested_calls = format!(
+        "maac 1; project p {{ a = {}1{}; }}",
+        "f(".repeat(80),
+        ")".repeat(80)
+    );
+    let diagnostics = parse(&nested_calls).unwrap_err();
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.code == DiagnosticCode::ResourceLimit));
+}
+
+#[test]
 fn limits_rational_component_bits() {
     let too_large = format!(
         "maac 1; project p {{ x = {big}; }}",
