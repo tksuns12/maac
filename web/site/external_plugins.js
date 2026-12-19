@@ -20,7 +20,8 @@
       this.onMidiPortsChanged = opts.onMidiPortsChanged || (() => {});
       this.onError = opts.onError || ((m) => console.error("[MaacExternalPlugins]", m));
 
-      // State: .sf2
+      // State: .sf2 (cached inside worker by upload token to avoid re-cloning 30-150 MB buffers)
+      this.sf2Token = null;
       this.sf2Bytes = null;
       this.sf2FileName = "";
       this.sf2Presets = [];
@@ -85,25 +86,26 @@
     async loadSf2File(file) {
       if (!file) throw new Error("No .sf2 file selected");
       const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      const res = await this.workerCall("sf2_list_presets", { bytes });
+      const byteLength = buf.byteLength;
+      const res = await this.workerCall("sf2_load", { bytes: buf }, [buf]);
       if (!res || !res.ok || !Array.isArray(res.presets) || res.presets.length === 0) {
         throw new Error("No presets found in SoundFont (.sf2)");
       }
-      this.sf2Bytes = bytes;
+      this.sf2Token = res.token;
+      this.sf2Bytes = { token: res.token, byteLength };
       this.sf2FileName = file.name;
       this.sf2Presets = res.presets;
-      return { fileName: file.name, sizeKB: Math.round(bytes.byteLength / 1024), presets: res.presets };
+      return { fileName: file.name, sizeKB: Math.round(byteLength / 1024), presets: res.presets };
     }
 
     async applySf2Override({ bank, program, targetNode, presetName, source, loopWrap, ...extra }) {
-      if (!this.sf2Bytes) throw new Error("Load a local .sf2 SoundFont file first");
+      if (!this.sf2Token) throw new Error("Load a local .sf2 SoundFont file first");
       const snapSource = source !== undefined ? source : this.getSource();
       if (!snapSource || !snapSource.trim()) throw new Error("No active .maac score to render");
       const snapLoopWrap = loopWrap !== undefined ? Boolean(loopWrap) : Boolean(this.getLoopWrap());
       const res = await this.workerCall("sf2_render_override", {
         source: snapSource,
-        bytes: this.sf2Bytes,
+        sf2Token: this.sf2Token,
         bank: Number(bank) || 0,
         program: Number(program) || 0,
         targetNode: targetNode || "",

@@ -231,7 +231,7 @@
       entry.reject(err);
     }
   }
-  function workerCall(type, payload = {}) {
+  function workerCall(type, payload = {}, transfer = []) {
     return new Promise((resolve, reject) => {
       if (!worker) {
         reject({ code: "E_WORKER", message: "WASM worker is not initialized" });
@@ -240,7 +240,7 @@
       const id = nextId++;
       pending.set(id, { resolve, reject });
       try {
-        worker.postMessage({ id, type, payload });
+        worker.postMessage({ id, type, payload }, transfer);
       } catch (err) {
         pending.delete(id);
         reject({ code: "E_WORKER", message: err && err.message ? err.message : String(err) });
@@ -384,6 +384,44 @@
   let hitStop = 0;
   let viewW = 960;
   let viewH = 560;
+  let canvasCtx = null;
+  let canvasDpr = Math.min(window.devicePixelRatio || 1, 2);
+  let canvasSized = false;
+  let canvasObserverAttached = false;
+  const lastHudText = { loop: "", stat1: "", stat2: "" };
+
+  function setHudText(key, node, text) {
+    if (lastHudText[key] === text) return;
+    lastHudText[key] = text;
+    node.textContent = text;
+  }
+
+  function syncCanvasSize() {
+    const canvas = el.canvas;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    canvasDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(320, Math.floor(rect.width * canvasDpr));
+    const h = Math.max(240, Math.floor(rect.height * canvasDpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    viewW = rect.width;
+    viewH = rect.height;
+    canvasSized = true;
+  }
+
+  function ensureCanvasObserver() {
+    if (canvasObserverAttached || !el.canvas) return;
+    canvasObserverAttached = true;
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver(() => syncCanvasSize());
+      ro.observe(el.canvas);
+    }
+    window.addEventListener("resize", syncCanvasSize);
+  }
 
   const keys = { up: false, down: false, left: false, right: false, space: false };
 
@@ -828,8 +866,8 @@
         if (this.popups[i].life <= 0) this.popups.splice(i, 1);
       }
 
-      el.hudStat1Val.textContent = String(this.lanternsCount);
-      el.hudStat2Val.textContent = String(this.barrelsCount);
+      setHudText("stat1", el.hudStat1Val, String(this.lanternsCount));
+      setHudText("stat2", el.hudStat2Val, String(this.barrelsCount));
     },
     onClick(nx, ny, vw, vh) {
       const L = computeCoverLayout(art.townMorning, vw, vh);
@@ -1275,8 +1313,8 @@
       for (const s of this.steam) s.t = (s.t + dt * 0.3) % 1;
 
       const acc = this.totalNotes > 0 ? Math.round((this.hits / this.totalNotes) * 100) : 100;
-      el.hudStat1Val.textContent = `${this.combo}x`;
-      el.hudStat2Val.textContent = `${acc}%`;
+      setHudText("stat1", el.hudStat1Val, `${this.combo}x`);
+      setHudText("stat2", el.hudStat2Val, `${acc}%`);
     },
     onClick(nx) {
       if (nx >= 0.57 && nx <= 0.97) {
@@ -1845,8 +1883,8 @@
       }
 
       const hpPct = Math.max(0, Math.round((this.boss.hp / this.boss.maxHp) * 100));
-      el.hudStat1Val.textContent = String(this.score);
-      el.hudStat2Val.textContent = `${hpPct}% (W${this.wave})`;
+      setHudText("stat1", el.hudStat1Val, String(this.score));
+      setHudText("stat2", el.hudStat2Val, `${hpPct}% (W${this.wave})`);
     },
     onClick(nx, ny) {
       this.ship.x = clamp(nx, 0.08, 0.92);
@@ -1865,14 +1903,19 @@
         const offset = (this.scrollY * tileH) % period;
         for (let k = -1; k <= 2; k++) {
           const y0 = offset + k * period;
-          // Upright tile
-          ctx.drawImage(art.cyberBg, L.ox, y0 - period, L.dw, tileH);
-          // Vertically flipped mirror tile for 100% seamless scroll
-          ctx.save();
-          ctx.translate(0, y0 - tileH + tileH);
-          ctx.scale(1, -1);
-          ctx.drawImage(art.cyberBg, L.ox, 0, L.dw, tileH);
-          ctx.restore();
+          const upY = y0 - period;
+          // Upright tile covers [upY, upY + tileH]; cull offscreen tiles.
+          if (upY + tileH > 0 && upY < vh) {
+            ctx.drawImage(art.cyberBg, L.ox, upY, L.dw, tileH);
+          }
+          // Vertically flipped mirror tile covers [y0 - tileH, y0]; cull offscreen tiles.
+          if (y0 > 0 && y0 - tileH < vh) {
+            ctx.save();
+            ctx.translate(0, y0);
+            ctx.scale(1, -1);
+            ctx.drawImage(art.cyberBg, L.ox, 0, L.dw, tileH);
+            ctx.restore();
+          }
         }
         // Moody synthwave indigo-violet tint so glowing bullets & pixel ships pop at 100% contrast
         ctx.fillStyle = `rgba(12, 6, 30, ${0.44 - pulse * 0.08})`;
@@ -2229,8 +2272,8 @@
       }
 
       const hpPct = Math.max(0, Math.round((this.dragon.hp / this.dragon.maxHp) * 100));
-      el.hudStat1Val.textContent = `${hpPct}%`;
-      el.hudStat2Val.textContent = `Turn ${this.turn}`;
+      setHudText("stat1", el.hudStat1Val, `${hpPct}%`);
+      setHudText("stat2", el.hudStat2Val, `Turn ${this.turn}`);
     },
     onClick(nx) {
       if (nx < 0.5) this.actSlash();
@@ -2880,6 +2923,12 @@
       return;
     }
 
+    if (audioMode === "studio" && !studioBuffers[targetGame] && studioTrackPromises[targetGame]) {
+      try {
+        await studioTrackPromises[targetGame];
+      } catch (_err) {}
+    }
+
     if (getActiveBuffer(targetGame)) {
       startSingleGameBgm(targetGame);
       const badge =
@@ -2912,12 +2961,46 @@
     }
   }
 
-  async function loadStudioAudioTrack(key) {
+  const studioTrackPromises = {};
+
+  function loadStudioAudioTrack(key) {
+    if (studioBuffers[key]) return Promise.resolve(studioBuffers[key]);
+    if (studioTrackPromises[key]) return studioTrackPromises[key];
     const url = STUDIO_AUDIO_MANIFEST[key];
-    const resp = await fetch(url);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${url}`);
-    const arrBuf = await resp.arrayBuffer();
-    studioBuffers[key] = await audioCtx.decodeAudioData(arrBuf);
+    const p = (async () => {
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${url}`);
+      const arrBuf = await resp.arrayBuffer();
+      studioBuffers[key] = await audioCtx.decodeAudioData(arrBuf);
+      return studioBuffers[key];
+    })();
+    studioTrackPromises[key] = p;
+    p.catch(() => {
+      delete studioTrackPromises[key];
+    });
+    return p;
+  }
+
+  async function loadSfxBankVariation(regions, variationIndex) {
+    const bankRes = await workerCall("sfx_bank", {
+      source: sources.sfx,
+      regions,
+      variationIndex,
+      trimSilence: true,
+      pitchJitterCents: 35.0,
+    });
+    for (const entry of bankRes.meta.clips) {
+      const clip = entry.clip;
+      const pcmSlice = bankRes.pcm.subarray(
+        entry.pcm_offset,
+        entry.pcm_offset + entry.pcm_len
+      );
+      if (!sfxBank[clip.id]) sfxBank[clip.id] = [];
+      sfxBank[clip.id].push({
+        buffer: buildAudioBuffer(pcmSlice, clip.sample_rate_hz, clip.channels),
+        meta: clip,
+      });
+    }
   }
 
   async function compileGameAudioAndStart() {
@@ -2939,52 +3022,27 @@
         el.bootStatus.textContent = msg;
       };
 
-      setProg(16, "Loading Studio External Plugin tracks (BBCSO Discover · Dexed · Apple DLS)…");
+      const regions = ["click", "coin", "jump", "hit"];
+      for (const reg of regions) sfxBank[reg] = [];
+
+      setProg(22, "Loading Town RPG + Winter Diff (Studio Plugins)…");
       try {
         await Promise.all([
           loadStudioAudioTrack("town"),
           loadStudioAudioTrack("winter"),
-          loadStudioAudioTrack("lofi"),
-          loadStudioAudioTrack("cyber"),
-          loadStudioAudioTrack("orch"),
         ]);
         audioMode = "studio";
       } catch (studioErr) {
         console.warn("Studio tracks unavailable, falling back to WASM synth:", studioErr);
         audioMode = "wasm";
-        setProg(24, "Compiling Town RPG + Winter Diff in WebAssembly…");
+        setProg(28, "Compiling Town RPG + Winter Diff in WebAssembly…");
         await ensureWasmBuffer("town");
         await ensureWasmBuffer("winter");
       }
 
-      const regions = ["click", "coin", "jump", "hit"];
-      let step = 0;
-      for (const reg of regions) {
-        sfxBank[reg] = [];
-        for (let v = 0; v < 3; v++) {
-          step++;
-          setProg(
-            42 + Math.round((step / 12) * 54),
-            `Compiling & trimming WASM SFX ${reg}_0${v + 1} (±35c jitter)…`
-          );
-          const sfxRes = await workerCall("sfx_clip", {
-            source: sources.sfx,
-            region: reg,
-            variationIndex: v,
-            formatCode: 0,
-            trimSilence: true,
-            pitchJitterCents: 35.0,
-          });
-          sfxBank[reg].push({
-            buffer: buildAudioBuffer(
-              sfxRes.pcm,
-              sfxRes.meta.clip.sample_rate_hz,
-              sfxRes.meta.clip.channels
-            ),
-            meta: sfxRes.meta.clip,
-          });
-        }
-      }
+      // Single batched pass renders variation 1 for all 4 SFX regions at once!
+      setProg(64, "Compiling WASM SFX bank v1 (click · coin · jump · hit)…");
+      await loadSfxBankVariation(regions, 0);
 
       setProg(100, "Ready! Press 1–4 for all 4 games · Press G to switch Studio Plugins ↔ WASM Synth!");
       audioReady = true;
@@ -3025,10 +3083,27 @@
       updateGameChromeUI();
       pushFeed(
         audioMode === "studio"
-          ? "🎛 Studio Plugins (BBCSO · Dexed · DLS) + 12 WASM SFX ready!"
-          : "⚡ Live WASM BGM + 12 SFX ready! Switch games with keys 1–4",
+          ? "🎛 Studio Plugins (BBCSO · Dexed · DLS) + WASM SFX ready!"
+          : "⚡ Live WASM BGM + SFX ready! Switch games with keys 1–4",
         true
       );
+
+      // Background preload: remaining studio tracks + SFX variations 2 & 3 (only 2 more batched compiles!)
+      if (audioMode === "studio") {
+        Promise.allSettled([
+          loadStudioAudioTrack("lofi"),
+          loadStudioAudioTrack("cyber"),
+          loadStudioAudioTrack("orch"),
+        ]);
+      }
+      (async () => {
+        try {
+          await loadSfxBankVariation(regions, 1);
+          await loadSfxBankVariation(regions, 2);
+        } catch (bgErr) {
+          console.warn("Background SFX variation preload failed:", bgErr);
+        }
+      })();
     } catch (err) {
       el.bootStatus.textContent = `Compile error: ${err.message || err}`;
       el.startGameBtn.disabled = false;
@@ -3140,7 +3215,7 @@
   function drawFrame(dt) {
     if (audioReady && audioCtx) {
       const pos = getBgmLoopTime();
-      el.hudLoop.textContent = `${pos.toFixed(1)}s / ${bgmLoopDuration.toFixed(1)}s`;
+      setHudText("loop", el.hudLoop, `${pos.toFixed(1)}s / ${bgmLoopDuration.toFixed(1)}s`);
     }
 
     if (hitStop > 0) {
@@ -3154,19 +3229,11 @@
       else jrpg.update(dt);
     }
 
-    const canvas = el.canvas;
-    const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    const w = Math.max(320, Math.floor(rect.width * dpr));
-    const h = Math.max(240, Math.floor(rect.height * dpr));
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
-    viewW = rect.width;
-    viewH = rect.height;
-
-    const ctx = canvas.getContext("2d");
+    ensureCanvasObserver();
+    if (!canvasSized) syncCanvasSize();
+    const dpr = canvasDpr;
+    if (!canvasCtx) canvasCtx = el.canvas.getContext("2d");
+    const ctx = canvasCtx;
     ctx.save();
     ctx.scale(dpr, dpr);
     if (screenShake > 0.2) {

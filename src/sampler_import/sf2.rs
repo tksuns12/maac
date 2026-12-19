@@ -49,8 +49,8 @@ struct Shdr {
     sample_type: u16,
 }
 
-struct ParsedSf2 {
-    smpl: Vec<i16>,
+struct Sf2File<'a> {
+    smpl_bytes: &'a [u8],
     phdrs: Vec<Phdr>,
     pbags: Vec<Bag>,
     pgens: Vec<Gen>,
@@ -58,6 +58,29 @@ struct ParsedSf2 {
     ibags: Vec<Bag>,
     igens: Vec<Gen>,
     shdrs: Vec<Shdr>,
+}
+
+impl<'a> Sf2File<'a> {
+    fn sample_count(&self) -> usize {
+        self.smpl_bytes.len() / 2
+    }
+
+    fn sample_at(&self, index: usize) -> f32 {
+        let off = index * 2;
+        let v = i16::from_le_bytes([self.smpl_bytes[off], self.smpl_bytes[off + 1]]);
+        f32::from(v) / 32768.0
+    }
+
+    fn decode_sample_slice(&self, start: usize, end: usize) -> Vec<f32> {
+        let byte_start = start * 2;
+        let byte_end = end * 2;
+        self.smpl_bytes[byte_start..byte_end]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0)
+            .collect()
+    }
 }
 
 fn read_u16(bytes: &[u8], off: usize) -> u16 {
@@ -73,11 +96,59 @@ fn read_ascii_20(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
 }
 
-fn parse_sf2_bytes(data: &[u8]) -> Result<ParsedSf2, String> {
+fn parse_sf2_phdrs_bytes(data: &[u8]) -> Result<Vec<Phdr>, String> {
     if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"sfbk" {
         return Err("not a valid RIFF SoundFont 2 (.sf2) file".into());
     }
-    let mut smpl: Vec<i16> = Vec::new();
+    let mut phdrs = Vec::new();
+    let mut pos = 12usize;
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let size = read_u32(data, pos + 4) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(size).min(data.len());
+        if id == b"LIST"
+            && body_end >= body_start + 4
+            && &data[body_start..body_start + 4] == b"pdta"
+        {
+            let mut sub = body_start + 4;
+            while sub + 8 <= body_end {
+                let sid = &data[sub..sub + 4];
+                let ssize = read_u32(data, sub + 4) as usize;
+                let sstart = sub + 8;
+                let send = sstart.saturating_add(ssize).min(body_end);
+                if sid == b"phdr" {
+                    let chunk = &data[sstart..send];
+                    for rec in chunk.as_chunks::<38>().0 {
+                        phdrs.push(Phdr {
+                            name: read_ascii_20(&rec[0..20]),
+                            preset: read_u16(rec, 20),
+                            bank: read_u16(rec, 22),
+                            bag_ndx: read_u16(rec, 24),
+                        });
+                    }
+                    break;
+                }
+                sub = send + (ssize & 1);
+            }
+            if !phdrs.is_empty() {
+                break;
+            }
+        }
+        pos = body_end + (size & 1);
+    }
+
+    if phdrs.len() < 2 {
+        return Err("SoundFont 2 file is missing required preset data".into());
+    }
+    Ok(phdrs)
+}
+
+fn parse_sf2_bytes<'a>(data: &'a [u8]) -> Result<Sf2File<'a>, String> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"sfbk" {
+        return Err("not a valid RIFF SoundFont 2 (.sf2) file".into());
+    }
+    let mut smpl_bytes: &'a [u8] = &[];
     let mut phdrs = Vec::new();
     let mut pbags = Vec::new();
     let mut pgens = Vec::new();
@@ -103,10 +174,7 @@ fn parse_sf2_bytes(data: &[u8]) -> Result<ParsedSf2, String> {
                 let chunk = &data[sstart..send];
                 match (list_type, sid) {
                     (b"sdta", b"smpl") => {
-                        smpl.reserve(chunk.len() / 2);
-                        for pair in chunk.as_chunks::<2>().0 {
-                            smpl.push(i16::from_le_bytes([pair[0], pair[1]]));
-                        }
+                        smpl_bytes = chunk;
                     }
                     (b"pdta", b"phdr") => {
                         for rec in chunk.as_chunks::<38>().0 {
@@ -178,13 +246,13 @@ fn parse_sf2_bytes(data: &[u8]) -> Result<ParsedSf2, String> {
         pos = body_end.saturating_add(size & 1);
     }
 
-    if phdrs.len() < 2 || insts.len() < 2 || shdrs.len() < 2 || smpl.is_empty() {
+    if phdrs.len() < 2 || insts.len() < 2 || shdrs.len() < 2 || smpl_bytes.len() < 2 {
         return Err(
             "SoundFont 2 file is missing required preset, instrument, or sample data".into(),
         );
     }
-    Ok(ParsedSf2 {
-        smpl,
+    Ok(Sf2File {
+        smpl_bytes,
         phdrs,
         pbags,
         pgens,
@@ -201,11 +269,10 @@ fn timecents_to_seconds(tc: i16) -> f32 {
 
 /// List all `(bank, program, name)` presets stored in an in-memory `.sf2` byte slice.
 pub fn list_sf2_presets_bytes(bytes: &[u8]) -> Result<Vec<Sf2PresetInfo>, String> {
-    let sf2 = parse_sf2_bytes(bytes)?;
-    let mut presets: Vec<Sf2PresetInfo> = sf2
-        .phdrs
+    let phdrs = parse_sf2_phdrs_bytes(bytes)?;
+    let mut presets: Vec<Sf2PresetInfo> = phdrs
         .iter()
-        .take(sf2.phdrs.len().saturating_sub(1))
+        .take(phdrs.len().saturating_sub(1))
         .map(|p| Sf2PresetInfo {
             bank: p.bank,
             program: p.preset,
@@ -470,8 +537,9 @@ pub fn parse_sf2_preset_bytes(
             if (sh.sample_type & 2) != 0 {
                 continue;
             }
-            let start = (sh.start as usize).min(sf2.smpl.len());
-            let end = (sh.end as usize).min(sf2.smpl.len());
+            let sample_count = sf2.sample_count();
+            let start = (sh.start as usize).min(sample_count);
+            let end = (sh.end as usize).min(sample_count);
             if end <= start {
                 continue;
             }
@@ -493,8 +561,8 @@ pub fn parse_sf2_preset_bytes(
                 if (sh.sample_type & 4) != 0 && usize::from(sh.sample_link) + 1 < sf2.shdrs.len() {
                     let candidate = usize::from(sh.sample_link);
                     let rsh = &sf2.shdrs[candidate];
-                    let rstart = (rsh.start as usize).min(sf2.smpl.len());
-                    let rend = (rsh.end as usize).min(sf2.smpl.len());
+                    let rstart = (rsh.start as usize).min(sample_count);
+                    let rend = (rsh.end as usize).min(sample_count);
                     // Only merge as stereo when the linked right sample actually has
                     // non-zero frames; otherwise fall back safely to mono left.
                     (rend > rstart).then_some(candidate)
@@ -520,8 +588,8 @@ pub fn parse_sf2_preset_bytes(
                 let frames = end - start;
                 let (channels, pcm) = if let Some(r_idx) = right_idx {
                     let rsh = &sf2.shdrs[r_idx];
-                    let rstart = (rsh.start as usize).min(sf2.smpl.len());
-                    let rend = (rsh.end as usize).min(sf2.smpl.len());
+                    let rstart = (rsh.start as usize).min(sample_count);
+                    let rend = (rsh.end as usize).min(sample_count);
                     let rframes = rend.saturating_sub(rstart);
                     let len = frames.min(rframes);
                     if len == 0 {
@@ -529,16 +597,12 @@ pub fn parse_sf2_preset_bytes(
                     }
                     let mut interleaved = Vec::with_capacity(len * 2);
                     for i in 0..len {
-                        interleaved.push(f32::from(sf2.smpl[start + i]) / 32768.0);
-                        interleaved.push(f32::from(sf2.smpl[rstart + i]) / 32768.0);
+                        interleaved.push(sf2.sample_at(start + i));
+                        interleaved.push(sf2.sample_at(rstart + i));
                     }
                     (2u8, interleaved)
                 } else {
-                    let mono: Vec<f32> = sf2.smpl[start..end]
-                        .iter()
-                        .map(|&v| f32::from(v) / 32768.0)
-                        .collect();
-                    (1u8, mono)
+                    (1u8, sf2.decode_sample_slice(start, end))
                 };
                 let loop_range =
                     if looped && sh.end_loop > sh.start_loop && sh.start_loop >= sh.start {
@@ -911,5 +975,223 @@ mod tests {
         assert_eq!(inst.samples.len(), 1);
         assert_eq!(inst.samples[0].channels, 1);
         assert_eq!(inst.samples[0].frames(), 128);
+    }
+
+    fn write_riff_chunk(buf: &mut Vec<u8>, id: &[u8; 4], body: &[u8]) {
+        buf.extend_from_slice(id);
+        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            buf.push(0);
+        }
+    }
+
+    fn write_riff_list(buf: &mut Vec<u8>, list_type: &[u8; 4], body: &[u8]) {
+        let mut inner = Vec::with_capacity(4 + body.len());
+        inner.extend_from_slice(list_type);
+        inner.extend_from_slice(body);
+        write_riff_chunk(buf, b"LIST", &inner);
+    }
+
+    fn make_phdr_record(name: &[u8], preset: u16, bank: u16, bag_ndx: u16) -> [u8; 38] {
+        let mut rec = [0u8; 38];
+        let n = name.len().min(20);
+        rec[..n].copy_from_slice(&name[..n]);
+        rec[20..22].copy_from_slice(&preset.to_le_bytes());
+        rec[22..24].copy_from_slice(&bank.to_le_bytes());
+        rec[24..26].copy_from_slice(&bag_ndx.to_le_bytes());
+        rec
+    }
+
+    #[test]
+    fn list_sf2_presets_bytes_succeeds_without_smpl_chunk() {
+        let mut phdr = Vec::new();
+        phdr.extend_from_slice(&make_phdr_record(b"Synth Strings", 48, 0, 0));
+        phdr.extend_from_slice(&make_phdr_record(b"Grand Piano", 0, 0, 1));
+        phdr.extend_from_slice(&make_phdr_record(b"Standard Kit", 0, 128, 2));
+        phdr.extend_from_slice(&make_phdr_record(b"EOP", 0, 0, 3));
+
+        let mut pdta = Vec::new();
+        write_riff_chunk(&mut pdta, b"phdr", &phdr);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"sfbk");
+        write_riff_list(&mut body, b"pdta", &pdta);
+
+        let mut riff = Vec::new();
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&body);
+
+        // Full parse fails because smpl/inst/shdr are absent, yet preset listing succeeds without smpl!
+        assert!(parse_sf2_bytes(&riff).is_err());
+        let presets = list_sf2_presets_bytes(&riff).expect("list presets without smpl");
+        assert_eq!(
+            presets,
+            vec![
+                Sf2PresetInfo {
+                    bank: 0,
+                    program: 0,
+                    name: "Grand Piano".into(),
+                },
+                Sf2PresetInfo {
+                    bank: 0,
+                    program: 48,
+                    name: "Synth Strings".into(),
+                },
+                Sf2PresetInfo {
+                    bank: 128,
+                    program: 0,
+                    name: "Standard Kit".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_sf2_preset_bytes_borrows_smpl_zero_copy_and_decodes_exact_samples() {
+        let mono_raw: [i16; 6] = [0, 16384, -16384, i16::MAX, i16::MIN, 1234];
+        let left_raw: [i16; 4] = [1000, -2000, 3000, -4000];
+        let right_raw: [i16; 4] = [-500, 1500, -2500, 3500];
+
+        let mut all_samples: Vec<i16> = Vec::new();
+        // Leading unreferenced sentinel samples (would be wasted work if eagerly decoded).
+        all_samples.extend_from_slice(&[9999, -9999, 8888, -8888]);
+        let mono_start = all_samples.len() as u32;
+        all_samples.extend_from_slice(&mono_raw);
+        let mono_end = all_samples.len() as u32;
+
+        all_samples.extend_from_slice(&[7777, -7777]);
+        let left_start = all_samples.len() as u32;
+        all_samples.extend_from_slice(&left_raw);
+        let left_end = all_samples.len() as u32;
+
+        let right_start = all_samples.len() as u32;
+        all_samples.extend_from_slice(&right_raw);
+        let right_end = all_samples.len() as u32;
+        all_samples.extend_from_slice(&[6666, -6666]);
+
+        let mut smpl_bytes = Vec::with_capacity(all_samples.len() * 2);
+        for s in &all_samples {
+            smpl_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut sdta = Vec::new();
+        write_riff_chunk(&mut sdta, b"smpl", &smpl_bytes);
+
+        let mut phdr = Vec::new();
+        phdr.extend_from_slice(&make_phdr_record(b"Mono Lead", 0, 0, 0));
+        phdr.extend_from_slice(&make_phdr_record(b"Stereo Pad", 1, 0, 1));
+        phdr.extend_from_slice(&make_phdr_record(b"EOP", 0, 0, 2));
+
+        let mut pbag = Vec::new();
+        for g_idx in [0u16, 1u16, 2u16] {
+            pbag.extend_from_slice(&g_idx.to_le_bytes());
+            pbag.extend_from_slice(&0u16.to_le_bytes());
+        }
+
+        let mut pgen = Vec::new();
+        // Preset 0 -> inst 0; Preset 1 -> inst 1
+        pgen.extend_from_slice(&41u16.to_le_bytes());
+        pgen.extend_from_slice(&0u16.to_le_bytes());
+        pgen.extend_from_slice(&41u16.to_le_bytes());
+        pgen.extend_from_slice(&1u16.to_le_bytes());
+
+        let mut inst = Vec::new();
+        for (name, bag_ndx) in [
+            (b"MonoInst" as &[u8], 0u16),
+            (b"StereoInst", 1u16),
+            (b"EOI", 3u16),
+        ] {
+            let mut rec = [0u8; 22];
+            rec[..name.len()].copy_from_slice(name);
+            rec[20..22].copy_from_slice(&bag_ndx.to_le_bytes());
+            inst.extend_from_slice(&rec);
+        }
+
+        let mut ibag = Vec::new();
+        for g_idx in [0u16, 2u16, 4u16, 6u16] {
+            ibag.extend_from_slice(&g_idx.to_le_bytes());
+            ibag.extend_from_slice(&0u16.to_le_bytes());
+        }
+
+        let mut igen = Vec::new();
+        // Inst 0 bag 0: key 0..127, shdr 0 (mono)
+        igen.extend_from_slice(&43u16.to_le_bytes());
+        igen.extend_from_slice(&(127u16 << 8).to_le_bytes());
+        igen.extend_from_slice(&53u16.to_le_bytes());
+        igen.extend_from_slice(&0u16.to_le_bytes());
+        // Inst 1 bag 0: key 0..127, shdr 1 (left linked to 2)
+        igen.extend_from_slice(&43u16.to_le_bytes());
+        igen.extend_from_slice(&(127u16 << 8).to_le_bytes());
+        igen.extend_from_slice(&53u16.to_le_bytes());
+        igen.extend_from_slice(&1u16.to_le_bytes());
+        // Inst 1 bag 1: key 0..127, shdr 2 (right companion)
+        igen.extend_from_slice(&43u16.to_le_bytes());
+        igen.extend_from_slice(&(127u16 << 8).to_le_bytes());
+        igen.extend_from_slice(&53u16.to_le_bytes());
+        igen.extend_from_slice(&2u16.to_le_bytes());
+
+        let make_shdr = |name: &[u8], start: u32, end: u32, link: u16, stype: u16| -> [u8; 46] {
+            let mut rec = [0u8; 46];
+            rec[..name.len()].copy_from_slice(name);
+            rec[20..24].copy_from_slice(&start.to_le_bytes());
+            rec[24..28].copy_from_slice(&end.to_le_bytes());
+            rec[36..40].copy_from_slice(&48_000u32.to_le_bytes());
+            rec[40] = 60;
+            rec[42..44].copy_from_slice(&link.to_le_bytes());
+            rec[44..46].copy_from_slice(&stype.to_le_bytes());
+            rec
+        };
+        let mut shdr = Vec::new();
+        shdr.extend_from_slice(&make_shdr(b"MonoSmp", mono_start, mono_end, 0, 1));
+        shdr.extend_from_slice(&make_shdr(b"PadL", left_start, left_end, 2, 4));
+        shdr.extend_from_slice(&make_shdr(b"PadR", right_start, right_end, 1, 2));
+        shdr.extend_from_slice(&make_shdr(b"EOS", 0, 0, 0, 0));
+
+        let mut pdta = Vec::new();
+        write_riff_chunk(&mut pdta, b"phdr", &phdr);
+        write_riff_chunk(&mut pdta, b"pbag", &pbag);
+        write_riff_chunk(&mut pdta, b"pgen", &pgen);
+        write_riff_chunk(&mut pdta, b"inst", &inst);
+        write_riff_chunk(&mut pdta, b"ibag", &ibag);
+        write_riff_chunk(&mut pdta, b"igen", &igen);
+        write_riff_chunk(&mut pdta, b"shdr", &shdr);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"sfbk");
+        write_riff_list(&mut body, b"sdta", &sdta);
+        write_riff_list(&mut body, b"pdta", &pdta);
+
+        let mut riff = Vec::new();
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&body);
+
+        // Verify smpl_bytes borrows directly inside `riff` (zero-copy).
+        let parsed = parse_sf2_bytes(&riff).expect("parse sf2");
+        let base_ptr = riff.as_ptr() as usize;
+        let smpl_ptr = parsed.smpl_bytes.as_ptr() as usize;
+        assert!(
+            smpl_ptr >= base_ptr && smpl_ptr + parsed.smpl_bytes.len() <= base_ptr + riff.len()
+        );
+        assert_eq!(parsed.sample_count(), all_samples.len());
+
+        // Verify mono preset matches exact f32::from(i16) / 32768.0 values.
+        let mono_inst = parse_sf2_preset_bytes(&riff, 0, 0, "fallback").expect("mono preset");
+        assert_eq!(mono_inst.channels, 1);
+        assert_eq!(mono_inst.samples.len(), 1);
+        let expected_mono: Vec<f32> = mono_raw.iter().map(|&v| f32::from(v) / 32768.0).collect();
+        assert_eq!(mono_inst.samples[0].samples, expected_mono);
+
+        // Verify stereo linked preset matches exact interleaved f32::from(i16) / 32768.0 values.
+        let stereo_inst = parse_sf2_preset_bytes(&riff, 0, 1, "fallback").expect("stereo preset");
+        assert_eq!(stereo_inst.channels, 2);
+        assert_eq!(stereo_inst.samples.len(), 1);
+        let mut expected_stereo = Vec::new();
+        for i in 0..left_raw.len() {
+            expected_stereo.push(f32::from(left_raw[i]) / 32768.0);
+            expected_stereo.push(f32::from(right_raw[i]) / 32768.0);
+        }
+        assert_eq!(stereo_inst.samples[0].samples, expected_stereo);
     }
 }

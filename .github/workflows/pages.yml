@@ -48,6 +48,26 @@ jobs:
           cp web/target/wasm32-unknown-unknown/release/maac_web.wasm web/site/maac_web.wasm
           ls -lh web/site/maac_web.wasm
 
+      - name: Optimize WebAssembly binary with wasm-opt
+        continue-on-error: true
+        run: |
+          if ! command -v wasm-opt >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq binaryen
+          fi
+          if command -v wasm-opt >/dev/null 2>&1; then
+            BEFORE=$(stat -c%s web/site/maac_web.wasm)
+            if wasm-opt -Os --all-features web/site/maac_web.wasm -o web/site/maac_web.opt.wasm \
+              || wasm-opt -Os --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int web/site/maac_web.wasm -o web/site/maac_web.opt.wasm; then
+              mv web/site/maac_web.opt.wasm web/site/maac_web.wasm
+              AFTER=$(stat -c%s web/site/maac_web.wasm)
+              echo "wasm-opt -Os: ${BEFORE} -> ${AFTER} bytes"
+              ls -lh web/site/maac_web.wasm
+            else
+              rm -f web/site/maac_web.opt.wasm
+              echo "wasm-opt skipped; keeping rustc release wasm"
+            fi
+          fi
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
 

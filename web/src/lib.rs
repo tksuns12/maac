@@ -8,14 +8,18 @@ use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use maac::analyze::{self, AnalyzeOptions, Finding, SectionMode};
+use maac::bundle::sha256_digest;
 use maac::export::{self, WavFormat};
 use maac::library::LibrarySet;
 use maac::midi_export::{self, MidiExportOptions};
 use maac::midi_import;
 use maac::plan::{EventKind, PlanLimits};
-use maac::sampler_import::{emit_maac, sf2};
+use maac::sampler_import::{
+    sanitize_maac_ident, sf2, ImportedInstrument, ImportedSample, ImportedZone,
+};
 use maac::sfx_export::{self, SfxClipReport, SfxFormat};
 use maac::stdlib;
 use maac::templates::ALL_TEMPLATE_KINDS;
@@ -53,7 +57,7 @@ struct CachedRender {
     loop_wrap: bool,
     sample_rate_hz: u32,
     channels: u8,
-    pcm_f64: Vec<f64>,
+    pcm_f64: Rc<Vec<f64>>,
 }
 
 thread_local! {
@@ -162,6 +166,19 @@ pub struct MidiImportPayload {
 pub struct SfxClipPayload {
     pub ok: bool,
     pub clip: SfxClipReport,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SfxBankClipMeta {
+    pub clip: SfxClipReport,
+    pub pcm_offset: usize,
+    pub pcm_len: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SfxBankPayload {
+    pub ok: bool,
+    pub clips: Vec<SfxBankClipMeta>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -315,10 +332,15 @@ fn render_pcm_for_plan(
 }
 
 fn pack_meta_and_pcm(meta_json: &[u8], pcm_f64: &[f64]) -> Vec<u8> {
-    let meta_len = meta_json.len() as u32;
-    let mut out = Vec::with_capacity(4 + meta_json.len() + pcm_f64.len() * 4);
+    // Pad metadata with trailing JSON whitespace so `4 + meta_len` is always 4-byte aligned,
+    // enabling direct aligned Float32Array reads on the JS side while staying valid JSON.
+    let pad = (4 - (meta_json.len() & 3)) & 3;
+    let padded_meta_len = meta_json.len() + pad;
+    let meta_len = padded_meta_len as u32;
+    let mut out = Vec::with_capacity(4 + padded_meta_len + pcm_f64.len() * 4);
     out.extend_from_slice(&meta_len.to_le_bytes());
     out.extend_from_slice(meta_json);
+    out.resize(4 + padded_meta_len, b' ');
     for &sample in pcm_f64 {
         let f = if sample.is_finite() {
             sample as f32
@@ -1507,6 +1529,7 @@ fn compile_and_render_to_cache(
     };
 
     let source_hash = hash_source(source);
+    let pcm_f64 = Rc::new(pcm_f64);
     CACHED_RENDER.with(|cell| {
         *cell.borrow_mut() = Some(CachedRender {
             source_hash,
@@ -1529,7 +1552,7 @@ pub fn compile_and_render_inner(
     let pcm = CACHED_RENDER.with(|cell| {
         cell.borrow()
             .as_ref()
-            .map(|c| c.pcm_f64.clone())
+            .map(|c| c.pcm_f64.as_ref().clone())
             .unwrap_or_default()
     });
     Ok((meta, pcm))
@@ -1553,7 +1576,7 @@ fn with_cached_or_rendered_pcm<T>(
         let channels = output.channels;
         clear_last_result();
         clear_cached_render();
-        let pcm = render_pcm_for_plan(&plan, loop_wrap, &limits)?;
+        let pcm = Rc::new(render_pcm_for_plan(&plan, loop_wrap, &limits)?);
         CACHED_RENDER.with(|cell| {
             *cell.borrow_mut() = Some(CachedRender {
                 source_hash,
@@ -1713,6 +1736,284 @@ pub fn render_sfx_clip_inner(
             Ok(bytes)
         }
     }
+}
+
+fn sfx_sanitize_stem(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() {
+        "sfx".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn sfx_peak_dbfs(samples: &[f64]) -> Option<f64> {
+    let peak = samples.iter().fold(0.0_f64, |acc, &s| acc.max(s.abs()));
+    if peak > 0.0 {
+        Some(round3(20.0 * peak.log10()))
+    } else {
+        None
+    }
+}
+
+fn sfx_deterministic_jitter_cents(clip_id: &str, variation: u32, max_cents: f64) -> f64 {
+    if variation == 0 || max_cents <= 0.0 {
+        return 0.0;
+    }
+    let mut h: u64 =
+        0x9E37_79B9_7F4A_7C15 ^ u64::from(variation).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    for b in clip_id.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    let unit = ((h >> 11) as f64) / ((1u64 << 53) as f64);
+    let signed = unit * 2.0 - 1.0;
+    (signed * max_cents * 100.0).round() / 100.0
+}
+
+fn sfx_resample_pitch_cents(samples: &[f64], channels: usize, cents: f64) -> Vec<f64> {
+    if cents.abs() < 1e-6 || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let in_frames = samples.len() / channels;
+    if in_frames < 2 {
+        return samples.to_vec();
+    }
+    let ratio = 2.0_f64.powf(cents / 1200.0);
+    let out_frames = ((in_frames as f64) / ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_frames * channels);
+    for f in 0..out_frames {
+        let src_pos = (f as f64) * ratio;
+        let idx = src_pos.floor() as isize;
+        let t = src_pos - (idx as f64);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        for c in 0..channels {
+            let sample_at = |i: isize| -> f64 {
+                let clamped = i.clamp(0, (in_frames - 1) as isize) as usize;
+                samples[clamped * channels + c]
+            };
+            let y0 = sample_at(idx - 1);
+            let y1 = sample_at(idx);
+            let y2 = sample_at(idx + 1);
+            let y3 = sample_at(idx + 2);
+            let val = 0.5
+                * ((2.0 * y1)
+                    + (-y0 + y2) * t
+                    + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+                    + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3);
+            out.push(val);
+        }
+    }
+    out
+}
+
+fn sfx_trim_silence(
+    samples: &[f64],
+    channels: usize,
+    sample_rate_hz: u32,
+    threshold_db: f64,
+    pad_ms: f64,
+) -> (Vec<f64>, u64, u64) {
+    let total_frames = samples.len() / channels;
+    if total_frames == 0 {
+        return (Vec::new(), 0, 0);
+    }
+    let thresh = 10.0_f64.powf(threshold_db / 20.0);
+    let frame_active = |f: usize| -> bool {
+        let base = f * channels;
+        (0..channels).any(|c| samples[base + c].abs() >= thresh)
+    };
+    let Some(first_active) = (0..total_frames).find(|&f| frame_active(f)) else {
+        return (
+            samples[..channels].to_vec(),
+            0,
+            total_frames.saturating_sub(1) as u64,
+        );
+    };
+    let last_active = (first_active..total_frames)
+        .rev()
+        .find(|&f| frame_active(f))
+        .unwrap_or(first_active);
+    let pad_frames = ((pad_ms.max(0.0) / 1000.0) * f64::from(sample_rate_hz)).round() as usize;
+    let end_frame = (last_active + 1 + pad_frames).min(total_frames);
+    let mut trimmed = samples[first_active * channels..end_frame * channels].to_vec();
+    let trimmed_trailing = (total_frames - end_frame) as u64;
+    if trimmed_trailing > 0 {
+        let fade_frames =
+            ((0.002 * f64::from(sample_rate_hz)).round() as usize).min(trimmed.len() / channels);
+        let out_frames = trimmed.len() / channels;
+        for i in 0..fade_frames {
+            let gain = 1.0 - ((i + 1) as f64 / fade_frames as f64);
+            let f = out_frames - fade_frames + i;
+            for c in 0..channels {
+                trimmed[f * channels + c] *= gain;
+            }
+        }
+    }
+    (trimmed, first_active as u64, trimmed_trailing)
+}
+
+/// Compile and render a full SFX score once for `variation_index`, then slice,
+/// optionally silence-trim, and pitch-jitter all requested `regions` in a
+/// single pass (4x faster than per-region `render_sfx_clip_inner` calls).
+pub fn render_sfx_bank_inner(
+    source: &str,
+    regions: &[String],
+    variation_index: u32,
+    trim_silence: bool,
+    pitch_jitter_cents: f64,
+) -> Result<(SfxBankPayload, Vec<f64>), PlaygroundError> {
+    if !pitch_jitter_cents.is_finite() || !(0.0..=200.0).contains(&pitch_jitter_cents) {
+        return Err(simple_error(
+            "E_USAGE",
+            "pitch_jitter_cents must be between 0 and 200",
+        ));
+    }
+
+    clear_last_result();
+    let limits = wasm_plan_limits();
+    let (_, rewritten_seeds) = sfx_export::rewrite_source_seeds(source, 0)
+        .map_err(|err| simple_error(err.code, err.message))?;
+
+    let variant_bundle = if variation_index == 0 || rewritten_seeds == 0 {
+        SourceBundle::new("playground.maac", source)
+    } else {
+        let (variant_src, _) = sfx_export::rewrite_source_seeds(source, u64::from(variation_index))
+            .map_err(|err| simple_error(err.code, err.message))?;
+        SourceBundle::new("playground.maac", variant_src)
+    };
+
+    let plan = compiler::compile_bundle_artifact_with_limits(&variant_bundle, &limits)
+        .map_err(|diags| error_from_diagnostics(source, &diags))?;
+    let output = plan.output();
+    let rate = output.sample_rate_hz;
+    let channels = output.channels;
+    let ch = usize::from(channels);
+    let total_frames = output.total_frames;
+
+    let all_ranges = plan
+        .region_frame_ranges(&limits)
+        .map_err(|err| simple_error(&err.code, err.message))?;
+
+    let mut slices: Vec<(String, u64, u64)> = Vec::new();
+    if regions.is_empty() {
+        if all_ranges.is_empty() {
+            slices.push(("sfx".to_owned(), 0, total_frames));
+        } else {
+            for (id, start_f, end_f) in all_ranges {
+                slices.push((sfx_sanitize_stem(&id), start_f, end_f));
+            }
+        }
+    } else {
+        for req_id in regions {
+            let (id, start_f, end_f) = all_ranges
+                .iter()
+                .find(|(id, _, _)| id == req_id)
+                .ok_or_else(|| {
+                    simple_error("E_REFERENCE", format!("no region `{req_id}` to export"))
+                })?;
+            if *end_f <= *start_f {
+                return Err(simple_error("E_RANGE", "SFX slice is empty"));
+            }
+            slices.push((sfx_sanitize_stem(id), *start_f, *end_f));
+        }
+    }
+    if slices.is_empty() {
+        return Err(simple_error("E_RANGE", "no non-empty SFX slices to export"));
+    }
+
+    let total_samples = usize::try_from(total_frames)
+        .ok()
+        .and_then(|f| f.checked_mul(ch))
+        .ok_or_else(|| simple_error("E_RANGE", "SFX buffer size overflow"))?;
+    let mut engine = dsp::DspEngine::new_artifact_with_limits(&plan, &limits)
+        .map_err(|err| simple_error(err.code(), err.to_string()))?;
+    let mut full_pcm = Vec::with_capacity(total_samples);
+    engine
+        .render(|frame| {
+            full_pcm.extend_from_slice(frame);
+            Ok(())
+        })
+        .map_err(|err| simple_error(err.code(), err.to_string()))?;
+
+    let ext = SfxFormat::Float32.extension();
+    let mut clips = Vec::with_capacity(slices.len());
+    let mut packed_pcm = Vec::new();
+
+    for (id, start_f, end_f) in slices {
+        let s_idx = usize::try_from(start_f)
+            .ok()
+            .and_then(|f| f.checked_mul(ch))
+            .ok_or_else(|| simple_error("E_RANGE", "SFX slice start index overflow"))?;
+        let e_idx = usize::try_from(end_f)
+            .ok()
+            .and_then(|f| f.checked_mul(ch))
+            .ok_or_else(|| simple_error("E_RANGE", "SFX slice end index overflow"))?
+            .min(full_pcm.len());
+        if s_idx > e_idx {
+            return Err(simple_error("E_RANGE", "SFX slice bounds out of range"));
+        }
+        let mut clip_pcm = full_pcm[s_idx..e_idx].to_vec();
+
+        let (trimmed_leading, trimmed_trailing) = if trim_silence {
+            let (trimmed, lead, trail) = sfx_trim_silence(&clip_pcm, ch, rate, -60.0, 10.0);
+            clip_pcm = trimmed;
+            (lead, trail)
+        } else {
+            (0, 0)
+        };
+
+        let pitch_cents = sfx_deterministic_jitter_cents(&id, variation_index, pitch_jitter_cents);
+        if pitch_cents.abs() > 0.0 {
+            clip_pcm = sfx_resample_pitch_cents(&clip_pcm, ch, pitch_cents);
+        }
+
+        let frames = (clip_pcm.len() / ch) as u64;
+        let file = if variation_index == 0 {
+            format!("{id}.{ext}")
+        } else {
+            format!("{id}_{:02}.{ext}", variation_index + 1)
+        };
+        let report = SfxClipReport {
+            id,
+            variation: variation_index + 1,
+            file,
+            format: SfxFormat::Float32.as_str(),
+            sample_rate_hz: rate,
+            channels,
+            frames,
+            seconds: round3(frames as f64 / f64::from(rate)),
+            peak_dbfs: sfx_peak_dbfs(&clip_pcm),
+            trimmed_leading_frames: trimmed_leading,
+            trimmed_trailing_frames: trimmed_trailing,
+            pitch_shift_cents: pitch_cents,
+        };
+        let pcm_offset = packed_pcm.len();
+        let pcm_len = clip_pcm.len();
+        packed_pcm.extend_from_slice(&clip_pcm);
+        clips.push(SfxBankClipMeta {
+            clip: report,
+            pcm_offset,
+            pcm_len,
+        });
+    }
+
+    Ok((SfxBankPayload { ok: true, clips }, packed_pcm))
 }
 
 fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> Option<usize> {
@@ -2140,6 +2441,288 @@ fn rewrite_source_with_sf2_override(
     Ok((patched, chosen.id.clone(), patch_map))
 }
 
+struct EmittedSf2InlineBundle {
+    library_rel_path: String,
+    library_hash: String,
+    instrument_name: String,
+    lib_source: String,
+    assets: BTreeMap<String, Vec<u8>>,
+}
+
+fn encode_float32_wav_bytes(samples: &[f32], rate_hz: u32, channels: u8) -> Vec<u8> {
+    let ch = u16::from(channels.max(1));
+    let data_bytes = (samples.len() * 4) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let byte_rate = rate_hz.saturating_mul(u32::from(ch)).saturating_mul(4);
+    let block_align = ch.saturating_mul(4);
+    let mut out = Vec::with_capacity(44 + samples.len() * 4);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&3u16.to_le_bytes());
+    out.extend_from_slice(&ch.to_le_bytes());
+    out.extend_from_slice(&rate_hz.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        let v = if s.is_finite() { s } else { 0.0_f32 };
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn sf2_normalize_channels(sample: &mut ImportedSample, target_ch: u8) {
+    if sample.channels == target_ch {
+        return;
+    }
+    if sample.channels == 1 && target_ch == 2 {
+        let mut stereo = Vec::with_capacity(sample.samples.len() * 2);
+        for &s in &sample.samples {
+            stereo.push(s);
+            stereo.push(s);
+        }
+        sample.samples = stereo;
+        sample.channels = 2;
+    } else if sample.channels == 2 && target_ch == 1 {
+        let mut mono = Vec::with_capacity(sample.samples.len() / 2);
+        for pair in sample.samples.as_chunks::<2>().0 {
+            mono.push(0.5 * (pair[0] + pair[1]));
+        }
+        sample.samples = mono;
+        sample.channels = 1;
+    }
+}
+
+fn sf2_decimate_sample(sample: &mut ImportedSample, factor: usize) {
+    if factor <= 1 {
+        return;
+    }
+    let ch = usize::from(sample.channels.max(1));
+    let frames = sample.frames();
+    let new_frames = frames.div_ceil(factor).max(2);
+    let mut out = Vec::with_capacity(new_frames * ch);
+    for f in (0..frames).step_by(factor) {
+        for c in 0..ch {
+            out.push(sample.samples[f * ch + c]);
+        }
+    }
+    sample.samples = out;
+    sample.rate_hz = (sample.rate_hz / factor as u32).max(8_000);
+    if let Some((a, b)) = sample.loop_range {
+        let a2 = a / factor as u32;
+        let b2 = (b / factor as u32).min(sample.frames() as u32);
+        sample.loop_range = (b2 > a2 + 1).then_some((a2, b2));
+    }
+}
+
+fn sf2_format_frac_seconds(secs: f32) -> String {
+    let ms = (secs * 1000.0).round().max(1.0) as i64;
+    format!("{ms}ms")
+}
+
+fn sf2_format_frac_unit(val: f32) -> String {
+    let num = (val.clamp(0.0, 1.0) * 100.0).round() as i64;
+    format!("{num}/100")
+}
+
+/// Build an inline MaaC SF2 library + WAV asset map directly without running
+/// a separate throwaway `check_bundle_artifact_with_limits` pass (the caller
+/// immediately validates and compiles the full bundle once via
+/// `compile_bundle_artifact_with_limits`, avoiding duplicate WAV hashing and
+/// decoding).
+fn build_sf2_inline_bundle(
+    mut inst: ImportedInstrument,
+    slug_override: Option<&str>,
+) -> EmittedSf2InlineBundle {
+    const MAX_MAAC_SAMPLES: usize = 64;
+    const MAX_MAAC_ZONES: usize = 128;
+    const EMBEDDED_SAMPLE_VALUE_BUDGET: usize = 262_144;
+
+    if inst.zones.len() > MAX_MAAC_ZONES {
+        let step = inst.zones.len().div_ceil(MAX_MAAC_ZONES);
+        inst.zones = inst.zones.iter().step_by(step).cloned().collect();
+    }
+
+    let mut used_old_to_new: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut kept_samples: Vec<ImportedSample> = Vec::new();
+    let mut kept_zones: Vec<ImportedZone> = Vec::new();
+    for z in &inst.zones {
+        let new_idx = if let Some(&idx) = used_old_to_new.get(&z.sample_index) {
+            idx
+        } else if kept_samples.len() < MAX_MAAC_SAMPLES {
+            let idx = kept_samples.len();
+            kept_samples.push(inst.samples[z.sample_index].clone());
+            used_old_to_new.insert(z.sample_index, idx);
+            idx
+        } else {
+            let target_root = inst.samples[z.sample_index].root_midi;
+            kept_samples
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.root_midi.abs_diff(target_root))
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        kept_zones.push(ImportedZone {
+            sample_index: new_idx,
+            ..*z
+        });
+    }
+
+    let raw_stereo_values: usize = kept_samples.iter().map(|s| s.frames() * 2).sum();
+    let target_ch = if inst.channels == 2 && raw_stereo_values <= EMBEDDED_SAMPLE_VALUE_BUDGET {
+        2u8
+    } else {
+        1u8
+    };
+    for s in &mut kept_samples {
+        sf2_normalize_channels(s, target_ch);
+    }
+
+    let mut total_values: usize = kept_samples.iter().map(|s| s.samples.len()).sum();
+    if total_values > EMBEDDED_SAMPLE_VALUE_BUDGET {
+        let factor = total_values.div_ceil(EMBEDDED_SAMPLE_VALUE_BUDGET).min(4);
+        for s in &mut kept_samples {
+            sf2_decimate_sample(s, factor);
+        }
+        total_values = kept_samples.iter().map(|s| s.samples.len()).sum();
+        if total_values > EMBEDDED_SAMPLE_VALUE_BUDGET {
+            let max_per_sample = (EMBEDDED_SAMPLE_VALUE_BUDGET / kept_samples.len().max(1))
+                .max(usize::from(target_ch) * 64);
+            let max_frames = max_per_sample / usize::from(target_ch);
+            for s in &mut kept_samples {
+                if s.frames() > max_frames {
+                    s.samples.truncate(max_frames * usize::from(target_ch));
+                    if let Some((a, b)) = s.loop_range {
+                        let b2 = b.min(max_frames as u32);
+                        s.loop_range = (b2 > a + 1).then_some((a.min(b2.saturating_sub(1)), b2));
+                    }
+                }
+            }
+        }
+    }
+
+    if !kept_zones.is_empty() {
+        let min_lo = kept_zones.iter().map(|z| z.low_key).min().unwrap_or(0);
+        let max_hi = kept_zones.iter().map(|z| z.high_key).max().unwrap_or(127);
+        if min_lo > 0 {
+            for z in &mut kept_zones {
+                if z.low_key == min_lo {
+                    z.low_key = 0;
+                }
+            }
+        }
+        if max_hi < 127 {
+            for z in &mut kept_zones {
+                if z.high_key == max_hi {
+                    z.high_key = 127;
+                }
+            }
+        }
+    }
+
+    let slug = match slug_override {
+        Some(raw) if !raw.trim().is_empty() => sanitize_maac_ident(raw),
+        _ => inst.slug.clone(),
+    };
+    let lib_dir_rel = format!("imported/{slug}");
+    let lib_rel_path = format!("{lib_dir_rel}/{slug}.maac");
+
+    let mut bundle_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut sample_decls = String::new();
+    for s in &kept_samples {
+        let loop_clause = match s.loop_range {
+            Some((a, b)) => format!(" loop = [{a}frame, {b}frame];"),
+            None => String::new(),
+        };
+        let wav = encode_float32_wav_bytes(&s.samples, s.rate_hz, s.channels);
+        let hash = sha256_digest(&wav);
+        let rel_from_lib = format!("samples/{}.wav", s.id);
+        let rel_from_root = format!("{lib_dir_rel}/{rel_from_lib}");
+        bundle_assets.insert(rel_from_root, wav);
+        sample_decls.push_str(&format!(
+            "sample {} {{ path = \"{rel_from_lib}\"; hash = \"{hash}\"; root = key({});{loop_clause} }}\n",
+            s.id, s.root_midi
+        ));
+    }
+
+    let mut zone_entries = Vec::with_capacity(kept_zones.len());
+    for z in &kept_zones {
+        let sid = &kept_samples[z.sample_index].id;
+        let vel_clause = if z.low_vel > 0 || z.high_vel < 127 {
+            let v0 = sf2_format_frac_unit(f32::from(z.low_vel) / 127.0);
+            let v1 = if z.high_vel >= 127 {
+                "1".to_owned()
+            } else {
+                sf2_format_frac_unit((f32::from(z.high_vel) + 1.0).min(127.0) / 127.0)
+            };
+            format!(" velocity = [{v0}, {v1}];")
+        } else {
+            String::new()
+        };
+        zone_entries.push(format!(
+            "      {{ sample = &{sid}; low = key({}); high = key({});{vel_clause} }}",
+            z.low_key, z.high_key
+        ));
+    }
+
+    let ch_clause = if target_ch == 2 { " channels = 2;" } else { "" };
+    let release_str = sf2_format_frac_seconds(inst.release_s);
+    let (pan_control, shared_stage) = if target_ch == 1 {
+        (
+            "           control pan { target = &stage.stereo.params.pan; default = 0; }\n",
+            "           shared stage {\n\
+             \x20            channels = 2;\n\
+             \x20            output = &stereo:out;\n\
+             \x20            node stereo { type = \"synth.pan/1\"; params = { pan = 0; }; }\n\
+             \x20            connect input_stereo { from = &input:out; to = &stereo:in; }\n\
+             \x20          }\n",
+        )
+    } else {
+        ("", "")
+    };
+    let lib_source = format!(
+        "maac 1;\n\
+         // Imported from \"{}\" by MaaC\n\
+         library {slug}_lib {{ version = \"1.0.0\"; }}\n\n\
+         {sample_decls}\n\
+         instrument {slug} {{\n\
+           channels = 2;\n\
+           control level {{ target = &v.smp.params.level; default = 8/10; }}\n\
+           control release {{ target = &v.amp.params.release; default = {release_str}; }}\n\
+         {pan_control}\
+           voice v {{\n\
+             channels = {target_ch};\n\
+             amplitude = &amp;\n\
+             output = &smp:out;\n\
+             node amp {{ type = \"synth.adsr/1\"; params = {{ attack = {}; decay = {}; sustain = {}; release = {release_str}; }}; }}\n\
+             node smp {{ type = \"synth.sample/1\"; config = {{{ch_clause} zones = [\n\
+         {}\n\
+             ]; }}; params = {{ level = 8/10; }}; }}\n\
+           }}\n\
+         {shared_stage}\
+         }}\n",
+        inst.name.replace('"', "'"),
+        sf2_format_frac_seconds(inst.attack_s),
+        sf2_format_frac_seconds(inst.decay_s),
+        sf2_format_frac_unit(inst.sustain),
+        zone_entries.join(",\n")
+    );
+    let library_hash = sha256_digest(lib_source.as_bytes());
+    EmittedSf2InlineBundle {
+        library_rel_path: lib_rel_path,
+        library_hash,
+        instrument_name: slug,
+        lib_source,
+        assets: bundle_assets,
+    }
+}
+
 /// Parse one `(bank, program)` preset from an uploaded `.sf2` SoundFont in pure
 /// Rust, swap it onto `target_node` in `source`, compile in memory, and render
 /// 48 kHz stereo PCM (updating the cached render buffer for instant WAV/OGG export).
@@ -2155,27 +2738,25 @@ fn sf2_render_override_to_cache(
     let limits = wasm_plan_limits();
     let inst = sf2::parse_sf2_preset_bytes(sf2_bytes, bank, program, "ext_sf2")
         .map_err(|msg| simple_error("E_SF2", msg))?;
-    let (summary, lib_src, lib_assets) =
-        emit_maac::emit_inline_bundle_assets(inst, Some("ext_sf2"), &limits)
-            .map_err(|msg| simple_error("E_SF2_EMIT", msg))?;
+    let emitted = build_sf2_inline_bundle(inst, Some("ext_sf2"));
 
-    let allowed_controls = emitted_instrument_controls(&lib_src, &summary.instrument_name);
+    let allowed_controls = emitted_instrument_controls(&emitted.lib_source, &emitted.instrument_name);
     let (patched_source, _chosen_node, patch_map) = rewrite_source_with_sf2_override(
         source,
         target_node,
-        &summary.library_rel_path,
-        &summary.library_hash,
-        &summary.instrument_name,
+        &emitted.library_rel_path,
+        &emitted.library_hash,
+        &emitted.instrument_name,
         &allowed_controls,
     )?;
 
     let mut sources = BTreeMap::new();
     sources.insert("playground.maac".into(), patched_source.clone());
-    sources.insert(summary.library_rel_path.clone(), lib_src);
+    sources.insert(emitted.library_rel_path, emitted.lib_source);
     let bundle = SourceBundle {
         entry: "playground.maac".into(),
         sources,
-        assets: lib_assets,
+        assets: emitted.assets,
     };
 
     let plan = compiler::compile_bundle_artifact_with_limits(&bundle, &limits)
@@ -2269,8 +2850,9 @@ fn sf2_render_override_to_cache(
     bank.hash(&mut hasher);
     program.hash(&mut hasher);
     target_node.hash(&mut hasher);
-    summary.library_hash.hash(&mut hasher);
+    emitted.library_hash.hash(&mut hasher);
     let combined_hash = hasher.finish();
+    let pcm_f64 = Rc::new(pcm_f64);
     CACHED_RENDER.with(|cell| {
         *cell.borrow_mut() = Some(CachedRender {
             source_hash: combined_hash,
@@ -2305,7 +2887,7 @@ pub fn sf2_render_override_inner(
     let pcm = CACHED_RENDER.with(|cell| {
         cell.borrow()
             .as_ref()
-            .map(|c| c.pcm_f64.clone())
+            .map(|c| c.pcm_f64.as_ref().clone())
             .unwrap_or_default()
     });
     Ok((meta, pcm))
@@ -2732,6 +3314,47 @@ pub unsafe extern "C" fn maac_render_sfx_clip(
         pitch_jitter_cents,
     ) {
         Ok(bytes) => store_result(bytes),
+        Err(err) => store_error(err),
+    }
+}
+
+/// # Safety
+/// `src_ptr`/`src_len` and `regs_ptr`/`regs_len` must be valid readable UTF-8 slices.
+#[no_mangle]
+pub unsafe extern "C" fn maac_render_sfx_bank(
+    src_ptr: *const u8,
+    src_len: usize,
+    regs_ptr: *const u8,
+    regs_len: usize,
+    variation_index: u32,
+    trim_silence: u32,
+    pitch_jitter_cents: f64,
+) -> i32 {
+    let source = match unsafe { read_utf8(src_ptr, src_len) } {
+        Ok(s) => s,
+        Err(e) => return store_error(e),
+    };
+    let regs_csv = match unsafe { read_utf8(regs_ptr, regs_len) } {
+        Ok(s) => s,
+        Err(e) => return store_error(e),
+    };
+    let regions: Vec<String> = regs_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    match render_sfx_bank_inner(
+        &source,
+        &regions,
+        variation_index,
+        trim_silence != 0,
+        pitch_jitter_cents,
+    ) {
+        Ok((payload, pcm)) => match serde_json::to_vec(&payload) {
+            Ok(meta_json) => store_result(pack_meta_and_pcm(&meta_json, &pcm)),
+            Err(err) => store_error(simple_error("E_JSON", err.to_string())),
+        },
         Err(err) => store_error(err),
     }
 }
@@ -3435,5 +4058,109 @@ place pl { pattern = &p; track = &tr; at = 0q; }
         )
         .unwrap_err();
         assert_eq!(sfx_err.code, "E_RESOURCE_LIMIT");
+    }
+
+    #[test]
+    fn pack_meta_and_pcm_pads_header_to_4_byte_alignment() {
+        let samples = [0.25_f64, -0.5, f64::NAN, f64::INFINITY, 1.0];
+        let expected_f32 = [0.25_f32, -0.5, 0.0, 0.0, 1.0];
+        for json_str in [
+            r#"{"a":1}"#,    // len = 7 (mod 4 = 3)
+            r#"{"ab":1}"#,   // len = 8 (mod 4 = 0)
+            r#"{"abc":1}"#,  // len = 9 (mod 4 = 1)
+            r#"{"abcd":1}"#, // len = 10 (mod 4 = 2)
+        ] {
+            let packed = pack_meta_and_pcm(json_str.as_bytes(), &samples);
+            let meta_len = u32::from_le_bytes(packed[0..4].try_into().unwrap()) as usize;
+            assert_eq!(meta_len % 4, 0, "meta_len must be 4-byte aligned");
+            let pcm_start = 4 + meta_len;
+            assert_eq!(pcm_start % 4, 0, "PCM start offset must be 4-byte aligned");
+            let parsed_meta: serde_json::Value =
+                serde_json::from_slice(&packed[4..pcm_start]).expect("valid padded JSON");
+            let expected_meta: serde_json::Value = serde_json::from_str(json_str).unwrap();
+            assert_eq!(parsed_meta, expected_meta);
+
+            let pcm_bytes = &packed[pcm_start..];
+            assert_eq!(pcm_bytes.len(), expected_f32.len() * 4);
+            let decoded: Vec<f32> = pcm_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            assert_eq!(decoded, expected_f32);
+        }
+    }
+
+    #[test]
+    fn render_sfx_bank_matches_individual_sfx_clip_renders_exactly() {
+        let templates = templates_payload();
+        let sfx = templates.iter().find(|t| t.id == "sfx-pack").unwrap();
+        let regions: Vec<String> = ["click", "coin", "jump", "hit"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let limits = PlanLimits::song();
+        let bundle = SourceBundle::new("playground.maac", sfx.source);
+
+        for variation in 0..3u32 {
+            let (bank_payload, bank_pcm) =
+                render_sfx_bank_inner(sfx.source, &regions, variation, true, 35.0)
+                    .expect("batch sfx bank render");
+            assert!(bank_payload.ok);
+            assert_eq!(bank_payload.clips.len(), regions.len());
+
+            for (entry, region_id) in bank_payload.clips.iter().zip(regions.iter()) {
+                let (single_report, single_pcm) = sfx_export::render_sfx_clip_pcm(
+                    &bundle,
+                    Some(region_id.as_str()),
+                    variation,
+                    1,
+                    35.0,
+                    true,
+                    -60.0,
+                    10.0,
+                    SfxFormat::Float32,
+                    &limits,
+                )
+                .expect("single sfx clip render");
+
+                assert_eq!(entry.clip.id, single_report.id);
+                assert_eq!(entry.clip.variation, single_report.variation);
+                assert_eq!(entry.clip.file, single_report.file);
+                assert_eq!(entry.clip.format, single_report.format);
+                assert_eq!(entry.clip.sample_rate_hz, single_report.sample_rate_hz);
+                assert_eq!(entry.clip.channels, single_report.channels);
+                assert_eq!(entry.clip.frames, single_report.frames);
+                assert_eq!(entry.clip.seconds, single_report.seconds);
+                assert_eq!(entry.clip.peak_dbfs, single_report.peak_dbfs);
+                assert_eq!(
+                    entry.clip.trimmed_leading_frames,
+                    single_report.trimmed_leading_frames
+                );
+                assert_eq!(
+                    entry.clip.trimmed_trailing_frames,
+                    single_report.trimmed_trailing_frames
+                );
+                assert_eq!(
+                    entry.clip.pitch_shift_cents,
+                    single_report.pitch_shift_cents
+                );
+
+                let bank_slice = &bank_pcm[entry.pcm_offset..entry.pcm_offset + entry.pcm_len];
+                assert_eq!(
+                    bank_slice.len(),
+                    single_pcm.len(),
+                    "sample count mismatch for {region_id} v{variation}"
+                );
+                for (idx, (&a, &b)) in bank_slice.iter().zip(single_pcm.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "bit-exact mismatch for {region_id} v{variation} sample {idx}"
+                    );
+                }
+            }
+        }
     }
 }

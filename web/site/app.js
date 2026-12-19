@@ -154,11 +154,20 @@
     return `${String(mins).padStart(2, "0")}:${String(whole).padStart(2, "0")}.${tenths}`;
   }
 
+  let lastGutterLines = 0;
+
   function updateGutter() {
-    const lines = el.codeEditor.value.split("\n").length;
-    const nums = [];
-    for (let i = 1; i <= lines; i++) nums.push(i);
-    el.lineGutter.textContent = nums.join("\n");
+    const val = el.codeEditor.value;
+    let lines = 1;
+    for (let idx = val.indexOf("\n"); idx !== -1; idx = val.indexOf("\n", idx + 1)) {
+      lines++;
+    }
+    if (lines !== lastGutterLines) {
+      lastGutterLines = lines;
+      const nums = new Array(lines);
+      for (let i = 0; i < lines; i++) nums[i] = i + 1;
+      el.lineGutter.textContent = nums.join("\n");
+    }
     el.lineGutter.scrollTop = el.codeEditor.scrollTop;
   }
 
@@ -384,17 +393,60 @@
     return { mins, maxs };
   }
 
-  function drawWaveform(playheadNorm = 0) {
+  // Cached waveform offscreen layers & dimensions to avoid 60 fps reflows and bar redraws.
+  let waveformWidth = 0;
+  let waveformHeight = 0;
+  let waveformDpr = 1;
+  let waveformMetricsReady = false;
+  let waveformObserverAttached = false;
+  let waveformCtx = null;
+  let waveformMonoFont = null;
+  let waveformBaseCanvas = null;
+  let waveformPlayedCanvas = null;
+  let waveformCachePeaks = null;
+  let waveformCacheMeta = null;
+  let waveformCacheW = 0;
+  let waveformCacheH = 0;
+  let waveformLastPlayheadNorm = 0;
+
+  function syncWaveformMetrics() {
     const canvas = el.waveformCanvas;
+    if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const width = Math.max(1, Math.round(rect.width * dpr));
     const height = Math.max(1, Math.round(rect.height * dpr));
+    waveformDpr = dpr;
+    waveformWidth = width;
+    waveformHeight = height;
+    waveformMetricsReady = true;
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
     }
+  }
 
+  function ensureWaveformObserver() {
+    if (waveformObserverAttached || !el.waveformCanvas) return;
+    waveformObserverAttached = true;
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver(() => {
+        syncWaveformMetrics();
+        drawWaveform(waveformLastPlayheadNorm);
+      });
+      ro.observe(el.waveformCanvas);
+    }
+    window.addEventListener("resize", () => {
+      syncWaveformMetrics();
+    });
+  }
+
+  function renderWaveformLayer(canvas, width, height, dpr, barColor) {
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, width, height);
 
@@ -416,7 +468,11 @@
         "rgba(52, 211, 153, 0.10)",
         "rgba(251, 191, 36, 0.10)",
       ];
-      ctx.font = `${Math.round(10 * dpr)}px ${getComputedStyle(document.body).getPropertyValue("--mono")}`;
+      if (!waveformMonoFont) {
+        waveformMonoFont =
+          getComputedStyle(document.body).getPropertyValue("--mono").trim() || "monospace";
+      }
+      ctx.font = `${Math.round(10 * dpr)}px ${waveformMonoFont}`;
       lastMeta.regions.forEach((reg, idx) => {
         const x1 = (reg.start_frame / lastMeta.frames) * width;
         const x2 = Math.min(width, (reg.end_frame / lastMeta.frames) * width);
@@ -439,19 +495,76 @@
     const barW = width / count;
     const midY = height / 2;
     const amp = height * 0.44;
-    const playX = playheadNorm * width;
+    const rectW = Math.max(1, barW - dpr * 0.6);
 
+    ctx.fillStyle = barColor;
     for (let i = 0; i < count; i++) {
       const x = i * barW;
       const yTop = midY - Math.min(1, maxs[i]) * amp;
       const yBot = midY - Math.max(-1, mins[i]) * amp;
       const h = Math.max(dpr, yBot - yTop);
-      ctx.fillStyle = isPlaying && x <= playX ? "#34d399" : "#38bdf8";
-      ctx.fillRect(x, yTop, Math.max(1, barW - dpr * 0.6), h);
+      ctx.fillRect(x, yTop, rectW, h);
+    }
+  }
+
+  function drawWaveform(playheadNorm = 0) {
+    waveformLastPlayheadNorm = playheadNorm;
+    const canvas = el.waveformCanvas;
+    ensureWaveformObserver();
+    if (!waveformMetricsReady) {
+      syncWaveformMetrics();
+    }
+    const width = waveformWidth;
+    const height = waveformHeight;
+    const dpr = waveformDpr;
+    if (width <= 0 || height <= 0) return;
+
+    if (!waveformBaseCanvas) waveformBaseCanvas = document.createElement("canvas");
+    if (!waveformPlayedCanvas) waveformPlayedCanvas = document.createElement("canvas");
+
+    if (
+      waveformCachePeaks !== lastPeaks ||
+      waveformCacheMeta !== lastMeta ||
+      waveformCacheW !== width ||
+      waveformCacheH !== height
+    ) {
+      renderWaveformLayer(waveformBaseCanvas, width, height, dpr, "#38bdf8");
+      renderWaveformLayer(waveformPlayedCanvas, width, height, dpr, "#34d399");
+      waveformCachePeaks = lastPeaks;
+      waveformCacheMeta = lastMeta;
+      waveformCacheW = width;
+      waveformCacheH = height;
+    }
+
+    if (!waveformCtx) waveformCtx = canvas.getContext("2d");
+    const ctx = waveformCtx;
+    ctx.clearRect(0, 0, width, height);
+
+    const playX = playheadNorm * width;
+    if (isPlaying && lastPeaks && lastMeta && playX > 0) {
+      const splitX = Math.max(0, Math.min(width, Math.round(playX)));
+      if (splitX > 0) {
+        ctx.drawImage(waveformPlayedCanvas, 0, 0, splitX, height, 0, 0, splitX, height);
+      }
+      if (splitX < width) {
+        ctx.drawImage(
+          waveformBaseCanvas,
+          splitX,
+          0,
+          width - splitX,
+          height,
+          splitX,
+          0,
+          width - splitX,
+          height
+        );
+      }
+    } else {
+      ctx.drawImage(waveformBaseCanvas, 0, 0);
     }
 
     // Playhead
-    if (isPlaying || playheadNorm > 0) {
+    if (lastPeaks && lastMeta && (isPlaying || playheadNorm > 0)) {
       ctx.strokeStyle = "#f8fafc";
       ctx.lineWidth = Math.max(1.5, 1.5 * dpr);
       ctx.beginPath();
