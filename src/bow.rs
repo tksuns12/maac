@@ -119,7 +119,9 @@ struct BodyMode {
 
 #[derive(Debug)]
 struct Body {
-    modes: Vec<BodyMode>,
+    pole_re: Vec<f64>,
+    pole_im: Vec<f64>,
+    amplitude: Vec<f64>,
 }
 
 /// The level of a dense body mode at `f` Hz, before scaling: the bridge hill.
@@ -183,30 +185,31 @@ fn build_body(modes: &[(f64, f64, f64, f64)]) -> Body {
     let mut energy = 0.0;
     for a in &modes {
         for b in &modes {
-            let (ra, wa) = polar(a);
-            let (rb, wb) = polar(b);
+            let (ra, wa) = polar(a.pole_re, a.pole_im);
+            let (rb, wb) = polar(b.pole_re, b.pole_im);
             let r = ra * rb;
             let cosine_sum = |phi: f64| (1.0 - r * phi.cos()) / (1.0 - 2.0 * r * phi.cos() + r * r);
             energy += a.amplitude * b.amplitude * 0.5 * (cosine_sum(wa - wb) - cosine_sum(wa + wb));
         }
     }
     let norm = 1.0 / energy.sqrt();
+    let mut pole_re = Vec::with_capacity(modes.len());
+    let mut pole_im = Vec::with_capacity(modes.len());
+    let mut amplitude = Vec::with_capacity(modes.len());
+    for mode in modes {
+        pole_re.push(mode.pole_re);
+        pole_im.push(mode.pole_im);
+        amplitude.push(mode.amplitude * norm);
+    }
     Body {
-        modes: modes
-            .into_iter()
-            .map(|mode| BodyMode {
-                amplitude: mode.amplitude * norm,
-                ..mode
-            })
-            .collect(),
+        pole_re,
+        pole_im,
+        amplitude,
     }
 }
 
-fn polar(mode: &BodyMode) -> (f64, f64) {
-    (
-        mode.pole_re.hypot(mode.pole_im),
-        mode.pole_im.atan2(mode.pole_re),
-    )
+fn polar(pole_re: f64, pole_im: f64) -> (f64, f64) {
+    (pole_re.hypot(pole_im), pole_im.atan2(pole_re))
 }
 
 /// The draws chosen for each family's table, the most even of 120. A test
@@ -279,7 +282,8 @@ struct Player {
     noise_rng: Rng,
     rng: Rng,
     body: usize,
-    resonators: Vec<(f64, f64)>,
+    res_re: Vec<f64>,
+    res_im: Vec<f64>,
     tuning: f64,
     depth_scale: f64,
     rate_offset: f64,
@@ -319,6 +323,8 @@ pub(crate) struct Bow {
     latched: Option<Latched>,
     dynamics: Option<f64>,
     section: Vec<Player>,
+    pan_key: Option<(u64, u64)>,
+    pan_gains: Vec<[f64; 2]>,
 }
 
 const MS: f64 = RATE_HZ / 1000.0;
@@ -352,6 +358,8 @@ impl Bow {
             latched: None,
             dynamics: None,
             section: Vec::new(),
+            pan_key: None,
+            pan_gains: Vec::new(),
         })
     }
 
@@ -407,6 +415,7 @@ impl Bow {
             ));
             let phase = rng.uniform(0.0, std::f64::consts::TAU);
             let body = (self.seed as usize + index) % bodies;
+            let mode_count = table(self.body)[body].pole_re.len();
             section.push(Player {
                 neck: ring()?,
                 bridge: ring()?,
@@ -416,7 +425,8 @@ impl Bow {
                 noise_rng,
                 rng,
                 body,
-                resonators: vec![(0.0, 0.0); table(self.body)[body].modes.len()],
+                res_re: vec![0.0; mode_count],
+                res_im: vec![0.0; mode_count],
                 tuning,
                 depth_scale,
                 rate_offset,
@@ -457,13 +467,20 @@ impl Bow {
         params: &BowParams,
         pitch_hz: f64,
     ) -> Result<[f64; 2]> {
+        if self.latched.is_none() {
+            let address_seed = {
+                let line = self
+                    .line
+                    .as_deref()
+                    .ok_or_else(|| RenderError::RenderState("bowed section has no line".into()))?;
+                mix(u64::from(self.seed), line.address.as_bytes())
+            };
+            self.start(params, address_seed)?;
+        }
         let line = self
             .line
-            .clone()
+            .as_deref()
             .ok_or_else(|| RenderError::RenderState("bowed section has no line".into()))?;
-        if self.latched.is_none() {
-            self.start(params, mix(u64::from(self.seed), line.address.as_bytes()))?;
-        }
         let latched = self.latched.expect("latched at the first frame");
         // A frame reads only the notes that start within the look-ahead.
         let horizon = frame.saturating_add(LOOKAHEAD_FRAMES);
@@ -482,7 +499,8 @@ impl Bow {
                 "bowed pitch expression is nonfinite".into(),
             ));
         }
-        let smoothing = (-1.0 / (0.1 * RATE_HZ)).exp();
+        static DYNAMICS_SMOOTHING: OnceLock<f64> = OnceLock::new();
+        let smoothing = *DYNAMICS_SMOOTHING.get_or_init(|| (-1.0 / (0.1 * RATE_HZ)).exp());
         let dynamics = match self.dynamics {
             Some(previous) => smoothing * previous + (1.0 - smoothing) * params.dynamics,
             None => params.dynamics,
@@ -495,6 +513,24 @@ impl Bow {
         };
         let x = frame as f64;
         let count = self.section.len();
+        if self.channels != 1 {
+            let key = (params.pan.to_bits(), params.width.to_bits());
+            if self.pan_key != Some(key) || self.pan_gains.len() != count {
+                self.pan_gains.resize(count, [0.0; 2]);
+                for (index, gain) in self.pan_gains.iter_mut().enumerate() {
+                    let place = if count == 1 {
+                        params.pan
+                    } else {
+                        params.pan + params.width * (index as f64 / (count - 1) as f64 - 0.5)
+                    }
+                    .clamp(-1.0, 1.0);
+                    let angle = (place + 1.0) * std::f64::consts::FRAC_PI_4;
+                    let (sin, cos) = angle.sin_cos();
+                    *gain = [cos, sin];
+                }
+                self.pan_key = Some(key);
+            }
+        }
         let mut output = [0.0; 2];
         for (index, player) in self.section.iter_mut().enumerate() {
             player.draw(notes, latched);
@@ -507,15 +543,9 @@ impl Bow {
             if self.channels == 1 {
                 output[0] += heard;
             } else {
-                let place = if count == 1 {
-                    params.pan
-                } else {
-                    params.pan + params.width * (index as f64 / (count - 1) as f64 - 0.5)
-                }
-                .clamp(-1.0, 1.0);
-                let angle = (place + 1.0) * std::f64::consts::FRAC_PI_4;
-                output[0] += heard * angle.cos();
-                output[1] += heard * angle.sin();
+                let [left, right] = self.pan_gains[index];
+                output[0] += heard * left;
+                output[1] += heard * right;
             }
         }
         for value in &mut output {
@@ -697,7 +727,8 @@ impl Player {
             1.0
         };
         let target = bloom.min(widen * dips);
-        let smoothing = (-1.0 / (0.03 * RATE_HZ)).exp();
+        static DEPTH_SMOOTHING: OnceLock<f64> = OnceLock::new();
+        let smoothing = *DEPTH_SMOOTHING.get_or_init(|| (-1.0 / (0.03 * RATE_HZ)).exp());
         let depth = match self.depth {
             Some(previous) => smoothing * previous + (1.0 - smoothing) * target,
             None => target,
@@ -812,12 +843,31 @@ impl Player {
     }
 
     fn body_sample(&mut self, body: &Body, input: f64) -> f64 {
+        let len = self
+            .res_re
+            .len()
+            .min(self.res_im.len())
+            .min(body.pole_re.len())
+            .min(body.pole_im.len())
+            .min(body.amplitude.len());
+        let res_re = &mut self.res_re[..len];
+        let res_im = &mut self.res_im[..len];
+        let pole_re = &body.pole_re[..len];
+        let pole_im = &body.pole_im[..len];
+        let amplitude = &body.amplitude[..len];
+
+        for i in 0..len {
+            let s_re = res_re[i];
+            let s_im = res_im[i];
+            let p_re = pole_re[i];
+            let p_im = pole_im[i];
+            res_re[i] = p_re * s_re - p_im * s_im + input;
+            res_im[i] = p_re * s_im + p_im * s_re;
+        }
+
         let mut sum = 0.0;
-        for (state, mode) in self.resonators.iter_mut().zip(&body.modes) {
-            let re = mode.pole_re * state.0 - mode.pole_im * state.1 + input;
-            let im = mode.pole_re * state.1 + mode.pole_im * state.0;
-            *state = (re, im);
-            sum += mode.amplitude * im;
+        for i in 0..len {
+            sum += amplitude[i] * res_im[i];
         }
         sum
     }
@@ -1005,9 +1055,9 @@ fn response(body: &Body, frequency: f64) -> f64 {
     let (z1_re, z1_im) = (theta.cos(), -theta.sin());
     let (z2_re, z2_im) = ((2.0 * theta).cos(), -(2.0 * theta).sin());
     let (mut re, mut im) = (0.0, 0.0);
-    for mode in &body.modes {
-        let (radius, omega) = polar(mode);
-        let gain = mode.amplitude * radius * omega.sin();
+    for i in 0..body.pole_re.len() {
+        let (radius, omega) = polar(body.pole_re[i], body.pole_im[i]);
+        let gain = body.amplitude[i] * radius * omega.sin();
         let (num_re, num_im) = (gain * z1_re, gain * z1_im);
         let den_re = 1.0 - 2.0 * radius * omega.cos() * z1_re + radius * radius * z2_re;
         let den_im = -2.0 * radius * omega.cos() * z1_im + radius * radius * z2_im;
@@ -1207,20 +1257,76 @@ mod tests {
     fn bodies_have_unit_energy() {
         for family in [BowBody::Violin, BowBody::Bass] {
             let body = &table(family)[0];
-            let mut state = vec![(0.0, 0.0); body.modes.len()];
+            let len = body.pole_re.len();
+            let mut state = vec![(0.0, 0.0); len];
             let mut energy = 0.0;
             for frame in 0..96_000 {
                 let input = if frame == 0 { 1.0 } else { 0.0 };
                 let mut sum = 0.0;
-                for (state, mode) in state.iter_mut().zip(&body.modes) {
-                    let re = mode.pole_re * state.0 - mode.pole_im * state.1 + input;
-                    let im = mode.pole_re * state.1 + mode.pole_im * state.0;
+                for (i, state) in state.iter_mut().enumerate() {
+                    let re = body.pole_re[i] * state.0 - body.pole_im[i] * state.1 + input;
+                    let im = body.pole_re[i] * state.1 + body.pole_im[i] * state.0;
                     *state = (re, im);
-                    sum += mode.amplitude * im;
+                    sum += body.amplitude[i] * im;
                 }
                 energy += sum * sum;
             }
             assert!((energy - 1.0).abs() < 1e-9, "{family:?} energy {energy}");
+        }
+    }
+
+    #[test]
+    fn soa_body_sample_and_pan_cache_are_bit_identical_to_scalar_reference() {
+        for family in [BowBody::Violin, BowBody::Cello] {
+            let body = &table(family)[3];
+            let len = body.pole_re.len();
+            let mut bow = Bow::new(1, family, 1, 1).unwrap();
+            bow.play(line(&[(0, 4_000, 440.0, false, 0.0)])).unwrap();
+            bow.start(&params(0.5), 1).unwrap();
+            let player = &mut bow.section[0];
+            player.res_re = vec![0.0; len];
+            player.res_im = vec![0.0; len];
+            let mut ref_state = vec![(0.0, 0.0); len];
+            for frame in 0..1024 {
+                let input = ((frame as f64) * 0.137).sin() * 0.75;
+                let actual = player.body_sample(body, input);
+                let mut expected = 0.0;
+                for (i, state) in ref_state.iter_mut().enumerate() {
+                    let re = body.pole_re[i] * state.0 - body.pole_im[i] * state.1 + input;
+                    let im = body.pole_re[i] * state.1 + body.pole_im[i] * state.0;
+                    *state = (re, im);
+                    expected += body.amplitude[i] * im;
+                }
+                assert_eq!(actual.to_bits(), expected.to_bits(), "frame {frame}");
+            }
+        }
+        // Mono section never allocates/populates pan_gains; stereo updates on change.
+        let mut mono = Bow::new(4, BowBody::Violin, 1, 9).unwrap();
+        mono.play(line(&[(0, 2_000, 440.0, false, 0.0)])).unwrap();
+        let settings = params(0.5);
+        mono.sample(0, &settings, 440.0).unwrap();
+        assert!(mono.pan_key.is_none());
+        assert!(mono.pan_gains.is_empty());
+
+        let mut stereo = Bow::new(6, BowBody::Violin, 2, 9).unwrap();
+        stereo.play(line(&[(0, 2_000, 440.0, false, 0.0)])).unwrap();
+        let mut varied = settings;
+        for (f, (pan, width)) in [(0.0, 0.7), (-0.0, 0.7), (0.35, 0.9), (-0.8, 0.2)]
+            .into_iter()
+            .enumerate()
+        {
+            varied.pan = pan;
+            varied.width = width;
+            stereo.sample(f as u64, &varied, 440.0).unwrap();
+            assert_eq!(stereo.pan_key, Some((pan.to_bits(), width.to_bits())));
+            assert_eq!(stereo.pan_gains.len(), 6);
+            for (index, gain) in stereo.pan_gains.iter().enumerate() {
+                let place = (pan + width * (index as f64 / 5.0 - 0.5)).clamp(-1.0, 1.0);
+                let angle = (place + 1.0) * std::f64::consts::FRAC_PI_4;
+                let (sin, cos) = angle.sin_cos();
+                assert_eq!(gain[0].to_bits(), cos.to_bits());
+                assert_eq!(gain[1].to_bits(), sin.to_bits());
+            }
         }
     }
 

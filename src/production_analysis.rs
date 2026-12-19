@@ -262,9 +262,28 @@ const TRUE_PEAK_TAPS: [[f64; 4]; 12] = [
     ],
 ];
 
+const fn transpose_taps(taps: [[f64; 4]; 12]) -> [[f64; 12]; 4] {
+    let mut out = [[0.0; 12]; 4];
+    let mut p = 0;
+    while p < 4 {
+        let mut k = 0;
+        while k < 12 {
+            out[p][k] = taps[k][p];
+            k += 1;
+        }
+        p += 1;
+    }
+    out
+}
+
+const TRUE_PEAK_TAPS_BY_PHASE: [[f64; 12]; 4] = transpose_taps(TRUE_PEAK_TAPS);
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Interpolator {
-    history: [[f64; 2]; 12],
+    /// Doubled channel-separated history buffer so `&history[c][pos..pos + 12]`
+    /// is always a contiguous 12-sample slice in newest-to-oldest (`k = 0..12`)
+    /// order without modulo arithmetic.
+    history: [[f64; 24]; 2],
     position: usize,
 }
 impl Interpolator {
@@ -273,17 +292,39 @@ impl Interpolator {
         frame: [f64; 2],
         channels: usize,
     ) -> Result<[[f64; 2]; 4], AnalysisError> {
-        self.history[self.position] = frame;
+        for &sample in frame.iter().take(channels) {
+            finite(sample)?;
+        }
+        let pos = self.position;
+        let saved = [self.history[0][pos], self.history[1][pos]];
+        for (c, &sample) in frame.iter().enumerate().take(channels) {
+            self.history[c][pos] = sample;
+            self.history[c][pos + 12] = sample;
+        }
         let mut result = [[0.0; 2]; 4];
-        for (p, output) in result.iter_mut().enumerate() {
-            for (c, value) in output.iter_mut().enumerate().take(channels) {
-                for (k, taps) in TRUE_PEAK_TAPS.iter().enumerate() {
-                    let x = self.history[(self.position + 12 - k) % 12][c];
-                    *value = finite(*value + finite(taps[p] * x)?)?;
+        for c in 0..channels {
+            let hist: &[f64; 12] = self.history[c][pos..pos + 12]
+                .try_into()
+                .expect("doubled 24-element ring covers 12 taps");
+            for (p, taps) in TRUE_PEAK_TAPS_BY_PHASE.iter().enumerate() {
+                let mut acc = 0.0;
+                for k in 0..12 {
+                    acc += taps[k] * hist[k];
                 }
+                if !acc.is_finite() {
+                    for (ch, &prev) in saved.iter().enumerate().take(channels) {
+                        self.history[ch][pos] = prev;
+                        self.history[ch][pos + 12] = prev;
+                    }
+                    return Err(error(
+                        "E_PRODUCTION_ANALYSIS_NONFINITE",
+                        "nonfinite analysis input or intermediate result",
+                    ));
+                }
+                result[p][c] = acc;
             }
         }
-        self.position = (self.position + 1) % 12;
+        self.position = if pos == 0 { 11 } else { pos - 1 };
         Ok(result)
     }
 }
@@ -838,6 +879,77 @@ mod tests {
         }
         let result = analyzer.finish().unwrap();
         assert!(result.true_peak.amplitude >= result.sample_peak.amplitude);
+    }
+
+    #[test]
+    fn interpolator_doubled_ring_is_bit_identical_and_rolls_back_on_error() {
+        for channels in [1usize, 2] {
+            let mut opt = Interpolator::default();
+            let mut ref_hist = [[0.0; 2]; 12];
+            let mut ref_pos = 0usize;
+            for n in 0..128 {
+                let frame = [
+                    if n == 7 {
+                        -0.0
+                    } else {
+                        ((n as f64) * 0.37).sin() * 0.9
+                    },
+                    ((n as f64) * 0.53).cos() * -0.8,
+                ];
+                let actual = opt.push(frame, channels).unwrap();
+                ref_hist[ref_pos] = frame;
+                let mut expected = [[0.0; 2]; 4];
+                for (p, output) in expected.iter_mut().enumerate() {
+                    for (c, value) in output.iter_mut().enumerate().take(channels) {
+                        for (k, taps) in TRUE_PEAK_TAPS.iter().enumerate() {
+                            let x = ref_hist[(ref_pos + 12 - k) % 12][c];
+                            *value += taps[p] * x;
+                        }
+                    }
+                }
+                ref_pos = (ref_pos + 1) % 12;
+                for p in 0..4 {
+                    for c in 0..2 {
+                        assert_eq!(
+                            actual[p][c].to_bits(),
+                            expected[p][c].to_bits(),
+                            "ch={channels} n={n} p={p} c={c}"
+                        );
+                    }
+                }
+            }
+
+            // Rollback on nonfinite input and overflow leaves history/position untouched.
+            let mut control = opt.clone();
+            assert!(opt.push([f64::NAN, 0.0], channels).is_err());
+            assert!(opt.push([f64::INFINITY, 0.0], channels).is_err());
+            assert_eq!(opt.position, control.position);
+            assert_eq!(opt.history, control.history);
+
+            let mut overflow = Interpolator::default();
+            // Repeated f64::MAX samples overflow phase 1 (0.465 + 0.780 > 1.0)
+            // once they reach taps 5 & 6; rollback must preserve state.
+            let mut hit_overflow = false;
+            for _ in 0..12 {
+                let snap_pos = overflow.position;
+                let snap_hist = overflow.history;
+                if overflow.push([f64::MAX, 0.0], 1).is_err() {
+                    assert_eq!(overflow.position, snap_pos);
+                    assert_eq!(overflow.history, snap_hist);
+                    hit_overflow = true;
+                    break;
+                }
+            }
+            assert!(hit_overflow, "expected overflow on repeated f64::MAX");
+
+            let next = opt.push([0.123, -0.456], channels).unwrap();
+            let expected_next = control.push([0.123, -0.456], channels).unwrap();
+            for p in 0..4 {
+                for c in 0..2 {
+                    assert_eq!(next[p][c].to_bits(), expected_next[p][c].to_bits());
+                }
+            }
+        }
     }
 
     #[test]

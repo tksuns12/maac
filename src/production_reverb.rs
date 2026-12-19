@@ -17,9 +17,11 @@ impl Ring {
         self.start + self.index
     }
 
+    #[inline(always)]
     fn advance(&mut self) {
         if self.length != 0 {
-            self.index = (self.index + 1) % self.length;
+            let next = self.index + 1;
+            self.index = if next == self.length { 0 } else { next };
         }
     }
 }
@@ -32,7 +34,7 @@ pub(crate) struct Reverb {
     preprocessing: [[Ring; 3]; 2],
     feedback: [Ring; 8],
     previous: [f64; 8],
-    hadamard: [[f64; 8]; 8],
+    scale: f64,
     gains: GainCache,
 }
 
@@ -92,16 +94,6 @@ impl Reverb {
         let feedback = LENGTHS.map(&mut make_ring);
         debug_assert_eq!(cursor, cells);
         let scale = 1.0 / 8.0_f64.sqrt();
-        let mut hadamard = [[0.0; 8]; 8];
-        for (i, row) in hadamard.iter_mut().enumerate() {
-            for (j, value) in row.iter_mut().enumerate() {
-                *value = if (i & j).count_ones() % 2 == 0 {
-                    scale
-                } else {
-                    -scale
-                };
-            }
-        }
         Ok(Self {
             channels,
             damping,
@@ -109,7 +101,7 @@ impl Reverb {
             preprocessing,
             feedback,
             previous: [0.0; 8],
-            hadamard,
+            scale,
             gains: GainCache::default(),
         })
     }
@@ -152,26 +144,30 @@ impl Reverb {
             let mut x = if predelay.length == 0 {
                 input[c]
             } else {
-                finite(self.history[predelay.position()])?
+                self.history[predelay.position()]
             };
             prewrites[c][0] = input[c];
             for (stage, write) in prewrites[c].iter_mut().enumerate().skip(1) {
-                let old = finite(self.history[self.preprocessing[c][stage].position()])?;
-                let y = finite(old - finite(0.5 * x)?)?;
-                *write = finite(x + finite(0.5 * y)?)?;
+                let old = self.history[self.preprocessing[c][stage].position()];
+                let y = old - 0.5 * x;
+                *write = x + 0.5 * y;
                 x = y;
             }
             u[c] = x;
+            if !u[c].is_finite() || !prewrites[c][1].is_finite() || !prewrites[c][2].is_finite() {
+                return Err(nonfinite());
+            }
         }
         let mut reads = [0.0; 8];
         let mut filtered = [0.0; 8];
         let half_damping = self.damping / 2.0;
+        let one_minus_half_damping = 1.0 - half_damping;
         for i in 0..8 {
-            reads[i] = finite(self.history[self.feedback[i].position()])?;
-            filtered[i] = finite(
-                finite((1.0 - half_damping) * reads[i])?
-                    + finite(half_damping * finite(self.previous[i])?)?,
-            )?;
+            reads[i] = self.history[self.feedback[i].position()];
+            filtered[i] = one_minus_half_damping * reads[i] + half_damping * self.previous[i];
+        }
+        if filtered.iter().any(|v| !v.is_finite()) {
+            return Err(nonfinite());
         }
         let gains = match self.gains.0 {
             Some((bits, gains)) if bits == decay.to_bits() => gains,
@@ -184,25 +180,61 @@ impl Reverb {
                 gains
             }
         };
+        let scale = self.scale;
+        let u0 = 0.0 + scale * u[0];
+        let projected = if self.channels == 1 {
+            [u0; 8]
+        } else {
+            let u1 = scale * u[1];
+            let p_pos = u0 + u1;
+            let p_neg = u0 + (-u1);
+            [p_pos, p_neg, p_pos, p_neg, p_pos, p_neg, p_pos, p_neg]
+        };
+        // Pre-scale filtered reads once (8 multiplies instead of 64) and apply
+        // exact IEEE-754 sign negation per Sylvester H_8 entry while summing
+        // j = 0..8 in exact left-to-right order for every row i = 0..8.
+        let p = filtered.map(|v| scale * v);
+        let n = p.map(|v| -v);
+        let mut feedback = [0.0; 8];
+        let columns = [
+            [p[0], p[0], p[0], p[0], p[0], p[0], p[0], p[0]],
+            [p[1], n[1], p[1], n[1], p[1], n[1], p[1], n[1]],
+            [p[2], p[2], n[2], n[2], p[2], p[2], n[2], n[2]],
+            [p[3], n[3], n[3], p[3], p[3], n[3], n[3], p[3]],
+            [p[4], p[4], p[4], p[4], n[4], n[4], n[4], n[4]],
+            [p[5], n[5], p[5], n[5], n[5], p[5], n[5], p[5]],
+            [p[6], p[6], n[6], n[6], n[6], n[6], p[6], p[6]],
+            [p[7], n[7], n[7], p[7], n[7], p[7], p[7], n[7]],
+        ];
+        for col in &columns {
+            for i in 0..8 {
+                feedback[i] += col[i];
+            }
+        }
         let mut writes = [0.0; 8];
         for i in 0..8 {
-            let mut projected = 0.0;
-            for (c, &value) in u.iter().enumerate().take(self.channels) {
-                projected = finite(projected + finite(self.hadamard[i][c] * value)?)?;
-            }
-            let mut feedback = 0.0;
-            for (j, &value) in filtered.iter().enumerate() {
-                feedback = finite(feedback + finite(self.hadamard[i][j] * value)?)?;
-            }
-            writes[i] = finite(projected + finite(gains[i] * feedback)?)?;
+            writes[i] = projected[i] + gains[i] * feedback[i];
         }
+        if writes.iter().any(|v| !v.is_finite()) {
+            return Err(nonfinite());
+        }
+        let r = reads.map(|v| scale * v);
         let mut output = [0.0; 2];
-        for c in 0..self.channels {
-            let mut wet = 0.0;
-            for (i, &value) in reads.iter().enumerate() {
-                wet = finite(wet + finite(self.hadamard[i][c] * value)?)?;
+        let one_minus_mix = 1.0 - mix;
+        let mut wet0 = 0.0;
+        for &value in &r {
+            wet0 += value;
+        }
+        output[0] = one_minus_mix * input[0] + mix * wet0;
+        if self.channels == 2 {
+            let mut wet1 = 0.0;
+            for (i, &value) in r.iter().enumerate() {
+                wet1 += if i % 2 == 0 { value } else { -value };
             }
-            output[c] = finite(finite((1.0 - mix) * input[c])? + finite(mix * wet)?)?;
+            output[1] = one_minus_mix * input[1] + mix * wet1;
+        }
+        if !output[0].is_finite() || !output[1].is_finite() {
+            return Err(nonfinite());
         }
         for (c, channel) in self
             .preprocessing
@@ -414,6 +446,112 @@ mod tests {
                 assert_eq!(
                     (reverb.history.as_ptr(), reverb.history.capacity()),
                     allocation
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prescaled_hadamard_is_bit_identical_to_matrix_reference() {
+        let scale = 1.0 / 8.0_f64.sqrt();
+        let mut hadamard = [[0.0; 8]; 8];
+        for (i, row) in hadamard.iter_mut().enumerate() {
+            for (j, value) in row.iter_mut().enumerate() {
+                *value = if (i & j).count_ones() % 2 == 0 {
+                    scale
+                } else {
+                    -scale
+                };
+            }
+        }
+        for (channels, predelay, damping) in [(1, 0, 0.0), (1, 31, 0.5), (2, 19, 0.75)] {
+            let mut opt = Reverb::new(channels, predelay, damping).unwrap();
+            let mut ref_hist = opt.history.clone();
+            let mut ref_pre = opt.preprocessing;
+            let mut ref_fb = opt.feedback;
+            let mut ref_prev = opt.previous;
+            let ch = usize::from(channels);
+            for frame in 0..4000 {
+                let raw = [
+                    if frame == 5 {
+                        -0.0
+                    } else {
+                        ((frame as f64) * 0.19).sin() * 0.6
+                    },
+                    ((frame as f64) * 0.31).cos() * -0.4,
+                ];
+                let decay = if frame < 2000 { 1.7 } else { 4.3 };
+                let mix = if frame % 5 == 0 { 0.0 } else { 0.65 };
+                let actual = opt.process(&raw[..ch], decay, mix).unwrap();
+
+                let mut prewrites = [[0.0; 3]; 2];
+                let mut u = [0.0; 2];
+                for c in 0..ch {
+                    let mut x = if ref_pre[c][0].length == 0 {
+                        raw[c]
+                    } else {
+                        ref_hist[ref_pre[c][0].position()]
+                    };
+                    prewrites[c][0] = raw[c];
+                    for (stage, write) in prewrites[c].iter_mut().enumerate().skip(1) {
+                        let old = ref_hist[ref_pre[c][stage].position()];
+                        let y = old - 0.5 * x;
+                        *write = x + 0.5 * y;
+                        x = y;
+                    }
+                    u[c] = x;
+                }
+                let mut reads = [0.0; 8];
+                let mut filtered = [0.0; 8];
+                let hd = damping / 2.0;
+                for i in 0..8 {
+                    reads[i] = ref_hist[ref_fb[i].position()];
+                    filtered[i] = (1.0 - hd) * reads[i] + hd * ref_prev[i];
+                }
+                let gains = LENGTHS.map(|l| 10.0_f64.powf(-3.0 * (l as f64 / 48000.0) / decay));
+                let mut writes = [0.0; 8];
+                for i in 0..8 {
+                    let mut projected = 0.0;
+                    for (c, &value) in u.iter().enumerate().take(ch) {
+                        projected += hadamard[i][c] * value;
+                    }
+                    let mut fb = 0.0;
+                    for (j, &value) in filtered.iter().enumerate() {
+                        fb += hadamard[i][j] * value;
+                    }
+                    writes[i] = projected + gains[i] * fb;
+                }
+                let mut expected = [0.0; 2];
+                for c in 0..ch {
+                    let mut wet = 0.0;
+                    for (i, &value) in reads.iter().enumerate() {
+                        wet += hadamard[i][c] * value;
+                    }
+                    expected[c] = (1.0 - mix) * raw[c] + mix * wet;
+                }
+                for (c, channel) in ref_pre.iter_mut().enumerate().take(ch) {
+                    for (stage, ring) in channel.iter_mut().enumerate() {
+                        if ring.length != 0 {
+                            ref_hist[ring.position()] = prewrites[c][stage];
+                            ring.index = (ring.index + 1) % ring.length;
+                        }
+                    }
+                }
+                for (i, ring) in ref_fb.iter_mut().enumerate() {
+                    ref_hist[ring.position()] = writes[i];
+                    ring.index = (ring.index + 1) % ring.length;
+                }
+                ref_prev = reads;
+
+                assert_eq!(
+                    actual[0].to_bits(),
+                    expected[0].to_bits(),
+                    "ch={ch}, frame={frame} L"
+                );
+                assert_eq!(
+                    actual[1].to_bits(),
+                    expected[1].to_bits(),
+                    "ch={ch}, frame={frame} R"
                 );
             }
         }

@@ -13,11 +13,23 @@ pub enum EqMode {
     HighPass,
 }
 
+/// Normalized biquad coefficients for the last `(frequency, q, gain_db)` bit
+/// triple. Not processing state, so it takes no part in equality.
+#[derive(Clone, Copy, Debug, Default)]
+struct CoeffCache(Option<([u64; 3], [f64; 5])>);
+
+impl PartialEq for CoeffCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Eq {
     channels: u8,
     mode: EqMode,
     histories: [[f64; 4]; 2],
+    cached: CoeffCache,
 }
 
 impl Eq {
@@ -31,6 +43,7 @@ impl Eq {
             channels,
             mode,
             histories: [[0.0; 4]; 2],
+            cached: CoeffCache::default(),
         })
     }
 
@@ -52,7 +65,12 @@ impl Eq {
                 "fx.eq/1 input width mismatch".into(),
             ));
         }
-        let [b0, b1, b2, a1, a2] = self.coefficients(frequency, q, gain_db)?;
+        let key = [frequency.to_bits(), q.to_bits(), gain_db.to_bits()];
+        let (coeffs, cache_hit) = match self.cached.0 {
+            Some((cached_key, coeffs)) if cached_key == key => (coeffs, true),
+            _ => (self.coefficients(frequency, q, gain_db)?, false),
+        };
+        let [b0, b1, b2, a1, a2] = coeffs;
         let mut output = [0.0; 2];
         let mut next = self.histories;
         for (channel, &sample) in input.iter().enumerate() {
@@ -70,6 +88,9 @@ impl Eq {
         }
         // A failure in either channel leaves the entire node at its old frame.
         self.histories = next;
+        if !cache_hit {
+            self.cached.0 = Some((key, coeffs));
+        }
         Ok(output)
     }
 
@@ -412,5 +433,38 @@ mod tests {
         let old = eq.histories;
         assert!(eq.process(&[0.0], 1000.0, 1.0, 24.0).is_err());
         assert_eq!(eq.histories, old);
+        assert!(eq.cached.0.is_none());
+    }
+
+    #[test]
+    fn coefficient_cache_is_bit_identical_and_never_mutates_on_error() {
+        for mode in [
+            EqMode::Peak,
+            EqMode::LowShelf,
+            EqMode::HighShelf,
+            EqMode::LowPass,
+            EqMode::HighPass,
+        ] {
+            let mut cached = Eq::new(2, mode).unwrap();
+            let mut fresh = Eq::new(2, mode).unwrap();
+            for n in 0..256 {
+                let (freq, q, gain) = match n / 64 {
+                    0 => (1000.0, 0.707, 6.0),
+                    1 => (1000.0, 0.707, -0.0),
+                    2 => (3200.0, 2.5, -4.5),
+                    _ => (1000.0 + (n as f64) * 3.0, 1.2, 3.0),
+                };
+                let input = [((n as f64) * 0.21).sin(), ((n as f64) * 0.37).cos()];
+                fresh.cached = CoeffCache::default();
+                let a = cached.process(&input, freq, q, gain).unwrap();
+                let b = fresh.process(&input, freq, q, gain).unwrap();
+                assert_eq!(a[0].to_bits(), b[0].to_bits());
+                assert_eq!(a[1].to_bits(), b[1].to_bits());
+            }
+            let cached_before = cached.cached.0;
+            assert!(cached.process(&[0.0, 0.0], 0.0, 1.0, 0.0).is_err());
+            assert!(cached.process(&[f64::NAN, 0.0], 500.0, 1.0, 0.0).is_err());
+            assert_eq!(cached.cached.0, cached_before);
+        }
     }
 }

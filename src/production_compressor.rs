@@ -25,11 +25,27 @@ impl Default for CompressorParams {
     }
 }
 
+/// Pure-function caches for smoothing coefficients and output linear gain.
+/// Not processing state, so they take no part in equality.
+#[derive(Clone, Copy, Debug, Default)]
+struct ParamCache {
+    attack: Option<(u64, f64)>,
+    release: Option<(u64, f64)>,
+    gain: Option<(u64, f64)>,
+}
+
+impl PartialEq for ParamCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Compressor {
     channels: u8,
     sidechain_channels: Option<u8>,
     reduction: f64,
+    cache: ParamCache,
 }
 
 impl Compressor {
@@ -45,6 +61,7 @@ impl Compressor {
             channels,
             sidechain_channels,
             reduction: 0.0,
+            cache: ParamCache::default(),
         })
     }
 
@@ -123,28 +140,64 @@ impl Compressor {
                 finite(numerator / (2.0 * params.knee), "soft knee reduction")?
             }
         };
-        let time = if desired > self.reduction {
+        let is_attack = desired > self.reduction;
+        let time = if is_attack {
             params.attack
         } else {
             params.release
         };
+        let mut new_attack_cache = None;
+        let mut new_release_cache = None;
         let next = if time == 0.0 {
             desired
         } else {
-            let frames = finite(48000.0 * time, "time constant in frames")?;
-            let exponent = finite(-1.0 / frames, "time constant exponent")?;
-            let coefficient = finite(exponent.exp(), "smoothing coefficient")?;
+            let time_bits = time.to_bits();
+            let cached = if is_attack {
+                self.cache.attack
+            } else {
+                self.cache.release
+            };
+            let coefficient = match cached {
+                Some((bits, coeff)) if bits == time_bits => coeff,
+                _ => {
+                    let frames = finite(48000.0 * time, "time constant in frames")?;
+                    let exponent = finite(-1.0 / frames, "time constant exponent")?;
+                    let coeff = finite(exponent.exp(), "smoothing coefficient")?;
+                    if is_attack {
+                        new_attack_cache = Some((time_bits, coeff));
+                    } else {
+                        new_release_cache = Some((time_bits, coeff));
+                    }
+                    coeff
+                }
+            };
             let retained = finite(coefficient * self.reduction, "retained smoothing term")?;
             let driven = finite((1.0 - coefficient) * desired, "driven smoothing term")?;
             finite(retained + driven, "smoothed reduction")?
         };
         let gain_db = finite(params.makeup - next, "output gain in decibels")?;
-        let gain = finite(10.0_f64.powf(gain_db / 20.0), "linear output gain")?;
+        let gain_db_bits = gain_db.to_bits();
+        let (gain, new_gain_cache) = match self.cache.gain {
+            Some((bits, gain)) if bits == gain_db_bits => (gain, None),
+            _ => {
+                let gain = finite(10.0_f64.powf(gain_db / 20.0), "linear output gain")?;
+                (gain, Some((gain_db_bits, gain)))
+            }
+        };
         let mut output = [0.0; 2];
         for (destination, &sample) in output.iter_mut().zip(input) {
             *destination = finite(sample * gain, "output")?;
         }
         self.reduction = next;
+        if let Some(entry) = new_attack_cache {
+            self.cache.attack = Some(entry);
+        }
+        if let Some(entry) = new_release_cache {
+            self.cache.release = Some(entry);
+        }
+        if let Some(entry) = new_gain_cache {
+            self.cache.gain = Some(entry);
+        }
         Ok(output)
     }
 }
@@ -521,6 +574,7 @@ mod tests {
         };
         compressor.process(&[1.0], Some(&[1.0]), params).unwrap();
         let before = compressor.reduction;
+        let cache_before = compressor.cache;
         let overflowing = CompressorParams {
             makeup: 24.0,
             ..params
@@ -529,5 +583,40 @@ mod tests {
             .process(&[f64::MAX], Some(&[0.0]), overflowing)
             .is_err());
         assert_eq!(compressor.reduction, before);
+        assert_eq!(compressor.cache.attack, cache_before.attack);
+        assert_eq!(compressor.cache.release, cache_before.release);
+        assert_eq!(compressor.cache.gain, cache_before.gain);
+    }
+
+    #[test]
+    fn param_caches_are_bit_identical_across_attack_release_and_silence() {
+        let mut cached = Compressor::new(2, None).unwrap();
+        let mut uncached = Compressor::new(2, None).unwrap();
+        for n in 0..512 {
+            let params = CompressorParams {
+                threshold: -18.0,
+                ratio: 4.0,
+                knee: 6.0,
+                attack: if n < 256 { 0.015 } else { 0.005 },
+                release: if n < 300 { 0.12 } else { 0.25 },
+                makeup: if n < 128 { 3.0 } else { 0.0 },
+            };
+            let amp = match (n / 32) % 4 {
+                0 => 0.9,
+                1 => 0.0,
+                2 => 0.35,
+                _ => 0.01,
+            };
+            let input = [
+                amp * ((n as f64) * 0.23).sin(),
+                -amp * ((n as f64) * 0.17).cos(),
+            ];
+            uncached.cache = ParamCache::default();
+            let a = cached.process(&input, None, params).unwrap();
+            let b = uncached.process(&input, None, params).unwrap();
+            assert_eq!(a[0].to_bits(), b[0].to_bits(), "frame {n} L");
+            assert_eq!(a[1].to_bits(), b[1].to_bits(), "frame {n} R");
+            assert_eq!(cached.reduction.to_bits(), uncached.reduction.to_bits());
+        }
     }
 }
