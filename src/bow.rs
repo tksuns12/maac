@@ -288,10 +288,12 @@ struct Player {
     drift: [(f64, f64); 2],
     phase: f64,
     notes: Vec<PlayerNote>,
+    /// Whether `notes` onsets are non-decreasing so `partition_point` applies.
+    onsets_monotonic: bool,
     /// The latest note whose change has begun.
     current: usize,
     depth: Option<f64>,
-    /// The centre of each bow change, in note order.
+    /// The centre of each bow change, in chronological order.
     bow_changes: Vec<f64>,
     /// Bow changes wholly past, and the direction they left the bow in.
     settled: usize,
@@ -423,6 +425,7 @@ impl Bow {
                 drift,
                 phase,
                 notes: Vec::new(),
+                onsets_monotonic: true,
                 current: 0,
                 depth: None,
                 bow_changes: Vec::new(),
@@ -559,13 +562,44 @@ impl Player {
                 note.slide_seconds * (1.0 + self.rng.uniform(-0.2, 0.2) * latched.spread) * RATE_HZ;
             let onset = note.on_frame as f64 + jitter * RATE_HZ;
             if index > 0 && !note.slur {
-                self.bow_changes.push(onset - EARLY);
+                self.record_bow_change(onset - EARLY);
+            }
+            if let Some(previous) = self.notes.last() {
+                if onset < previous.onset {
+                    self.onsets_monotonic = false;
+                }
             }
             self.notes.push(PlayerNote {
                 onset,
                 cents,
                 slide: if index == 0 { 0.0 } else { slide },
             });
+        }
+    }
+
+    /// Record a bow change at `centre`, keeping `bow_changes` sorted so
+    /// settlement and early exit hold even if timing jitter inverts onsets.
+    fn record_bow_change(&mut self, centre: f64) {
+        if self.bow_changes.last().is_none_or(|&last| centre >= last) {
+            self.bow_changes.push(centre);
+        } else {
+            let pos = self.bow_changes.partition_point(|&c| c <= centre);
+            self.bow_changes.insert(pos, centre);
+            if pos < self.settled {
+                self.settled += 1;
+                self.direction = -self.direction;
+            }
+        }
+    }
+
+    /// The latest drawn note in `..count` whose onset has passed, or `0`
+    /// before any onset.
+    fn held_note(&self, x: f64, count: usize) -> usize {
+        let drawn = &self.notes[..count];
+        if self.onsets_monotonic {
+            drawn.partition_point(|note| note.onset <= x).max(1) - 1
+        } else {
+            drawn.iter().rposition(|note| note.onset <= x).unwrap_or(0)
         }
     }
 
@@ -642,11 +676,15 @@ impl Player {
                 dips = dips.min(0.6 + 0.4 * (x - change.end) / (180.0 * MS));
             }
         }
-        let held = self.notes.partition_point(|note| note.onset <= x).max(1) - 1;
+        let held = self.held_note(x, notes.len());
         let gate = (notes[held].off_frame - notes[held].on_frame) as f64;
         let widen = if gate >= 1.2 * RATE_HZ {
             let span = notes[held].off_frame as f64 - self.notes[held].onset;
-            1.0 + 0.25 * ((x - self.notes[held].onset) / span).clamp(0.0, 1.0)
+            if span > 0.0 {
+                1.0 + 0.25 * ((x - self.notes[held].onset) / span).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
         } else {
             1.0
         };
@@ -791,8 +829,20 @@ fn read(cells: &[f64], write: usize, delay: f64) -> f64 {
     while position < 0.0 {
         position += RING_CELLS as f64;
     }
-    let whole = position as usize;
-    let fraction = position - whole as f64;
+    let (whole, fraction) = if position >= RING_CELLS as f64 {
+        // Adding `RING_CELLS as f64` to a tiny negative position can round up
+        // to `RING_CELLS as f64` exactly; wrap it back into `[0, RING_CELLS)`.
+        let wrapped = position.rem_euclid(RING_CELLS as f64);
+        let whole = wrapped as usize;
+        if whole >= RING_CELLS {
+            (0, 0.0)
+        } else {
+            (whole, wrapped - whole as f64)
+        }
+    } else {
+        let whole = position as usize;
+        (whole, position - whole as f64)
+    };
     let next = if whole + 1 >= RING_CELLS {
         0
     } else {
@@ -1352,5 +1402,290 @@ mod tests {
         assert_eq!(preview[0].to_bits(), again[0].to_bits());
         assert_eq!(preview[0].to_bits(), actual[0].to_bits());
         assert_eq!(preview[1].to_bits(), actual[1].to_bits());
+    }
+
+    #[test]
+    fn read_wraps_negative_tiny_rounding_without_panicking() {
+        let cells: Vec<f64> = (0..RING_CELLS).map(|i| i as f64 + 0.25).collect();
+        let half_ulp_ring = 2.0_f64.powi(-42);
+
+        // Exact issue reproducer: `5.0 - (5.0 + 1e-13) + 4096.0` rounds to `4096.0`.
+        assert_eq!(read(&cells, 5, 5.0 + 1e-13).to_bits(), cells[0].to_bits());
+        assert_eq!(
+            read(&cells, 5, 5.0 + 1e-13).to_bits(),
+            read(&cells, 5, 5.0).to_bits()
+        );
+
+        // Boundary cases at `write = 0`, mid-ring, half-ULP threshold, and `write = 4095`.
+        assert_eq!(read(&cells, 0, 1e-13).to_bits(), cells[0].to_bits());
+        assert_eq!(read(&cells, 0, half_ulp_ring).to_bits(), cells[0].to_bits());
+        assert_eq!(
+            read(&cells, 0, RING_CELLS as f64 + 1e-13).to_bits(),
+            cells[0].to_bits()
+        );
+        assert_eq!(
+            read(&cells, 1000, 1000.0 + 1e-13).to_bits(),
+            cells[0].to_bits()
+        );
+        assert_eq!(
+            read(&cells, 2047, 2047.0 + half_ulp_ring).to_bits(),
+            cells[0].to_bits()
+        );
+        assert_eq!(read(&cells, 4095, 0.0).to_bits(), cells[4095].to_bits());
+        assert_eq!(
+            read(&cells, 4095, 4095.0 + 1e-13).to_bits(),
+            cells[0].to_bits()
+        );
+
+        // One full ULP below `4096.0` stays `< 4096.0` and interpolates `cells[4095]` -> `cells[0]`.
+        let one_ulp_below = 2.0_f64.powi(-41);
+        let pos = RING_CELLS as f64 - one_ulp_below;
+        let frac = pos - 4095.0;
+        let expected_below = cells[4095] * (1.0 - frac) + cells[0] * frac;
+        assert_eq!(
+            read(&cells, 0, one_ulp_below).to_bits(),
+            expected_below.to_bits()
+        );
+        assert_eq!(
+            read(&cells, 4095, 4095.0_f64.next_up()).to_bits(),
+            expected_below.to_bits()
+        );
+
+        // One ULP above `4096.0` wraps twice into `[4095, 4096)` cleanly.
+        let pos_above = RING_CELLS as f64 - 2.0_f64.powi(-40);
+        let frac_above = pos_above - 4095.0;
+        let expected_above = cells[4095] * (1.0 - frac_above) + cells[0] * frac_above;
+        assert_eq!(
+            read(&cells, 0, (RING_CELLS as f64).next_up()).to_bits(),
+            expected_above.to_bits()
+        );
+
+        // Bit-identity on normal non-panicking inputs against the original formula.
+        for write in [0, 1, 5, 17, 512, 2047, 2048, 4094, 4095] {
+            for delay in [1.0, 1.375, 4.999999, 5.5, 100.125, 2048.75, 4093.25] {
+                let mut pos = write as f64 - delay;
+                while pos < 0.0 {
+                    pos += RING_CELLS as f64;
+                }
+                assert!(pos < RING_CELLS as f64);
+                let whole = pos as usize;
+                let fraction = pos - whole as f64;
+                let next = if whole + 1 >= RING_CELLS {
+                    0
+                } else {
+                    whole + 1
+                };
+                let original = cells[whole] * (1.0 - fraction) + cells[next] * fraction;
+                assert_eq!(
+                    read(&cells, write, delay).to_bits(),
+                    original.to_bits(),
+                    "write={write} delay={delay}"
+                );
+            }
+        }
+
+        // Direct `waveguide` call where `bridge_delay = 5.0 + 1e-13` at `write = 5`.
+        let mut bow = Bow::new(1, BowBody::None, 1, 1).unwrap();
+        bow.play(line(&[(0, 48_000, 440.0, false, 0.0)])).unwrap();
+        bow.start(&params(0.5), 1).unwrap();
+        let player = &mut bow.section[0];
+        player.write = 5;
+        let sample = player.waveguide(40.0 + 8e-13, 0.125, 0.07, 0.65).unwrap();
+        assert!(sample.is_finite());
+    }
+
+    #[test]
+    fn held_note_handles_jitter_onset_inversion() {
+        // Direct check on an inverted onset table `[4800, 10800, 7200]`:
+        // `partition_point(|n| n.onset <= 8000)` sees `[true, false, true]` and
+        // wrongly returns index 0, whereas the latest started note is index 2.
+        let mut bow = Bow::new(1, BowBody::None, 1, 1).unwrap();
+        let notes = [
+            (0, 6_000, 440.0, false, 0.0),
+            (6_000, 12_000, 493.88, false, 0.0),
+            (12_000, 108_000, 523.25, false, 0.0),
+        ];
+        bow.play(line(&notes)).unwrap();
+        bow.start(&params(0.5), 1).unwrap();
+        let player = &mut bow.section[0];
+        player.notes = vec![
+            PlayerNote {
+                onset: 4_800.0,
+                cents: 0.0,
+                slide: 0.0,
+            },
+            PlayerNote {
+                onset: 10_800.0,
+                cents: 200.0,
+                slide: 0.0,
+            },
+            PlayerNote {
+                onset: 7_200.0,
+                cents: 300.0,
+                slide: 0.0,
+            },
+        ];
+        player.onsets_monotonic = false;
+        assert_eq!(
+            player
+                .notes
+                .partition_point(|note| note.onset <= 8_000.0)
+                .max(1)
+                - 1,
+            0
+        );
+        assert_eq!(player.held_note(0.0, 3), 0);
+        assert_eq!(player.held_note(5_000.0, 3), 0);
+        assert_eq!(player.held_note(8_000.0, 3), 2);
+        assert_eq!(player.held_note(50_000.0, 3), 2);
+
+        // End-to-end with real jitter (`timing = 0.04` -> ±120 ms) on 125 ms
+        // connected notes followed by a 2 s held note.
+        let mut fast = Vec::new();
+        for i in 0..16u64 {
+            let pitch = 440.0 * 2f64.powf((i % 7) as f64 / 12.0);
+            fast.push((i * 4_800, (i + 1) * 4_800, pitch, i % 3 == 2, 0.0));
+        }
+        let long_start = 16 * 4_800;
+        fast.push((long_start, long_start + 96_000, 659.25, false, 0.0));
+
+        let mut section = Bow::new(16, BowBody::Violin, 2, 11).unwrap();
+        section.play(line(&fast)).unwrap();
+        let mut settings = params(0.6);
+        settings.timing = 0.04;
+        settings.spread = 1.0;
+        settings.vibrato = 12.5;
+        let total = long_start + 12_000;
+        let out = render(&mut section, &settings, total);
+        assert!(out.iter().all(|f| f[0].is_finite() && f[1].is_finite()));
+        assert!(
+            section.section.iter().any(|p| !p.onsets_monotonic
+                && p.notes.windows(2).any(|w| w[1].onset < w[0].onset)),
+            "expected at least one player to experience onset inversion"
+        );
+        for player in &section.section {
+            let count = player.notes.len();
+            for step in (0..total).step_by(2400) {
+                let x = step as f64;
+                let expected = player.notes[..count]
+                    .iter()
+                    .rposition(|note| note.onset <= x)
+                    .unwrap_or(0);
+                assert_eq!(player.held_note(x, count), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn bow_changes_stay_sorted_and_apply_turns_under_jitter_inversion() {
+        // Real fast connected unslurred notes (60 ms apart) with max timing (40 ms).
+        let fast: Vec<_> = (0..20u64)
+            .map(|i| {
+                let pitch = 440.0 * 2f64.powf((i % 8) as f64 / 12.0);
+                (i * 2_880, (i + 1) * 2_880, pitch, false, 0.0)
+            })
+            .collect();
+        let mut bow = Bow::new(16, BowBody::Violin, 1, 7).unwrap();
+        bow.play(line(&fast)).unwrap();
+        let mut settings = params(0.6);
+        settings.timing = 0.04;
+        settings.spread = 1.0;
+        // Render well past the last note + max jitter (120 ms) + reach (200 ms).
+        let total = 20 * 2_880 + 24_000;
+        let out = render(&mut bow, &settings, total);
+        assert!(out.iter().all(|f| f[0].is_finite()));
+        assert!(out.iter().any(|f| f[0].abs() > 1e-3));
+        assert!(
+            bow.section.iter().any(|p| !p.onsets_monotonic),
+            "expected onset inversions at 60 ms spacing with 40 ms timing"
+        );
+        for player in &bow.section {
+            assert_eq!(player.bow_changes.len(), 19);
+            assert!(
+                player.bow_changes.windows(2).all(|w| w[0] <= w[1]),
+                "bow_changes must stay sorted: {:?}",
+                player.bow_changes
+            );
+            assert_eq!(player.settled, 19);
+            assert_eq!(player.direction, -1.0);
+        }
+
+        // Direct test of out-of-order insertion and settlement progression:
+        // pushing 20_000 then 10_000 settles 10_000 at x = 10_000 + reach (19_600)
+        // instead of blocking behind 20_000 until 29_600.
+        let mut single = Bow::new(1, BowBody::None, 1, 1).unwrap();
+        let notes = [
+            (0, 15_000, 440.0, false, 0.0),
+            (15_000, 20_000, 440.0, false, 0.0),
+            (20_000, 40_000, 440.0, false, 0.0),
+        ];
+        let line_arc = line(&notes);
+        single.play(Arc::clone(&line_arc)).unwrap();
+        let mut clean = params(0.5);
+        clean.attack = 0.005;
+        single.start(&clean, 1).unwrap();
+        let player = &mut single.section[0];
+        player.notes = vec![
+            PlayerNote {
+                onset: 0.0,
+                cents: 0.0,
+                slide: 0.0,
+            },
+            PlayerNote {
+                onset: 20_000.0 + EARLY,
+                cents: 0.0,
+                slide: 0.0,
+            },
+            PlayerNote {
+                onset: 10_000.0 + EARLY,
+                cents: 0.0,
+                slide: 0.0,
+            },
+        ];
+        player.onsets_monotonic = false;
+        player.record_bow_change(20_000.0);
+        player.record_bow_change(10_000.0);
+        assert_eq!(player.bow_changes, vec![10_000.0, 20_000.0]);
+
+        let latched = single.latched.unwrap();
+        for frame in 0..31_000u64 {
+            let x = frame as f64;
+            let sample = player
+                .string_sample(x, &line_arc.notes, &clean, latched, 0.5, 0.0, None)
+                .unwrap();
+            assert!(sample.is_finite());
+            if frame == 19_599 {
+                assert_eq!(player.settled, 0);
+                assert_eq!(player.direction, 1.0);
+            } else if frame == 19_600 {
+                assert_eq!(player.settled, 1);
+                assert_eq!(player.direction, -1.0);
+            } else if frame == 29_600 {
+                assert_eq!(player.settled, 2);
+                assert_eq!(player.direction, 1.0);
+            }
+        }
+
+        // Synthetic invariant check: inserting before `settled` preserves parity.
+        player.record_bow_change(5_000.0);
+        assert_eq!(player.bow_changes, vec![5_000.0, 10_000.0, 20_000.0]);
+        assert_eq!(player.settled, 3);
+        assert_eq!(player.direction, -1.0);
+    }
+
+    #[test]
+    fn non_inverted_lines_remain_monotonic() {
+        let spaced: Vec<_> = (0..8u64)
+            .map(|i| {
+                let pitch = 440.0 * 2f64.powf(i as f64 / 12.0);
+                (i * 14_400, (i + 1) * 14_400, pitch, false, 0.0)
+            })
+            .collect();
+        let mut bow = Bow::new(8, BowBody::Violin, 1, 3).unwrap();
+        bow.play(line(&spaced)).unwrap();
+        let mut settings = params(0.5);
+        settings.timing = 0.04;
+        render(&mut bow, &settings, 8 * 14_400);
+        assert!(bow.section.iter().all(|p| p.onsets_monotonic));
     }
 }

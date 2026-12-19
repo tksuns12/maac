@@ -399,3 +399,65 @@ fn a_bowed_section_may_move_a_release_at_note_off() {
     assert_eq!(fixed[..note_off], moved[..note_off]);
     assert_ne!(fixed[note_off..], moved[note_off..]);
 }
+
+#[test]
+fn fast_connected_notes_with_max_timing_render_deterministically() {
+    use maac::plan::PlanLimits;
+    // 16th notes at 160 BPM are 93.75 ms apart, well below the ±120 ms jitter
+    // range of `timing = 40ms`, followed by a 2-second held note.
+    let pitches = [
+        "D5", "E5", "F5", "G5", "A5", "G5", "F5", "E5", "D5", "F5", "A5", "D6", "C6", "Bb5", "A5",
+        "G5",
+    ];
+    let mut notes = String::new();
+    for (i, pitch) in pitches.iter().enumerate() {
+        let slur = if i % 4 == 3 { " slur = true;" } else { "" };
+        notes.push_str(&format!(
+            "  note n{i} {{ at = {i}/4q; dur = 1/4q; pitch = {pitch}; velocity = 0.7;{slur} }}\n"
+        ));
+    }
+    notes.push_str("  note hold { at = 4q; dur = 6q; pitch = A5; velocity = 0.8; }\n");
+    let source = format!(
+        r#"maac 1;
+project p {{ score = [0q, 10q]; rate = 48000Hz; tail = 500ms; tempo = &clock; meter = &metre; output = &sound:out; }}
+tempo clock {{ points = [(0q, 160bpm, step)]; }}
+meter metre {{ points = [(0q, 4, 4)]; }}
+instrument bowed {{
+ channels = 2;
+ voice v {{
+  channels = 2; amplitude = &amp; output = &section:out;
+  node amp {{ type = "synth.adsr/1"; params = {{ sustain = 1; release = 300ms; }}; }}
+  node section {{ type = "synth.bow/1"; config = {{ players = 8; body = violin; channels = 2; seed = 11; }}; params = {{ timing = 40ms; spread = 1; vibrato = 12.5; level = 1/20; }}; }}
+ }}
+}}
+node sound {{ instrument = &bowed; config = {{ voices = 2; }}; }}
+track t {{ target = &sound:events; }}
+pattern run {{ length = 10q;
+{notes}}}
+place p1 {{ pattern = &run; track = &t; at = 0q; }}
+"#
+    );
+    let artifact = maac::compiler::compile_bundle_artifact_with_limits(
+        &SourceBundle::new("score.maac", source),
+        &PlanLimits::song(),
+    )
+    .unwrap();
+    let render_once = || {
+        let mut out = Vec::new();
+        maac::render_artifact_with_limits(&artifact, &PlanLimits::song(), |frame| {
+            out.extend_from_slice(frame);
+            Ok(())
+        })
+        .unwrap();
+        out
+    };
+    let first = render_once();
+    let second = render_once();
+    assert!(!first.is_empty());
+    assert!(first.iter().all(|s| s.is_finite()));
+    assert!(first.iter().any(|s| s.abs() > 1e-3));
+    assert!(first
+        .iter()
+        .zip(&second)
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+}
