@@ -845,6 +845,12 @@ pub fn render_sfx_clip_pcm(
     )?;
     let s_idx = checked_sample_offset(start_f, ch)?;
     let e_idx = checked_sample_offset(end_f, ch)?.min(full_pcm.len());
+    if s_idx > e_idx {
+        return Err(SfxExportError::new(
+            "E_RANGE",
+            "SFX slice bounds out of range",
+        ));
+    }
     let mut clip_pcm = full_pcm[s_idx..e_idx].to_vec();
 
     let (trimmed_leading, trimmed_trailing) = if trim_silence {
@@ -957,6 +963,12 @@ fn export_single_sfx_clip(
     let ch = usize::from(channels);
     let s_idx = checked_sample_offset(start_f, ch)?;
     let e_idx = checked_sample_offset(end_f, ch)?.min(full_pcm.len());
+    if s_idx > e_idx {
+        return Err(SfxExportError::new(
+            "E_RANGE",
+            "SFX slice bounds out of range",
+        ));
+    }
     let mut clip_pcm = full_pcm[s_idx..e_idx].to_vec();
 
     let (trimmed_leading, trimmed_trailing) = if options.trim_silence {

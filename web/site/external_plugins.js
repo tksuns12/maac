@@ -5,6 +5,8 @@
 //   3. WebAudio Module (WAM2) Plugin URL Loader (runs open-standard WAM2 JS/WASM plugins in AudioContext)
 
 (() => {
+  const WAKE_GAP_THRESHOLD_SEC = 0.25;
+
   class MaacExternalPlugins {
     constructor(opts) {
       this.workerCall = opts.workerCall;
@@ -15,6 +17,7 @@
       this.getAnalyze = opts.getAnalyze || (() => false);
       this.onSf2Rendered = opts.onSf2Rendered || (() => {});
       this.onExternalStatus = opts.onExternalStatus || (() => {});
+      this.onMidiPortsChanged = opts.onMidiPortsChanged || (() => {});
       this.onError = opts.onError || ((m) => console.error("[MaacExternalPlugins]", m));
 
       // State: .sf2
@@ -22,6 +25,7 @@
       this.sf2FileName = "";
       this.sf2Presets = [];
       this.activeSf2Label = null;
+      this.nodesRefreshGen = 0;
 
       // State: Web MIDI
       this.midiAccess = null;
@@ -33,6 +37,7 @@
       this.midiLastSchedSec = 0;
       this.midiTargetNode = "__all__";
       this.midiPortId = "";
+      this.midiGen = 0;
 
       // State: WAM2
       this.wamInstance = null;
@@ -44,14 +49,21 @@
       this.wamLoopStartCtx = 0;
       this.wamLastSchedSec = 0;
       this.wamTargetNode = "";
+      this.wamLoadGen = 0;
+      this.wamStreamGen = 0;
+      this.wamFallbackTimers = new Set();
+      this.wamHostCtx = null;
+      this.wamHostGroupId = null;
     }
 
     async refreshNodes(nodeSelectEl) {
       if (!nodeSelectEl) return [];
       const src = this.getSource();
       if (!src || !src.trim()) return [];
+      const gen = ++this.nodesRefreshGen;
       try {
         const res = await this.workerCall("list_instrument_nodes", { source: src });
+        if (gen !== this.nodesRefreshGen) return null;
         const nodes = (res && res.nodes) || [];
         const prev = nodeSelectEl.value;
         nodeSelectEl.innerHTML = "";
@@ -66,7 +78,7 @@
         }
         return nodes;
       } catch (_err) {
-        return [];
+        return gen === this.nodesRefreshGen ? [] : null;
       }
     }
 
@@ -84,28 +96,35 @@
       return { fileName: file.name, sizeKB: Math.round(bytes.byteLength / 1024), presets: res.presets };
     }
 
-    async applySf2Override({ bank, program, targetNode, presetName }) {
+    async applySf2Override({ bank, program, targetNode, presetName, source, loopWrap, ...extra }) {
       if (!this.sf2Bytes) throw new Error("Load a local .sf2 SoundFont file first");
-      const source = this.getSource();
-      if (!source || !source.trim()) throw new Error("No active .maac score to render");
+      const snapSource = source !== undefined ? source : this.getSource();
+      if (!snapSource || !snapSource.trim()) throw new Error("No active .maac score to render");
+      const snapLoopWrap = loopWrap !== undefined ? Boolean(loopWrap) : Boolean(this.getLoopWrap());
       const res = await this.workerCall("sf2_render_override", {
-        source,
+        source: snapSource,
         bytes: this.sf2Bytes,
         bank: Number(bank) || 0,
         program: Number(program) || 0,
         targetNode: targetNode || "",
-        loopWrap: Boolean(this.getLoopWrap()),
+        loopWrap: snapLoopWrap,
         analyze: Boolean(this.getAnalyze()),
       });
       const label = `${this.sf2FileName} · ${presetName || `B${bank}:P${program}`} → ${targetNode || "auto"}`;
-      this.activeSf2Label = label;
-      this.onSf2Rendered(res.meta, res.pcm, {
+      const accepted = this.onSf2Rendered(res.meta, res.pcm, {
+        ...extra,
         elapsedMs: res.elapsedMs,
         label,
         targetNode,
         presetName,
         fileName: this.sf2FileName,
+        source: snapSource,
+        loopWrap: snapLoopWrap,
       });
+      if (accepted === false) {
+        return null;
+      }
+      this.activeSf2Label = label;
       this.onExternalStatus({ kind: "sf2", active: true, label });
       return res;
     }
@@ -118,14 +137,15 @@
     // -------------------------------------------------------------------------
     // 2. Live Web MIDI Out (IAC Driver / loopMIDI / Hardware -> DAW Plugins)
     // -------------------------------------------------------------------------
-    async connectWebMidi() {
-      if (!navigator.requestMIDIAccess) {
-        throw new Error(
-          "Web MIDI API is not available in this browser (use Chrome, Edge, or Firefox with Web MIDI enabled)."
-        );
-      }
-      this.midiAccess = await navigator.requestMIDIAccess({ sysex: false });
+    _refreshMidiOutputs() {
+      if (!this.midiAccess) return [];
       this.midiOutputs = Array.from(this.midiAccess.outputs.values());
+      if (this.midiStreaming) {
+        const activePort = this.midiOutputs.find((o) => o.id === this.midiPortId);
+        if (!activePort || activePort.state === "disconnected") {
+          this.stopMidiStream();
+        }
+      }
       return this.midiOutputs.map((o) => ({
         id: o.id,
         name: o.name || "Unnamed MIDI Output",
@@ -133,9 +153,39 @@
       }));
     }
 
+    _sendMidiAllNotesOff(port, channels) {
+      if (!port) return;
+      const list = channels && channels.length > 0
+        ? channels
+        : [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+      for (const ch of list) {
+        try {
+          port.send([0xb0 | (ch & 0x0f), 123, 0]);
+        } catch (_e) {}
+      }
+    }
+
+    async connectWebMidi() {
+      if (!navigator.requestMIDIAccess) {
+        throw new Error(
+          "Web MIDI API is not available in this browser (use Chrome, Edge, or Firefox with Web MIDI enabled)."
+        );
+      }
+      this.midiAccess = await navigator.requestMIDIAccess({ sysex: false });
+      this.midiAccess.onstatechange = () => {
+        const ports = this._refreshMidiOutputs();
+        this.onMidiPortsChanged(ports);
+      };
+      return this._refreshMidiOutputs();
+    }
+
     async startMidiStream(portId, targetNode = "__all__") {
       this.stopMidiStream();
+      const gen = ++this.midiGen;
       if (!this.midiAccess) await this.connectWebMidi();
+      if (gen !== this.midiGen) return null;
+
+      this._refreshMidiOutputs();
       const port = this.midiOutputs.find((o) => o.id === portId) || this.midiOutputs[0];
       if (!port) {
         throw new Error(
@@ -144,9 +194,23 @@
       }
       const source = this.getSource();
       const sched = await this.workerCall("midi_schedule", { source });
+      if (gen !== this.midiGen) return null;
       if (!sched || !sched.ok || !sched.tracks || sched.tracks.length === 0) {
         throw new Error("No MIDI notes found in current .maac score");
       }
+
+      const loopSec = Math.max(0.25, Number(sched.loop_seconds) || 8.0);
+      const selectedTracks =
+        targetNode === "__all__"
+          ? sched.tracks
+          : sched.tracks.filter((t) => t.node === targetNode);
+      if (selectedTracks.length === 0) {
+        throw new Error(`No MIDI events found for track "${targetNode}"`);
+      }
+      const activeChannels = Array.from(
+        new Set(selectedTracks.map((t) => (t.channel | 0) & 0x0f))
+      );
+
       this.midiPortId = port.id;
       this.midiTargetNode = targetNode;
       this.midiSchedule = sched;
@@ -154,19 +218,25 @@
       this.midiLoopStartPerfMs = performance.now() + 40;
       this.midiLastSchedSec = -0.001;
 
-      const loopSec = Math.max(0.25, Number(sched.loop_seconds) || 8.0);
-      const selectedTracks =
-        targetNode === "__all__"
-          ? sched.tracks
-          : sched.tracks.filter((t) => t.node === targetNode);
-
       const tick = () => {
-        if (!this.midiStreaming) return;
+        if (!this.midiStreaming || gen !== this.midiGen) return;
         const nowMs = performance.now();
         const elapsedSec = (nowMs - this.midiLoopStartPerfMs) / 1000;
         const lookaheadSec = 0.14;
-        const winStart = Math.max(this.midiLastSchedSec, elapsedSec - 0.02);
+
+        // If the browser throttled/suspended this tab for > 0.25s, silence active
+        // channels and advance the scheduler cursor instead of bursting stale notes.
+        if (
+          this.midiLastSchedSec >= 0 &&
+          elapsedSec - this.midiLastSchedSec > WAKE_GAP_THRESHOLD_SEC
+        ) {
+          this._sendMidiAllNotesOff(port, activeChannels);
+          this.midiLastSchedSec = elapsedSec;
+        }
+
+        const winStart = Math.max(0, this.midiLastSchedSec);
         const winEnd = elapsedSec + lookaheadSec;
+        if (winEnd < 0) return;
 
         const firstCycle = Math.max(0, Math.floor(winStart / loopSec));
         const lastCycle = Math.max(0, Math.floor(winEnd / loopSec));
@@ -197,51 +267,142 @@
     }
 
     stopMidiStream() {
+      this.midiGen++;
       if (this.midiTimer) {
         clearInterval(this.midiTimer);
         this.midiTimer = null;
       }
-      if (this.midiStreaming && this.midiOutputs.length > 0) {
-        const port = this.midiOutputs.find((o) => o.id === this.midiPortId);
-        if (port) {
-          for (let ch = 0; ch < 16; ch++) {
-            try {
-              port.send([0xb0 | ch, 123, 0]); // All Notes Off
-            } catch (_e) {}
-          }
-        }
-      }
+      const wasStreaming = this.midiStreaming;
       this.midiStreaming = false;
+      if (wasStreaming && this.midiOutputs.length > 0) {
+        const port = this.midiOutputs.find((o) => o.id === this.midiPortId);
+        this._sendMidiAllNotesOff(port);
+      }
       this.onExternalStatus({ kind: "midi", active: false, label: "" });
     }
 
     // -------------------------------------------------------------------------
     // 3. WebAudio Module (WAM2) Open-Standard Browser Plugin URL Loader
     // -------------------------------------------------------------------------
-    async loadWam2Url(url) {
-      const cleanUrl = String(url || "").trim();
-      if (!cleanUrl || (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://") && !cleanUrl.startsWith("./"))) {
-        throw new Error("Enter a valid WAM2 plugin module URL (https://.../index.js)");
+    _clearWamFallbackTimers() {
+      for (const tid of this.wamFallbackTimers) {
+        clearTimeout(tid);
       }
-      this.unloadWam2();
+      this.wamFallbackTimers.clear();
+    }
+
+    _sendWamAllNotesOff(node) {
+      if (!node) return;
       const ctx = this.getAudioContext();
-      if (ctx.state === "suspended") await ctx.resume();
-
-      const mod = await import(/* @vite-ignore */ cleanUrl);
-      const PluginClass = mod.default || mod.WebAudioModule;
-      if (!PluginClass || typeof PluginClass.createInstance !== "function") {
-        throw new Error("Module does not export a valid WAM2 WebAudioModule class with createInstance()");
+      const now = ctx ? ctx.currentTime : 0;
+      if (typeof node.scheduleEvents === "function") {
+        try {
+          node.scheduleEvents({
+            type: "wam-midi",
+            time: now,
+            data: { bytes: [0xb0, 123, 0] },
+          });
+        } catch (_e) {}
+      } else if (typeof node.onMidi === "function") {
+        try {
+          node.onMidi([0xb0, 123, 0]);
+        } catch (_e) {}
       }
+    }
 
-      // Create or reuse a standard WAM2 host groupId
-      let hostGroupId = "maac-wam2-host";
+    async _ensureWamHost(ctx, mod) {
+      if (this.wamHostCtx === ctx && this.wamHostGroupId) {
+        return { hostGroupId: this.wamHostGroupId, initializedSdk: true };
+      }
+      const initFn =
+        (mod && typeof mod.initializeWamHost === "function" && mod.initializeWamHost) ||
+        (typeof globalThis.initializeWamHost === "function" && globalThis.initializeWamHost) ||
+        (globalThis.WamSdk &&
+          typeof globalThis.WamSdk.initializeWamHost === "function" &&
+          globalThis.WamSdk.initializeWamHost) ||
+        null;
+      if (initFn) {
+        const res = await initFn(ctx);
+        const groupId = Array.isArray(res)
+          ? res[0]
+          : typeof res === "string"
+          ? res
+          : "maac-wam2-host";
+        this.wamHostCtx = ctx;
+        this.wamHostGroupId = groupId || "maac-wam2-host";
+        return { hostGroupId: this.wamHostGroupId, initializedSdk: true };
+      }
+      // Graceful fallback when @webaudiomodules/sdk's initializeWamHost is not loaded:
+      // ensure WAMExtensions exists and use a stable host group ID for standalone WAM2 modules.
       try {
         if (typeof globalThis.WAMExtensions === "undefined") {
           globalThis.WAMExtensions = {};
         }
       } catch (_e) {}
+      this.wamHostCtx = ctx;
+      this.wamHostGroupId = "maac-wam2-host";
+      return { hostGroupId: this.wamHostGroupId, initializedSdk: false };
+    }
 
-      const instance = await PluginClass.createInstance(hostGroupId, ctx);
+    async loadWam2Url(url) {
+      const cleanUrl = String(url || "").trim();
+      let parsed;
+      try {
+        parsed = new URL(cleanUrl);
+      } catch (_e) {
+        throw new Error(
+          "Enter a valid WAM2 plugin URL (https://.../index.js or http://localhost/... for local dev)"
+        );
+      }
+      const isHttps = parsed.protocol === "https:";
+      const isLocalHttp =
+        parsed.protocol === "http:" &&
+        (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
+      if (!isHttps && !isLocalHttp) {
+        throw new Error(
+          "WAM2 plugin URL must use https:// (or http://localhost / http://127.0.0.1 for local dev)"
+        );
+      }
+
+      this.unloadWam2();
+      const loadGen = ++this.wamLoadGen;
+      const ctx = this.getAudioContext();
+      if (ctx.state === "suspended") await ctx.resume();
+      if (loadGen !== this.wamLoadGen) return null;
+
+      const mod = await import(/* @vite-ignore */ cleanUrl);
+      if (loadGen !== this.wamLoadGen) return null;
+
+      const PluginClass = mod.default || mod.WebAudioModule;
+      if (!PluginClass || typeof PluginClass.createInstance !== "function") {
+        throw new Error("Module does not export a valid WAM2 WebAudioModule class with createInstance()");
+      }
+
+      const { hostGroupId, initializedSdk } = await this._ensureWamHost(ctx, mod);
+      if (loadGen !== this.wamLoadGen) return null;
+
+      let instance;
+      try {
+        instance = await PluginClass.createInstance(hostGroupId, ctx);
+      } catch (err) {
+        if (!initializedSdk) {
+          throw new Error(
+            `${err && err.message ? err.message : String(err)} (this plugin may require @webaudiomodules/sdk initializeWamHost on the page)`
+          );
+        }
+        throw err;
+      }
+
+      if (loadGen !== this.wamLoadGen) {
+        try {
+          if (instance && instance.audioNode) {
+            if (typeof instance.audioNode.disconnect === "function") instance.audioNode.disconnect();
+            if (typeof instance.audioNode.destroy === "function") instance.audioNode.destroy();
+          }
+        } catch (_e) {}
+        return null;
+      }
+
       if (!instance || !instance.audioNode) {
         throw new Error("WAM2 plugin instantiated without an audioNode");
       }
@@ -258,12 +419,29 @@
 
     async startWam2Stream(targetNode = "") {
       this.stopWam2Stream();
-      if (!this.wamAudioNode) throw new Error("Load a WAM2 plugin URL first");
+      const streamGen = ++this.wamStreamGen;
+      const loadGen = this.wamLoadGen;
+      const audioNode = this.wamAudioNode;
+      if (!audioNode) throw new Error("Load a WAM2 plugin URL first");
       const ctx = this.getAudioContext();
       if (ctx.state === "suspended") await ctx.resume();
+      if (
+        streamGen !== this.wamStreamGen ||
+        loadGen !== this.wamLoadGen ||
+        this.wamAudioNode !== audioNode
+      ) {
+        return null;
+      }
 
       const source = this.getSource();
       const sched = await this.workerCall("midi_schedule", { source });
+      if (
+        streamGen !== this.wamStreamGen ||
+        loadGen !== this.wamLoadGen ||
+        this.wamAudioNode !== audioNode
+      ) {
+        return null;
+      }
       if (!sched || !sched.ok || !sched.tracks || sched.tracks.length === 0) {
         throw new Error("No MIDI tracks available in current .maac score");
       }
@@ -281,25 +459,52 @@
       const dispatchWamMidi = (absCtxTime, status, d1, d2) => {
         // Normalize channel to 0 for single-instrument WAM2 synths
         const st = (status & 0xf0) | 0;
-        if (typeof this.wamAudioNode.scheduleEvents === "function") {
-          this.wamAudioNode.scheduleEvents({
+        if (typeof audioNode.scheduleEvents === "function") {
+          audioNode.scheduleEvents({
             type: "wam-midi",
             time: Math.max(ctx.currentTime, absCtxTime),
             data: { bytes: [st, d1 | 0, d2 | 0] },
           });
-        } else if (typeof this.wamAudioNode.onMidi === "function") {
+        } else if (typeof audioNode.onMidi === "function") {
           const delayMs = Math.max(0, (absCtxTime - ctx.currentTime) * 1000);
-          setTimeout(() => {
-            if (this.wamPlaying) this.wamAudioNode.onMidi([st, d1 | 0, d2 | 0]);
+          const tid = setTimeout(() => {
+            this.wamFallbackTimers.delete(tid);
+            if (
+              this.wamPlaying &&
+              streamGen === this.wamStreamGen &&
+              this.wamAudioNode === audioNode
+            ) {
+              try {
+                audioNode.onMidi([st, d1 | 0, d2 | 0]);
+              } catch (_e) {}
+            }
           }, delayMs);
+          this.wamFallbackTimers.add(tid);
         }
       };
 
       const tick = () => {
-        if (!this.wamPlaying || !this.wamAudioNode) return;
+        if (
+          !this.wamPlaying ||
+          streamGen !== this.wamStreamGen ||
+          this.wamAudioNode !== audioNode
+        ) {
+          return;
+        }
         const elapsed = ctx.currentTime - this.wamLoopStartCtx;
-        const winStart = Math.max(this.wamLastSchedSec, elapsed - 0.02);
+        if (
+          this.wamLastSchedSec >= 0 &&
+          elapsed - this.wamLastSchedSec > WAKE_GAP_THRESHOLD_SEC
+        ) {
+          this._clearWamFallbackTimers();
+          this._sendWamAllNotesOff(audioNode);
+          this.wamLastSchedSec = elapsed;
+        }
+
+        const winStart = Math.max(0, this.wamLastSchedSec);
         const winEnd = elapsed + 0.16;
+        if (winEnd < 0) return;
+
         const firstCycle = Math.max(0, Math.floor(winStart / loopSec));
         const lastCycle = Math.max(0, Math.floor(winEnd / loopSec));
         for (let cyc = firstCycle; cyc <= lastCycle; cyc++) {
@@ -320,19 +525,27 @@
     }
 
     stopWam2Stream() {
+      this.wamStreamGen++;
       if (this.wamTimer) {
         clearInterval(this.wamTimer);
         this.wamTimer = null;
       }
-      if (this.wamPlaying && this.wamAudioNode && typeof this.wamAudioNode.clearEvents === "function") {
-        try {
-          this.wamAudioNode.clearEvents();
-        } catch (_e) {}
-      }
+      this._clearWamFallbackTimers();
+      const wasPlaying = this.wamPlaying;
       this.wamPlaying = false;
+      if (wasPlaying && this.wamAudioNode) {
+        this._sendWamAllNotesOff(this.wamAudioNode);
+        if (typeof this.wamAudioNode.clearEvents === "function") {
+          try {
+            this.wamAudioNode.clearEvents();
+          } catch (_e) {}
+        }
+        this._sendWamAllNotesOff(this.wamAudioNode);
+      }
     }
 
     unloadWam2() {
+      this.wamLoadGen++;
       this.stopWam2Stream();
       if (this.wamAudioNode) {
         try {

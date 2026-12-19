@@ -100,6 +100,9 @@
   let busy = false;
   let extPlugins = null;
   let sf2OverrideActive = false;
+  let renderGen = 0;
+  let playbackGen = 0;
+  let importGen = 0;
 
   // Web Audio state
   let audioCtx = null;
@@ -118,11 +121,27 @@
     showToast._timer = setTimeout(() => el.toast.classList.remove("visible"), 2400);
   }
 
+  function rejectAllPending(err) {
+    for (const [id, entry] of pending.entries()) {
+      pending.delete(id);
+      entry.reject(err);
+    }
+  }
+
   function workerCall(type, payload = {}, transfer = []) {
     return new Promise((resolve, reject) => {
+      if (!worker) {
+        reject({ ok: false, code: "E_WORKER", message: "WASM worker is not initialized" });
+        return;
+      }
       const id = nextReqId++;
       pending.set(id, { resolve, reject });
-      worker.postMessage({ id, type, payload }, transfer);
+      try {
+        worker.postMessage({ id, type, payload }, transfer);
+      } catch (err) {
+        pending.delete(id);
+        reject({ ok: false, code: "E_WORKER", message: err && err.message ? err.message : String(err) });
+      }
     });
   }
 
@@ -205,6 +224,7 @@
     el.dlMidiBtn.disabled = flag || !worker;
     if (el.sf2PickBtn) el.sf2PickBtn.disabled = flag || !worker;
     if (el.sf2ApplyBtn) el.sf2ApplyBtn.disabled = flag || !worker || !extPlugins || !extPlugins.sf2Bytes;
+    if (el.sf2ClearBtn) el.sf2ClearBtn.disabled = flag || !worker;
     if (el.midiConnectBtn) el.midiConnectBtn.disabled = flag || !worker;
     if (el.wamLoadBtn) el.wamLoadBtn.disabled = flag || !worker;
     if (flag) {
@@ -222,12 +242,15 @@
       audioCtx = new Ctx();
     }
     if (audioCtx.state === "suspended") {
-      audioCtx.resume();
+      try {
+        audioCtx.resume().catch(() => {});
+      } catch (_) {}
     }
     return audioCtx;
   }
 
   function stopPlayback() {
+    playbackGen++;
     if (currentSource) {
       try {
         currentSource.onended = null;
@@ -249,21 +272,30 @@
     updateDirtyState();
   }
 
-  function startPlayback(offsetSec = 0) {
+  async function startPlayback(offsetSec = 0) {
     if (!currentBuffer) return;
     const ctx = ensureAudioContext();
+    const targetBuf = currentBuffer;
     stopPlayback();
+    const myPlayGen = ++playbackGen;
+
+    if (ctx.state === "suspended") {
+      try {
+        await ctx.resume();
+      } catch (_) {}
+    }
+    if (myPlayGen !== playbackGen || currentBuffer !== targetBuf) return;
 
     const src = ctx.createBufferSource();
-    src.buffer = currentBuffer;
+    src.buffer = targetBuf;
     src.loop = el.loopPlayToggle.checked;
     if (src.loop && lastMeta && lastMeta.loop_wrapped) {
       src.loopStart = 0;
-      src.loopEnd = currentBuffer.duration;
+      src.loopEnd = targetBuf.duration;
     }
     src.connect(ctx.destination);
 
-    const clampedOffset = Math.max(0, Math.min(offsetSec, Math.max(0, currentBuffer.duration - 0.01)));
+    const clampedOffset = Math.max(0, Math.min(offsetSec, Math.max(0, targetBuf.duration - 0.01)));
     playOffsetSec = clampedOffset;
     playStartCtxTime = ctx.currentTime;
     isPlaying = true;
@@ -293,6 +325,27 @@
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
+  }
+
+  function stopExternalStreams() {
+    if (!extPlugins) return;
+    if (extPlugins.midiStreaming) {
+      extPlugins.stopMidiStream();
+      if (el.midiStreamBtn) el.midiStreamBtn.textContent = "▶ Stream MIDI";
+    }
+    if (extPlugins.wamPlaying) {
+      extPlugins.stopWam2Stream();
+      if (el.wamPlayBtn) el.wamPlayBtn.textContent = "▶ Drive";
+    }
+  }
+
+  function resetSf2UiState() {
+    if (sf2OverrideActive) {
+      lastRenderedSource = null;
+    }
+    sf2OverrideActive = false;
+    if (extPlugins) extPlugins.clearSf2Override();
+    if (el.sf2ClearBtn) el.sf2ClearBtn.classList.add("hidden");
   }
 
   function buildAudioBuffer(pcm, sampleRate, channels) {
@@ -547,6 +600,8 @@
 
   async function auditionSfxPad(regionId, padEl) {
     if (!worker) return;
+    const ctx = ensureAudioContext();
+    const myGen = renderGen;
     try {
       const res = await workerCall("sfx_clip", {
         source: el.codeEditor.value,
@@ -556,9 +611,15 @@
         trimSilence: el.sfxTrimToggle.checked,
         pitchJitterCents: el.sfxJitterToggle.checked ? 35.0 : 0.0,
       });
+      if (myGen !== renderGen) return;
       const clip = res.meta.clip;
       const buf = buildAudioBuffer(res.pcm, clip.sample_rate_hz, clip.channels);
-      const ctx = ensureAudioContext();
+      if (ctx.state === "suspended") {
+        try {
+          await ctx.resume();
+        } catch (_) {}
+      }
+      if (myGen !== renderGen) return;
       if (sfxSource) {
         try {
           sfxSource.stop();
@@ -576,7 +637,7 @@
         : "";
       showToast(`${clip.id} v${clip.variation}: ${clip.seconds.toFixed(2)}s${shift}`);
     } catch (err) {
-      showError(err);
+      if (myGen === renderGen) showError(err);
     }
   }
 
@@ -602,32 +663,40 @@
     }
   }
 
-  async function renderAndPlay(autoPlay = true) {
+  async function renderAndPlay(autoPlay = true, force = false) {
     if (busy || !worker) return;
+    if (autoPlay) {
+      ensureAudioContext();
+    }
     const source = el.codeEditor.value;
     const loopWrap = el.loopWrapToggle.checked;
     const analyze = el.analyzeToggle.checked;
 
-    // If unchanged and already rendered, just play/restart immediately!
+    // If unchanged and already rendered (and not forced / SF2-overridden), play/restart immediately!
     if (
+      !force &&
+      !sf2OverrideActive &&
       autoPlay &&
       currentBuffer &&
       lastRenderedSource === source &&
       lastRenderedLoopWrap === loopWrap &&
       (!analyze || (lastMeta && lastMeta.analysis))
     ) {
-      startPlayback(0);
+      await startPlayback(0);
       return;
     }
 
+    const gen = ++renderGen;
     clearError();
     stopPlayback();
     setBusy(true, analyze ? "Rendering & Analyzing…" : "Rendering…");
 
     try {
       const res = await workerCall("render", { source, loopWrap, analyze });
+      if (gen !== renderGen) return;
       sf2OverrideActive = false;
       if (extPlugins) extPlugins.clearSf2Override();
+      if (el.sf2ClearBtn) el.sf2ClearBtn.classList.add("hidden");
       lastRenderedSource = source;
       lastRenderedLoopWrap = loopWrap;
       lastMeta = res.meta;
@@ -646,9 +715,10 @@
       setBusy(false);
 
       if (autoPlay) {
-        startPlayback(0);
+        await startPlayback(0);
       }
     } catch (err) {
+      if (gen !== renderGen) return;
       el.renderTimingPill.textContent = "Error";
       el.renderTimingPill.className = "pill err";
       showError(err);
@@ -675,21 +745,25 @@
     try {
       const source = el.codeEditor.value;
       const loopWrap = el.loopWrapToggle.checked;
+      const useCachedSf2 =
+        sf2OverrideActive &&
+        lastRenderedSource === source &&
+        lastRenderedLoopWrap === loopWrap;
       const stem = activeTemplateId || "maac_score";
       if (kind === "ogg") {
-        const res = sf2OverrideActive
+        const res = useCachedSf2
           ? await workerCall("export_cached_audio", { formatCode: 2 })
           : await workerCall("export_ogg", { source, loopWrap });
         triggerDownload(res.bytes, `${stem}.ogg`, "audio/ogg");
         showToast(`Downloaded ${stem}.ogg (${(res.bytes.byteLength / 1024).toFixed(1)} KB in ${res.elapsedMs} ms)`);
       } else if (kind === "wav16") {
-        const res = sf2OverrideActive
+        const res = useCachedSf2
           ? await workerCall("export_cached_audio", { formatCode: 0 })
           : await workerCall("export_wav", { source, format: "pcm16", loopWrap });
         triggerDownload(res.bytes, `${stem}.wav`, "audio/wav");
         showToast(`Downloaded ${stem}.wav (16-bit, ${(res.bytes.byteLength / 1024).toFixed(0)} KB)`);
       } else if (kind === "wav32") {
-        const res = sf2OverrideActive
+        const res = useCachedSf2
           ? await workerCall("export_cached_audio", { formatCode: 1 })
           : await workerCall("export_wav", { source, format: "float32", loopWrap });
         triggerDownload(res.bytes, `${stem}_32f.wav`, "audio/wav");
@@ -714,11 +788,20 @@
     if (!file || !worker) return;
     const lower = file.name.toLowerCase();
     if (lower.endsWith(".maac")) {
+      const myImportGen = ++importGen;
       const text = await file.text();
+      if (myImportGen !== importGen) return;
+      renderGen++;
+      stopPlayback();
+      stopExternalStreams();
+      resetSf2UiState();
+      if (busy) setBusy(false);
       el.codeEditor.value = text;
+      clearError();
       updateGutter();
       updateCursor();
       updateDirtyState();
+      refreshExternalNodes();
       showToast(`Loaded ${file.name}`);
       return;
     }
@@ -730,11 +813,19 @@
       showToast("Please select a .mid, .maac, or .sf2 file");
       return;
     }
+    const myImportGen = ++importGen;
     clearError();
     try {
       const buf = await file.arrayBuffer();
+      if (myImportGen !== importGen) return;
       const stem = file.name.replace(/\.(mid|midi)$/i, "");
       const res = await workerCall("import_midi", { bytes: buf, name: stem }, [buf]);
+      if (myImportGen !== importGen) return;
+      renderGen++;
+      stopPlayback();
+      stopExternalStreams();
+      resetSf2UiState();
+      if (busy) setBusy(false);
       el.codeEditor.value = res.source;
       activeTemplateId = stem;
       updateTemplateTabs();
@@ -743,9 +834,10 @@
       updateGutter();
       updateCursor();
       updateDirtyState();
+      refreshExternalNodes();
       showToast(`Imported ${res.note_count} notes from ${file.name}`);
     } catch (err) {
-      showError(err);
+      if (myImportGen === importGen) showError(err);
     }
   }
 
@@ -781,7 +873,14 @@
     el.loopWrapToggle.checked = tpl.id !== "sfx-pack";
     el.loopPlayToggle.checked = tpl.id !== "sfx-pack";
 
+    resetSf2UiState();
+
     if (autoReset) {
+      renderGen++;
+      importGen++;
+      stopPlayback();
+      stopExternalStreams();
+      if (busy) setBusy(false);
       el.codeEditor.value = tpl.source;
       clearError();
       updateGutter();
@@ -794,6 +893,7 @@
   async function refreshExternalNodes() {
     if (!extPlugins || !worker) return;
     const nodes = await extPlugins.refreshNodes(el.sf2NodeSelect);
+    if (!nodes) return;
     if (el.sf2NodeSelect) el.sf2NodeSelect.disabled = nodes.length === 0;
     if (el.midiNodeSelect) {
       const prev = el.midiNodeSelect.value || "__all__";
@@ -838,6 +938,29 @@
     }
   }
 
+  function renderMidiPortOptions(ports) {
+    const prev = el.midiPortSelect.value;
+    el.midiPortSelect.innerHTML = "";
+    if (!ports || ports.length === 0) {
+      el.midiPortSelect.innerHTML = `<option value="">No MIDI outputs (enable IAC Driver / loopMIDI)</option>`;
+      el.midiPortSelect.disabled = true;
+      el.midiStreamBtn.disabled = true;
+      return;
+    }
+    ports.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.name;
+      el.midiPortSelect.appendChild(opt);
+    });
+    if (prev && ports.some((p) => p.id === prev)) {
+      el.midiPortSelect.value = prev;
+    }
+    el.midiPortSelect.disabled = false;
+    el.midiNodeSelect.disabled = false;
+    el.midiStreamBtn.disabled = false;
+  }
+
   function wireExternalPlugins() {
     if (!window.MaacExternalPlugins) return;
     extPlugins = new window.MaacExternalPlugins({
@@ -847,9 +970,13 @@
       getLoopWrap: () => el.loopWrapToggle.checked,
       getAnalyze: () => el.analyzeToggle.checked,
       onSf2Rendered: (meta, pcm, info) => {
+        if (info.gen !== undefined && info.gen !== renderGen) {
+          return false;
+        }
         sf2OverrideActive = true;
-        lastRenderedSource = el.codeEditor.value;
-        lastRenderedLoopWrap = el.loopWrapToggle.checked;
+        lastRenderedSource = info.source !== undefined ? info.source : el.codeEditor.value;
+        lastRenderedLoopWrap =
+          info.loopWrap !== undefined ? Boolean(info.loopWrap) : el.loopWrapToggle.checked;
         lastMeta = meta;
         currentBuffer = buildAudioBuffer(pcm, meta.sample_rate_hz, meta.channels);
         lastPeaks = computePeaks(pcm, meta.channels);
@@ -862,9 +989,14 @@
         renderAnalysisUI(meta);
         renderSfxPads(meta);
         el.sf2ClearBtn.classList.remove("hidden");
+        updateDirtyState();
         startPlayback(0);
+        return true;
       },
       onExternalStatus: (st) => {
+        if (st.kind === "midi" && !st.active && el.midiStreamBtn) {
+          el.midiStreamBtn.textContent = "▶ Stream MIDI";
+        }
         if (st.active) {
           el.extStatusPill.textContent = st.label.slice(0, 38);
           el.extStatusPill.className = "pill ok";
@@ -872,6 +1004,9 @@
           el.extStatusPill.textContent = "Built-in Synth";
           el.extStatusPill.className = "pill";
         }
+      },
+      onMidiPortsChanged: (ports) => {
+        renderMidiPortOptions(ports);
       },
       onError: (err) => showError(err),
     });
@@ -885,52 +1020,56 @@
 
     el.sf2ApplyBtn.addEventListener("click", async () => {
       if (busy || !extPlugins || !extPlugins.sf2Bytes) return;
+      ensureAudioContext();
       const val = el.sf2PresetSelect.value || "0:0";
       const [bank, program] = val.split(":").map((x) => Number(x) || 0);
       const opt = el.sf2PresetSelect.selectedOptions[0];
       const presetName = (opt && opt.dataset.name) || val;
       const targetNode = el.sf2NodeSelect.value || "";
+      const source = el.codeEditor.value;
+      const loopWrap = el.loopWrapToggle.checked;
+      const gen = ++renderGen;
       clearError();
       stopPlayback();
       setBusy(true, `Rendering .sf2 (${presetName})…`);
       try {
-        await extPlugins.applySf2Override({ bank, program, targetNode, presetName });
+        const res = await extPlugins.applySf2Override({
+          bank,
+          program,
+          targetNode,
+          presetName,
+          source,
+          loopWrap,
+          gen,
+        });
+        if (gen !== renderGen || !res) return;
         showToast(`Swapped ${targetNode || "track"} → ${presetName} (.sf2)`);
       } catch (err) {
-        showError(err);
+        if (gen === renderGen) showError(err);
       } finally {
-        setBusy(false);
+        if (gen === renderGen) setBusy(false);
       }
     });
 
     el.sf2ClearBtn.addEventListener("click", () => {
+      if (busy || !worker) return;
+      ensureAudioContext();
       sf2OverrideActive = false;
+      lastRenderedSource = null;
       extPlugins.clearSf2Override();
       el.sf2ClearBtn.classList.add("hidden");
-      renderAndPlay(true);
+      renderAndPlay(true, true);
     });
 
     el.midiConnectBtn.addEventListener("click", async () => {
       try {
         const ports = await extPlugins.connectWebMidi();
-        el.midiPortSelect.innerHTML = "";
+        renderMidiPortOptions(ports);
         if (ports.length === 0) {
-          el.midiPortSelect.innerHTML = `<option value="">No MIDI outputs (enable IAC Driver / loopMIDI)</option>`;
-          el.midiPortSelect.disabled = true;
-          el.midiStreamBtn.disabled = true;
           el.extFootnote.textContent = "No MIDI outputs detected. On macOS enable Audio MIDI Setup → IAC Driver; on Windows run loopMIDI to drive DAW VST3/CLAP/AUv2 plugins.";
           showToast("No MIDI output ports found");
           return;
         }
-        ports.forEach((p) => {
-          const opt = document.createElement("option");
-          opt.value = p.id;
-          opt.textContent = p.name;
-          el.midiPortSelect.appendChild(opt);
-        });
-        el.midiPortSelect.disabled = false;
-        el.midiNodeSelect.disabled = false;
-        el.midiStreamBtn.disabled = false;
         await refreshExternalNodes();
         showToast(`Connected Web MIDI (${ports.length} output${ports.length > 1 ? "s" : ""})`);
       } catch (err) {
@@ -948,6 +1087,7 @@
       }
       try {
         const info = await extPlugins.startMidiStream(el.midiPortSelect.value, el.midiNodeSelect.value || "__all__");
+        if (!info) return;
         el.midiStreamBtn.textContent = "■ Stop MIDI";
         el.extFootnote.textContent = `Streaming ${info.tracks} track(s) live to "${info.portName}" (${info.loopSeconds.toFixed(2)}s loop). Route this port to any DAW instrument!`;
         showToast(`Streaming live MIDI → ${info.portName}`);
@@ -962,10 +1102,12 @@
         showToast("Paste a WAM2 plugin URL (https://.../index.js)");
         return;
       }
+      ensureAudioContext();
       try {
         el.wamLoadBtn.disabled = true;
         el.wamLoadBtn.textContent = "Loading…";
         const info = await extPlugins.loadWam2Url(url);
+        if (!info) return;
         el.wamPlayBtn.classList.remove("hidden");
         el.wamUnloadBtn.classList.remove("hidden");
         el.extFootnote.textContent = `Loaded WAM2 plugin "${info.name}" in Web Audio. Click "▶ Drive" to sequence it live from this .maac score.`;
@@ -985,9 +1127,11 @@
         el.wamPlayBtn.textContent = "▶ Drive";
         return;
       }
+      ensureAudioContext();
       try {
         const node = el.sf2NodeSelect.value || "";
         const info = await extPlugins.startWam2Stream(node);
+        if (!info) return;
         el.wamPlayBtn.textContent = "■ Stop WAM2";
         showToast(`Driving WAM2 from track "${info.node}"`);
       } catch (err) {
@@ -1048,6 +1192,7 @@
     el.codeEditor.addEventListener("keydown", (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         e.preventDefault();
+        ensureAudioContext();
         renderAndPlay(true);
         return;
       }
@@ -1063,7 +1208,10 @@
       }
     });
 
-    el.renderPlayBtn.addEventListener("click", () => renderAndPlay(true));
+    el.renderPlayBtn.addEventListener("click", () => {
+      ensureAudioContext();
+      renderAndPlay(true);
+    });
     el.stopBtn.addEventListener("click", stopPlayback);
     el.loopWrapToggle.addEventListener("change", updateDirtyState);
     el.loopPlayToggle.addEventListener("change", () => {
@@ -1072,6 +1220,7 @@
 
     el.waveformBox.addEventListener("click", (e) => {
       if (!currentBuffer) return;
+      ensureAudioContext();
       const rect = el.waveformBox.getBoundingClientRect();
       const norm = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
       startPlayback(norm * currentBuffer.duration);
@@ -1083,6 +1232,7 @@
     el.dlMidiBtn.addEventListener("click", () => handleExport("midi"));
 
     el.seasonalDiffBtn.addEventListener("click", () => {
+      ensureAudioContext();
       let next = "town-holiday";
       if (activeTemplateId === "town-loop") next = "town-holiday";
       else if (activeTemplateId === "town-holiday") next = "town-loop";
@@ -1164,6 +1314,30 @@
       pending.delete(id);
       if (ok) entry.resolve(result);
       else entry.reject(error || { code: "E_WORKER", message: "Unknown worker error" });
+    };
+    worker.onerror = (event) => {
+      const err = {
+        ok: false,
+        code: "E_WORKER",
+        message: (event && event.message) || "WASM worker crashed unexpectedly",
+      };
+      rejectAllPending(err);
+      setBusy(false);
+      el.renderTimingPill.textContent = "Worker Error";
+      el.renderTimingPill.className = "pill err";
+      showError(err);
+    };
+    worker.onmessageerror = () => {
+      const err = {
+        ok: false,
+        code: "E_WORKER",
+        message: "Failed to deserialize message from WASM worker",
+      };
+      rejectAllPending(err);
+      setBusy(false);
+      el.renderTimingPill.textContent = "Worker Error";
+      el.renderTimingPill.className = "pill err";
+      showError(err);
     };
 
     try {

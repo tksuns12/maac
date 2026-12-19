@@ -6,19 +6,47 @@
 use std::alloc::{alloc as std_alloc, dealloc as std_dealloc, Layout};
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
 use maac::analyze::{self, AnalyzeOptions, Finding, SectionMode};
 use maac::export::{self, WavFormat};
+use maac::library::LibrarySet;
 use maac::midi_export::{self, MidiExportOptions};
 use maac::midi_import;
 use maac::plan::{EventKind, PlanLimits};
 use maac::sampler_import::{emit_maac, sf2};
 use maac::sfx_export::{self, SfxClipReport, SfxFormat};
+use maac::stdlib;
 use maac::templates::ALL_TEMPLATE_KINDS;
 use maac::{compiler, dsp, syntax, Diagnostics, PlanArtifact, SourceBundle};
 use serde::Serialize;
+
+/// Browser-safe render duration ceiling for 32-bit WASM linear memory
+/// (180 s @ 48 kHz stereo = ~138 MB `f64` PCM + ~69 MB packed `f32`),
+/// rejecting huge scores cleanly with `E_RESOURCE_LIMIT` before OOM-trapping.
+pub const WASM_MAX_DURATION_SECONDS: u32 = 180;
+
+pub fn wasm_plan_limits() -> PlanLimits {
+    PlanLimits {
+        max_duration_seconds: WASM_MAX_DURATION_SECONDS,
+        ..PlanLimits::song()
+    }
+}
+
+fn clear_last_result() {
+    LAST_RESULT.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.shrink_to_fit();
+    });
+}
+
+fn clear_cached_render() {
+    CACHED_RENDER.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
 
 struct CachedRender {
     source_hash: u64,
@@ -230,7 +258,7 @@ fn simple_error(code: impl Into<String>, message: impl Into<String>) -> Playgrou
 fn compile_source(
     source: &str,
 ) -> Result<(SourceBundle, PlanArtifact, PlanLimits), PlaygroundError> {
-    let limits = PlanLimits::song();
+    let limits = wasm_plan_limits();
     let bundle = SourceBundle::new("playground.maac", source);
     let plan = compiler::compile_bundle_artifact_with_limits(&bundle, &limits)
         .map_err(|diags| error_from_diagnostics(source, &diags))?;
@@ -271,7 +299,10 @@ fn render_pcm_for_plan(
             .map_err(|err| simple_error(err.code(), err.to_string()))?;
         Ok(folded)
     } else {
-        let cap = (total_frames as usize).saturating_mul(ch);
+        let cap = usize::try_from(total_frames)
+            .ok()
+            .and_then(|f| f.checked_mul(ch))
+            .ok_or_else(|| simple_error("E_RANGE", "render buffer size overflow"))?;
         let mut buf = Vec::with_capacity(cap);
         engine
             .render(|frame| {
@@ -1384,11 +1415,11 @@ pub fn templates_payload() -> Vec<TemplateEntry> {
     out
 }
 
-pub fn compile_and_render_inner(
+fn compile_and_render_to_cache(
     source: &str,
     loop_wrap: bool,
     run_analyze: bool,
-) -> Result<(RenderMeta, Vec<f64>), PlaygroundError> {
+) -> Result<RenderMeta, PlaygroundError> {
     let (_bundle, plan, limits) = compile_source(source)?;
     let output = plan.output();
     let rate = output.sample_rate_hz;
@@ -1409,6 +1440,11 @@ pub fn compile_and_render_inner(
             end_seconds: round3(ef as f64 / f64::from(rate)),
         })
         .collect();
+
+    // Drop previous result & cached render BEFORE allocating new PCM buffers
+    // to keep peak 32-bit WASM linear memory minimal.
+    clear_last_result();
+    clear_cached_render();
 
     let (analysis, pcm_f64) = if run_analyze {
         let doc = syntax::parse(source).ok();
@@ -1477,45 +1513,66 @@ pub fn compile_and_render_inner(
             loop_wrap,
             sample_rate_hz: rate,
             channels,
-            pcm_f64: pcm_f64.clone(),
+            pcm_f64,
         });
     });
 
-    Ok((meta, pcm_f64))
+    Ok(meta)
 }
 
-fn get_or_render_pcm(
+pub fn compile_and_render_inner(
     source: &str,
     loop_wrap: bool,
-) -> Result<(u32, u8, Vec<f64>), PlaygroundError> {
+    run_analyze: bool,
+) -> Result<(RenderMeta, Vec<f64>), PlaygroundError> {
+    let meta = compile_and_render_to_cache(source, loop_wrap, run_analyze)?;
+    let pcm = CACHED_RENDER.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|c| c.pcm_f64.clone())
+            .unwrap_or_default()
+    });
+    Ok((meta, pcm))
+}
+
+fn with_cached_or_rendered_pcm<T>(
+    source: &str,
+    loop_wrap: bool,
+    f: impl FnOnce(u32, u8, &[f64]) -> Result<T, PlaygroundError>,
+) -> Result<T, PlaygroundError> {
     let source_hash = hash_source(source);
-    let hit = CACHED_RENDER.with(|cell| {
-        cell.borrow().as_ref().and_then(|c| {
-            if c.source_hash == source_hash && c.loop_wrap == loop_wrap {
-                Some((c.sample_rate_hz, c.channels, c.pcm_f64.clone()))
-            } else {
-                None
-            }
-        })
+    let is_hit = CACHED_RENDER.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|c| c.source_hash == source_hash && c.loop_wrap == loop_wrap)
     });
-    if let Some(cached) = hit {
-        return Ok(cached);
-    }
-    let (_bundle, plan, limits) = compile_source(source)?;
-    let output = plan.output();
-    let rate = output.sample_rate_hz;
-    let channels = output.channels;
-    let pcm = render_pcm_for_plan(&plan, loop_wrap, &limits)?;
-    CACHED_RENDER.with(|cell| {
-        *cell.borrow_mut() = Some(CachedRender {
-            source_hash,
-            loop_wrap,
-            sample_rate_hz: rate,
-            channels,
-            pcm_f64: pcm.clone(),
+    if !is_hit {
+        let (_bundle, plan, limits) = compile_source(source)?;
+        let output = plan.output();
+        let rate = output.sample_rate_hz;
+        let channels = output.channels;
+        clear_last_result();
+        clear_cached_render();
+        let pcm = render_pcm_for_plan(&plan, loop_wrap, &limits)?;
+        CACHED_RENDER.with(|cell| {
+            *cell.borrow_mut() = Some(CachedRender {
+                source_hash,
+                loop_wrap,
+                sample_rate_hz: rate,
+                channels,
+                pcm_f64: pcm,
+            });
         });
-    });
-    Ok((rate, channels, pcm))
+    } else {
+        clear_last_result();
+    }
+    CACHED_RENDER.with(|cell| {
+        let guard = cell.borrow();
+        let cached = guard
+            .as_ref()
+            .ok_or_else(|| simple_error("E_NO_RENDER", "render cache missing"))?;
+        f(cached.sample_rate_hz, cached.channels, &cached.pcm_f64)
+    })
 }
 
 pub fn export_wav_inner(
@@ -1523,18 +1580,21 @@ pub fn export_wav_inner(
     format: WavFormat,
     loop_wrap: bool,
 ) -> Result<Vec<u8>, PlaygroundError> {
-    let (rate, channels, pcm) = get_or_render_pcm(source, loop_wrap)?;
-    let (bytes, _stats) =
-        export::encode_f64_buffer_to_wav_bytes(rate, channels, format, &pcm, loop_wrap)
-            .map_err(|err| simple_error(err.code(), err.to_string()))?;
-    Ok(bytes)
+    with_cached_or_rendered_pcm(source, loop_wrap, |rate, channels, pcm| {
+        let (bytes, _stats) =
+            export::encode_f64_buffer_to_wav_bytes(rate, channels, format, pcm, loop_wrap)
+                .map_err(|err| simple_error(err.code(), err.to_string()))?;
+        Ok(bytes)
+    })
 }
 
 pub fn export_ogg_inner(source: &str, loop_wrap: bool) -> Result<Vec<u8>, PlaygroundError> {
-    let (rate, channels, pcm) = get_or_render_pcm(source, loop_wrap)?;
-    let (bytes, _frames) = export::encode_f64_buffer_to_ogg_bytes(rate, channels, &pcm, loop_wrap)
-        .map_err(|err| simple_error(err.code(), err.to_string()))?;
-    Ok(bytes)
+    with_cached_or_rendered_pcm(source, loop_wrap, |rate, channels, pcm| {
+        let (bytes, _frames) =
+            export::encode_f64_buffer_to_ogg_bytes(rate, channels, pcm, loop_wrap)
+                .map_err(|err| simple_error(err.code(), err.to_string()))?;
+        Ok(bytes)
+    })
 }
 
 pub fn export_midi_inner(source: &str) -> Result<Vec<u8>, PlaygroundError> {
@@ -1584,7 +1644,8 @@ pub fn render_sfx_clip_inner(
     trim_silence: bool,
     pitch_jitter_cents: f64,
 ) -> Result<Vec<u8>, PlaygroundError> {
-    let limits = PlanLimits::song();
+    clear_last_result();
+    let limits = wasm_plan_limits();
     let bundle = SourceBundle::new("playground.maac", source);
     let sfx_format = match format_code {
         1 => SfxFormat::Ogg,
@@ -1654,15 +1715,201 @@ pub fn render_sfx_clip_inner(
     }
 }
 
-/// Extract ordered top-level `node <id> { instrument = ...; }` names from `.maac` source.
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        break;
+    }
+    Some(i)
+}
+
+/// Find the byte offset right after the real `maac <version>;` header statement,
+/// ignoring leading whitespace and `//` or `/* ... */` comments (as well as
+/// arbitrary whitespace/comments between `maac`, version digits, and `;`).
+fn find_header_end(source: &str) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut i = skip_ws_and_comments(bytes, 0)?;
+    if !bytes[i..].starts_with(b"maac") {
+        return None;
+    }
+    i += 4;
+    if bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return None;
+    }
+    i = skip_ws_and_comments(bytes, i)?;
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digits_start {
+        return None;
+    }
+    i = skip_ws_and_comments(bytes, i)?;
+    if bytes.get(i) != Some(&b';') {
+        return None;
+    }
+    Some(i + 1)
+}
+
+fn object_contains_hit(obj: &syntax::Object) -> bool {
+    obj.kind == "hit" || obj.children.values().any(object_contains_hit)
+}
+
+fn collect_kit_node_ids(source: &str, doc: &syntax::Document) -> BTreeSet<String> {
+    let mut kit_nodes = BTreeSet::new();
+
+    // 1. Authoritative resolution via LibrarySet (covers both local & builtin kits).
+    let bundle = SourceBundle::new("playground.maac", source);
+    if let Ok(resolved) = bundle.resolve() {
+        if let Ok(libraries) = LibrarySet::resolve(&resolved) {
+            for obj in doc.objects.values() {
+                if obj.kind == "node" && obj.fields.contains_key("instrument") {
+                    if let Ok(inst) = libraries.resolve_instance("playground.maac", obj) {
+                        if inst.kit {
+                            kit_nodes.insert(obj.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. AST + builtin fallback (still works even if the user's score has an
+    //    unrelated compile error elsewhere in the document).
+    let mut builtin_docs: BTreeMap<String, syntax::Document> = BTreeMap::new();
+    for obj in doc.objects.values() {
+        if obj.kind == "import" {
+            if let Some(bf) = obj.fields.get("builtin") {
+                if let syntax::ValueKind::String(builtin_id) = &bf.value.kind {
+                    if let Some(src) = stdlib::lookup(builtin_id) {
+                        if let Ok(lib_doc) = syntax::parse(src.source) {
+                            builtin_docs.insert(obj.id.clone(), lib_doc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for obj in doc.objects.values() {
+        if obj.kind != "node" {
+            continue;
+        }
+        let Some(inst_field) = obj.fields.get("instrument") else {
+            continue;
+        };
+        if let syntax::ValueKind::Reference(r) = &inst_field.value.kind {
+            let is_kit_def = match r.path.as_slice() {
+                [local_name] => doc.objects.get(local_name).is_some_and(|inst_obj| {
+                    inst_obj.kind == "instrument"
+                        && inst_obj.children.values().any(|c| c.kind == "piece")
+                }),
+                [alias, export_name] => builtin_docs.get(alias).is_some_and(|lib_doc| {
+                    lib_doc.objects.get(export_name).is_some_and(|inst_obj| {
+                        inst_obj.kind == "instrument"
+                            && inst_obj.children.values().any(|c| c.kind == "piece")
+                    })
+                }),
+                _ => false,
+            };
+            if is_kit_def {
+                kit_nodes.insert(obj.id.clone());
+            }
+        }
+    }
+
+    // 3. Any node targeted by a track that contains or places `hit` events.
+    let mut track_targets: BTreeMap<&str, &str> = BTreeMap::new();
+    for obj in doc.objects.values() {
+        if obj.kind == "track" {
+            if let Some(tf) = obj.fields.get("target") {
+                if let syntax::ValueKind::Reference(r) = &tf.value.kind {
+                    if let Some(node_id) = r.path.first() {
+                        track_targets.insert(obj.id.as_str(), node_id.as_str());
+                        if object_contains_hit(obj) {
+                            kit_nodes.insert(node_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for obj in doc.objects.values() {
+        if obj.kind != "place" {
+            continue;
+        }
+        let pat_has_hit = obj
+            .fields
+            .get("pattern")
+            .and_then(|f| match &f.value.kind {
+                syntax::ValueKind::Reference(r) if r.path.len() == 1 => {
+                    doc.objects.get(&r.path[0]).map(object_contains_hit)
+                }
+                _ => None,
+            })
+            .unwrap_or(false);
+        if !pat_has_hit {
+            continue;
+        }
+        if let Some(tf) = obj.fields.get("track") {
+            if let syntax::ValueKind::Reference(r) = &tf.value.kind {
+                if let Some(track_id) = r.path.first() {
+                    if let Some(&node_id) = track_targets.get(track_id.as_str()) {
+                        kit_nodes.insert(node_id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    kit_nodes
+}
+
+/// Extract ordered top-level melodic `node <id> { instrument = ...; }` names
+/// from `.maac` source, excluding drum kit nodes (which receive `hit` events
+/// and cannot be swapped with melodic `.sf2` instruments).
 pub fn list_instrument_nodes_inner(
     source: &str,
 ) -> Result<InstrumentNodesPayload, PlaygroundError> {
     let doc = syntax::parse(source).map_err(|diags| error_from_diagnostics(source, &diags))?;
+    let kit_nodes = collect_kit_node_ids(source, &doc);
     let mut inst_nodes: Vec<&syntax::Object> = doc
         .objects
         .values()
-        .filter(|obj| obj.kind == "node" && obj.fields.contains_key("instrument"))
+        .filter(|obj| {
+            obj.kind == "node"
+                && obj.fields.contains_key("instrument")
+                && !kit_nodes.contains(&obj.id)
+        })
         .collect();
     inst_nodes.sort_by_key(|obj| obj.span.start);
     let nodes = inst_nodes.into_iter().map(|obj| obj.id.clone()).collect();
@@ -1675,45 +1922,145 @@ pub fn sf2_list_presets_inner(bytes: &[u8]) -> Result<Sf2PresetListPayload, Play
     Ok(Sf2PresetListPayload { ok: true, presets })
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SourcePatchMap {
+    header_end: usize,
+    import_len: usize,
+    orig_node_start: usize,
+    orig_node_end: usize,
+    patched_node_start: usize,
+    patched_node_end: usize,
+}
+
+impl SourcePatchMap {
+    fn to_original_offset(self, patched_offset: usize) -> usize {
+        if patched_offset < self.header_end {
+            patched_offset
+        } else if patched_offset < self.header_end + self.import_len {
+            self.header_end
+        } else if patched_offset < self.patched_node_start {
+            patched_offset - self.import_len
+        } else if patched_offset < self.patched_node_end {
+            self.orig_node_start
+        } else {
+            self.orig_node_end + (patched_offset - self.patched_node_end)
+        }
+    }
+}
+
+fn error_from_patched_diagnostics(
+    original_source: &str,
+    patch_map: SourcePatchMap,
+    diags: &Diagnostics,
+) -> PlaygroundError {
+    if let Some(first) = diags.first() {
+        let (line, col) = first
+            .span
+            .map(|span| line_col_of(original_source, patch_map.to_original_offset(span.start)))
+            .map_or((None, None), |(l, c)| (Some(l), Some(c)));
+        PlaygroundError {
+            ok: false,
+            code: first.code.as_str().to_owned(),
+            message: first.message.clone(),
+            line,
+            col,
+        }
+    } else {
+        PlaygroundError {
+            ok: false,
+            code: "E_COMPILE".into(),
+            message: "compilation failed".into(),
+            line: None,
+            col: None,
+        }
+    }
+}
+
+fn emitted_instrument_controls(lib_src: &str, inst_slug: &str) -> BTreeSet<String> {
+    let mut controls = BTreeSet::new();
+    if let Ok(doc) = syntax::parse(lib_src) {
+        if let Some(inst) = doc.objects.get(inst_slug) {
+            for child in inst.children.values() {
+                if child.kind == "control" {
+                    controls.insert(child.id.clone());
+                }
+            }
+        }
+    }
+    if controls.is_empty() {
+        controls.insert("level".to_owned());
+        controls.insert("release".to_owned());
+    }
+    controls
+}
+
+fn param_compatible_with_sf2_control(name: &str, value: &syntax::Value) -> bool {
+    match name {
+        "level" | "pan" => matches!(value.kind, syntax::ValueKind::Number(_)),
+        "release" => matches!(
+            value.kind,
+            syntax::ValueKind::Quantity {
+                unit: syntax::Unit::S | syntax::Unit::Ms,
+                ..
+            }
+        ),
+        _ => true,
+    }
+}
+
 fn rewrite_source_with_sf2_override(
     source: &str,
     target_node: &str,
     lib_rel_path: &str,
     lib_hash: &str,
     inst_slug: &str,
-) -> Result<(String, String), PlaygroundError> {
+    allowed_controls: &BTreeSet<String>,
+) -> Result<(String, String, SourcePatchMap), PlaygroundError> {
     let doc = syntax::parse(source).map_err(|diags| error_from_diagnostics(source, &diags))?;
-    let mut inst_nodes: Vec<&syntax::Object> = doc
+    let kit_nodes = collect_kit_node_ids(source, &doc);
+    let mut all_inst_nodes: Vec<&syntax::Object> = doc
         .objects
         .values()
         .filter(|obj| obj.kind == "node" && obj.fields.contains_key("instrument"))
         .collect();
-    inst_nodes.sort_by_key(|obj| obj.span.start);
-    if inst_nodes.is_empty() {
+    all_inst_nodes.sort_by_key(|obj| obj.span.start);
+    let melodic_nodes: Vec<&syntax::Object> = all_inst_nodes
+        .iter()
+        .copied()
+        .filter(|obj| !kit_nodes.contains(&obj.id))
+        .collect();
+    if melodic_nodes.is_empty() {
         return Err(simple_error(
             "E_SF2_NODE",
-            "no instrument nodes found in this .maac score",
+            "no melodic instrument nodes found in this .maac score",
         ));
     }
-    let chosen = if target_node.trim().is_empty() {
-        inst_nodes[0]
+    let trimmed_target = target_node.trim();
+    let chosen = if trimmed_target.is_empty() {
+        melodic_nodes[0]
+    } else if kit_nodes.contains(trimmed_target) {
+        return Err(simple_error(
+            "E_SF2_NODE",
+            format!(
+                "drum kit node `{trimmed_target}` cannot be replaced with a melodic .sf2 instrument"
+            ),
+        ));
     } else {
-        inst_nodes
+        melodic_nodes
             .iter()
             .copied()
-            .find(|obj| obj.id == target_node.trim())
+            .find(|obj| obj.id == trimmed_target)
             .ok_or_else(|| {
                 simple_error(
                     "E_SF2_NODE",
-                    format!(
-                        "instrument node `{}` not found in score",
-                        target_node.trim()
-                    ),
+                    format!("instrument node `{trimmed_target}` not found in score"),
                 )
             })?
     };
 
-    // Preserve polyphony voice count (default 16) and drop incompatible instrument-specific params.
+    // Preserve polyphony voice count (default 16) and compatible params
+    // supported by the emitted SF2 instrument (e.g. level/release, plus pan
+    // when mono SF2 emits `control pan`; stereo SF2 omits `control pan`).
     let mut voices = 16u64;
     if let Some(cfg_field) = chosen.fields.get("config") {
         if let syntax::ValueKind::Record(entries) = &cfg_field.value.kind {
@@ -1727,30 +2074,76 @@ fn rewrite_source_with_sf2_override(
         }
     }
 
+    let mut preserved_params: Vec<(usize, String, String)> = Vec::new();
+    let mut has_level = false;
+    if let Some(params_field) = chosen.fields.get("params") {
+        if let syntax::ValueKind::Record(entries) = &params_field.value.kind {
+            for (name, field) in entries {
+                if allowed_controls.contains(name)
+                    && param_compatible_with_sf2_control(name, &field.value)
+                {
+                    let val_src = field.value.span.slice(source).trim();
+                    if !val_src.is_empty() {
+                        if name == "level" {
+                            has_level = true;
+                        }
+                        preserved_params.push((
+                            field.span.start,
+                            name.clone(),
+                            format!("{name} = {val_src};"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    preserved_params.sort_by_key(|(start, _, _)| *start);
+    let mut param_parts: Vec<String> = Vec::with_capacity(preserved_params.len() + 1);
+    if !has_level && allowed_controls.contains("level") {
+        param_parts.push("level = 85/100;".to_owned());
+    }
+    param_parts.extend(preserved_params.into_iter().map(|(_, _, s)| s));
+
+    let params_clause = if param_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" params = {{ {} }};", param_parts.join(" "))
+    };
     let replacement_node = format!(
-        "node {} {{ instrument = &__ext_sf2.{inst_slug}; config = {{ voices = {voices}; }}; params = {{ level = 85/100; }}; }}",
+        "node {} {{ instrument = &__ext_sf2.{inst_slug}; config = {{ voices = {voices}; }};{params_clause} }}",
         chosen.id
     );
-    let mut patched = String::with_capacity(source.len() + 256);
-    patched.push_str(&source[..chosen.span.start]);
-    patched.push_str(&replacement_node);
-    patched.push_str(&source[chosen.span.end..]);
 
+    let header_end = find_header_end(source).unwrap_or(0).min(chosen.span.start);
     let import_line =
         format!("\nimport __ext_sf2 {{ path = \"{lib_rel_path}\"; hash = \"{lib_hash}\"; }}\n");
-    if let Some(pos) = patched.find("maac 1;") {
-        let insert_at = pos + "maac 1;".len();
-        patched.insert_str(insert_at, &import_line);
-    } else {
-        patched.insert_str(0, &import_line);
-    }
-    Ok((patched, chosen.id.clone()))
+
+    let mut patched =
+        String::with_capacity(source.len() + import_line.len() + replacement_node.len());
+    patched.push_str(&source[..header_end]);
+    patched.push_str(&import_line);
+    patched.push_str(&source[header_end..chosen.span.start]);
+    let patched_node_start = patched.len();
+    patched.push_str(&replacement_node);
+    let patched_node_end = patched.len();
+    patched.push_str(&source[chosen.span.end..]);
+
+    let patch_map = SourcePatchMap {
+        header_end,
+        import_len: import_line.len(),
+        orig_node_start: chosen.span.start,
+        orig_node_end: chosen.span.end,
+        patched_node_start,
+        patched_node_end,
+    };
+
+    Ok((patched, chosen.id.clone(), patch_map))
 }
 
 /// Parse one `(bank, program)` preset from an uploaded `.sf2` SoundFont in pure
 /// Rust, swap it onto `target_node` in `source`, compile in memory, and render
 /// 48 kHz stereo PCM (updating the cached render buffer for instant WAV/OGG export).
-pub fn sf2_render_override_inner(
+fn sf2_render_override_to_cache(
     source: &str,
     sf2_bytes: &[u8],
     bank: u16,
@@ -1758,20 +2151,22 @@ pub fn sf2_render_override_inner(
     target_node: &str,
     loop_wrap: bool,
     run_analyze: bool,
-) -> Result<(RenderMeta, Vec<f64>), PlaygroundError> {
-    let limits = PlanLimits::song();
+) -> Result<RenderMeta, PlaygroundError> {
+    let limits = wasm_plan_limits();
     let inst = sf2::parse_sf2_preset_bytes(sf2_bytes, bank, program, "ext_sf2")
         .map_err(|msg| simple_error("E_SF2", msg))?;
     let (summary, lib_src, lib_assets) =
         emit_maac::emit_inline_bundle_assets(inst, Some("ext_sf2"), &limits)
             .map_err(|msg| simple_error("E_SF2_EMIT", msg))?;
 
-    let (patched_source, _chosen_node) = rewrite_source_with_sf2_override(
+    let allowed_controls = emitted_instrument_controls(&lib_src, &summary.instrument_name);
+    let (patched_source, _chosen_node, patch_map) = rewrite_source_with_sf2_override(
         source,
         target_node,
         &summary.library_rel_path,
         &summary.library_hash,
         &summary.instrument_name,
+        &allowed_controls,
     )?;
 
     let mut sources = BTreeMap::new();
@@ -1784,7 +2179,7 @@ pub fn sf2_render_override_inner(
     };
 
     let plan = compiler::compile_bundle_artifact_with_limits(&bundle, &limits)
-        .map_err(|diags| error_from_diagnostics(&patched_source, &diags))?;
+        .map_err(|diags| error_from_patched_diagnostics(source, patch_map, &diags))?;
     let output = plan.output();
     let rate = output.sample_rate_hz;
     let channels = output.channels;
@@ -1803,6 +2198,10 @@ pub fn sf2_render_override_inner(
             end_seconds: round3(ef as f64 / f64::from(rate)),
         })
         .collect();
+
+    // Free old render/result buffers BEFORE allocating new SF2 PCM buffers.
+    clear_last_result();
+    clear_cached_render();
 
     let (analysis, pcm_f64) = if run_analyze {
         let doc = syntax::parse(&patched_source).ok();
@@ -1878,54 +2277,84 @@ pub fn sf2_render_override_inner(
             loop_wrap,
             sample_rate_hz: rate,
             channels,
-            pcm_f64: pcm_f64.clone(),
+            pcm_f64,
         });
     });
 
-    Ok((meta, pcm_f64))
+    Ok(meta)
+}
+
+pub fn sf2_render_override_inner(
+    source: &str,
+    sf2_bytes: &[u8],
+    bank: u16,
+    program: u16,
+    target_node: &str,
+    loop_wrap: bool,
+    run_analyze: bool,
+) -> Result<(RenderMeta, Vec<f64>), PlaygroundError> {
+    let meta = sf2_render_override_to_cache(
+        source,
+        sf2_bytes,
+        bank,
+        program,
+        target_node,
+        loop_wrap,
+        run_analyze,
+    )?;
+    let pcm = CACHED_RENDER.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|c| c.pcm_f64.clone())
+            .unwrap_or_default()
+    });
+    Ok((meta, pcm))
 }
 
 /// Export the most recently rendered audio buffer (including `.sf2`-overridden mixes)
 /// to WAV PCM16 (`0`), WAV Float32 (`1`), or Ogg Vorbis (`2`).
 pub fn export_cached_audio_inner(format_code: u32) -> Result<Vec<u8>, PlaygroundError> {
-    let cached = CACHED_RENDER
-        .with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .map(|c| (c.sample_rate_hz, c.channels, c.loop_wrap, c.pcm_f64.clone()))
-        })
-        .ok_or_else(|| simple_error("E_NO_RENDER", "render a score first before exporting"))?;
-    let (rate, channels, loop_wrap, pcm) = cached;
-    match format_code {
-        0 => {
-            let (bytes, _) = export::encode_f64_buffer_to_wav_bytes(
-                rate,
-                channels,
-                WavFormat::Pcm16,
-                &pcm,
-                loop_wrap,
-            )
-            .map_err(|err| simple_error(err.code(), err.to_string()))?;
-            Ok(bytes)
+    clear_last_result();
+    CACHED_RENDER.with(|cell| {
+        let guard = cell.borrow();
+        let cached = guard
+            .as_ref()
+            .ok_or_else(|| simple_error("E_NO_RENDER", "render a score first before exporting"))?;
+        let rate = cached.sample_rate_hz;
+        let channels = cached.channels;
+        let loop_wrap = cached.loop_wrap;
+        let pcm = cached.pcm_f64.as_slice();
+        match format_code {
+            0 => {
+                let (bytes, _) = export::encode_f64_buffer_to_wav_bytes(
+                    rate,
+                    channels,
+                    WavFormat::Pcm16,
+                    pcm,
+                    loop_wrap,
+                )
+                .map_err(|err| simple_error(err.code(), err.to_string()))?;
+                Ok(bytes)
+            }
+            1 => {
+                let (bytes, _) = export::encode_f64_buffer_to_wav_bytes(
+                    rate,
+                    channels,
+                    WavFormat::Float32,
+                    pcm,
+                    loop_wrap,
+                )
+                .map_err(|err| simple_error(err.code(), err.to_string()))?;
+                Ok(bytes)
+            }
+            _ => {
+                let (bytes, _) =
+                    export::encode_f64_buffer_to_ogg_bytes(rate, channels, pcm, loop_wrap)
+                        .map_err(|err| simple_error(err.code(), err.to_string()))?;
+                Ok(bytes)
+            }
         }
-        1 => {
-            let (bytes, _) = export::encode_f64_buffer_to_wav_bytes(
-                rate,
-                channels,
-                WavFormat::Float32,
-                &pcm,
-                loop_wrap,
-            )
-            .map_err(|err| simple_error(err.code(), err.to_string()))?;
-            Ok(bytes)
-        }
-        _ => {
-            let (bytes, _) =
-                export::encode_f64_buffer_to_ogg_bytes(rate, channels, &pcm, loop_wrap)
-                    .map_err(|err| simple_error(err.code(), err.to_string()))?;
-            Ok(bytes)
-        }
-    }
+    })
 }
 
 fn gm_drum_note_for_key(key: &str) -> u8 {
@@ -1960,6 +2389,20 @@ fn rational_to_f64(r: &maac::Rational) -> f64 {
     }
 }
 
+/// Clamp a MIDI Note-On / Note-Off pair so `off_s` stays strictly within
+/// `[on_s, loop_seconds - 0.001]` (and `round3(off_s) <= round3(loop_seconds) - 0.001`)
+/// so cycle N's Note-Off can never cross the loop boundary and cut off cycle N+1's downbeat.
+fn clamp_midi_note_window(on_s: f64, raw_off_s: f64, loop_seconds: f64) -> (f64, f64) {
+    let max_off = (loop_seconds.min(round3(loop_seconds)) - 0.001).max(0.0);
+    let max_on = (max_off - 0.001).max(0.0);
+    let clamped_on = on_s.clamp(0.0, max_on);
+    let preferred_off = raw_off_s
+        .min((loop_seconds - 0.005).max(0.0))
+        .max(clamped_on + 0.01);
+    let clamped_off = preferred_off.min(max_off).max(clamped_on);
+    (clamped_on, clamped_off)
+}
+
 /// Compile `source` into exact time-stamped MIDI note/hit events per track for
 /// live browser Web MIDI Out (routing to native DAW VST3/CLAP/AUv2 plugins) and
 /// WAM2 WebAudio Module synth plugins.
@@ -1992,14 +2435,13 @@ pub fn midi_schedule_inner(source: &str) -> Result<MidiSchedulePayload, Playgrou
                 let vel = (rational_to_f64(velocity).clamp(0.0, 1.0) * 127.0)
                     .round()
                     .clamp(1.0, 127.0) as u8;
-                let off_s = ev
+                let raw_off = ev
                     .off_frame
                     .map(|f| f as f64 / f64::from(rate))
-                    .unwrap_or(on_s + 0.25)
-                    .min(loop_seconds - 0.005)
-                    .max(on_s + 0.01);
-                entry.1.push((on_s, 1, 0x90, midi, vel));
-                entry.1.push((off_s, 0, 0x80, midi, 0));
+                    .unwrap_or(on_s + 0.25);
+                let (clamped_on, clamped_off) = clamp_midi_note_window(on_s, raw_off, loop_seconds);
+                entry.1.push((clamped_on, 1, 0x90, midi, vel));
+                entry.1.push((clamped_off, 0, 0x80, midi, 0));
             }
             EventKind::Hit { key, velocity, .. } => {
                 entry.0 = true;
@@ -2007,9 +2449,10 @@ pub fn midi_schedule_inner(source: &str) -> Result<MidiSchedulePayload, Playgrou
                 let vel = (rational_to_f64(velocity).clamp(0.0, 1.0) * 127.0)
                     .round()
                     .clamp(1.0, 127.0) as u8;
-                let off_s = (on_s + 0.08).min(loop_seconds - 0.005).max(on_s + 0.01);
-                entry.1.push((on_s, 1, 0x90, midi, vel));
-                entry.1.push((off_s, 0, 0x80, midi, 0));
+                let (clamped_on, clamped_off) =
+                    clamp_midi_note_window(on_s, on_s + 0.08, loop_seconds);
+                entry.1.push((clamped_on, 1, 0x90, midi, vel));
+                entry.1.push((clamped_off, 0, 0x80, midi, 0));
             }
             EventKind::Message { .. } => {}
         }
@@ -2125,6 +2568,11 @@ pub extern "C" fn result_len() -> usize {
 }
 
 #[no_mangle]
+pub extern "C" fn maac_clear_result() {
+    clear_last_result();
+}
+
+#[no_mangle]
 pub extern "C" fn maac_version() -> i32 {
     let payload = format!("{{\"version\":\"{}\"}}", env!("CARGO_PKG_VERSION"));
     store_result(payload.into_bytes())
@@ -2151,9 +2599,16 @@ pub unsafe extern "C" fn maac_compile_and_render(
         Ok(s) => s,
         Err(e) => return store_error(e),
     };
-    match compile_and_render_inner(&source, loop_wrap != 0, run_analyze != 0) {
-        Ok((meta, pcm)) => match serde_json::to_vec(&meta) {
-            Ok(meta_json) => store_result(pack_meta_and_pcm(&meta_json, &pcm)),
+    match compile_and_render_to_cache(&source, loop_wrap != 0, run_analyze != 0) {
+        Ok(meta) => match serde_json::to_vec(&meta) {
+            Ok(meta_json) => {
+                let packed = CACHED_RENDER.with(|cell| {
+                    let guard = cell.borrow();
+                    let pcm = guard.as_ref().map(|c| c.pcm_f64.as_slice()).unwrap_or(&[]);
+                    pack_meta_and_pcm(&meta_json, pcm)
+                });
+                store_result(packed)
+            }
             Err(err) => store_error(simple_error("E_JSON", err.to_string())),
         },
         Err(err) => store_error(err),
@@ -2342,7 +2797,7 @@ pub unsafe extern "C" fn maac_sf2_render_override(
         Ok(s) => s,
         Err(e) => return store_error(e),
     };
-    match sf2_render_override_inner(
+    match sf2_render_override_to_cache(
         &source,
         sf2_bytes,
         bank as u16,
@@ -2351,8 +2806,15 @@ pub unsafe extern "C" fn maac_sf2_render_override(
         loop_wrap != 0,
         run_analyze != 0,
     ) {
-        Ok((meta, pcm)) => match serde_json::to_vec(&meta) {
-            Ok(meta_json) => store_result(pack_meta_and_pcm(&meta_json, &pcm)),
+        Ok(meta) => match serde_json::to_vec(&meta) {
+            Ok(meta_json) => {
+                let packed = CACHED_RENDER.with(|cell| {
+                    let guard = cell.borrow();
+                    let pcm = guard.as_ref().map(|c| c.pcm_f64.as_slice()).unwrap_or(&[]);
+                    pack_meta_and_pcm(&meta_json, pcm)
+                });
+                store_result(packed)
+            }
             Err(err) => store_error(simple_error("E_JSON", err.to_string())),
         },
         Err(err) => store_error(err),
@@ -2606,5 +3068,372 @@ mod tests {
             .tracks
             .iter()
             .any(|t| t.node == "drums" && t.is_drum && t.channel == 9));
+    }
+
+    #[test]
+    fn list_instrument_nodes_excludes_builtin_and_local_kits() {
+        let lofi_nodes = list_instrument_nodes_inner(LOFI_CAFE_LOOP).expect("list lofi nodes");
+        assert!(lofi_nodes.nodes.contains(&"guitar".to_owned()));
+        assert!(lofi_nodes.nodes.contains(&"keys".to_owned()));
+        assert!(
+            !lofi_nodes.nodes.contains(&"drums".to_owned()),
+            "builtin kit node `drums` must be excluded: {:?}",
+            lofi_nodes.nodes
+        );
+
+        let town_nodes = list_instrument_nodes_inner(TOWN_LOOP_BASE).expect("list town nodes");
+        assert!(town_nodes.nodes.contains(&"piano".to_owned()));
+        assert!(
+            !town_nodes.nodes.contains(&"drums".to_owned()),
+            "town kit node `drums` must be excluded: {:?}",
+            town_nodes.nodes
+        );
+
+        let local_kit_src = r#"maac 1;
+project p {
+  score = [0q, 4q];
+  rate = 48000Hz;
+  tail = 1s;
+  tempo = &t;
+  meter = &m;
+  output = &mix:out;
+}
+tempo t { points = [(0q, 120bpm, step)]; }
+meter m { points = [(0q, 4, 4)]; }
+import studio { builtin = "std/studio/1.2.0"; }
+instrument custom_kit {
+  channels = 2;
+  piece k { instrument = &studio.kick; key = "kick"; gate = 100ms; }
+}
+node mykit { instrument = &custom_kit; }
+node keys  { instrument = &studio.piano; config = { voices = 8; }; }
+node mix   { type = "core.sum/1"; config = { channels = 2; }; }
+connect c1 { from = &mykit:out; to = &mix:in; }
+connect c2 { from = &keys:out;  to = &mix:in; }
+"#;
+        let nodes = list_instrument_nodes_inner(local_kit_src).expect("list custom kit score");
+        assert_eq!(nodes.nodes, vec!["keys".to_owned()]);
+
+        // Targeting a kit node explicitly in SF2 override must return E_SF2_NODE.
+        let sf2_bytes = build_test_sf2();
+        let err = sf2_render_override_inner(TOWN_LOOP_BASE, &sf2_bytes, 0, 0, "drums", true, false)
+            .unwrap_err();
+        assert_eq!(err.code, "E_SF2_NODE");
+    }
+
+    #[test]
+    fn sf2_rewrite_handles_leading_comments_whitespace_params_and_stereo_controls() {
+        let src = r#"// Leading comment mentioning maac 1; inside comment!
+/* Another block comment with maac 1; inside */
+maac   1  ;
+
+project p {
+  score = [0q, 4q];
+  rate = 48000Hz;
+  tail = 1s;
+  tempo = &t;
+  meter = &m;
+  output = &lead:out;
+}
+tempo t { points = [(0q, 120bpm, step)]; }
+meter m { points = [(0q, 4, 4)]; }
+import acoustic { builtin = "std/acoustic/1.0.0"; }
+
+node lead {
+  instrument = &acoustic.nylon_guitar;
+  config = { voices = 8; };
+  params = { level = 0.65; brightness = 3200Hz; release = 420ms; pan = 0.25; };
+}
+
+pattern mel {
+  length = 4q;
+  note n1 { at = 0q; dur = 2q; pitch = A4; velocity = 0.7; }
+}
+track tr { target = &lead:events; }
+place pl { pattern = &mel; track = &tr; at = 0q; }
+"#;
+
+        // Mono SF2 controls include `level`, `release`, and `pan`.
+        let mono_controls: BTreeSet<String> = ["level", "release", "pan"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (patched_mono, chosen, _map) = rewrite_source_with_sf2_override(
+            src,
+            "lead",
+            "imported/ext_sf2/ext_sf2.maac",
+            "sha256:0000",
+            "ext_sf2",
+            &mono_controls,
+        )
+        .expect("rewrite mono");
+        assert_eq!(chosen, "lead");
+        // Import MUST appear after the real `maac   1  ;`, NOT inside the leading comments.
+        let real_header_pos = patched_mono.find("maac   1  ;").expect("real header");
+        let import_pos = patched_mono.find("import __ext_sf2").expect("import line");
+        assert!(
+            import_pos > real_header_pos,
+            "import inserted before real header:\n{patched_mono}"
+        );
+        // Preserves compatible params (`level`, `release`, `pan`) and drops `brightness`.
+        assert!(patched_mono.contains("level = 0.65;"));
+        assert!(patched_mono.contains("release = 420ms;"));
+        assert!(patched_mono.contains("pan = 0.25;"));
+        assert!(!patched_mono.contains("brightness"));
+        // Verify rewritten syntax parses cleanly.
+        syntax::parse(&patched_mono).expect("patched mono parses cleanly");
+
+        // Stereo SF2 omits `control pan`: rewrite must preserve `level` & `release` and omit `pan`.
+        let stereo_controls: BTreeSet<String> = ["level", "release"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (patched_stereo, _, _) = rewrite_source_with_sf2_override(
+            src,
+            "lead",
+            "imported/ext_sf2/ext_sf2.maac",
+            "sha256:0000",
+            "ext_sf2",
+            &stereo_controls,
+        )
+        .expect("rewrite stereo");
+        assert!(patched_stereo.contains("level = 0.65;"));
+        assert!(patched_stereo.contains("release = 420ms;"));
+        assert!(!patched_stereo.contains("pan = 0.25;"));
+        syntax::parse(&patched_stereo).expect("patched stereo parses cleanly");
+
+        // Also confirm full end-to-end SF2 render succeeds on the commented/spaced header score!
+        let sf2_bytes = build_test_sf2();
+        let (meta, pcm) = sf2_render_override_inner(src, &sf2_bytes, 0, 0, "lead", true, false)
+            .expect("end-to-end sf2 render with leading comments and spaced header");
+        assert!(meta.ok && !pcm.is_empty());
+    }
+
+    #[test]
+    fn sf2_override_reports_original_editor_line_numbers_after_rewrite() {
+        // Line 1: // comment mentioning maac 1;
+        // Line 2: maac  1 ;
+        // Line 3: project p { score = [0q, 4q]; rate = 48000Hz; tail = 1s; tempo = &t; meter = &m; output = &lead:out; }
+        // Line 4: tempo t { points = [(0q, 120bpm, step)]; }
+        // Line 5: meter m { points = [(0q, 4, 4)]; }
+        // Line 6: import studio { builtin = "std/studio/1.2.0"; }
+        // Line 7-11: multi-line `node lead { ... }` (5 lines -> collapsed to 1 line)
+        // Line 12: pattern mel { length = 4q; note n1 { at = 0q; dur = 2q; pitch = A4; velocity = 0.7; } }
+        // Line 13: track tr { target = &missing_node:events; }   <-- semantic error on EXACT line 13!
+        // Line 14: place pl { pattern = &mel; track = &tr; at = 0q; }
+        let src_with_err_after_node = "\
+// comment mentioning maac 1;
+maac  1 ;
+project p { score = [0q, 4q]; rate = 48000Hz; tail = 1s; tempo = &t; meter = &m; output = &lead:out; }
+tempo t { points = [(0q, 120bpm, step)]; }
+meter m { points = [(0q, 4, 4)]; }
+import studio { builtin = \"std/studio/1.2.0\"; }
+node lead {
+  instrument = &studio.piano;
+  config = { voices = 8; };
+  params = { level = 0.7; };
+}
+pattern mel { length = 4q; note n1 { at = 0q; dur = 2q; pitch = A4; velocity = 0.7; } }
+track tr { target = &missing_node:events; }
+place pl { pattern = &mel; track = &tr; at = 0q; }
+";
+        let sf2_bytes = build_test_sf2();
+        let err = sf2_render_override_inner(
+            src_with_err_after_node,
+            &sf2_bytes,
+            0,
+            0,
+            "lead",
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.line,
+            Some(13),
+            "expected diagnostic line 13 in original source, got {:?} ({})",
+            err.line,
+            err.message
+        );
+
+        // Also test an error BEFORE the rewritten node (Line 3 references missing tempo `&no_tempo`).
+        let src_with_err_before_node = "\
+// comment mentioning maac 1;
+maac  1 ;
+project p { score = [0q, 4q]; rate = 48000Hz; tail = 1s; tempo = &no_tempo; meter = &m; output = &lead:out; }
+tempo t { points = [(0q, 120bpm, step)]; }
+meter m { points = [(0q, 4, 4)]; }
+import studio { builtin = \"std/studio/1.2.0\"; }
+node lead {
+  instrument = &studio.piano;
+}
+pattern mel { length = 4q; note n1 { at = 0q; dur = 2q; pitch = A4; velocity = 0.7; } }
+track tr { target = &lead:events; }
+place pl { pattern = &mel; track = &tr; at = 0q; }
+";
+        let err_before = sf2_render_override_inner(
+            src_with_err_before_node,
+            &sf2_bytes,
+            0,
+            0,
+            "lead",
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_before.line,
+            Some(3),
+            "expected diagnostic line 3 in original source, got {:?} ({})",
+            err_before.line,
+            err_before.message
+        );
+    }
+
+    #[test]
+    fn midi_schedule_clamps_note_off_strictly_inside_loop_boundary() {
+        // Direct clamping invariant checks for notes right near `loop_seconds`.
+        for (on_s, raw_off, loop_s) in [
+            (7.995, 8.05, 8.0),
+            (7.998, 8.10, 8.0),
+            (7.9995, 8.20, 8.0),
+            (10.664, 10.75, 10.666_666_666),
+            (0.0, 8.0, 8.0),
+        ] {
+            let (on_c, off_c) = clamp_midi_note_window(on_s, raw_off, loop_s);
+            assert!(
+                off_c <= loop_s - 0.001 + 1e-12,
+                "off_c ({off_c}) exceeded loop_s - 0.001 for loop_s={loop_s}"
+            );
+            assert!(
+                round3(off_c) <= round3(loop_s) - 0.001 + 1e-12,
+                "round3(off_c) ({}) exceeded round3(loop_s) - 0.001 ({})",
+                round3(off_c),
+                round3(loop_s) - 0.001
+            );
+            assert!(
+                on_c < off_c,
+                "expected on_c ({on_c}) < off_c ({off_c}) for on_s={on_s}, loop_s={loop_s}"
+            );
+        }
+
+        // End-to-end score with a note starting 4 ms before loop end (at 15992/1000 q in [0q, 16q] @ 120 BPM = 7.996s).
+        let edge_score = r#"maac 1;
+project p {
+  score = [0q, 16q];
+  rate = 48000Hz;
+  tail = 1s;
+  tempo = &t;
+  meter = &m;
+  output = &lead:out;
+}
+tempo t { points = [(0q, 120bpm, step)]; }
+meter m { points = [(0q, 4, 4)]; }
+import studio { builtin = "std/studio/1.2.0"; }
+node lead { instrument = &studio.piano; config = { voices = 4; }; }
+pattern p_edge {
+  length = 16q;
+  note n1 { at = 0q; dur = 1q; pitch = C4; velocity = 0.8; }
+  note n2 { at = 1599/100q; dur = 1/100q; pitch = C4; velocity = 0.8; }
+}
+track tr { target = &lead:events; }
+place pl { pattern = &p_edge; track = &tr; at = 0q; }
+"#;
+        let sched = midi_schedule_inner(edge_score).expect("midi schedule");
+        assert!((sched.loop_seconds - 8.0).abs() < 1e-6);
+        let tr = sched
+            .tracks
+            .iter()
+            .find(|t| t.node == "lead")
+            .expect("lead track");
+        assert_eq!(tr.events.len(), 4);
+        for ev in &tr.events {
+            let t = ev[0];
+            assert!(
+                t <= sched.loop_seconds - 0.001 + 1e-9,
+                "MIDI event time {t} crossed loop_seconds - 0.001 ({})",
+                sched.loop_seconds - 0.001
+            );
+        }
+        // The last event must be a Note-Off (0x80) at <= 7.999 and after its Note-On.
+        let last_on = tr.events[2];
+        let last_off = tr.events[3];
+        assert_eq!((last_on[1] as u8) & 0xf0, 0x90);
+        assert_eq!((last_off[1] as u8) & 0xf0, 0x80);
+        assert!(last_on[0] < last_off[0]);
+        assert!(last_off[0] <= 7.999 + 1e-9);
+    }
+
+    #[test]
+    fn wasm_limits_clear_result_and_sfx_export_guards_work() {
+        assert_eq!(
+            wasm_plan_limits().max_duration_seconds,
+            WASM_MAX_DURATION_SECONDS
+        );
+
+        // Score exceeding WASM_MAX_DURATION_SECONDS (180s) must fail cleanly instead of OOMing.
+        let huge_score = r#"maac 1;
+project huge {
+  score = [0q, 400q];
+  rate = 48000Hz;
+  tail = 1s;
+  tempo = &t;
+  meter = &m;
+  output = &lead:out;
+}
+tempo t { points = [(0q, 60bpm, step)]; }
+meter m { points = [(0q, 4, 4)]; }
+import studio { builtin = "std/studio/1.2.0"; }
+node lead { instrument = &studio.piano; config = { voices = 4; }; }
+pattern p { length = 4q; note n { at = 0q; dur = 1q; pitch = A4; velocity = 0.7; } }
+track tr { target = &lead:events; }
+place pl { pattern = &p; track = &tr; at = 0q; }
+"#;
+        let err = compile_and_render_inner(huge_score, false, false).unwrap_err();
+        assert_eq!(err.code, "E_RESOURCE_LIMIT");
+
+        // Verify `maac_clear_result` drops LAST_RESULT cleanly.
+        assert_eq!(maac_version(), 0);
+        assert!(result_len() > 0);
+        maac_clear_result();
+        assert_eq!(result_len(), 0);
+
+        // Verify `sfx_export::render_sfx_clip_pcm` works with checked mul & wasm_plan_limits,
+        // and rejects over-limit durations cleanly.
+        let sfx_tpl = templates_payload()
+            .into_iter()
+            .find(|t| t.id == "sfx-pack")
+            .unwrap();
+        let bundle = SourceBundle::new("playground.maac", sfx_tpl.source);
+        let (report, pcm) = sfx_export::render_sfx_clip_pcm(
+            &bundle,
+            Some("coin"),
+            0,
+            1,
+            0.0,
+            true,
+            -60.0,
+            10.0,
+            SfxFormat::Float32,
+            &wasm_plan_limits(),
+        )
+        .expect("sfx clip render under wasm limits");
+        assert!(report.frames > 0 && !pcm.is_empty());
+
+        let huge_bundle = SourceBundle::new("playground.maac", huge_score);
+        let sfx_err = sfx_export::render_sfx_clip_pcm(
+            &huge_bundle,
+            None,
+            0,
+            1,
+            0.0,
+            false,
+            -60.0,
+            10.0,
+            SfxFormat::Float32,
+            &wasm_plan_limits(),
+        )
+        .unwrap_err();
+        assert_eq!(sfx_err.code, "E_RESOURCE_LIMIT");
     }
 }

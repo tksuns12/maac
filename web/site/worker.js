@@ -3,12 +3,48 @@
 // SFX region slicing completely off the main thread.
 
 let wasm = null;
+let wasmModule = null;
+let wasmByteLength = 0;
+let wasmUrlCached = null;
+let wasmTrapped = false;
+let instantiatingPromise = null;
 let lastPanicMessage = null;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
 
+function isWasmTrap(err) {
+  return (
+    err instanceof WebAssembly.RuntimeError ||
+    Boolean(err && err.name === "RuntimeError")
+  );
+}
+
+function markWasmTrapped() {
+  wasmTrapped = true;
+  wasm = null;
+}
+
+function safeDealloc(ptr, len) {
+  if (wasmTrapped || !wasm || !ptr) return;
+  try {
+    wasm.dealloc(ptr, len);
+  } catch (err) {
+    if (isWasmTrap(err)) {
+      markWasmTrapped();
+    }
+  }
+}
+
 function writeBytes(bytes) {
-  const ptr = wasm.alloc(bytes.length);
+  let ptr = 0;
+  try {
+    ptr = wasm.alloc(bytes.length);
+  } catch (err) {
+    if (isWasmTrap(err)) {
+      markWasmTrapped();
+    }
+    throw err;
+  }
   if (!ptr) throw new Error("WASM memory allocation failed");
   const mem = new Uint8Array(wasm.memory.buffer);
   mem.set(bytes, ptr);
@@ -18,7 +54,11 @@ function writeBytes(bytes) {
 function readResultBytes() {
   const ptr = wasm.result_ptr();
   const len = wasm.result_len();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+  const copy = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+  if (typeof wasm.maac_clear_result === "function") {
+    wasm.maac_clear_result();
+  }
+  return copy;
 }
 
 function readResultJson() {
@@ -42,42 +82,86 @@ function unpackMetaAndPcm(raw) {
   return { meta, pcm };
 }
 
+async function instantiateWasm() {
+  if (instantiatingPromise) {
+    return instantiatingPromise;
+  }
+  instantiatingPromise = (async () => {
+    const imports = {
+      env: {
+        js_panic(ptr, len) {
+          if (!wasm) return;
+          try {
+            const msg = textDecoder.decode(
+              new Uint8Array(wasm.memory.buffer, ptr, len)
+            );
+            lastPanicMessage = msg;
+            console.error("[maac-wasm panic]", msg);
+          } catch (_e) {
+            lastPanicMessage = "WASM panic";
+          }
+        },
+      },
+    };
+    const instance = await WebAssembly.instantiate(wasmModule, imports);
+    wasm = instance.exports;
+    wasmTrapped = false;
+    lastPanicMessage = null;
+    if (typeof wasm.init_panic_hook === "function") {
+      wasm.init_panic_hook();
+    }
+  })();
+  try {
+    await instantiatingPromise;
+  } finally {
+    instantiatingPromise = null;
+  }
+}
+
 async function initWasm(wasmUrl) {
   const response = await fetch(wasmUrl);
   if (!response.ok) {
     throw new Error(`Failed to fetch ${wasmUrl} (HTTP ${response.status})`);
   }
   const bytes = await response.arrayBuffer();
-  const imports = {
-    env: {
-      js_panic(ptr, len) {
-        if (!wasm) return;
-        const msg = textDecoder.decode(new Uint8Array(wasm.memory.buffer, ptr, len));
-        lastPanicMessage = msg;
-        console.error("[maac-wasm panic]", msg);
-      },
-    },
-  };
-  const { instance } = await WebAssembly.instantiate(bytes, imports);
-  wasm = instance.exports;
-  if (typeof wasm.init_panic_hook === "function") {
-    wasm.init_panic_hook();
-  }
+  wasmUrlCached = wasmUrl;
+  wasmByteLength = bytes.byteLength;
+  wasmModule = await WebAssembly.compile(bytes);
+  await instantiateWasm();
 
   wasm.maac_version();
   const { version } = readResultJson();
   wasm.maac_templates_json();
   const templates = readResultJson();
-  return { version, templates, wasmBytes: bytes.byteLength };
+  return { version, templates, wasmBytes: wasmByteLength };
+}
+
+async function ensureWasmReady() {
+  if (wasm && !wasmTrapped) return;
+  if (wasmModule) {
+    await instantiateWasm();
+    return;
+  }
+  if (wasmUrlCached) {
+    await initWasm(wasmUrlCached);
+    return;
+  }
+  throw new Error("WASM engine is not initialized yet");
 }
 
 function callWithUtf8(str, fn) {
   const bytes = textEncoder.encode(str);
-  const ptr = writeBytes(bytes);
+  let ptr = 0;
   try {
+    ptr = writeBytes(bytes);
     return fn(ptr, bytes.length);
+  } catch (err) {
+    if (isWasmTrap(err)) {
+      markWasmTrapped();
+    }
+    throw err;
   } finally {
-    wasm.dealloc(ptr, bytes.length);
+    safeDealloc(ptr, bytes.length);
   }
 }
 
@@ -90,9 +174,7 @@ self.onmessage = async (event) => {
       return;
     }
 
-    if (!wasm) {
-      throw new Error("WASM engine is not initialized yet");
-    }
+    await ensureWasmReady();
 
     if (type === "render") {
       const t0 = performance.now();
@@ -176,19 +258,26 @@ self.onmessage = async (event) => {
     if (type === "import_midi") {
       const midBytes = new Uint8Array(payload.bytes);
       const nameBytes = textEncoder.encode(payload.name || "imported_midi");
-      const midPtr = writeBytes(midBytes);
-      const namePtr = writeBytes(nameBytes);
+      let midPtr = 0;
+      let namePtr = 0;
       let status = 1;
       try {
+        midPtr = writeBytes(midBytes);
+        namePtr = writeBytes(nameBytes);
         status = wasm.maac_import_midi(
           midPtr,
           midBytes.length,
           namePtr,
           nameBytes.length
         );
+      } catch (err) {
+        if (isWasmTrap(err)) {
+          markWasmTrapped();
+        }
+        throw err;
       } finally {
-        wasm.dealloc(midPtr, midBytes.length);
-        wasm.dealloc(namePtr, nameBytes.length);
+        safeDealloc(namePtr, nameBytes.length);
+        safeDealloc(midPtr, midBytes.length);
       }
       const result = readResultJson();
       if (status !== 0) {
@@ -203,10 +292,12 @@ self.onmessage = async (event) => {
       const t0 = performance.now();
       const srcBytes = textEncoder.encode(payload.source);
       const regBytes = textEncoder.encode(payload.region || "");
-      const srcPtr = writeBytes(srcBytes);
-      const regPtr = writeBytes(regBytes);
+      let srcPtr = 0;
+      let regPtr = 0;
       let status = 1;
       try {
+        srcPtr = writeBytes(srcBytes);
+        regPtr = writeBytes(regBytes);
         status = wasm.maac_render_sfx_clip(
           srcPtr,
           srcBytes.length,
@@ -217,9 +308,14 @@ self.onmessage = async (event) => {
           payload.trimSilence ? 1 : 0,
           Number(payload.pitchJitterCents || 0)
         );
+      } catch (err) {
+        if (isWasmTrap(err)) {
+          markWasmTrapped();
+        }
+        throw err;
       } finally {
-        wasm.dealloc(srcPtr, srcBytes.length);
-        wasm.dealloc(regPtr, regBytes.length);
+        safeDealloc(regPtr, regBytes.length);
+        safeDealloc(srcPtr, srcBytes.length);
       }
       const elapsedMs = Math.round(performance.now() - t0);
       if (status !== 0) {
@@ -257,12 +353,18 @@ self.onmessage = async (event) => {
 
     if (type === "sf2_list_presets") {
       const sf2Bytes = new Uint8Array(payload.bytes);
-      const sf2Ptr = writeBytes(sf2Bytes);
+      let sf2Ptr = 0;
       let status = 1;
       try {
+        sf2Ptr = writeBytes(sf2Bytes);
         status = wasm.maac_sf2_list_presets(sf2Ptr, sf2Bytes.length);
+      } catch (err) {
+        if (isWasmTrap(err)) {
+          markWasmTrapped();
+        }
+        throw err;
       } finally {
-        wasm.dealloc(sf2Ptr, sf2Bytes.length);
+        safeDealloc(sf2Ptr, sf2Bytes.length);
       }
       const result = readResultJson();
       if (status !== 0) {
@@ -278,11 +380,14 @@ self.onmessage = async (event) => {
       const srcBytes = textEncoder.encode(payload.source);
       const sf2Bytes = new Uint8Array(payload.bytes);
       const nodeBytes = textEncoder.encode(payload.targetNode || "");
-      const srcPtr = writeBytes(srcBytes);
-      const sf2Ptr = writeBytes(sf2Bytes);
-      const nodePtr = writeBytes(nodeBytes);
+      let srcPtr = 0;
+      let sf2Ptr = 0;
+      let nodePtr = 0;
       let status = 1;
       try {
+        srcPtr = writeBytes(srcBytes);
+        sf2Ptr = writeBytes(sf2Bytes);
+        nodePtr = writeBytes(nodeBytes);
         status = wasm.maac_sf2_render_override(
           srcPtr,
           srcBytes.length,
@@ -295,10 +400,15 @@ self.onmessage = async (event) => {
           payload.loopWrap ? 1 : 0,
           payload.analyze ? 1 : 0
         );
+      } catch (err) {
+        if (isWasmTrap(err)) {
+          markWasmTrapped();
+        }
+        throw err;
       } finally {
-        wasm.dealloc(srcPtr, srcBytes.length);
-        wasm.dealloc(sf2Ptr, sf2Bytes.length);
-        wasm.dealloc(nodePtr, nodeBytes.length);
+        safeDealloc(nodePtr, nodeBytes.length);
+        safeDealloc(sf2Ptr, sf2Bytes.length);
+        safeDealloc(srcPtr, srcBytes.length);
       }
       const elapsedMs = Math.round(performance.now() - t0);
       if (status !== 0) {
@@ -345,6 +455,9 @@ self.onmessage = async (event) => {
 
     throw new Error(`Unknown worker action: ${type}`);
   } catch (err) {
+    if (isWasmTrap(err)) {
+      markWasmTrapped();
+    }
     const panicDetail = lastPanicMessage ? ` | PANIC: ${lastPanicMessage}` : "";
     lastPanicMessage = null;
     self.postMessage({

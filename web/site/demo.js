@@ -225,11 +225,26 @@
   let worker = null;
   let nextId = 1;
   const pending = new Map();
+  function rejectAllPending(err) {
+    for (const [id, entry] of pending.entries()) {
+      pending.delete(id);
+      entry.reject(err);
+    }
+  }
   function workerCall(type, payload = {}) {
     return new Promise((resolve, reject) => {
+      if (!worker) {
+        reject({ code: "E_WORKER", message: "WASM worker is not initialized" });
+        return;
+      }
       const id = nextId++;
       pending.set(id, { resolve, reject });
-      worker.postMessage({ id, type, payload });
+      try {
+        worker.postMessage({ id, type, payload });
+      } catch (err) {
+        pending.delete(id);
+        reject({ code: "E_WORKER", message: err && err.message ? err.message : String(err) });
+      }
     });
   }
 
@@ -266,16 +281,53 @@
   let audioMode = "studio"; // "studio" | "wasm" | "sf2"
   let extPlugins = null;
   let activeSf2Badge = "";
+  let bgmOpGen = 0;
+
+  function resolveActiveBuffer(key) {
+    if (audioMode === "sf2") {
+      if (sf2Buffers[key]) return { buffer: sf2Buffers[key], kind: "sf2" };
+      // In Town RPG, keep both Morning & Winter on pure 0ms PCM rather than mixing
+      // AAC-padded .m4a Studio tracks with PCM .sf2 renders.
+      if ((key === "town" || key === "winter") && wasmBuffers[key]) {
+        return { buffer: wasmBuffers[key], kind: "wasm" };
+      }
+      if (studioBuffers[key]) return { buffer: studioBuffers[key], kind: "studio" };
+      if (wasmBuffers[key]) return { buffer: wasmBuffers[key], kind: "wasm" };
+      return null;
+    }
+    if (audioMode === "wasm") {
+      if (wasmBuffers[key]) return { buffer: wasmBuffers[key], kind: "wasm" };
+      if (studioBuffers[key]) return { buffer: studioBuffers[key], kind: "studio" };
+      return null;
+    }
+    if (studioBuffers[key]) return { buffer: studioBuffers[key], kind: "studio" };
+    if (wasmBuffers[key]) return { buffer: wasmBuffers[key], kind: "wasm" };
+    return null;
+  }
 
   function getActiveBuffer(key) {
-    if (audioMode === "sf2" && sf2Buffers[key]) return sf2Buffers[key];
-    if (audioMode === "wasm" && wasmBuffers[key]) return wasmBuffers[key];
-    return studioBuffers[key] || wasmBuffers[key];
+    const resolved = resolveActiveBuffer(key);
+    return resolved ? resolved.buffer : null;
+  }
+
+  function loopDurationFor(key, resolved) {
+    if (!resolved || !resolved.buffer) return 8.0;
+    // Only clamp AAC .m4a Studio buffers (which include encoder padding);
+    // WASM and SF2 buffers are exact sample-locked PCM so Live Edit BPM/length changes play fully.
+    if (resolved.kind === "studio" && EXACT_LOOP_SECONDS[key]) {
+      return Math.min(resolved.buffer.duration, EXACT_LOOP_SECONDS[key]);
+    }
+    return resolved.buffer.duration;
   }
 
   function updateAudioModeUI() {
     const key = currentVisualKey();
-    if (audioMode === "sf2" && sf2Buffers[key]) {
+    const resolved = resolveActiveBuffer(key);
+    const effKind = resolved ? resolved.kind : audioMode;
+    if (el.demoSf2ClearBtn) {
+      el.demoSf2ClearBtn.classList.toggle("hidden", audioMode !== "sf2");
+    }
+    if (effKind === "sf2") {
       el.audioModePill.textContent = `🔌 ${activeSf2Badge || "Local .sf2 WASM"}`;
       el.audioModePill.className = "pill winter";
       el.audioEngineBtn.textContent = "🎛 Back to Studio";
@@ -284,7 +336,7 @@
         el.demoExtStatusPill.className = "pill winter";
       }
       if (el.demoEngineSwitchBtn2) el.demoEngineSwitchBtn2.textContent = "Use Studio Plugins";
-    } else if (audioMode === "wasm") {
+    } else if (effKind === "wasm") {
       el.audioModePill.textContent = "⚡ Built-in WASM Synth (Live Edit)";
       el.audioModePill.className = "pill morning";
       el.audioEngineBtn.textContent = "⚡ WASM Synth";
@@ -388,29 +440,30 @@
   }
 
   function startTownDualBgm() {
-    const bTown = getActiveBuffer("town");
-    const bWinter = getActiveBuffer("winter");
-    if (!audioCtx || !bTown || !bWinter) return;
+    const townInfo = resolveActiveBuffer("town");
+    const winterInfo = resolveActiveBuffer("winter");
+    if (!audioCtx || !townInfo || !winterInfo) return;
     fadeOutAndStopActiveBgm(0.28);
     const now = audioCtx.currentTime + 0.04;
-    const exactLoop = Math.min(bTown.duration, EXACT_LOOP_SECONDS.town);
+    const townLoop = loopDurationFor("town", townInfo);
+    const winterLoop = loopDurationFor("winter", winterInfo);
     bgmStartCtxTime = now;
-    bgmLoopDuration = exactLoop;
+    bgmLoopDuration = isWinter ? winterLoop : townLoop;
 
     const sBase = audioCtx.createBufferSource();
-    sBase.buffer = bTown;
+    sBase.buffer = townInfo.buffer;
     sBase.loop = true;
     sBase.loopStart = 0;
-    sBase.loopEnd = exactLoop;
+    sBase.loopEnd = townLoop;
     const gBase = audioCtx.createGain();
     gBase.gain.setValueAtTime(0.0001, now);
     gBase.gain.linearRampToValueAtTime(isWinter ? 0.0001 : 0.92, now + 0.28);
 
     const sWin = audioCtx.createBufferSource();
-    sWin.buffer = bWinter;
+    sWin.buffer = winterInfo.buffer;
     sWin.loop = true;
     sWin.loopStart = 0;
-    sWin.loopEnd = Math.min(bWinter.duration, exactLoop);
+    sWin.loopEnd = winterLoop;
     const gWin = audioCtx.createGain();
     gWin.gain.setValueAtTime(0.0001, now);
     gWin.gain.linearRampToValueAtTime(isWinter ? 0.92 : 0.0001, now + 0.28);
@@ -422,24 +475,22 @@
     sBase.start(now);
     sWin.start(now);
     activeNodes = [
-      { key: "town", src: sBase, gain: gBase },
-      { key: "winter", src: sWin, gain: gWin },
+      { key: "town", src: sBase, gain: gBase, loopDuration: townLoop },
+      { key: "winter", src: sWin, gain: gWin, loopDuration: winterLoop },
     ];
   }
 
   function startSingleGameBgm(key) {
-    const buf = getActiveBuffer(key);
-    if (!audioCtx || !buf) return;
+    const resolved = resolveActiveBuffer(key);
+    if (!audioCtx || !resolved) return;
     fadeOutAndStopActiveBgm(0.28);
     const now = audioCtx.currentTime + 0.04;
-    const exactLoop = EXACT_LOOP_SECONDS[key]
-      ? Math.min(buf.duration, EXACT_LOOP_SECONDS[key])
-      : buf.duration;
+    const exactLoop = loopDurationFor(key, resolved);
     bgmStartCtxTime = now;
     bgmLoopDuration = exactLoop;
 
     const src = audioCtx.createBufferSource();
-    src.buffer = buf;
+    src.buffer = resolved.buffer;
     src.loop = true;
     src.loopStart = 0;
     src.loopEnd = exactLoop;
@@ -450,7 +501,7 @@
     src.connect(gain);
     gain.connect(masterGain);
     src.start(now);
-    activeNodes = [{ key, src, gain }];
+    activeNodes = [{ key, src, gain, loopDuration: exactLoop }];
 
     if (key === "lofi") {
       lofi.resetForPlayback();
@@ -2666,33 +2717,62 @@
     return wasmBuffers[key];
   }
 
+  function stopDemoExternalStreams() {
+    if (!extPlugins) return;
+    if (extPlugins.midiStreaming) {
+      extPlugins.stopMidiStream();
+      if (el.demoMidiStreamBtn) el.demoMidiStreamBtn.textContent = "▶ Stream Active Game MIDI";
+    }
+    if (extPlugins.wamPlaying) {
+      extPlugins.stopWam2Stream();
+      if (el.demoWamPlayBtn) el.demoWamPlayBtn.textContent = "▶ Drive WAM2";
+    }
+  }
+
   async function setAudioMode(nextMode) {
     if (!audioReady || gameSwitching) return;
+    if (nextMode === "studio" && !studioBuffers[currentVisualKey()]) {
+      pushFeed("Studio Plugin tracks unavailable — staying in WASM synth mode");
+      return;
+    }
+    const prevMode = audioMode;
+    const opGen = ++bgmOpGen;
     audioMode = nextMode;
     updateAudioModeUI();
 
     if (audioMode === "wasm") {
       gameSwitching = true;
       el.audioEngineBtn.disabled = true;
+      if (el.demoEngineSwitchBtn2) el.demoEngineSwitchBtn2.disabled = true;
       try {
         if (activeGame === "town") {
           if (!wasmBuffers.town || !wasmBuffers.winter) {
             pushFeed("Compiling Town + Winter in built-in WASM synth…", true);
             await ensureWasmBuffer("town");
+            if (opGen !== bgmOpGen) return;
             await ensureWasmBuffer("winter");
+            if (opGen !== bgmOpGen) return;
           }
           startTownDualBgm();
         } else {
           if (!wasmBuffers[activeGame]) {
             pushFeed(`Compiling ${GAME_META[activeGame].label} in WASM synth…`, true);
             await ensureWasmBuffer(activeGame);
+            if (opGen !== bgmOpGen) return;
           }
           startSingleGameBgm(activeGame);
         }
         pushFeed("⚡ Audio: Built-in WASM Synth (Live Edit)", true);
+      } catch (err) {
+        if (opGen === bgmOpGen) {
+          audioMode = prevMode;
+          updateAudioModeUI();
+          pushFeed(`WASM compile error: ${err.message || err}`);
+        }
       } finally {
         gameSwitching = false;
         el.audioEngineBtn.disabled = false;
+        if (el.demoEngineSwitchBtn2) el.demoEngineSwitchBtn2.disabled = false;
       }
       return;
     }
@@ -2730,6 +2810,8 @@
         winNode.gain.gain.setValueAtTime(winNode.gain.gain.value, t);
         baseNode.gain.gain.linearRampToValueAtTime(isWinter ? 0.0001 : 0.92, t + 0.35);
         winNode.gain.gain.linearRampToValueAtTime(isWinter ? 0.92 : 0.0001, t + 0.35);
+        const activeDur = isWinter ? winNode.loopDuration : baseNode.loopDuration;
+        if (activeDur) bgmLoopDuration = activeDur;
       }
     }
     if (audioReady) {
@@ -2749,26 +2831,50 @@
 
   async function switchGame(targetGame, forceWinter = null) {
     if (!audioReady || gameSwitching) return;
-    if (forceWinter !== null) isWinter = forceWinter;
-    if (targetGame === activeGame && forceWinter === null) return;
+    if (targetGame === activeGame && (forceWinter === null || forceWinter === isWinter)) return;
 
     const prevGame = activeGame;
+    const prevWinter = isWinter;
+    const opGen = ++bgmOpGen;
+    stopDemoExternalStreams();
+
+    if (forceWinter !== null) isWinter = forceWinter;
     activeGame = targetGame;
     updateGameChromeUI();
 
     if (targetGame === "town") {
-      if (audioMode === "wasm" && (!wasmBuffers.town || !wasmBuffers.winter)) {
+      const needsTownWasm =
+        (audioMode === "wasm" && (!wasmBuffers.town || !wasmBuffers.winter)) ||
+        (audioMode === "sf2" &&
+          ((sf2Buffers.town && !sf2Buffers.winter && !wasmBuffers.winter) ||
+            (sf2Buffers.winter && !sf2Buffers.town && !wasmBuffers.town)));
+      if (needsTownWasm) {
         gameSwitching = true;
         document.querySelectorAll(".biome-btn").forEach((b) => (b.disabled = true));
         pushFeed("Compiling Town + Winter in WASM synth…", true);
         try {
-          await ensureWasmBuffer("town");
-          await ensureWasmBuffer("winter");
+          if (!wasmBuffers.town && !(audioMode === "sf2" && sf2Buffers.town)) {
+            await ensureWasmBuffer("town");
+            if (opGen !== bgmOpGen) return;
+          }
+          if (!wasmBuffers.winter && !(audioMode === "sf2" && sf2Buffers.winter)) {
+            await ensureWasmBuffer("winter");
+            if (opGen !== bgmOpGen) return;
+          }
+        } catch (err) {
+          if (opGen === bgmOpGen) {
+            activeGame = prevGame;
+            isWinter = prevWinter;
+            updateGameChromeUI();
+            pushFeed(`Compile error: ${err.message || err}`);
+          }
+          return;
         } finally {
           gameSwitching = false;
           document.querySelectorAll(".biome-btn").forEach((b) => (b.disabled = false));
         }
       }
+      if (opGen !== bgmOpGen) return;
       startTownDualBgm();
       playSfx("click", isWinter ? "❄ Town RPG · Winter Diff" : "☀ Town RPG · Harbor Morning");
       return;
@@ -2790,12 +2896,16 @@
     try {
       const t0 = performance.now();
       await ensureWasmBuffer(targetGame);
+      if (opGen !== bgmOpGen) return;
       startSingleGameBgm(targetGame);
       playSfx("click", `✓ Compiled ${GAME_META[targetGame].pill} (${Math.round(performance.now() - t0)} ms)`);
     } catch (err) {
-      activeGame = prevGame;
-      updateGameChromeUI();
-      pushFeed(`Compile error: ${err.message || err}`);
+      if (opGen === bgmOpGen) {
+        activeGame = prevGame;
+        isWinter = prevWinter;
+        updateGameChromeUI();
+        pushFeed(`Compile error: ${err.message || err}`);
+      }
     } finally {
       gameSwitching = false;
       document.querySelectorAll(".biome-btn").forEach((b) => (b.disabled = false));
@@ -2876,7 +2986,7 @@
         }
       }
 
-      setProg(100, "Ready! Press 1–4 for all 4 games · Press A to switch Studio Plugins ↔ WASM Synth!");
+      setProg(100, "Ready! Press 1–4 for all 4 games · Press G to switch Studio Plugins ↔ WASM Synth!");
       audioReady = true;
       started = true;
       startTownDualBgm();
@@ -2928,36 +3038,47 @@
   async function hotReloadBgm() {
     if (!audioReady || gameSwitching) return;
     const key = currentVisualKey();
+    const edited = el.liveBgmEditor.value;
+    const opGen = ++bgmOpGen;
     el.hotReloadBtn.disabled = true;
     el.hotReloadStatus.textContent = "Recompiling in WASM…";
     try {
-      const edited = el.liveBgmEditor.value;
       const res = await workerCall("render", {
         source: edited,
         loopWrap: true,
         analyze: false,
       });
+      if (opGen !== bgmOpGen) return;
       sources[key] = edited;
       wasmBuffers[key] = buildAudioBuffer(
         res.pcm,
         res.meta.sample_rate_hz,
         res.meta.channels
       );
+      sf2Buffers[key] = null;
       audioMode = "wasm";
-      if (activeGame === "town") {
-        if (!wasmBuffers.town) await ensureWasmBuffer("town");
-        if (!wasmBuffers.winter) await ensureWasmBuffer("winter");
-        startTownDualBgm();
-      } else {
-        startSingleGameBgm(activeGame);
+      if (key === "town" || key === "winter") {
+        if (!wasmBuffers.town) {
+          await ensureWasmBuffer("town");
+          if (opGen !== bgmOpGen) return;
+        }
+        if (!wasmBuffers.winter) {
+          await ensureWasmBuffer("winter");
+          if (opGen !== bgmOpGen) return;
+        }
+        if (activeGame === "town") startTownDualBgm();
+      } else if (activeGame === key) {
+        startSingleGameBgm(key);
       }
       updateAudioModeUI();
       el.hotReloadStatus.textContent = `Hot-reloaded in ${res.elapsedMs} ms! (WASM mode)`;
       el.hotReloadStatus.className = "pill ok";
       pushFeed(`↻ Hot-reloaded ${GAME_META[key].label} (${res.elapsedMs} ms)`, true);
     } catch (err) {
-      el.hotReloadStatus.textContent = `${err.code || "ERR"}: ${err.message || err}`;
-      el.hotReloadStatus.className = "pill";
+      if (opGen === bgmOpGen) {
+        el.hotReloadStatus.textContent = `${err.code || "ERR"}: ${err.message || err}`;
+        el.hotReloadStatus.className = "pill";
+      }
     } finally {
       el.hotReloadBtn.disabled = false;
     }
@@ -3095,6 +3216,7 @@
   async function refreshDemoPluginNodes() {
     if (!extPlugins || !worker) return;
     const nodes = await extPlugins.refreshNodes(el.demoSf2NodeSelect);
+    if (!nodes) return;
     if (el.demoSf2NodeSelect) el.demoSf2NodeSelect.disabled = nodes.length === 0;
     if (el.demoMidiNodeSelect) {
       const prev = el.demoMidiNodeSelect.value || "__all__";
@@ -3109,6 +3231,30 @@
     }
   }
 
+  function renderDemoMidiPortOptions(ports) {
+    if (!el.demoMidiPortSelect) return;
+    const prev = el.demoMidiPortSelect.value;
+    el.demoMidiPortSelect.innerHTML = "";
+    if (!ports || ports.length === 0) {
+      el.demoMidiPortSelect.innerHTML = `<option value="">No MIDI outputs (enable IAC / loopMIDI)</option>`;
+      el.demoMidiPortSelect.disabled = true;
+      if (el.demoMidiStreamBtn) el.demoMidiStreamBtn.disabled = true;
+      return;
+    }
+    ports.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.name;
+      el.demoMidiPortSelect.appendChild(opt);
+    });
+    if (prev && ports.some((p) => p.id === prev)) {
+      el.demoMidiPortSelect.value = prev;
+    }
+    el.demoMidiPortSelect.disabled = false;
+    if (el.demoMidiNodeSelect) el.demoMidiNodeSelect.disabled = false;
+    if (el.demoMidiStreamBtn) el.demoMidiStreamBtn.disabled = false;
+  }
+
   function wireDemoExternalPlugins() {
     if (!window.MaacExternalPlugins) return;
     extPlugins = new window.MaacExternalPlugins({
@@ -3119,20 +3265,34 @@
       getLoopWrap: () => true,
       getAnalyze: () => false,
       onSf2Rendered: (meta, pcm, info) => {
-        const key = currentVisualKey();
+        if (info.opGen !== undefined && info.opGen !== bgmOpGen) {
+          return false;
+        }
+        const key = info.key || currentVisualKey();
         sf2Buffers[key] = buildAudioBuffer(pcm, meta.sample_rate_hz, meta.channels);
         activeSf2Badge = `${info.presetName} (.sf2 → ${info.targetNode})`;
-        audioMode = "sf2";
-        if (activeGame === "town") {
-          startTownDualBgm();
-        } else {
-          startSingleGameBgm(activeGame);
+        if (!info.skipStart) {
+          audioMode = "sf2";
+          if (activeGame === "town") {
+            startTownDualBgm();
+          } else {
+            startSingleGameBgm(key);
+          }
+          if (el.demoSf2ClearBtn) el.demoSf2ClearBtn.classList.remove("hidden");
+          updateAudioModeUI();
+          pushFeed(`🔌 Applied .sf2 ${info.presetName} → ${info.targetNode} (${info.elapsedMs} ms)`, true);
         }
-        if (el.demoSf2ClearBtn) el.demoSf2ClearBtn.classList.remove("hidden");
-        updateAudioModeUI();
-        pushFeed(`🔌 Applied .sf2 ${info.presetName} → ${info.targetNode} (${info.elapsedMs} ms)`, true);
+        return true;
       },
-      onExternalStatus: () => updateAudioModeUI(),
+      onExternalStatus: (st) => {
+        if (st.kind === "midi" && !st.active && el.demoMidiStreamBtn) {
+          el.demoMidiStreamBtn.textContent = "▶ Stream Active Game MIDI";
+        }
+        updateAudioModeUI();
+      },
+      onMidiPortsChanged: (ports) => {
+        renderDemoMidiPortOptions(ports);
+      },
       onError: (err) => pushFeed(`Plugin error: ${err.message || err}`),
     });
 
@@ -3168,19 +3328,71 @@
     }
     if (el.demoSf2ApplyBtn) {
       el.demoSf2ApplyBtn.addEventListener("click", async () => {
-        if (!audioReady || !extPlugins.sf2Bytes) return;
+        if (!audioReady || gameSwitching || !extPlugins.sf2Bytes) return;
+        const key = currentVisualKey();
+        const source = sources[key] || "";
+        const opGen = ++bgmOpGen;
         const val = el.demoSf2PresetSelect.value || "0:0";
         const [bank, program] = val.split(":").map((x) => Number(x) || 0);
         const opt = el.demoSf2PresetSelect.selectedOptions[0];
         const presetName = (opt && opt.dataset.name) || val;
         const targetNode = el.demoSf2NodeSelect.value || "";
+        const isTownDual = key === "town" || key === "winter";
         el.demoSf2ApplyBtn.disabled = true;
         el.demoSf2ApplyBtn.textContent = "Rendering .sf2…";
         try {
-          await extPlugins.applySf2Override({ bank, program, targetNode, presetName });
+          const res = await extPlugins.applySf2Override({
+            bank,
+            program,
+            targetNode,
+            presetName,
+            source,
+            key,
+            opGen,
+            skipStart: isTownDual,
+          });
+          if (opGen !== bgmOpGen || !res) return;
+
+          if (isTownDual) {
+            // Prepare the sibling season in the same pure-PCM engine so Morning <-> Winter
+            // crossfades stay 0ms sample-locked without mixing AAC-padded .m4a with PCM.
+            const otherKey = key === "town" ? "winter" : "town";
+            try {
+              const otherRes = await workerCall("sf2_render_override", {
+                source: sources[otherKey],
+                bytes: extPlugins.sf2Bytes,
+                bank,
+                program,
+                targetNode,
+                loopWrap: true,
+                analyze: false,
+              });
+              if (opGen !== bgmOpGen) return;
+              sf2Buffers[otherKey] = buildAudioBuffer(
+                otherRes.pcm,
+                otherRes.meta.sample_rate_hz,
+                otherRes.meta.channels
+              );
+            } catch (_otherErr) {
+              if (opGen !== bgmOpGen) return;
+              sf2Buffers[otherKey] = null;
+              await ensureWasmBuffer(otherKey);
+              if (opGen !== bgmOpGen) return;
+            }
+            audioMode = "sf2";
+            if (activeGame === "town") {
+              startTownDualBgm();
+            }
+            if (el.demoSf2ClearBtn) el.demoSf2ClearBtn.classList.remove("hidden");
+            updateAudioModeUI();
+            pushFeed(`🔌 Applied .sf2 ${presetName} → ${targetNode || "auto"} (${res.elapsedMs} ms)`, true);
+          }
+
           el.demoExtFootnote.textContent = `Now playing ${presetName} (.sf2) on "${targetNode || "auto"}" inside WebAssembly!`;
         } catch (err) {
-          el.demoExtFootnote.textContent = `SF2 render error: ${err.message || err}`;
+          if (opGen === bgmOpGen) {
+            el.demoExtFootnote.textContent = `SF2 render error: ${err.message || err}`;
+          }
         } finally {
           el.demoSf2ApplyBtn.disabled = false;
           el.demoSf2ApplyBtn.textContent = "Apply .sf2 to Active Game";
@@ -3189,32 +3401,27 @@
     }
     if (el.demoSf2ClearBtn) {
       el.demoSf2ClearBtn.addEventListener("click", () => {
+        bgmOpGen++;
+        sf2Buffers.town = null;
+        sf2Buffers.winter = null;
+        sf2Buffers.lofi = null;
+        sf2Buffers.cyber = null;
+        sf2Buffers.orch = null;
         el.demoSf2ClearBtn.classList.add("hidden");
         activeSf2Badge = "";
-        setAudioMode("studio");
+        if (extPlugins) extPlugins.clearSf2Override();
+        setAudioMode(studioBuffers[currentVisualKey()] ? "studio" : "wasm");
       });
     }
     if (el.demoMidiConnectBtn) {
       el.demoMidiConnectBtn.addEventListener("click", async () => {
         try {
           const ports = await extPlugins.connectWebMidi();
-          el.demoMidiPortSelect.innerHTML = "";
+          renderDemoMidiPortOptions(ports);
           if (ports.length === 0) {
-            el.demoMidiPortSelect.innerHTML = `<option value="">No MIDI outputs (enable IAC / loopMIDI)</option>`;
-            el.demoMidiPortSelect.disabled = true;
-            el.demoMidiStreamBtn.disabled = true;
             el.demoExtFootnote.textContent = "No MIDI outputs found. Enable macOS IAC Driver or Windows loopMIDI to drive native DAW VST3/CLAP/AUv2 plugins live.";
             return;
           }
-          ports.forEach((p) => {
-            const opt = document.createElement("option");
-            opt.value = p.id;
-            opt.textContent = p.name;
-            el.demoMidiPortSelect.appendChild(opt);
-          });
-          el.demoMidiPortSelect.disabled = false;
-          el.demoMidiNodeSelect.disabled = false;
-          el.demoMidiStreamBtn.disabled = false;
           await refreshDemoPluginNodes();
           el.demoExtFootnote.textContent = `Connected ${ports.length} Web MIDI port(s). Click "▶ Stream Active Game MIDI" to drive external DAW plugins live!`;
         } catch (err) {
@@ -3234,6 +3441,7 @@
             el.demoMidiPortSelect.value,
             el.demoMidiNodeSelect.value || "__all__"
           );
+          if (!info) return;
           el.demoMidiStreamBtn.textContent = "■ Stop MIDI Stream";
           el.demoExtFootnote.textContent = `Streaming ${info.tracks} track(s) live to "${info.portName}" (${info.loopSeconds.toFixed(2)}s loop).`;
           pushFeed(`🎹 Live MIDI → ${info.portName}`, true);
@@ -3250,6 +3458,7 @@
           el.demoWamLoadBtn.disabled = true;
           el.demoWamLoadBtn.textContent = "Loading…";
           const info = await extPlugins.loadWam2Url(url);
+          if (!info) return;
           el.demoWamPlayBtn.classList.remove("hidden");
           el.demoWamUnloadBtn.classList.remove("hidden");
           el.demoExtFootnote.textContent = `Loaded WAM2 plugin "${info.name}" in Web Audio. Click "▶ Drive WAM2" to sequence it from the active game!`;
@@ -3271,6 +3480,7 @@
         }
         try {
           const info = await extPlugins.startWam2Stream(el.demoSf2NodeSelect.value || "");
+          if (!info) return;
           el.demoWamPlayBtn.textContent = "■ Stop WAM2";
           pushFeed(`🎹 Driving WAM2 from "${info.node}"`, true);
         } catch (err) {
@@ -3374,6 +3584,9 @@
       if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT")) {
         return;
       }
+      if (e.metaKey || e.ctrlKey || e.altKey) {
+        return;
+      }
       const k = e.key.toLowerCase();
       if (k === "1") return switchGame("town");
       if (k === "2") return switchGame("lofi");
@@ -3429,6 +3642,19 @@
       if (e.key === "ArrowRight" || k === "d") keys.right = false;
       if (e.code === "Space") keys.space = false;
     });
+
+    function clearHeldKeys() {
+      keys.up = false;
+      keys.down = false;
+      keys.left = false;
+      keys.right = false;
+      keys.space = false;
+    }
+
+    window.addEventListener("blur", clearHeldKeys);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) clearHeldKeys();
+    });
   }
 
   async function boot() {
@@ -3463,6 +3689,16 @@
       pending.delete(id);
       if (ok) entry.resolve(result);
       else entry.reject(error || { message: "Worker error" });
+    };
+    worker.onerror = (event) => {
+      const msg = (event && event.message) || "WASM worker crashed unexpectedly";
+      rejectAllPending({ code: "E_WORKER", message: msg });
+      pushFeed(`Worker error: ${msg}`);
+    };
+    worker.onmessageerror = () => {
+      const msg = "Failed to deserialize message from WASM worker";
+      rejectAllPending({ code: "E_WORKER", message: msg });
+      pushFeed(`Worker error: ${msg}`);
     };
 
     try {
