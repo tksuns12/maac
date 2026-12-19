@@ -218,6 +218,10 @@ pub struct DspEngine<'a> {
     live_mute_gain: Vec<f64>,
     /// Fast-path flag: true only while any node is muted or ramping.
     has_live_mutes: bool,
+    /// Sticky flag set once live mutes, live parameter overrides, or an active
+    /// external host processor have perturbed this engine since its last clean
+    /// start, reset, or pure checkpoint restore.
+    live_tainted: bool,
     /// Original plan `base_params` per node, captured lazily only when live
     /// parameter overrides are active so [`Self::clear_live_params`] can
     /// restore the plan's exact values.
@@ -836,6 +840,7 @@ impl<'a> DspEngine<'a> {
             live_muted: vec![false; node_count],
             live_mute_gain: vec![1.0; node_count],
             has_live_mutes: false,
+            live_tainted: false,
             original_base_params: None,
             output_piece,
         })
@@ -906,11 +911,21 @@ impl<'a> DspEngine<'a> {
             }
         }
         self.has_live_mutes = active;
+        if active {
+            self.live_tainted = true;
+        }
     }
 
     /// Whether any node currently has an active live mute or mute fade.
     pub fn has_live_mutes(&self) -> bool {
         self.has_live_mutes
+    }
+
+    /// Whether live mutes, live parameter overrides, or an active host
+    /// processor have perturbed this engine since its last clean start,
+    /// [`Self::reset`], or [`Self::restore_from`].
+    pub fn is_live_tainted(&self) -> bool {
+        self.live_tainted
     }
 
     /// Override a node parameter in real time for live preview (for example,
@@ -928,14 +943,6 @@ impl<'a> DspEngine<'a> {
             || !self.nodes[index].current_params.contains_key(param)
         {
             return false;
-        }
-        if self.original_base_params.is_none() {
-            self.original_base_params = Some(
-                self.nodes
-                    .iter()
-                    .map(|node| node.base_params.clone())
-                    .collect(),
-            );
         }
         let node = &mut self.nodes[index];
         let old_current = node.current_params[param];
@@ -968,9 +975,20 @@ impl<'a> DspEngine<'a> {
             }
             return false;
         }
-        node.base_params.insert(param.to_owned(), value);
+        if self.original_base_params.is_none() {
+            self.original_base_params = Some(
+                self.nodes
+                    .iter()
+                    .map(|node| node.base_params.clone())
+                    .collect(),
+            );
+        }
+        self.nodes[index]
+            .base_params
+            .insert(param.to_owned(), value);
         self.parameters_settled[index] = false;
         self.parameters_valid_until[index] = 0;
+        self.live_tainted = true;
         true
     }
 
@@ -1715,6 +1733,10 @@ impl<'a> DspEngine<'a> {
         self.resume_frame = Some(checkpoint.frame);
         self.preview_origin = None;
         self.original_base_params = None;
+        self.live_muted.fill(false);
+        self.live_mute_gain.fill(1.0);
+        self.has_live_mutes = false;
+        self.live_tainted = false;
         Ok(())
     }
 
@@ -1804,6 +1826,7 @@ impl<'a> DspEngine<'a> {
                     .into(),
             ));
         }
+        self.live_tainted = true;
         self.chunk_with_host(span, host, callback)
     }
 
@@ -1830,6 +1853,7 @@ impl<'a> DspEngine<'a> {
                     .into(),
             ));
         }
+        self.live_tainted = true;
         self.chunk_with_host(span, host, callback)
     }
 
@@ -2915,6 +2939,7 @@ impl<'a> DspEngine<'a> {
             }
             self.has_live_mutes = any;
         }
+        self.live_tainted = self.has_live_mutes || self.has_live_params();
     }
 
     fn read_delays(&mut self) {

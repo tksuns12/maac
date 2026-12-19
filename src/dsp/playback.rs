@@ -340,6 +340,7 @@ impl Playback {
             host_epoch: 0,
             host: None,
             epoch: 0,
+            last_generation: first.generation,
         };
         let pause = config.pause_prerender;
         let thread = std::thread::Builder::new()
@@ -648,9 +649,18 @@ struct Ctx {
     host: Option<Arc<Mutex<dyn HostProcessor>>>,
     /// The seek count the producer has taken up.
     epoch: u64,
+    /// Generation of the plan last retrieved by [`Self::sync`] (or at start),
+    /// used so error recovery retries against the exact failing generation.
+    last_generation: u64,
 }
 
 impl Ctx {
+    fn sync(&mut self, frame: u64) -> Result<Synced> {
+        let (generation, result) = sync_with_generation(&self.shared, frame);
+        self.last_generation = generation;
+        result
+    }
+
     fn new_engine<'a>(&self, plan: &'a PlanArtifact, limits: &PlanLimits) -> Result<DspEngine<'a>> {
         let mut engine = DspEngine::new_artifact_with_limits(plan, limits)?;
         if let Some(threads) = self.render_threads {
@@ -814,30 +824,38 @@ enum Wake {
 
 /// Whether a newer plan is ready to be adopted (after `edit_debounce`), and if
 /// not, how long until the debounce window expires.
-fn edit_ready(ctx: &Ctx, generation: u64) -> (bool, Option<Duration>) {
-    if ctx.shared.stored.load(Ordering::Acquire) == generation {
+fn edit_ready_parts(
+    shared: &Shared,
+    edit_debounce: Duration,
+    generation: u64,
+) -> (bool, Option<Duration>) {
+    if shared.stored.load(Ordering::Acquire) == generation {
         return (false, None);
     }
-    if ctx.edit_debounce.is_zero() {
+    if edit_debounce.is_zero() {
         return (true, None);
     }
-    let updated_at = locked(&ctx.shared.slot).updated_at;
+    let updated_at = locked(&shared.slot).updated_at;
     match updated_at {
         Some(at) => {
             let elapsed = at.elapsed();
-            if elapsed >= ctx.edit_debounce {
+            if elapsed >= edit_debounce {
                 (true, None)
             } else {
-                (false, Some(ctx.edit_debounce - elapsed))
+                (false, Some(edit_debounce - elapsed))
             }
         }
         None => (true, None),
     }
 }
 
+fn edit_ready(ctx: &Ctx, generation: u64) -> (bool, Option<Duration>) {
+    edit_ready_parts(&ctx.shared, ctx.edit_debounce, generation)
+}
+
 /// The latest plan, taken up into the session, and the checkpoint to start it
-/// from for `frame`.
-fn sync(shared: &Arc<Shared>, frame: u64) -> Result<Synced> {
+/// from for `frame`, paired with the generation that was inspected.
+fn sync_with_generation(shared: &Arc<Shared>, frame: u64) -> (u64, Result<Synced>) {
     let _foreground = Foreground::new(shared);
     let mut state = locked(&shared.state);
     // `update` stores its plan and counts it under the slot lock, so the count
@@ -850,14 +868,25 @@ fn sync(shared: &Arc<Shared>, frame: u64) -> Result<Synced> {
         }
         shared.stored.load(Ordering::Acquire)
     };
-    let (plan, limits, checkpoint) = state.session.checkpoint_before(frame)?;
-    publish(shared, &state.session);
-    Ok(Synced {
-        plan,
-        limits,
-        checkpoint,
-        generation,
-    })
+    let synced = state
+        .session
+        .checkpoint_before(frame)
+        .map(|(plan, limits, checkpoint)| {
+            publish(shared, &state.session);
+            Synced {
+                plan,
+                limits,
+                checkpoint,
+                generation,
+            }
+        });
+    (generation, synced)
+}
+
+/// The latest plan, taken up into the session, and the checkpoint to start it
+/// from for `frame`.
+fn sync(shared: &Arc<Shared>, frame: u64) -> Result<Synced> {
+    sync_with_generation(shared, frame).1
 }
 
 /// The reader's idea of a frame (its size and rate) is fixed when the playback
@@ -874,11 +903,7 @@ fn check_format(ctx: &Ctx, plan: &PlanArtifact) -> Result<()> {
     Ok(())
 }
 
-/// Note that the sound from `frame` on is the plan of `generation`. Where
-/// nothing has been put in the ring for that frame yet the entry already there
-/// is corrected instead of a new one added.
-fn note_plan(ctx: &Ctx, frame: u64, generation: u64) {
-    let mut ring = locked(&ctx.play.ring);
+fn note_plan_locked(ring: &mut Ring, frame: u64, generation: u64) {
     let empty = ring.buffered == 0;
     let corrects = empty && ring.switches.last().is_some_and(|last| last.frame == frame);
     if corrects {
@@ -902,6 +927,17 @@ fn note_plan(ctx: &Ctx, frame: u64, generation: u64) {
     ring.approximate = false;
 }
 
+/// Note that the sound from `frame` on is the plan of `generation`. Where
+/// nothing has been put in the ring for that frame yet the entry already there
+/// is corrected instead of a new one added.
+fn note_plan(ctx: &Ctx, frame: u64, generation: u64) {
+    let mut ring = locked(&ctx.play.ring);
+    if ring.epoch != ctx.epoch {
+        return;
+    }
+    note_plan_locked(&mut ring, frame, generation);
+}
+
 /// An error ends what the producer was doing, not the playback: it records
 /// the error and waits for a seek, or for the plan to change, and starts again.
 fn run(ctx: &mut Ctx, first: Setup) -> Result<()> {
@@ -910,8 +946,13 @@ fn run(ctx: &mut Ctx, first: Setup) -> Result<()> {
         match run_plan(ctx, setup) {
             Ok(()) => return Ok(()),
             Err(error) => {
-                let generation = ctx.shared.stored.load(Ordering::Acquire);
-                locked(&ctx.play.ring).error = Some(format!("{error:?}"));
+                let generation = ctx.last_generation;
+                {
+                    let mut ring = locked(&ctx.play.ring);
+                    if ring.epoch == ctx.epoch {
+                        ring.error = Some(format!("{error:?}"));
+                    }
+                }
                 match idle_until_seek(ctx, Some(generation)) {
                     Next::Exit => return Ok(()),
                     Next::Again(next) => setup = *next,
@@ -1001,7 +1042,7 @@ fn start_approximately(ctx: &mut Ctx, setup: &Setup) -> Result<Next> {
         Caught::Seek(next) => Ok(next),
         // Another edit: the newest plan, from where the sound ends.
         Caught::Superseded | Caught::SupersededLive => {
-            let synced = sync(&ctx.shared, pos)?;
+            let synced = ctx.sync(pos)?;
             check_format(ctx, &synced.plan)?;
             note_plan(ctx, pos, synced.generation);
             Ok(Next::Again(Box::new(Setup::new(synced, pos))))
@@ -1014,7 +1055,7 @@ fn start_approximately(ctx: &mut Ctx, setup: &Setup) -> Result<Next> {
             if let Some(cp) = loop_checkpoint {
                 ctx.loop_cache = Some((setup.generation, loop_start, cp));
             }
-            let synced = sync(&ctx.shared, loop_start)?;
+            let synced = ctx.sync(loop_start)?;
             check_format(ctx, &synced.plan)?;
             let best_restore = if synced.generation == setup.generation {
                 pick_latest(
@@ -1068,7 +1109,7 @@ fn take_loop_resync(ctx: &mut Ctx, current_generation: u64) -> Result<Next> {
         ctx.loop_range = ring.loop_range;
         ring.tail_frame(ctx.play.channels)
     };
-    let synced = sync(&ctx.shared, tail)?;
+    let synced = ctx.sync(tail)?;
     check_format(ctx, &synced.plan)?;
     let total = synced.plan.output().total_frames;
     let target_pos = match effective_loop(ctx.loop_range, total) {
@@ -1078,13 +1119,19 @@ fn take_loop_resync(ctx: &mut Ctx, current_generation: u64) -> Result<Next> {
     let synced = if target_pos == tail {
         synced
     } else {
-        sync(&ctx.shared, target_pos)?
+        ctx.sync(target_pos)?
     };
     check_format(ctx, &synced.plan)?;
     let restore = pick_latest(
         synced.checkpoint,
         ctx.cached_loop_checkpoint(synced.generation, target_pos),
     );
+    {
+        let mut ring = locked(&ctx.play.ring);
+        if ring.epoch == ctx.epoch {
+            ring.error = None;
+        }
+    }
     if synced.generation != current_generation {
         record_switch(ctx, target_pos, synced.generation, None);
     }
@@ -1102,79 +1149,92 @@ fn take_loop_resync(ctx: &mut Ctx, current_generation: u64) -> Result<Next> {
 /// what is in the ring.
 fn idle_until_seek(ctx: &mut Ctx, mut retry: Option<u64>) -> Next {
     loop {
-        match wait_room(ctx, 0, false, false) {
+        let (watch_gen, watch_edits) = match retry {
+            Some(seen) => (seen, true),
+            None => (0, false),
+        };
+        match wait_event(ctx, watch_gen, false, watch_edits, false) {
             Wake::Exit => return Next::Exit,
             Wake::Seek => match take_seek(ctx) {
                 Ok(Some(next)) => return next,
                 Ok(None) => continue,
-                Err(error) => locked(&ctx.play.ring).error = Some(format!("{error:?}")),
+                Err(error) => {
+                    let failed_gen = ctx.last_generation;
+                    let mut ring = locked(&ctx.play.ring);
+                    if ring.epoch == ctx.epoch {
+                        ring.error = Some(format!("{error:?}"));
+                        retry = Some(failed_gen);
+                    }
+                }
             },
             Wake::Loop => {
-                let (woke, tail) = {
+                let woke = {
                     let ring = locked(&ctx.play.ring);
                     ctx.loop_epoch = ring.loop_epoch;
                     ctx.loop_range = ring.loop_range;
-                    (!ring.finished, ring.tail_frame(ctx.play.channels))
+                    !ring.finished
                 };
                 if woke {
-                    let generation = ctx.shared.stored.load(Ordering::Acquire);
+                    let generation = ctx.last_generation;
                     match take_loop_resync(ctx, generation) {
                         Ok(next) => return next,
                         Err(error) => {
-                            let _ = tail;
-                            locked(&ctx.play.ring).error = Some(format!("{error:?}"));
+                            let failed_gen = ctx.last_generation;
+                            let mut ring = locked(&ctx.play.ring);
+                            if ring.epoch == ctx.epoch {
+                                ring.error = Some(format!("{error:?}"));
+                                retry = Some(failed_gen);
+                            }
                         }
                     }
                 }
             }
-            Wake::Room | Wake::Edit | Wake::Idle => {
-                // Nothing to render: wait for the reader or a seek.
-                let ring = locked(&ctx.play.ring);
-                let _ = ctx
-                    .play
-                    .room
-                    .wait_timeout(ring, POLL)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-        }
-        if let Some(seen) = retry {
-            let (ready, _) = edit_ready(ctx, seen);
-            if ready {
-                let now = ctx.shared.stored.load(Ordering::Acquire);
-                match resync_after_error(ctx) {
-                    Ok(setup) => return Next::Again(Box::new(setup)),
-                    Err(error) => {
-                        locked(&ctx.play.ring).error = Some(format!("{error:?}"));
-                        retry = Some(now);
+            Wake::Edit => match resync_after_error(ctx) {
+                Ok(Some(setup)) => return Next::Again(Box::new(setup)),
+                Ok(None) => continue,
+                Err(error) => {
+                    let failed_gen = ctx.last_generation;
+                    let mut ring = locked(&ctx.play.ring);
+                    if ring.epoch == ctx.epoch {
+                        ring.error = Some(format!("{error:?}"));
+                        retry = Some(failed_gen);
                     }
                 }
-            }
+            },
+            Wake::Room | Wake::Idle => {}
         }
     }
 }
 
 /// Start again after an error from the newest plan, where the ring ends.
-fn resync_after_error(ctx: &Ctx) -> Result<Setup> {
+/// Returns `Ok(None)` if a seek arrived meanwhile so the caller can adopt it
+/// without recording a stale error.
+fn resync_after_error(ctx: &mut Ctx) -> Result<Option<Setup>> {
     let pos = {
         let ring = locked(&ctx.play.ring);
+        if ring.epoch != ctx.epoch {
+            return Ok(None);
+        }
         ring.tail_frame(ctx.play.channels)
     };
-    let synced = sync(&ctx.shared, pos)?;
+    let synced = ctx.sync(pos)?;
     check_format(ctx, &synced.plan)?;
     let mut ring = locked(&ctx.play.ring);
     if ring.epoch != ctx.epoch {
         // A seek came in: it is taken up by the caller's next look.
-        return Err(RenderError::RenderState("a seek came in".into()));
+        return Ok(None);
     }
     ring.error = None;
-    drop(ring);
-    note_plan(ctx, pos, synced.generation);
-    Ok(Setup::new(synced, pos))
+    if pos < synced.plan.output().total_frames {
+        ring.finished = false;
+    }
+    note_plan_locked(&mut ring, pos, synced.generation);
+    Ok(Some(Setup::new(synced, pos)))
 }
 
-/// Wait until there is room for a chunk, or something else needs the
-/// producer's attention.
-fn wait_room(ctx: &Ctx, generation: u64, watch_edits: bool, once: bool) -> Wake {
+/// Wait until there is room for a chunk (when `watch_room` is true), or
+/// something else needs the producer's attention.
+fn wait_event(ctx: &Ctx, generation: u64, watch_room: bool, watch_edits: bool, once: bool) -> Wake {
     let mut ring = locked(&ctx.play.ring);
     loop {
         if ctx.play.shutdown.load(Ordering::Acquire) {
@@ -1195,7 +1255,7 @@ fn wait_room(ctx: &Ctx, generation: u64, watch_edits: bool, once: bool) -> Wake 
         } else {
             None
         };
-        if !ring.finished && ring.buffered < ctx.lead {
+        if watch_room && !ring.finished && ring.buffered < ctx.lead {
             return Wake::Room;
         }
         let wait = debounce_wait.map_or(POLL, |left| POLL.min(left.max(Duration::from_millis(1))));
@@ -1211,6 +1271,12 @@ fn wait_room(ctx: &Ctx, generation: u64, watch_edits: bool, once: bool) -> Wake 
     }
 }
 
+/// Wait until there is room for a chunk, or something else needs the
+/// producer's attention.
+fn wait_room(ctx: &Ctx, generation: u64, watch_edits: bool, once: bool) -> Wake {
+    wait_event(ctx, generation, true, watch_edits, once)
+}
+
 /// Take up a seek: the plan as it is now, from the checkpoint nearest the
 /// frame. `None` if the seek was undone by the time it was looked at.
 fn take_seek(ctx: &mut Ctx) -> Result<Option<Next>> {
@@ -1222,7 +1288,7 @@ fn take_seek(ctx: &mut Ctx) -> Result<Option<Next>> {
             None => return Ok(None),
         }
     };
-    let synced = sync(&ctx.shared, frame)?;
+    let synced = ctx.sync(frame)?;
     check_format(ctx, &synced.plan)?;
     {
         let mut ring = locked(&ctx.play.ring);
@@ -1238,9 +1304,26 @@ fn take_seek(ctx: &mut Ctx) -> Result<Option<Next>> {
         });
         ring.stale = false;
         ring.approximate = false;
+        ring.error = None;
     }
     ctx.reset_host();
     Ok(Some(Next::Again(Box::new(Setup::new(synced, frame)))))
+}
+
+/// Take the latest pending seek, retrying if back-to-back seeks superseded one
+/// another during `sync`.
+fn take_latest_seek(ctx: &mut Ctx) -> Result<Option<Next>> {
+    loop {
+        if let Some(next) = take_seek(ctx)? {
+            return Ok(Some(next));
+        }
+        if ctx.play.shutdown.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if locked(&ctx.play.ring).epoch == ctx.epoch {
+            return Ok(None);
+        }
+    }
 }
 
 enum Push {
@@ -1281,6 +1364,9 @@ fn push(ctx: &Ctx, start_frame: u64, samples: Vec<f64>, last: bool) -> Push {
 
 fn record_switch(ctx: &Ctx, frame: u64, generation: u64, approximate_from: Option<u64>) {
     let mut ring = locked(&ctx.play.ring);
+    if ring.epoch != ctx.epoch {
+        return;
+    }
     let empty = ring.buffered == 0;
     match ring.switches.last_mut() {
         // Nothing of the earlier sound was put in the ring: it is corrected.
@@ -1304,7 +1390,7 @@ fn record_switch(ctx: &Ctx, frame: u64, generation: u64, approximate_from: Optio
 }
 
 enum Produce {
-    Pushed(u64),
+    Pushed { end: u64, host_active: bool },
     Seeked,
     LoopChanged,
 }
@@ -1330,18 +1416,26 @@ fn produce(
         samples.extend_from_slice(frame);
         Ok(())
     };
+    let mut host_active = false;
     if let Some(host) = &ctx.host {
         let mut guard = host
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if approximate {
-            engine.render_preview_chunk_with_host(
-                RenderSpan { start: pos, end },
-                &mut *guard,
-                sink,
-            )?;
+        host_active = guard.has_any_active();
+        if host_active {
+            if approximate {
+                engine.render_preview_chunk_with_host(
+                    RenderSpan { start: pos, end },
+                    &mut *guard,
+                    sink,
+                )?;
+            } else {
+                engine.render_chunk_with_host(RenderSpan { start: pos, end }, &mut *guard, sink)?;
+            }
+        } else if approximate {
+            engine.render_preview_chunk(RenderSpan { start: pos, end }, sink)?;
         } else {
-            engine.render_chunk_with_host(RenderSpan { start: pos, end }, &mut *guard, sink)?;
+            engine.render_chunk(RenderSpan { start: pos, end }, sink)?;
         }
     } else if approximate {
         engine.render_preview_chunk(RenderSpan { start: pos, end }, sink)?;
@@ -1349,7 +1443,7 @@ fn produce(
         engine.render_chunk(RenderSpan { start: pos, end }, sink)?;
     }
     Ok(match push(ctx, pos, samples, finish && end >= limit) {
-        Push::Ok => Produce::Pushed(end),
+        Push::Ok => Produce::Pushed { end, host_active },
         Push::Seeked => Produce::Seeked,
         Push::LoopChanged => Produce::LoopChanged,
     })
@@ -1382,7 +1476,7 @@ fn play_engine(
         if edit_ready(ctx, generation).0 {
             // Start again from the newest plan; nothing of this one has been
             // heard, so the plan the sound starts with is corrected.
-            let synced = sync(&ctx.shared, pos)?;
+            let synced = ctx.sync(pos)?;
             check_format(ctx, &synced.plan)?;
             note_plan(ctx, pos, synced.generation);
             return Ok(Next::Again(Box::new(Setup::new(synced, pos))));
@@ -1394,12 +1488,16 @@ fn play_engine(
 
     // If starting right at the active loop's start frame, cache its exact state
     // so subsequent passes wrap without re-rendering from an earlier checkpoint.
-    if let Some(span) = effective_loop(ctx.loop_range, total) {
-        if pos == span.start && pos > 0 && ctx.cached_loop_checkpoint(generation, pos).is_none() {
-            ctx.loop_cache = Some((generation, pos, engine.chunk_checkpoint()?));
+    if !engine.is_live_tainted() {
+        if let Some(span) = effective_loop(ctx.loop_range, total) {
+            if pos == span.start && pos > 0 && ctx.cached_loop_checkpoint(generation, pos).is_none()
+            {
+                ctx.loop_cache = Some((generation, pos, engine.chunk_checkpoint()?));
+            }
         }
     }
     ctx.apply_live_state_to_new_engine(engine, generation);
+    let mut tainted = engine.is_live_tainted();
 
     let mut history: VecDeque<Checkpoint> = VecDeque::new();
     let mut next_snapshot = (pos / HISTORY_EVERY + 1) * HISTORY_EVERY;
@@ -1414,9 +1512,12 @@ fn play_engine(
             if pos == span.end && pos > span.start {
                 // Seamless exact wrap back to `span.start`.
                 if span.start == 0 {
+                    engine.clear_live_params();
+                    engine.set_muted_nodes_immediate(&HashSet::new());
                     engine.reset();
                     ctx.apply_live_state_to_new_engine(engine, generation);
                     ctx.reset_host();
+                    tainted = engine.is_live_tainted();
                     pos = 0;
                     next_snapshot = HISTORY_EVERY;
                     continue;
@@ -1425,6 +1526,7 @@ fn play_engine(
                     engine.restore_from(&cp)?;
                     ctx.apply_live_state_to_new_engine(engine, generation);
                     ctx.reset_host();
+                    tainted = engine.is_live_tainted();
                     pos = span.start;
                     next_snapshot = (pos / HISTORY_EVERY + 1) * HISTORY_EVERY;
                     continue;
@@ -1432,7 +1534,7 @@ fn play_engine(
                 // No cached checkpoint at `span.start` yet (e.g., started
                 // inside the loop or loop start moved): sync and advance to
                 // `span.start`, which will then cache the checkpoint.
-                let synced = sync(&ctx.shared, span.start)?;
+                let synced = ctx.sync(span.start)?;
                 check_format(ctx, &synced.plan)?;
                 let own_snap = (synced.generation == generation)
                     .then(|| {
@@ -1475,7 +1577,13 @@ fn play_engine(
                     ring.tail_frame(ctx.play.channels)
                 };
                 if tail == pos {
-                    if !engine.has_live_mutes() && !engine.has_live_params() {
+                    ctx.sync_host_ref();
+                    if !tainted
+                        && !engine.is_live_tainted()
+                        && !engine.has_live_mutes()
+                        && !engine.has_live_params()
+                        && !ctx.host_is_active()
+                    {
                         if let Some(span) = effective_loop(ctx.loop_range, total) {
                             if pos == span.start
                                 && pos > 0
@@ -1496,7 +1604,7 @@ fn play_engine(
                         continue;
                     }
                 }
-                let synced = sync(&ctx.shared, tail)?;
+                let synced = ctx.sync(tail)?;
                 check_format(ctx, &synced.plan)?;
                 let own_snap = (synced.generation == generation)
                     .then(|| history.iter().rev().find(|c| c.frame() <= tail).cloned())
@@ -1518,15 +1626,22 @@ fn play_engine(
             }
             Wake::Room | Wake::Idle => {
                 ctx.sync_live_controls(engine, generation);
+                if engine.is_live_tainted() {
+                    tainted = true;
+                }
                 let (limit, finish) = match effective_loop(ctx.loop_range, total) {
                     Some(span) if pos < span.start => (span.start, false),
                     Some(span) if pos < span.end => (span.end, false),
                     _ => (total, true),
                 };
                 match produce(ctx, engine, pos, limit, finish, false)? {
-                    Produce::Pushed(end) => {
+                    Produce::Pushed { end, host_active } => {
                         pos = end;
-                        let pure_state = !engine.has_live_mutes()
+                        if host_active || engine.is_live_tainted() {
+                            tainted = true;
+                        }
+                        let pure_state = !tainted
+                            && !engine.has_live_mutes()
                             && !engine.has_live_params()
                             && !ctx.host_is_active();
                         if pure_state {
@@ -1555,7 +1670,7 @@ fn play_engine(
                 }
             }
             Wake::Edit => {
-                let synced = sync(&ctx.shared, pos)?;
+                let synced = ctx.sync(pos)?;
                 check_format(ctx, &synced.plan)?;
                 let candidate = ctx.new_engine(&synced.plan, &synced.limits)?;
                 if synced.plan.output().total_frames <= pos {
@@ -1582,9 +1697,17 @@ fn play_engine(
                         *cached_gen = synced.generation;
                     }
                 }
+                ctx.sync_host_ref();
                 match reuse {
                     Reuse::Unchanged => generation = synced.generation,
-                    Reuse::From(frame) if frame >= pos && !engine.has_live_params() => {
+                    Reuse::From(frame)
+                        if frame >= pos
+                            && !tainted
+                            && !engine.is_live_tainted()
+                            && !engine.has_live_mutes()
+                            && !engine.has_live_params()
+                            && !ctx.host_is_active() =>
+                    {
                         // The frames rendered so far are the new plan's too.
                         let restore = (pos > 0).then(|| engine.chunk_checkpoint()).transpose()?;
                         record_switch(ctx, pos, synced.generation, None);
@@ -1605,7 +1728,8 @@ fn play_engine(
                             _ => None,
                         };
                         let own_snapshot = bound.and_then(|bound| {
-                            history.iter().rev().find(|c| c.frame() <= bound).cloned()
+                            let limit = bound.min(pos);
+                            history.iter().rev().find(|c| c.frame() <= limit).cloned()
                         });
                         let start = pick_latest(synced.checkpoint.clone(), own_snapshot);
                         {
@@ -1654,6 +1778,9 @@ fn play_engine(
                             Caught::Seek(next) => return Ok(next),
                             // Another edit: looked at again from the top.
                             Caught::Superseded => {
+                                if engine.is_live_tainted() {
+                                    tainted = true;
+                                }
                                 let mut ring = locked(&ctx.play.ring);
                                 ring.stale = false;
                             }
@@ -1661,7 +1788,7 @@ fn play_engine(
                                 // The engine of the old plan stopped where the
                                 // approximate sound took over: start again from
                                 // the newest plan at the end of the ring.
-                                let synced = sync(&ctx.shared, pos)?;
+                                let synced = ctx.sync(pos)?;
                                 check_format(ctx, &synced.plan)?;
                                 note_plan(ctx, pos, synced.generation);
                                 return Ok(Next::Again(Box::new(Setup::new(synced, pos))));
@@ -1675,7 +1802,7 @@ fn play_engine(
                                 if let Some(cp) = loop_checkpoint {
                                     ctx.loop_cache = Some((synced.generation, loop_start, cp));
                                 }
-                                let latest = sync(&ctx.shared, loop_start)?;
+                                let latest = ctx.sync(loop_start)?;
                                 check_format(ctx, &latest.plan)?;
                                 let best_restore = if latest.generation == synced.generation {
                                     pick_latest(
@@ -1707,6 +1834,9 @@ fn play_engine(
                                 return take_loop_resync(ctx, generation);
                             }
                             Caught::Finished => {
+                                if engine.is_live_tainted() {
+                                    tainted = true;
+                                }
                                 locked(&ctx.play.ring).stale = false;
                                 generation = synced.generation;
                             }
@@ -1767,6 +1897,44 @@ impl Drop for AbortGuard<'_> {
     }
 }
 
+struct NotifyDoneGuard<'a> {
+    done: &'a AtomicBool,
+    play: &'a Play,
+}
+
+impl Drop for NotifyDoneGuard<'_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        // Serialize briefly with any hold-waiter before notifying so it cannot
+        // miss the wakeup and sleep a full `POLL` interval.
+        drop(locked(&self.play.ring));
+        self.play.room.notify_all();
+    }
+}
+
+struct ChaseCancel<'a> {
+    play: Arc<Play>,
+    shared: Arc<Shared>,
+    edit_debounce: Duration,
+    generation: u64,
+    epoch: u64,
+    loop_epoch: u64,
+    done: &'a AtomicBool,
+}
+
+impl ChaseCancel<'_> {
+    fn hold_cancelled(&self) -> bool {
+        if self.play.shutdown.load(Ordering::Acquire) {
+            return true;
+        }
+        if edit_ready_parts(&self.shared, self.edit_debounce, self.generation).0 {
+            return true;
+        }
+        let ring = locked(&self.play.ring);
+        ring.epoch != self.epoch || ring.loop_epoch != self.loop_epoch
+    }
+}
+
 enum Chase {
     Ready {
         state: Option<Checkpoint>,
@@ -1781,6 +1949,7 @@ enum Chase {
 /// On its own thread: render the new plan forward toward `target` (the
 /// producer's position, which moves) until told to hold, and hand over its
 /// state at the target.
+#[allow(clippy::too_many_arguments)]
 fn chase(
     mut engine: DspEngine<'_>,
     mut at: u64,
@@ -1789,10 +1958,22 @@ fn chase(
     reached: &AtomicU64,
     hold: &AtomicBool,
     abort: &AtomicBool,
+    cancel: ChaseCancel<'_>,
 ) -> Result<Chase> {
+    let _notify_done = NotifyDoneGuard {
+        done: cancel.done,
+        play: &cancel.play,
+    };
     let mut loop_checkpoint: Option<Checkpoint> = None;
     loop {
-        if abort.load(Ordering::Acquire) {
+        if cancel.play.shutdown.load(Ordering::Acquire) {
+            return Ok(Chase::Aborted {
+                loop_checkpoint,
+                progress: None,
+            });
+        }
+        let holding = hold.load(Ordering::Acquire);
+        if abort.load(Ordering::Acquire) || (holding && cancel.hold_cancelled()) {
             let progress = (at > 0 && loop_start.is_some_and(|l| at <= l))
                 .then(|| engine.chunk_checkpoint())
                 .transpose()?;
@@ -1815,7 +1996,7 @@ fn chase(
             if loop_checkpoint.is_none() && loop_start.is_some_and(|l| l > 0 && at == l) {
                 loop_checkpoint = Some(engine.chunk_checkpoint()?);
             }
-        } else if hold.load(Ordering::Acquire) {
+        } else if holding {
             // The producer sets `hold` after its last move of `target`.
             if target.load(Ordering::Acquire) == at {
                 let state = (at > 0).then(|| engine.chunk_checkpoint()).transpose()?;
@@ -1862,6 +2043,7 @@ fn catch_up(
     let reached = AtomicU64::new(at);
     let hold = AtomicBool::new(false);
     let abort = AtomicBool::new(false);
+    let chase_done = AtomicBool::new(false);
     let close = 4 * ctx.chunk;
     let chase_loop_start = effective_loop(ctx.loop_range, new_total).map(|span| span.start);
     // The approximate sound: the new plan rendered cold from `cold` and kept
@@ -1887,6 +2069,22 @@ fn catch_up(
         LoopWrap(u64),
         Hold,
     }
+    let superseded = |live: bool, old_exhausted: bool| {
+        if live || old_exhausted {
+            Caught::SupersededLive
+        } else {
+            Caught::Superseded
+        }
+    };
+    let cancel = ChaseCancel {
+        play: Arc::clone(&ctx.play),
+        shared: Arc::clone(&ctx.shared),
+        edit_debounce: ctx.edit_debounce,
+        generation,
+        epoch: ctx.epoch,
+        loop_epoch: ctx.loop_epoch,
+        done: &chase_done,
+    };
     let (done, joined) = std::thread::scope(|scope| {
         let handle = scope.spawn(|| {
             chase(
@@ -1897,6 +2095,7 @@ fn catch_up(
                 &reached,
                 &hold,
                 &abort,
+                cancel,
             )
         });
         // Whatever happens below, even a panic, the chase is told to stop
@@ -1904,6 +2103,47 @@ fn catch_up(
         let mut guard = AbortGuard {
             flag: &abort,
             armed: true,
+        };
+        let wait_hold = |ctx: &mut Ctx, live: bool, old_exhausted: bool| -> Result<Done> {
+            hold.store(true, Ordering::Release);
+            let mut ring = locked(&ctx.play.ring);
+            loop {
+                if chase_done.load(Ordering::Acquire) {
+                    return Ok(Done::Hold);
+                }
+                if ctx.play.shutdown.load(Ordering::Acquire) {
+                    abort.store(true, Ordering::Release);
+                    return Ok(Done::Caught(Caught::Exit));
+                }
+                if ring.epoch != ctx.epoch {
+                    drop(ring);
+                    abort.store(true, Ordering::Release);
+                    return Ok(match take_latest_seek(ctx)? {
+                        Some(next) => Done::Caught(Caught::Seek(next)),
+                        None if ctx.play.shutdown.load(Ordering::Acquire) => {
+                            Done::Caught(Caught::Exit)
+                        }
+                        None => Done::Caught(superseded(live, old_exhausted)),
+                    });
+                }
+                if ring.loop_epoch != ctx.loop_epoch {
+                    abort.store(true, Ordering::Release);
+                    return Ok(Done::Caught(Caught::LoopChanged));
+                }
+                let (edit, debounce_wait) = edit_ready(ctx, generation);
+                if edit {
+                    abort.store(true, Ordering::Release);
+                    return Ok(Done::Caught(superseded(live, old_exhausted)));
+                }
+                let wait =
+                    debounce_wait.map_or(POLL, |left| POLL.min(left.max(Duration::from_millis(1))));
+                let (next, _) = ctx
+                    .play
+                    .room
+                    .wait_timeout(ring, wait)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                ring = next;
+            }
         };
         let done = (|| -> Result<Done> {
             loop {
@@ -1935,9 +2175,9 @@ fn catch_up(
                 if old.is_some() && !live && *pos >= total {
                     if new_total > total {
                         // The old plan has no more to give but the new one is
-                        // longer: nothing can be heard until it has caught up.
-                        hold.store(true, Ordering::Release);
-                        return Ok(Done::Hold);
+                        // longer: wait for catch-up while remaining cancellable
+                        // on drop, seek, loop changes, or newer edits.
+                        return wait_hold(ctx, false, true);
                     }
                     return Ok(Done::Caught(Caught::Finished));
                 }
@@ -1945,18 +2185,24 @@ fn catch_up(
                 match wake {
                     Wake::Exit => return Ok(Done::Caught(Caught::Exit)),
                     Wake::Seek => {
-                        if let Some(next) = take_seek(ctx)? {
+                        abort.store(true, Ordering::Release);
+                        if let Some(next) = take_latest_seek(ctx)? {
                             return Ok(Done::Caught(Caught::Seek(next)));
                         }
-                        continue;
+                        if ctx.play.shutdown.load(Ordering::Acquire) {
+                            return Ok(Done::Caught(Caught::Exit));
+                        }
+                        return Ok(Done::Caught(superseded(
+                            live,
+                            old.is_some() && *pos >= total,
+                        )));
                     }
                     Wake::Loop => return Ok(Done::Caught(Caught::LoopChanged)),
                     Wake::Edit => {
-                        return Ok(Done::Caught(if live {
-                            Caught::SupersededLive
-                        } else {
-                            Caught::Superseded
-                        }))
+                        return Ok(Done::Caught(superseded(
+                            live,
+                            old.is_some() && *pos >= total,
+                        )))
                     }
                     Wake::Room | Wake::Idle => {}
                 }
@@ -1966,8 +2212,7 @@ fn catch_up(
                 let spare = (old.is_none() && !live)
                     || locked(&ctx.play.ring).buffered >= (ctx.lead / 4).max(ctx.chunk);
                 if behind <= close && spare {
-                    hold.store(true, Ordering::Release);
-                    return Ok(Done::Hold);
+                    return wait_hold(ctx, live, old.is_some() && *pos >= total);
                 }
                 // The old plan's sound is worth less than getting the new one
                 // heard, so the preview comes first until the ring is nearly
@@ -1986,7 +2231,7 @@ fn catch_up(
                                 _ => (new_total, true),
                             };
                             match produce(ctx, &mut preview.engine, *pos, limit, finish, true)? {
-                                Produce::Pushed(end) => {
+                                Produce::Pushed { end, .. } => {
                                     *pos = end;
                                     target.store(end, Ordering::Release);
                                 }
@@ -2023,14 +2268,18 @@ fn catch_up(
                                 Some(span) if *pos < span.end => (span.end, false),
                                 _ => (total, new_total <= total),
                             };
-                            match produce(ctx, old, *pos, limit, finish, false)? {
-                                Produce::Pushed(end) => {
+                            match produce(ctx, old, *pos, limit, finish, false) {
+                                Ok(Produce::Pushed { end, .. }) => {
                                     *pos = end;
                                     target.store(end, Ordering::Release);
                                 }
-                                Produce::Seeked => {}
-                                Produce::LoopChanged => {
+                                Ok(Produce::Seeked) => {}
+                                Ok(Produce::LoopChanged) => {
                                     return Ok(Done::Caught(Caught::LoopChanged));
+                                }
+                                Err(error) => {
+                                    ctx.last_generation = old_generation.unwrap_or(0);
+                                    return Err(error);
                                 }
                             }
                         }
@@ -2046,6 +2295,8 @@ fn catch_up(
     });
     let chased =
         joined.map_err(|_| RenderError::RenderState("the catch-up thread panicked".into()))?;
+    let preview_live = preview.as_ref().is_some_and(|preview| preview.live);
+    let old_exhausted = old.is_some() && *pos >= total;
     match done? {
         Done::Caught(caught) => {
             chased?;
@@ -2076,7 +2327,21 @@ fn catch_up(
                 restore: state,
                 loop_checkpoint: chase_loop_start.zip(loop_checkpoint),
             }),
-            Chase::Aborted { .. } => Ok(Caught::Superseded),
+            Chase::Aborted { .. } => {
+                if ctx.play.shutdown.load(Ordering::Acquire) {
+                    Ok(Caught::Exit)
+                } else if locked(&ctx.play.ring).epoch != ctx.epoch {
+                    match take_latest_seek(ctx)? {
+                        Some(next) => Ok(Caught::Seek(next)),
+                        None if ctx.play.shutdown.load(Ordering::Acquire) => Ok(Caught::Exit),
+                        None => Ok(superseded(preview_live, old_exhausted)),
+                    }
+                } else if locked(&ctx.play.ring).loop_epoch != ctx.loop_epoch {
+                    Ok(Caught::LoopChanged)
+                } else {
+                    Ok(superseded(preview_live, old_exhausted))
+                }
+            }
         },
     }
 }
