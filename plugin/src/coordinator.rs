@@ -1689,25 +1689,25 @@ impl WorkerState {
         match std::thread::Builder::new()
             .name("maac-arranger-ai".into())
             .spawn(move || {
-                let result = if cancel.load(Ordering::Relaxed) {
-                    Err(format!("{} cancelled before launch", agent.kind.label()))
-                } else {
-                    let analysis = summarize_analysis_for_prompt(&score);
-                    let guard_ref = guard.as_ref().map(|(n, p)| (n.as_str(), p.as_str()));
-                    let prompt = build_plugin_agent_prompt(
-                        &score,
-                        &instruction,
-                        guard_ref,
-                        host_bpm,
-                        analysis.as_deref(),
-                    );
-                    run_cli_agent_prompt_cancellable(
-                        &agent,
-                        &project_root,
-                        &prompt,
-                        DEFAULT_CLI_AGENT_TIMEOUT,
-                        Some(cancel.as_ref()),
-                    )
+                let result = match summarize_analysis_cancellable(Arc::clone(&score), &cancel) {
+                    None => Err(format!("{} cancelled before launch", agent.kind.label())),
+                    Some(analysis) => {
+                        let guard_ref = guard.as_ref().map(|(n, p)| (n.as_str(), p.as_str()));
+                        let prompt = build_plugin_agent_prompt(
+                            &score,
+                            &instruction,
+                            guard_ref,
+                            host_bpm,
+                            analysis.as_deref(),
+                        );
+                        run_cli_agent_prompt_cancellable(
+                            &agent,
+                            &project_root,
+                            &prompt,
+                            DEFAULT_CLI_AGENT_TIMEOUT,
+                            Some(cancel.as_ref()),
+                        )
+                    }
                 };
                 let _ = tx.send(AiFinishedEvent { result });
             }) {
@@ -2125,6 +2125,38 @@ fn compute_bundle_diff(before: &CompiledScore, after: &CompiledScore) -> (DiffSu
     let diff = compute_line_diff(&before_joined, &after_joined, 2);
     let summary = format!("+{} / -{} lines", diff.added, diff.removed);
     (diff, summary)
+}
+
+/// Run `summarize_analysis_for_prompt` on a short-lived helper thread while
+/// polling `cancel` so plugin unload (`Drop`) never blocks waiting for a full
+/// song analysis render. Returns `None` if cancelled before completion.
+fn summarize_analysis_cancellable(
+    score: Arc<CompiledScore>,
+    cancel: &AtomicBool,
+) -> Option<Option<String>> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    if std::thread::Builder::new()
+        .name("maac-arranger-ai-analyze".into())
+        .spawn(move || {
+            let _ = tx.send(summarize_analysis_for_prompt(&score));
+        })
+        .is_err()
+    {
+        return Some(None);
+    }
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(summary) => return Some(summary),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Some(None),
+        }
+    }
 }
 
 fn sanitize_filename(name: &str) -> String {
