@@ -336,7 +336,6 @@ impl Declared {
         }
     }
 
-    #[cfg(feature = "native")]
     pub(crate) fn hash_span(&self) -> crate::diagnostic::Span {
         self.hash.span()
     }

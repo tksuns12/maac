@@ -29,7 +29,6 @@ impl Location {
         }
     }
 
-    #[cfg(feature = "native")]
     pub(crate) fn span(&self) -> Span {
         self.span
     }

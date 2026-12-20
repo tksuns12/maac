@@ -36,6 +36,7 @@ pub struct CompiledInstrument {
     /// Whether the voice graph holds a heavy physical-modeling processor
     /// (`synth.modal/1` or `synth.bow/1`) that justifies parallelizing voices
     /// even before the first block has been timed.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     has_heavy_voice: bool,
 }
 
@@ -73,6 +74,7 @@ pub struct InstrumentRuntime {
     last_fill_nanos: u64,
     /// Estimated single-voice cost normalized to `BLOCK_FRAMES` frames, in
     /// nanoseconds, for deciding whether parallelizing voices pays.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     last_voice_nanos_per_block: u64,
     /// Voice-parallel batches dispatched since the engine last read stats.
     voice_parallel_batches: u64,
