@@ -2,7 +2,7 @@
 
 [package]
 name = "maac-web"
-version = "0.14.0"
+version = "0.14.1"
 edition = "2021"
 description = "WebAssembly browser engine for the MaaC (Music as a Code) playground"
 license = "Apache-2.0"

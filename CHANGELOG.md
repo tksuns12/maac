@@ -5,6 +5,108 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.14.1] — 2026-12-20
+
+Hardening and performance patch release resolving 24 stability, real-time
+safety, correctness, and speed issues (`#78`–`#101`) across the core `maac`
+compiler/DSP engine, CLI tools, `MaaC Arranger` / `MaaC Listen` DAW plugins,
+`MaaC Studio`, and the WebAssembly Playground & Game Arcade. Existing `maac 1`
+scores remain 100% backward-compatible with unchanged execution hashes and
+bit-identical offline `f64` / WAV renders.
+
+### Fixed
+
+- **Core DSP, Parser, JIT & Playback (`#81`, `#82`, `#83`, `#85`):**
+  - Fixed staged host-insert rendering (`render_staged_chunk_with_host`) so v7
+    control nodes (`core.lfo/1`, `core.constant/1`) evaluate once per frame,
+    events/note-offs scope cleanly to each stage, `core.delay/1` graphs support
+    per-node host inserts via causal SCC scheduling, and preview continuations
+    across chunk 2+ receive their note-offs cleanly.
+  - Enforced `max_nesting_depth` on recursive `parse_record` fields, eliminated
+    Cranelift JIT `&mut RuntimeNode` aliasing UB via disjoint state/params
+    pointers, and switched JIT ABI struct offsets to `std::mem::offset_of!`.
+  - Prevented `synth.bow/1` ring-buffer wraparound OOB panics on tiny negative
+    offsets and kept `held_note()` / `bow_changes` ordered when timing jitter
+    inverts consecutive onsets.
+  - Fixed `Playback` edit-after-error livelock, stale `ring.error` overwrites,
+    uncancellable `hold = true` catch-up waits, and sticky `live_tainted`
+    checkpoint/loop-cache isolation across live mutes, live params, and host
+    inserts.
+- **DAW Plugins (`MaaC Arranger` & `MaaC Listen`, `#78`, `#79`, `#86`, `#87`, `#88`, `#101`):**
+  - Dispatched OS file dialogs (`rfd`) off `baseview` frame callbacks to avoid
+    macOS Cocoa re-entrancy crashes, and eliminated audio-thread drops, locks,
+    and capture drops via lock-free `SwapMailbox` / `BoundedQueue` and
+    `try_read` / `try_seek`.
+  - Fixed `SCR` tempo mode, MIDI block-boundary/overlap handling, full 128-CC
+    seek chase, and 88.2/96/192 kHz 2-frame lookahead resampling; fixed
+    `MaaC Listen` Master bus labeling, startup TOCTOU, IPC races, async
+    reference WAV analysis, and EBU Tech 3342 LRA gating.
+  - Hardened Arranger drag-out self-import guards, OFF-channel exclusion,
+    multi-file reload watching, DAW state restore, compound-meter display,
+    agent dropdown pending selection, subprocess cancellation on unload, and
+    offloaded AI prompt audio analysis off the coordinator thread.
+- **`MaaC Studio` (`#80`, `#84`, `#99`):**
+  - Resolved CLAP/AUv2/VST3 hosting FFI lifetime/alignment crashes, transport
+    flags, and off-main-thread native plugin UI destruction via `Drop for
+    StudioApp`.
+  - Eliminated watcher/AI/project-switch generation races, dirty-edit reload
+    clobbering, low-rate WAV import panics, and stale-highlight code-view
+    panics.
+  - Fixed offline plugin `Freeze` tempo-map evaluation, crossing sustain notes,
+    upstream plugin chains, inline PCM budget validation, `ShiftAtSeconds`
+    tempo mapping, zero-orphan `.pcm` transaction commits, and muted audio-clip
+    silencing in stem exports.
+- **CLI & Importers (`#89`, `#90`, `#98`):**
+  - Fixed `maac watch` >4 MiB rebuild loops, failed-import watching, flag
+    validation, and SIGINT/settle handling.
+  - Hardened SF2/SFZ parsing against malformed bag indices, path traversal,
+    global-zone inheritance bugs, pitch decimation corruption, and non-atomic
+    writes.
+  - Fixed `import-midi` / `export-midi`, `sync-imports` `/` root handling,
+    `export-sfx` filename collisions and imported-module seeds, and OGG `NaN`
+    quality validation.
+- **WebAssembly Playground & Arcade (`#91`):**
+  - Added checked 32-bit sample-index arithmetic, browser-safe 180s WASM
+    `PlanLimits`, pre-render buffer release (`maac_clear_result`), automatic
+    WASM trap recovery in `worker.js`, comment-safe SF2 header rewriting with
+    kit exclusion and line remapping, Safari/iOS AudioContext gesture resume,
+    and hardened Web MIDI / WAM2 cancellation and loop-boundary note-off
+    clamping.
+
+### Performance
+
+- **Core DSP & Parallel Rendering (`#92`, `#93`):**
+  - Added bit-identical SIMD/SoA layouts and coefficient caching across
+    `Bow`, `Modal`, `Reverb`, `EQ`, `Compressor`, `Limiter`, and `Interpolator`.
+  - Parallelized heavy polyphonic instrument voices (`synth.bow/1`,
+    `synth.modal/1`) and eliminated redundant `DspEngine` builds during session
+    startup/edits.
+- **CLI & Media Pipelines (`#100`):**
+  - Added `--disk-media` bounded private disk snapshots, `Rc` pattern sharing,
+    zero-allocation `Dither`, lower-RAM planar OGG encoding, `maac watch`
+    stat-stamp caching, and single-prefix SFX variation rendering.
+- **DAW Plugins & Workbench (`#96`):**
+  - Eliminated 25 Hz UI snapshot clones, enabled in-place mute/solo updates
+    without rebuilding `Playback`, batched `MaaC Listen` `StreamingMixMeter` /
+    LRA histogram / `ListenIpcCache` updates, and switched score loading to
+    single-parse extraction.
+- **`MaaC Studio` (`#94`, `#95`):**
+  - Fixed audio-callback resampling lock storms and VST3 polling storms, cached
+    timeline geometry and coalesced live-code blocks, and added adaptive idle
+    ticking.
+  - Parsed entry `.maac` once across all 7 Studio extractors, stripped
+    clip-only inline PCM from interactive `plan_json` (re-hydrating on demand),
+    added a SHA-256 waveform peak cache and pre-stripped `PreviewSkeleton`,
+    shared `Arc<SourceBundle>`, and replaced blocking `std::thread::join` /
+    sync `rfd` calls with non-blocking async oneshots and `AsyncFileDialog`.
+- **WebAssembly & SF2 (`#97`):**
+  - Switched `Sf2File` to zero-copy `smpl` borrowing with a `phdr`-only preset
+    listing fast path, reduced release WASM bundle size by ~20% via
+    `opt-level = "s"` + `WebAssembly.instantiateStreaming`, added batched
+    `maac_render_sfx_bank` / `sfx_bank` launch rendering, 4-byte-aligned PCM
+    packing, `Rc<Vec<f64>>` cache sharing, worker-cached SF2 uploads, and 60
+    fps canvas/HUD reflow fixes.
+
 ## [0.14.0] — 2026-12-19
 
 Minor release introducing the **zero-install WebAssembly Browser Playground &
