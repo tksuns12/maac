@@ -501,7 +501,8 @@ pub fn compile_score_from_bundle(
     // Derive effective BPM from the actual compiled plan so rounding or fallback
     // (e.g., when no editable tempo object exists in the entry file) never
     // desynchronizes audio preview framing from the rendered plan.
-    let effective_bpm = eval_tempo_at_q(&plan, score_start_q);
+    let raw_tempo_points = extract_raw_tempo_points(&plan);
+    let effective_bpm = eval_tempo_at_q(&raw_tempo_points, score_start_q);
     let authored_bpm = authored_bpm_parsed.unwrap_or(if host_bpm_override.is_none() {
         effective_bpm
     } else {

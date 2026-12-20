@@ -600,7 +600,7 @@ impl MidiOutScheduler {
             }
         }
 
-        let chased_ks = if jumped && ks_i > 0 && tl.chase_ks_mask != 0 {
+        let mut chased_ks = if jumped && ks_i > 0 && tl.chase_ks_mask != 0 {
             chase_keyswitches_before(
                 &tl.keyswitches,
                 ks_i,
