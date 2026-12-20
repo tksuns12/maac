@@ -2740,7 +2740,8 @@ fn sf2_render_override_to_cache(
         .map_err(|msg| simple_error("E_SF2", msg))?;
     let emitted = build_sf2_inline_bundle(inst, Some("ext_sf2"));
 
-    let allowed_controls = emitted_instrument_controls(&emitted.lib_source, &emitted.instrument_name);
+    let allowed_controls =
+        emitted_instrument_controls(&emitted.lib_source, &emitted.instrument_name);
     let (patched_source, _chosen_node, patch_map) = rewrite_source_with_sf2_override(
         source,
         target_node,

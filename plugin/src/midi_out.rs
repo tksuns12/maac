@@ -2168,8 +2168,14 @@ mod tests {
                 |q| if q <= seek_q + 1e-6 { 0 } else { 1 },
             );
             let (ref_mask, ref_vals) = naive_chase_cc(&tl.controls, ctrl_i, seek_q);
-            assert_eq!(fast_mask, ref_mask, "CC chase mask mismatch at seek_q={seek_q}");
-            assert_eq!(fast_vals, ref_vals, "CC chase vals mismatch at seek_q={seek_q}");
+            assert_eq!(
+                fast_mask, ref_mask,
+                "CC chase mask mismatch at seek_q={seek_q}"
+            );
+            assert_eq!(
+                fast_vals, ref_vals,
+                "CC chase vals mismatch at seek_q={seek_q}"
+            );
 
             let (fast_ks, _) = chase_keyswitches_before(
                 &tl.keyswitches,
