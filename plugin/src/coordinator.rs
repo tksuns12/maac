@@ -1669,23 +1669,14 @@ impl WorkerState {
             return;
         }
 
-        let analysis = summarize_analysis_for_prompt(&score);
         let guard = if self.session_state.protect_melody_on_ai {
-            self.session_state
-                .protected_melody
-                .as_ref()
-                .map(|(n, p)| (n.as_str(), p.as_str()))
+            self.session_state.protected_melody.clone()
         } else {
             None
         };
-        let prompt = build_plugin_agent_prompt(
-            &score,
-            &instruction,
-            guard,
-            self.metrics.host_bpm(),
-            analysis.as_deref(),
-        );
+        let host_bpm = self.metrics.host_bpm();
         let project_root = score.project_root.clone();
+        let score_title = score.title.clone();
         let tx = self.ai_tx.clone();
         let cancel = Arc::clone(&self.ai_cancel);
         if let Some(handle) = self.ai_worker.take() {
@@ -1693,18 +1684,31 @@ impl WorkerState {
         }
         self.ai_running = true;
         self.status_badge = "AI...".into();
-        self.status_message = format!("Running {} on {}...", agent.kind.label(), score.title);
+        self.status_message = format!("Running {} on {}...", agent.kind.label(), score_title);
 
         match std::thread::Builder::new()
             .name("maac-arranger-ai".into())
             .spawn(move || {
-                let result = run_cli_agent_prompt_cancellable(
-                    &agent,
-                    &project_root,
-                    &prompt,
-                    DEFAULT_CLI_AGENT_TIMEOUT,
-                    Some(cancel.as_ref()),
-                );
+                let result = if cancel.load(Ordering::Relaxed) {
+                    Err(format!("{} cancelled before launch", agent.kind.label()))
+                } else {
+                    let analysis = summarize_analysis_for_prompt(&score);
+                    let guard_ref = guard.as_ref().map(|(n, p)| (n.as_str(), p.as_str()));
+                    let prompt = build_plugin_agent_prompt(
+                        &score,
+                        &instruction,
+                        guard_ref,
+                        host_bpm,
+                        analysis.as_deref(),
+                    );
+                    run_cli_agent_prompt_cancellable(
+                        &agent,
+                        &project_root,
+                        &prompt,
+                        DEFAULT_CLI_AGENT_TIMEOUT,
+                        Some(cancel.as_ref()),
+                    )
+                };
                 let _ = tx.send(AiFinishedEvent { result });
             }) {
             Ok(handle) => {
