@@ -11,6 +11,8 @@ let instantiatingPromise = null;
 let lastPanicMessage = null;
 let cachedSf2 = null; // { token: string, bytes: Uint8Array }
 let nextSf2TokenId = 1;
+let activeProgressReqId = null;
+let lastProgressPostMs = 0;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
 
@@ -133,6 +135,22 @@ function makeWasmImports() {
           lastPanicMessage = "WASM panic";
         }
       },
+      js_progress(done, total, phase, barCur, barTotal) {
+        if (activeProgressReqId === null) return;
+        const now = performance.now();
+        const isEdge = phase !== 1 || done === 0 || (total > 0 && done >= total);
+        if (!isEdge && now - lastProgressPostMs < 60) return;
+        lastProgressPostMs = now;
+        self.postMessage({
+          id: activeProgressReqId,
+          progress: true,
+          done: done >>> 0,
+          total: total >>> 0,
+          phase: phase >>> 0,
+          barCur: barCur >>> 0,
+          barTotal: barTotal >>> 0,
+        });
+      },
     },
   };
 }
@@ -246,14 +264,21 @@ self.onmessage = async (event) => {
 
     if (type === "render") {
       const t0 = performance.now();
-      const status = callWithUtf8(payload.source, (ptr, len) =>
-        wasm.maac_compile_and_render(
-          ptr,
-          len,
-          payload.loopWrap ? 1 : 0,
-          payload.analyze ? 1 : 0
-        )
-      );
+      let status = 1;
+      activeProgressReqId = payload.reportProgress ? id : null;
+      lastProgressPostMs = 0;
+      try {
+        status = callWithUtf8(payload.source, (ptr, len) =>
+          wasm.maac_compile_and_render(
+            ptr,
+            len,
+            payload.loopWrap ? 1 : 0,
+            payload.analyze ? 1 : 0
+          )
+        );
+      } finally {
+        activeProgressReqId = null;
+      }
       const elapsedMs = Math.round(performance.now() - t0);
       if (status !== 0) {
         self.postMessage({ id, ok: false, error: readResultJson(), elapsedMs });
@@ -542,6 +567,8 @@ self.onmessage = async (event) => {
       let sf2Ptr = 0;
       let nodePtr = 0;
       let status = 1;
+      activeProgressReqId = payload.reportProgress ? id : null;
+      lastProgressPostMs = 0;
       try {
         srcPtr = writeBytes(srcBytes);
         sf2Ptr = writeBytes(sf2Bytes);
@@ -564,6 +591,7 @@ self.onmessage = async (event) => {
         }
         throw err;
       } finally {
+        activeProgressReqId = null;
         safeDealloc(nodePtr, nodeBytes.length);
         safeDealloc(sf2Ptr, sf2Bytes.length);
         safeDealloc(srcPtr, srcBytes.length);

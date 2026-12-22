@@ -596,10 +596,27 @@ pub fn analyze_artifact_with_pcm(
     loop_wrap: bool,
     limits: &PlanLimits,
 ) -> Result<(AnalysisReport, Vec<f64>), AnalyzeError> {
+    analyze_artifact_with_pcm_progress(plan, meter, options, loop_wrap, limits, |_, _| {})
+}
+
+/// Like [`analyze_artifact_with_pcm`], invoking `on_progress(done_frames, total_frames)`
+/// periodically during rendering (at start, every 4096 frames, and upon completion).
+pub fn analyze_artifact_with_pcm_progress<F>(
+    plan: &PlanArtifact,
+    meter: Option<&MeterMap>,
+    options: &AnalyzeOptions,
+    loop_wrap: bool,
+    limits: &PlanLimits,
+    mut on_progress: F,
+) -> Result<(AnalysisReport, Vec<f64>), AnalyzeError>
+where
+    F: FnMut(u64, u64),
+{
     let mut pcm = Vec::new();
     let bytes = plan
         .to_json_with_limits(limits)
         .map_err(AnalyzeError::plan)?;
+    let total_frames = plan.output().total_frames;
     let report = analyze_view(
         plan.view(),
         crate::bundle::sha256_digest(&bytes),
@@ -609,9 +626,26 @@ pub fn analyze_artifact_with_pcm(
         Some((&mut pcm, loop_wrap)),
         limits,
         |ports, taps, span, callback| {
+            let span_total = span.map_or(total_frames, |s| s.end.saturating_sub(s.start));
+            let mut done_frames = 0u64;
+            on_progress(0, span_total);
             crate::dsp::render_ports_artifact_tapped_with_limits(
-                plan, limits, ports, taps, span, callback,
-            )
+                plan,
+                limits,
+                ports,
+                taps,
+                span,
+                &mut |frame: &[Vec<f64>], reductions: &[f64]| {
+                    callback(frame, reductions)?;
+                    done_frames += 1;
+                    if (done_frames & 4095) == 0 {
+                        on_progress(done_frames.min(span_total), span_total);
+                    }
+                    Ok(())
+                },
+            )?;
+            on_progress(span_total, span_total);
+            Ok(())
         },
     )?;
     Ok((report, pcm))
@@ -3648,5 +3682,51 @@ place pl { pattern = &melody; track = &tr; at = 0q; count = 1; }
                 note.cents
             );
         }
+    }
+
+    #[test]
+    fn analyze_artifact_with_pcm_progress_is_monotonic_and_bit_identical() {
+        let src = include_str!("../../examples/hello.maac");
+        let bundle = crate::SourceBundle::new("hello.maac", src);
+        let limits = PlanLimits::default();
+        let plan = crate::compile_bundle_artifact_with_limits(&bundle, &limits).unwrap();
+        let meter = crate::syntax::parse(src)
+            .ok()
+            .and_then(|doc| meter_of(&doc));
+        let opts = AnalyzeOptions {
+            sections: SectionMode::Auto,
+            ..AnalyzeOptions::default()
+        };
+
+        let (base_report, base_pcm) =
+            analyze_artifact_with_pcm(&plan, meter.as_ref(), &opts, true, &limits).unwrap();
+
+        let mut events: Vec<(u64, u64)> = Vec::new();
+        let (prog_report, prog_pcm) = analyze_artifact_with_pcm_progress(
+            &plan,
+            meter.as_ref(),
+            &opts,
+            true,
+            &limits,
+            |done, total| events.push((done, total)),
+        )
+        .unwrap();
+
+        let total = plan.output().total_frames;
+        assert!(events.len() >= 3, "expected multiple progress updates");
+        assert_eq!(events.first().copied(), Some((0, total)));
+        assert_eq!(events.last().copied(), Some((total, total)));
+        for pair in events.windows(2) {
+            assert!(pair[0].0 <= pair[1].0, "progress went backwards: {pair:?}");
+            assert_eq!(pair[0].1, total);
+        }
+        assert_eq!(base_pcm.len(), prog_pcm.len());
+        for (a, b) in base_pcm.iter().zip(prog_pcm.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert_eq!(
+            serde_json::to_value(&base_report).unwrap(),
+            serde_json::to_value(&prog_report).unwrap()
+        );
     }
 }

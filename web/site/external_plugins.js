@@ -98,20 +98,26 @@
       return { fileName: file.name, sizeKB: Math.round(byteLength / 1024), presets: res.presets };
     }
 
-    async applySf2Override({ bank, program, targetNode, presetName, source, loopWrap, ...extra }) {
+    async applySf2Override({ bank, program, targetNode, presetName, source, loopWrap, onProgress, reportProgress, ...extra }) {
       if (!this.sf2Token) throw new Error("Load a local .sf2 SoundFont file first");
       const snapSource = source !== undefined ? source : this.getSource();
       if (!snapSource || !snapSource.trim()) throw new Error("No active .maac score to render");
       const snapLoopWrap = loopWrap !== undefined ? Boolean(loopWrap) : Boolean(this.getLoopWrap());
-      const res = await this.workerCall("sf2_render_override", {
-        source: snapSource,
-        sf2Token: this.sf2Token,
-        bank: Number(bank) || 0,
-        program: Number(program) || 0,
-        targetNode: targetNode || "",
-        loopWrap: snapLoopWrap,
-        analyze: Boolean(this.getAnalyze()),
-      });
+      const res = await this.workerCall(
+        "sf2_render_override",
+        {
+          source: snapSource,
+          sf2Token: this.sf2Token,
+          bank: Number(bank) || 0,
+          program: Number(program) || 0,
+          targetNode: targetNode || "",
+          loopWrap: snapLoopWrap,
+          analyze: Boolean(this.getAnalyze()),
+          reportProgress: Boolean(reportProgress || onProgress),
+        },
+        [],
+        onProgress
+      );
       const label = `${this.sf2FileName} · ${presetName || `B${bank}:P${program}`} → ${targetNode || "auto"}`;
       const accepted = this.onSf2Rendered(res.meta, res.pcm, {
         ...extra,

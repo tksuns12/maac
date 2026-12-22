@@ -43,6 +43,18 @@
     </div>
   </header>
 
+  <!-- Sticky Mobile Quick-Play Bar (visible on <= 920px viewports) -->
+  <div class="mobile-play-bar" id="mobilePlayBar" aria-label="Quick Audio Transport">
+    <div class="mobile-play-row">
+      <button id="mobileRenderPlayBtn" class="primary" disabled>▶ Render &amp; Play</button>
+      <button id="mobileStopBtn" class="danger" disabled>■ Stop</button>
+      <span class="pill" id="mobileStatusPill">Idle</span>
+    </div>
+    <div class="mobile-progress-track hidden" id="mobileProgressTrack">
+      <div class="mobile-progress-fill" id="mobileProgressFill"></div>
+    </div>
+  </div>
+
   <main class="workspace">
     <!-- Left Pane: Score Editor -->
     <section class="pane editor-pane" aria-label="MaaC Score Editor">
@@ -52,13 +64,21 @@
 
       <div class="tpl-desc">
         <span id="templateDesc">Loading embedded MaaC templates…</span>
-        <button id="seasonalDiffBtn" class="seasonal hidden" title="Toggle additive holiday chimes &amp; sleigh bells over the exact same harmony timeline">
-          + Add Sleigh Bells
-        </button>
+        <div class="tpl-desc-actions">
+          <button id="diffToggleBtn" class="diff-toggle hidden" title="Inspect line-by-line diff against the base score">
+            Show Diff
+          </button>
+          <button id="seasonalDiffBtn" class="seasonal hidden" title="Toggle additive holiday chimes &amp; sleigh bells over the exact same harmony timeline">
+            + Add Sleigh Bells
+          </button>
+        </div>
       </div>
 
       <div class="editor-toolbar">
         <div class="toolbar-left">
+          <button id="starterBtn" class="starter-btn" title="Load the minimal 30-line Piano Starter template to write your own score from scratch">
+            Start Here (30L)
+          </button>
           <button id="importMidiBtn" title="Convert a Standard MIDI File (.mid) into editable .maac source">
             Import .mid
           </button>
@@ -85,14 +105,46 @@
         ></textarea>
       </div>
 
+      <div class="diff-pane hidden" id="diffViewPane" aria-label="Score Diff View">
+        <div class="diff-pane-header">
+          <div class="diff-pane-meta">
+            <span class="pill ok" id="diffSummaryPill">Diff vs Base</span>
+            <label class="diff-ctx-toggle">
+              <input type="checkbox" id="diffChangesOnlyToggle" checked />
+              Changes + context
+            </label>
+          </div>
+          <button id="diffBackToEditBtn" class="diff-edit-btn">← Edit Source</button>
+        </div>
+        <div class="diff-pane-body" id="diffViewBody"></div>
+      </div>
+
       <div class="error-banner" id="errorBanner" role="alert">
         <span id="errorText"></span>
-        <button id="errorJumpBtn" class="error-jump hidden">Go to line</button>
+        <div class="error-actions">
+          <button id="errorJumpBtn" class="error-jump hidden">Go to line</button>
+          <a
+            class="btn-link error-docs"
+            id="errorDocsLink"
+            href="https://github.com/tksuns12/maac/blob/main/docs/reference.md"
+            target="_blank"
+            rel="noopener"
+            title="Open MaaC language syntax &amp; production rules reference"
+          >Syntax Cheatsheet ↗</a>
+        </div>
       </div>
 
       <div class="editor-footer">
         <span>Tip: Edit any note, chord, or BPM, then press <strong>Cmd/Ctrl + Enter</strong></span>
-        <span>Drop a <code>.mid</code> file anywhere in the editor to import</span>
+        <span>
+          Drop a <code>.mid</code> file to import ·
+          <a
+            class="footer-link"
+            href="https://github.com/tksuns12/maac/blob/main/docs/reference.md"
+            target="_blank"
+            rel="noopener"
+          >Syntax Reference ↗</a>
+        </span>
       </div>
     </section>
 
@@ -124,6 +176,16 @@
           </label>
         </div>
 
+        <div class="render-progress hidden" id="renderProgressWrap" aria-live="polite">
+          <div class="render-progress-head">
+            <span id="renderProgressLabel">Compiling…</span>
+            <span id="renderProgressPct">0%</span>
+          </div>
+          <div class="render-progress-track">
+            <div class="render-progress-fill" id="renderProgressFill"></div>
+          </div>
+        </div>
+
         <div class="waveform-box" id="waveformBox" title="Click anywhere to seek">
           <canvas id="waveformCanvas"></canvas>
           <div class="waveform-empty" id="waveformEmpty">
@@ -150,6 +212,9 @@
           <button id="dlMidiBtn" disabled title="Download Format 1 Standard MIDI File (.mid)">
             ↓ .mid
           </button>
+        </div>
+        <div class="export-stale-hint hidden" id="exportStaleHint">
+          Fix the compile error and click Render &amp; Play to re-enable exports.
         </div>
       </div>
 
@@ -240,6 +305,7 @@
           <span class="card-title">maac analyze Telemetry</span>
           <span class="pill" id="findingsCountPill">—</span>
         </div>
+        <div class="stale-notice hidden" id="staleAnalysisNotice"></div>
 
         <div class="kpi-grid">
           <div class="kpi">

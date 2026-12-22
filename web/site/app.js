@@ -5,9 +5,16 @@
 
   const el = {
     versionPill: $("versionPill"),
+    mobileRenderPlayBtn: $("mobileRenderPlayBtn"),
+    mobileStopBtn: $("mobileStopBtn"),
+    mobileStatusPill: $("mobileStatusPill"),
+    mobileProgressTrack: $("mobileProgressTrack"),
+    mobileProgressFill: $("mobileProgressFill"),
     templateStrip: $("templateStrip"),
     templateDesc: $("templateDesc"),
+    diffToggleBtn: $("diffToggleBtn"),
     seasonalDiffBtn: $("seasonalDiffBtn"),
+    starterBtn: $("starterBtn"),
     importMidiBtn: $("importMidiBtn"),
     midiFileInput: $("midiFileInput"),
     copySourceBtn: $("copySourceBtn"),
@@ -17,15 +24,25 @@
     editorDropZone: $("editorDropZone"),
     lineGutter: $("lineGutter"),
     codeEditor: $("codeEditor"),
+    diffViewPane: $("diffViewPane"),
+    diffSummaryPill: $("diffSummaryPill"),
+    diffChangesOnlyToggle: $("diffChangesOnlyToggle"),
+    diffBackToEditBtn: $("diffBackToEditBtn"),
+    diffViewBody: $("diffViewBody"),
     errorBanner: $("errorBanner"),
     errorText: $("errorText"),
     errorJumpBtn: $("errorJumpBtn"),
+    errorDocsLink: $("errorDocsLink"),
     renderPlayBtn: $("renderPlayBtn"),
     stopBtn: $("stopBtn"),
     loopWrapToggle: $("loopWrapToggle"),
     loopPlayToggle: $("loopPlayToggle"),
     analyzeToggle: $("analyzeToggle"),
     renderTimingPill: $("renderTimingPill"),
+    renderProgressWrap: $("renderProgressWrap"),
+    renderProgressLabel: $("renderProgressLabel"),
+    renderProgressPct: $("renderProgressPct"),
+    renderProgressFill: $("renderProgressFill"),
     waveformBox: $("waveformBox"),
     waveformCanvas: $("waveformCanvas"),
     waveformEmpty: $("waveformEmpty"),
@@ -35,11 +52,14 @@
     dlWav16Btn: $("dlWav16Btn"),
     dlWav32Btn: $("dlWav32Btn"),
     dlMidiBtn: $("dlMidiBtn"),
+    exportStaleHint: $("exportStaleHint"),
     sfxCard: $("sfxCard"),
     sfxTrimToggle: $("sfxTrimToggle"),
     sfxJitterToggle: $("sfxJitterToggle"),
     sfxVarSelect: $("sfxVarSelect"),
     sfxGrid: $("sfxGrid"),
+    analysisCard: $("analysisCard"),
+    staleAnalysisNotice: $("staleAnalysisNotice"),
     findingsCountPill: $("findingsCountPill"),
     kpiLufs: $("kpiLufs"),
     kpiPeak: $("kpiPeak"),
@@ -78,11 +98,19 @@
     "cyber-synth": "Cyber Synth",
     "epic-orchestra": "Grand Orchestra",
     "sfx-pack": "SFX Pack",
-    hello: "Piano Starter",
+    hello: "Start Here · Piano",
     "game-bgm": "16-Bar Orch.",
     christmas: "16-Bar Xmas",
     "game-stems": "Game Stems",
   };
+
+  const DIFF_BASE_PAIRS = {
+    "town-holiday": { baseId: "town-loop", label: "Town Loop" },
+    christmas: { baseId: "game-bgm", label: "16-Bar Orch." },
+  };
+
+  const DOCS_REFERENCE_URL = "https://github.com/tksuns12/maac/blob/main/docs/reference.md";
+  const DOCS_PRODUCTION_URL = "https://github.com/tksuns12/maac/blob/main/docs/production.md";
 
   const BAND_LABELS = ["31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
 
@@ -94,6 +122,12 @@
   let activeTemplateId = "game-bgm";
   let lastRenderedSource = null;
   let lastRenderedLoopWrap = null;
+  let lastRenderedLabel = null;
+  let lastCompileFailed = false;
+  let lastScoreStatsText = "—";
+  let lastFindingsPillText = "—";
+  let lastFindingsPillClass = "pill";
+  let diffViewOpen = false;
   let lastMeta = null;
   let lastPeaks = null;
   let lastErrorLine = null;
@@ -103,6 +137,11 @@
   let renderGen = 0;
   let playbackGen = 0;
   let importGen = 0;
+
+  // Live render progress state
+  let progressTimer = null;
+  let progressStartMs = 0;
+  let progressState = null;
 
   // Web Audio state
   let audioCtx = null;
@@ -128,14 +167,14 @@
     }
   }
 
-  function workerCall(type, payload = {}, transfer = []) {
+  function workerCall(type, payload = {}, transfer = [], onProgress = null) {
     return new Promise((resolve, reject) => {
       if (!worker) {
         reject({ ok: false, code: "E_WORKER", message: "WASM worker is not initialized" });
         return;
       }
       const id = nextReqId++;
-      pending.set(id, { resolve, reject });
+      pending.set(id, { resolve, reject, onProgress });
       try {
         worker.postMessage({ id, type, payload }, transfer);
       } catch (err) {
@@ -143,6 +182,120 @@
         reject({ ok: false, code: "E_WORKER", message: err && err.message ? err.message : String(err) });
       }
     });
+  }
+
+  function setStatusPill(text, cls = "pill") {
+    el.renderTimingPill.textContent = text;
+    el.renderTimingPill.className = cls;
+    if (el.mobileStatusPill) {
+      el.mobileStatusPill.textContent = text;
+      el.mobileStatusPill.className = cls;
+    }
+  }
+
+  function syncMobileTransport() {
+    if (el.mobileRenderPlayBtn) {
+      el.mobileRenderPlayBtn.disabled = el.renderPlayBtn.disabled;
+      el.mobileRenderPlayBtn.textContent = el.renderPlayBtn.textContent;
+    }
+    if (el.mobileStopBtn) {
+      el.mobileStopBtn.disabled = el.stopBtn.disabled;
+    }
+  }
+
+  function renderProgressFrame() {
+    if (!progressState) return;
+    const elapsedSec = ((performance.now() - progressStartMs) / 1000).toFixed(1);
+    const { phase, done, total, barCur, barTotal } = progressState;
+    let label = `${progressState.fallbackLabel || "Rendering…"} · ${elapsedSec}s`;
+    let shortLabel = `${elapsedSec}s`;
+    let pctText = "…";
+    let pctVal = 0;
+    let indeterminate = false;
+
+    if (phase === 0) {
+      indeterminate = true;
+      label = `Compiling score… · ${elapsedSec}s`;
+      shortLabel = `Compiling · ${elapsedSec}s`;
+      pctText = "…";
+    } else if (phase === 2) {
+      pctVal = 99;
+      pctText = "99%";
+      label = `Analyzing & finalizing… · ${elapsedSec}s`;
+      shortLabel = `Analyzing · ${elapsedSec}s`;
+    } else {
+      pctVal = total > 0 ? Math.min(99, Math.max(0, Math.round((done / total) * 100))) : 0;
+      pctText = `${pctVal}%`;
+      if (barTotal > 0 && barCur > 0 && barCur <= barTotal) {
+        label = `Rendering bar ${barCur}/${barTotal} · ${elapsedSec}s`;
+        shortLabel = `Bar ${barCur}/${barTotal} · ${pctVal}%`;
+      } else if (barTotal > 0 && barCur > barTotal) {
+        label = `Rendering reverb tail · ${elapsedSec}s`;
+        shortLabel = `Tail · ${pctVal}%`;
+      } else {
+        label = `Rendering audio · ${elapsedSec}s`;
+        shortLabel = `Render ${pctVal}%`;
+      }
+    }
+
+    if (el.renderProgressLabel) el.renderProgressLabel.textContent = label;
+    if (el.renderProgressPct) el.renderProgressPct.textContent = pctText;
+    if (el.renderProgressFill) {
+      el.renderProgressFill.classList.toggle("indeterminate", indeterminate);
+      if (!indeterminate) el.renderProgressFill.style.width = `${pctVal}%`;
+    }
+    if (el.mobileProgressFill) {
+      el.mobileProgressFill.classList.toggle("indeterminate", indeterminate);
+      if (!indeterminate) el.mobileProgressFill.style.width = `${pctVal}%`;
+    }
+    setStatusPill(shortLabel, "pill warn");
+    el.renderPlayBtn.textContent = shortLabel;
+    syncMobileTransport();
+  }
+
+  function startProgressTracking(fallbackLabel = "Rendering…") {
+    stopProgressTracking();
+    progressStartMs = performance.now();
+    progressState = {
+      phase: 0,
+      done: 0,
+      total: 1,
+      barCur: 0,
+      barTotal: 0,
+      fallbackLabel,
+    };
+    if (el.renderProgressWrap) el.renderProgressWrap.classList.remove("hidden");
+    if (el.mobileProgressTrack) el.mobileProgressTrack.classList.remove("hidden");
+    renderProgressFrame();
+    progressTimer = setInterval(renderProgressFrame, 150);
+  }
+
+  function handleProgressEvent(ev) {
+    if (!progressState) return;
+    progressState.phase = ev.phase;
+    progressState.done = ev.done;
+    progressState.total = ev.total;
+    progressState.barCur = ev.barCur || 0;
+    progressState.barTotal = ev.barTotal || 0;
+    renderProgressFrame();
+  }
+
+  function stopProgressTracking() {
+    if (progressTimer) {
+      clearInterval(progressTimer);
+      progressTimer = null;
+    }
+    progressState = null;
+    if (el.renderProgressWrap) el.renderProgressWrap.classList.add("hidden");
+    if (el.mobileProgressTrack) el.mobileProgressTrack.classList.add("hidden");
+    if (el.renderProgressFill) {
+      el.renderProgressFill.classList.remove("indeterminate");
+      el.renderProgressFill.style.width = "0%";
+    }
+    if (el.mobileProgressFill) {
+      el.mobileProgressFill.classList.remove("indeterminate");
+      el.mobileProgressFill.style.width = "0%";
+    }
   }
 
   function formatTime(sec) {
@@ -178,11 +331,83 @@
     el.cursorPill.textContent = `Ln ${parts.length}, Col ${parts[parts.length - 1].length + 1}`;
   }
 
+  function syncRenderFreshnessUI() {
+    const hasRendered = lastMeta !== null;
+    const dirty =
+      lastRenderedSource !== el.codeEditor.value ||
+      lastRenderedLoopWrap !== el.loopWrapToggle.checked;
+    const exportsDisabled = busy || !worker || lastCompileFailed;
+
+    el.dlOggBtn.disabled = exportsDisabled;
+    el.dlWav16Btn.disabled = exportsDisabled;
+    el.dlWav32Btn.disabled = exportsDisabled;
+    el.dlMidiBtn.disabled = exportsDisabled;
+    if (el.exportStaleHint) {
+      el.exportStaleHint.classList.toggle("hidden", !lastCompileFailed);
+    }
+
+    const fromLabel = lastRenderedLabel ? ` (${lastRenderedLabel})` : "";
+    const isErrorStale = lastCompileFailed && hasRendered;
+    const isEditOutdated = !lastCompileFailed && hasRendered && dirty;
+
+    if (el.analysisCard) {
+      el.analysisCard.classList.toggle("is-stale", isErrorStale);
+      el.analysisCard.classList.toggle("is-outdated", isEditOutdated);
+    }
+    if (el.waveformBox) {
+      el.waveformBox.classList.toggle("is-stale", isErrorStale);
+    }
+    if (el.sfxCard) {
+      el.sfxCard.classList.toggle("is-stale", isErrorStale);
+      el.sfxCard.querySelectorAll("button").forEach((btn) => {
+        btn.disabled = isErrorStale;
+      });
+    }
+    if (el.scoreStatsText) {
+      el.scoreStatsText.classList.toggle("is-stale", isErrorStale);
+      el.scoreStatsText.classList.toggle("is-outdated", isEditOutdated);
+      if (isErrorStale) {
+        el.scoreStatsText.textContent = `Stale (last render): ${lastScoreStatsText}`;
+      } else if (isEditOutdated) {
+        el.scoreStatsText.textContent = `Outdated: ${lastScoreStatsText}`;
+      } else {
+        el.scoreStatsText.textContent = lastScoreStatsText;
+      }
+    }
+
+    if (el.staleAnalysisNotice) {
+      if (isErrorStale) {
+        el.staleAnalysisNotice.textContent = `Showing stats from last successful render${fromLabel} — fix the compile error and re-render to update.`;
+        el.staleAnalysisNotice.className = "stale-notice err";
+      } else if (isEditOutdated) {
+        el.staleAnalysisNotice.textContent = `Showing last successful render${fromLabel} — press Render & Play (Cmd/Ctrl + Enter) to analyze current edits.`;
+        el.staleAnalysisNotice.className = "stale-notice warn";
+      } else {
+        el.staleAnalysisNotice.textContent = "";
+        el.staleAnalysisNotice.className = "stale-notice hidden";
+      }
+    }
+
+    if (isErrorStale) {
+      el.findingsCountPill.textContent = "Stale · last render";
+      el.findingsCountPill.className = "pill err";
+    } else if (isEditOutdated) {
+      el.findingsCountPill.textContent = "Outdated · last render";
+      el.findingsCountPill.className = "pill warn";
+    } else {
+      el.findingsCountPill.textContent = lastFindingsPillText;
+      el.findingsCountPill.className = lastFindingsPillClass;
+    }
+  }
+
   function updateDirtyState() {
     const dirty =
       lastRenderedSource !== el.codeEditor.value ||
       lastRenderedLoopWrap !== el.loopWrapToggle.checked;
-    if (lastRenderedSource === null) {
+    if (lastCompileFailed) {
+      el.dirtyPill.textContent = "Compile error";
+      el.dirtyPill.className = "pill err";
+    } else if (lastRenderedSource === null) {
       el.dirtyPill.textContent = "Not rendered";
       el.dirtyPill.className = "pill";
     } else if (dirty) {
@@ -195,15 +420,27 @@
     if (!busy && worker) {
       el.renderPlayBtn.textContent =
         isPlaying && !dirty ? "↻ Restart" : dirty || !currentBuffer ? "▶ Render & Play" : "▶ Play";
+      syncMobileTransport();
     }
+    syncRenderFreshnessUI();
+    updateDiffControls();
   }
 
   function showError(err) {
     lastErrorLine = err && err.line ? err.line : null;
     const loc = err && err.line ? ` (line ${err.line}${err.col ? ":" + err.col : ""})` : "";
-    el.errorText.textContent = `${err.code || "ERROR"}${loc}: ${err.message || String(err)}`;
+    const msg = err && err.message ? err.message : String(err);
+    const code = (err && err.code) || "ERROR";
+    el.errorText.textContent = `${code}${loc}: ${msg}`;
     el.errorBanner.classList.add("visible");
     el.errorJumpBtn.classList.toggle("hidden", !lastErrorLine);
+    if (el.errorDocsLink) {
+      const isProdRule =
+        /^E_(PROD|CAPABILITY)/i.test(code) ||
+        /\b(production|limiter|true peak|lufs|profile|capability)\b/i.test(msg);
+      el.errorDocsLink.href = isProdRule ? DOCS_PRODUCTION_URL : DOCS_REFERENCE_URL;
+      el.errorDocsLink.textContent = isProdRule ? "Production Rules ↗" : "Syntax Cheatsheet ↗";
+    }
   }
 
   function clearError() {
@@ -212,6 +449,7 @@
   }
 
   function jumpToLine(lineNum) {
+    if (diffViewOpen) setDiffViewOpen(false);
     const lines = el.codeEditor.value.split("\n");
     const target = Math.max(1, Math.min(lineNum, lines.length));
     let offset = 0;
@@ -227,10 +465,6 @@
   function setBusy(flag, label) {
     busy = flag;
     el.renderPlayBtn.disabled = flag || !worker;
-    el.dlOggBtn.disabled = flag || !worker;
-    el.dlWav16Btn.disabled = flag || !worker;
-    el.dlWav32Btn.disabled = flag || !worker;
-    el.dlMidiBtn.disabled = flag || !worker;
     if (el.sf2PickBtn) el.sf2PickBtn.disabled = flag || !worker;
     if (el.sf2ApplyBtn) el.sf2ApplyBtn.disabled = flag || !worker || !extPlugins || !extPlugins.sf2Bytes;
     if (el.sf2ClearBtn) el.sf2ClearBtn.disabled = flag || !worker;
@@ -238,10 +472,276 @@
     if (el.wamLoadBtn) el.wamLoadBtn.disabled = flag || !worker;
     if (flag) {
       el.renderPlayBtn.textContent = label || "Rendering…";
-      el.renderTimingPill.textContent = label || "Working…";
-      el.renderTimingPill.className = "pill warn";
+      setStatusPill(label || "Working…", "pill warn");
+      syncMobileTransport();
+      syncRenderFreshnessUI();
     } else {
       updateDirtyState();
+      syncMobileTransport();
+    }
+  }
+
+  // --- Line-by-line Score Diff (Holiday Diff & user edits vs base template) ---
+  let cachedDiffKey = null;
+  let cachedDiffResult = null;
+
+  function computeLineDiff(baseText, currText, ignoreAlignSpace = false) {
+    const cacheKey = `${ignoreAlignSpace ? "1" : "0"}:${baseText.length}:${currText.length}`;
+    if (
+      cachedDiffKey === cacheKey &&
+      cachedDiffResult &&
+      cachedDiffResult.baseText === baseText &&
+      cachedDiffResult.currText === currText
+    ) {
+      return cachedDiffResult.result;
+    }
+
+    const a = baseText.replace(/\r\n/g, "\n").split("\n");
+    const b = currText.replace(/\r\n/g, "\n").split("\n");
+    const norm = (s) => s.trim().replace(/[ \t]+/g, " ");
+    const ka = ignoreAlignSpace ? a.map(norm) : a;
+    const kb = ignoreAlignSpace ? b.map(norm) : b;
+
+    let prefix = 0;
+    const minLen = Math.min(a.length, b.length);
+    while (prefix < minLen && ka[prefix] === kb[prefix]) prefix++;
+
+    let suffix = 0;
+    while (
+      suffix < minLen - prefix &&
+      ka[a.length - 1 - suffix] === kb[b.length - 1 - suffix]
+    ) {
+      suffix++;
+    }
+
+    const ops = [];
+    let added = 0;
+    let removed = 0;
+
+    for (let i = 0; i < prefix; i++) {
+      ops.push({ type: "ctx", oldLine: i + 1, newLine: i + 1, text: b[i] });
+    }
+
+    const m = a.length - prefix - suffix;
+    const n = b.length - prefix - suffix;
+
+    if (m === 0) {
+      for (let j = 0; j < n; j++) {
+        ops.push({ type: "add", oldLine: null, newLine: prefix + j + 1, text: b[prefix + j] });
+        added++;
+      }
+    } else if (n === 0) {
+      for (let i = 0; i < m; i++) {
+        ops.push({ type: "del", oldLine: prefix + i + 1, newLine: null, text: a[prefix + i] });
+        removed++;
+      }
+    } else if (m * n <= 2000000) {
+      // Pre-normalized LCS DP over the changed middle span (< 5 ms for 16-bar orchestral scores)
+      const stride = n + 1;
+      const dp = new Uint32Array((m + 1) * stride);
+      for (let i = m - 1; i >= 0; i--) {
+        const row = i * stride;
+        const nextRow = (i + 1) * stride;
+        const ai = ka[prefix + i];
+        for (let j = n - 1; j >= 0; j--) {
+          if (ai === kb[prefix + j]) {
+            dp[row + j] = dp[nextRow + j + 1] + 1;
+          } else {
+            const down = dp[nextRow + j];
+            const right = dp[row + j + 1];
+            dp[row + j] = down >= right ? down : right;
+          }
+        }
+      }
+      let i = 0;
+      let j = 0;
+      while (i < m && j < n) {
+        if (ka[prefix + i] === kb[prefix + j]) {
+          ops.push({
+            type: "ctx",
+            oldLine: prefix + i + 1,
+            newLine: prefix + j + 1,
+            text: b[prefix + j],
+          });
+          i++;
+          j++;
+        } else if (dp[(i + 1) * stride + j] >= dp[i * stride + j + 1]) {
+          ops.push({ type: "del", oldLine: prefix + i + 1, newLine: null, text: a[prefix + i] });
+          removed++;
+          i++;
+        } else {
+          ops.push({ type: "add", oldLine: null, newLine: prefix + j + 1, text: b[prefix + j] });
+          added++;
+          j++;
+        }
+      }
+      while (i < m) {
+        ops.push({ type: "del", oldLine: prefix + i + 1, newLine: null, text: a[prefix + i] });
+        removed++;
+        i++;
+      }
+      while (j < n) {
+        ops.push({ type: "add", oldLine: null, newLine: prefix + j + 1, text: b[prefix + j] });
+        added++;
+        j++;
+      }
+    } else {
+      // Safe fallback for very large files (> 2M DP cells)
+      for (let i = 0; i < m; i++) {
+        ops.push({ type: "del", oldLine: prefix + i + 1, newLine: null, text: a[prefix + i] });
+        removed++;
+      }
+      for (let j = 0; j < n; j++) {
+        ops.push({ type: "add", oldLine: null, newLine: prefix + j + 1, text: b[prefix + j] });
+        added++;
+      }
+    }
+
+    for (let k = 0; k < suffix; k++) {
+      const oi = a.length - suffix + k;
+      const ni = b.length - suffix + k;
+      ops.push({ type: "ctx", oldLine: oi + 1, newLine: ni + 1, text: b[ni] });
+    }
+
+    const result = { ops, added, removed };
+    cachedDiffKey = cacheKey;
+    cachedDiffResult = { baseText, currText, result };
+    return result;
+  }
+
+  function getDiffContext() {
+    const pair = DIFF_BASE_PAIRS[activeTemplateId];
+    if (pair) {
+      const baseTpl = templates.find((t) => t.id === pair.baseId);
+      if (baseTpl) {
+        return {
+          baseSource: baseTpl.source,
+          baseLabel: pair.label,
+          isSeasonalPair: true,
+        };
+      }
+    }
+    const activeTpl = templates.find((t) => t.id === activeTemplateId);
+    if (activeTpl && el.codeEditor.value !== activeTpl.source) {
+      return {
+        baseSource: activeTpl.source,
+        baseLabel: TEMPLATE_SHORT_LABELS[activeTpl.id] || activeTpl.id,
+        isSeasonalPair: false,
+      };
+    }
+    return null;
+  }
+
+  function renderDiffView(diffCtx, diffData) {
+    if (!el.diffViewBody) return;
+    const { ops, added, removed } = diffData;
+    const summaryParts = [];
+    if (added > 0) summaryParts.push(`+${added}`);
+    if (removed > 0) summaryParts.push(`-${removed}`);
+    const deltaStr = summaryParts.length > 0 ? summaryParts.join(" / ") + " lines" : "identical";
+    if (el.diffSummaryPill) {
+      el.diffSummaryPill.textContent = `Diff vs ${diffCtx.baseLabel} · ${deltaStr}`;
+      el.diffSummaryPill.className = added > 0 || removed > 0 ? "pill ok" : "pill";
+    }
+
+    const changesOnly = Boolean(el.diffChangesOnlyToggle && el.diffChangesOnlyToggle.checked);
+    const CONTEXT = 3;
+    const keep = new Uint8Array(ops.length);
+    if (!changesOnly) {
+      keep.fill(1);
+    } else {
+      for (let i = 0; i < ops.length; i++) {
+        if (ops[i].type !== "ctx") {
+          const lo = Math.max(0, i - CONTEXT);
+          const hi = Math.min(ops.length - 1, i + CONTEXT);
+          for (let k = lo; k <= hi; k++) keep[k] = 1;
+        }
+      }
+    }
+
+    const frag = document.createDocumentFragment();
+    let hiddenCount = 0;
+    let renderedAny = false;
+    const flushHidden = () => {
+      if (hiddenCount > 0) {
+        const sep = document.createElement("div");
+        sep.className = "diff-row hunk";
+        sep.textContent = `@@ … ${hiddenCount} unchanged line${hiddenCount > 1 ? "s" : ""} (shared with ${diffCtx.baseLabel}) … @@`;
+        frag.appendChild(sep);
+        hiddenCount = 0;
+      }
+    };
+
+    for (let i = 0; i < ops.length; i++) {
+      if (!keep[i]) {
+        hiddenCount++;
+        continue;
+      }
+      flushHidden();
+      renderedAny = true;
+      const op = ops[i];
+      const row = document.createElement("div");
+      row.className = `diff-row ${op.type}`;
+      const ln = document.createElement("span");
+      ln.className = "diff-ln";
+      ln.textContent = op.newLine != null ? String(op.newLine) : op.oldLine != null ? String(op.oldLine) : "";
+      const sign = document.createElement("span");
+      sign.className = "diff-sign";
+      sign.textContent = op.type === "add" ? "+" : op.type === "del" ? "-" : " ";
+      const code = document.createElement("span");
+      code.className = "diff-code";
+      code.textContent = op.text;
+      row.appendChild(ln);
+      row.appendChild(sign);
+      row.appendChild(code);
+      frag.appendChild(row);
+    }
+    flushHidden();
+
+    if (!renderedAny) {
+      const empty = document.createElement("div");
+      empty.className = "diff-row hunk";
+      empty.textContent = `No line differences vs ${diffCtx.baseLabel}.`;
+      frag.appendChild(empty);
+    }
+
+    el.diffViewBody.innerHTML = "";
+    el.diffViewBody.appendChild(frag);
+  }
+
+  function setDiffViewOpen(open) {
+    const ctx = open ? getDiffContext() : null;
+    diffViewOpen = Boolean(open && ctx);
+    if (el.editorDropZone) el.editorDropZone.classList.toggle("hidden", diffViewOpen);
+    if (el.diffViewPane) el.diffViewPane.classList.toggle("hidden", !diffViewOpen);
+    if (el.diffToggleBtn) el.diffToggleBtn.classList.toggle("active", diffViewOpen);
+    updateDiffControls();
+  }
+
+  function updateDiffControls() {
+    if (!el.diffToggleBtn) return;
+    const ctx = getDiffContext();
+    if (!ctx) {
+      el.diffToggleBtn.classList.add("hidden");
+      if (diffViewOpen) {
+        diffViewOpen = false;
+        if (el.editorDropZone) el.editorDropZone.classList.remove("hidden");
+        if (el.diffViewPane) el.diffViewPane.classList.add("hidden");
+      }
+      return;
+    }
+    const diffData = computeLineDiff(ctx.baseSource, el.codeEditor.value, ctx.isSeasonalPair);
+    const badge =
+      diffData.removed > 0
+        ? `+${diffData.added} / -${diffData.removed}`
+        : `+${diffData.added}L`;
+    el.diffToggleBtn.classList.remove("hidden");
+    el.diffToggleBtn.classList.toggle("active", diffViewOpen);
+    el.diffToggleBtn.textContent = diffViewOpen
+      ? `← Edit Source (${badge})`
+      : `Show Diff vs ${ctx.baseLabel} (${badge})`;
+    if (diffViewOpen) {
+      renderDiffView(ctx, diffData);
     }
   }
 
@@ -270,6 +770,7 @@
     }
     isPlaying = false;
     el.stopBtn.disabled = true;
+    syncMobileTransport();
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = null;
@@ -310,6 +811,7 @@
     isPlaying = true;
     currentSource = src;
     el.stopBtn.disabled = false;
+    syncMobileTransport();
 
     src.onended = () => {
       if (currentSource === src) {
@@ -577,8 +1079,10 @@
   function renderAnalysisUI(meta) {
     const a = meta.analysis;
     if (!a) {
-      el.findingsCountPill.textContent = "Analyze Off";
-      el.findingsCountPill.className = "pill";
+      lastFindingsPillText = "Analyze Off";
+      lastFindingsPillClass = "pill";
+      el.findingsCountPill.textContent = lastFindingsPillText;
+      el.findingsCountPill.className = lastFindingsPillClass;
       el.kpiLufs.textContent = "—";
       el.kpiPeak.textContent = "—";
       el.kpiCrest.textContent = "—";
@@ -640,16 +1144,20 @@
     // Findings
     el.findingsList.innerHTML = "";
     if (!a.findings || a.findings.length === 0) {
-      el.findingsCountPill.textContent = "0 findings · clean";
-      el.findingsCountPill.className = "pill ok";
+      lastFindingsPillText = "0 findings · clean";
+      lastFindingsPillClass = "pill ok";
+      el.findingsCountPill.textContent = lastFindingsPillText;
+      el.findingsCountPill.className = lastFindingsPillClass;
       const row = document.createElement("div");
       row.className = "finding ok";
       row.textContent = "✓ No mix issues detected (profile maac.analyze.default/10)";
       el.findingsList.appendChild(row);
     } else {
       const hasErr = a.findings.some((f) => f.severity === "error");
-      el.findingsCountPill.textContent = `${a.findings.length} finding${a.findings.length > 1 ? "s" : ""}`;
-      el.findingsCountPill.className = `pill ${hasErr ? "err" : "warn"}`;
+      lastFindingsPillText = `${a.findings.length} finding${a.findings.length > 1 ? "s" : ""}`;
+      lastFindingsPillClass = `pill ${hasErr ? "err" : "warn"}`;
+      el.findingsCountPill.textContent = lastFindingsPillText;
+      el.findingsCountPill.className = lastFindingsPillClass;
       a.findings.slice(0, 8).forEach((f) => {
         const row = document.createElement("div");
         row.className = `finding ${f.severity || "warning"}`;
@@ -803,23 +1311,37 @@
     clearError();
     stopPlayback();
     setBusy(true, analyze ? "Rendering & Analyzing…" : "Rendering…");
+    startProgressTracking(analyze ? "Rendering & Analyzing…" : "Rendering…");
 
     try {
-      const res = await workerCall("render", { source, loopWrap, analyze });
+      const res = await workerCall(
+        "render",
+        { source, loopWrap, analyze, reportProgress: true },
+        [],
+        (ev) => {
+          if (gen === renderGen) handleProgressEvent(ev);
+        }
+      );
       if (gen !== renderGen) return;
+      stopProgressTracking();
+      lastCompileFailed = false;
       sf2OverrideActive = false;
       if (extPlugins) extPlugins.clearSf2Override();
       if (el.sf2ClearBtn) el.sf2ClearBtn.classList.add("hidden");
       lastRenderedSource = source;
       lastRenderedLoopWrap = loopWrap;
+      lastRenderedLabel = TEMPLATE_SHORT_LABELS[activeTemplateId] || activeTemplateId || "Score";
       lastMeta = res.meta;
       currentBuffer = buildAudioBuffer(res.pcm, res.meta.sample_rate_hz, res.meta.channels);
       lastPeaks = computePeaks(res.pcm, res.meta.channels);
 
       el.waveformEmpty.classList.add("hidden");
-      el.renderTimingPill.textContent = `${res.elapsedMs} ms · ${Math.round(res.meta.sample_rate_hz / 1000)} kHz ${res.meta.channels === 2 ? "stereo" : "mono"}`;
-      el.renderTimingPill.className = "pill ok";
-      el.scoreStatsText.textContent = `${res.meta.notes} notes · ${res.meta.hits} hits${res.meta.loop_wrapped ? " · seamless loop" : ""}`;
+      setStatusPill(
+        `${res.elapsedMs} ms · ${Math.round(res.meta.sample_rate_hz / 1000)} kHz ${res.meta.channels === 2 ? "stereo" : "mono"}`,
+        "pill ok"
+      );
+      lastScoreStatsText = `${res.meta.notes} notes · ${res.meta.hits} hits${res.meta.loop_wrapped ? " · seamless loop" : ""}`;
+      el.scoreStatsText.textContent = lastScoreStatsText;
       el.playTimeText.textContent = `00:00.0 / ${formatTime(currentBuffer.duration)}`;
 
       drawWaveform(0);
@@ -832,8 +1354,9 @@
       }
     } catch (err) {
       if (gen !== renderGen) return;
-      el.renderTimingPill.textContent = "Error";
-      el.renderTimingPill.className = "pill err";
+      stopProgressTracking();
+      lastCompileFailed = true;
+      setStatusPill("Error", "pill err");
       showError(err);
       setBusy(false);
     }
@@ -886,12 +1409,11 @@
         triggerDownload(res.bytes, `${stem}.mid`, "audio/midi");
         showToast(`Downloaded ${stem}.mid (${(res.bytes.byteLength / 1024).toFixed(1)} KB)`);
       }
-      el.renderTimingPill.textContent = lastMeta ? `Ready · ${lastMeta.seconds}s` : "Ready";
-      el.renderTimingPill.className = "pill ok";
+      setStatusPill(lastMeta ? `Ready · ${lastMeta.seconds}s` : "Ready", "pill ok");
     } catch (err) {
+      lastCompileFailed = true;
       showError(err);
-      el.renderTimingPill.textContent = "Export Error";
-      el.renderTimingPill.className = "pill err";
+      setStatusPill("Export Error", "pill err");
     } finally {
       setBusy(false);
     }
@@ -905,9 +1427,12 @@
       const text = await file.text();
       if (myImportGen !== importGen) return;
       renderGen++;
+      stopProgressTracking();
       stopPlayback();
       stopExternalStreams();
       resetSf2UiState();
+      lastCompileFailed = false;
+      setDiffViewOpen(false);
       if (busy) setBusy(false);
       el.codeEditor.value = text;
       clearError();
@@ -935,9 +1460,12 @@
       const res = await workerCall("import_midi", { bytes: buf, name: stem }, [buf]);
       if (myImportGen !== importGen) return;
       renderGen++;
+      stopProgressTracking();
       stopPlayback();
       stopExternalStreams();
       resetSf2UiState();
+      lastCompileFailed = false;
+      setDiffViewOpen(false);
       if (busy) setBusy(false);
       el.codeEditor.value = res.source;
       activeTemplateId = stem;
@@ -991,13 +1519,16 @@
     if (autoReset) {
       renderGen++;
       importGen++;
+      stopProgressTracking();
       stopPlayback();
       stopExternalStreams();
+      lastCompileFailed = false;
       if (busy) setBusy(false);
       el.codeEditor.value = tpl.source;
       clearError();
       updateGutter();
       updateCursor();
+      setDiffViewOpen(Boolean(DIFF_BASE_PAIRS[tpl.id]));
       updateDirtyState();
       refreshExternalNodes();
     }
@@ -1086,17 +1617,23 @@
         if (info.gen !== undefined && info.gen !== renderGen) {
           return false;
         }
+        stopProgressTracking();
+        lastCompileFailed = false;
         sf2OverrideActive = true;
         lastRenderedSource = info.source !== undefined ? info.source : el.codeEditor.value;
         lastRenderedLoopWrap =
           info.loopWrap !== undefined ? Boolean(info.loopWrap) : el.loopWrapToggle.checked;
+        lastRenderedLabel = `${info.presetName} (.sf2)`;
         lastMeta = meta;
         currentBuffer = buildAudioBuffer(pcm, meta.sample_rate_hz, meta.channels);
         lastPeaks = computePeaks(pcm, meta.channels);
         el.waveformEmpty.classList.add("hidden");
-        el.renderTimingPill.textContent = `SF2 · ${info.elapsedMs} ms · ${Math.round(meta.sample_rate_hz / 1000)} kHz`;
-        el.renderTimingPill.className = "pill ok";
-        el.scoreStatsText.textContent = `${meta.notes} notes · ${info.presetName} → ${info.targetNode}`;
+        setStatusPill(
+          `SF2 · ${info.elapsedMs} ms · ${Math.round(meta.sample_rate_hz / 1000)} kHz`,
+          "pill ok"
+        );
+        lastScoreStatsText = `${meta.notes} notes · ${info.presetName} → ${info.targetNode}`;
+        el.scoreStatsText.textContent = lastScoreStatsText;
         el.playTimeText.textContent = `00:00.0 / ${formatTime(currentBuffer.duration)}`;
         drawWaveform(0);
         renderAnalysisUI(meta);
@@ -1145,6 +1682,7 @@
       clearError();
       stopPlayback();
       setBusy(true, `Rendering .sf2 (${presetName})…`);
+      startProgressTracking(`Rendering .sf2 (${presetName})…`);
       try {
         const res = await extPlugins.applySf2Override({
           bank,
@@ -1154,13 +1692,25 @@
           source,
           loopWrap,
           gen,
+          reportProgress: true,
+          onProgress: (ev) => {
+            if (gen === renderGen) handleProgressEvent(ev);
+          },
         });
         if (gen !== renderGen || !res) return;
         showToast(`Swapped ${targetNode || "track"} → ${presetName} (.sf2)`);
       } catch (err) {
-        if (gen === renderGen) showError(err);
+        if (gen === renderGen) {
+          stopProgressTracking();
+          lastCompileFailed = true;
+          setStatusPill(".sf2 Error", "pill err");
+          showError(err);
+        }
       } finally {
-        if (gen === renderGen) setBusy(false);
+        if (gen === renderGen) {
+          stopProgressTracking();
+          setBusy(false);
+        }
       }
     });
 
@@ -1326,6 +1876,34 @@
       renderAndPlay(true);
     });
     el.stopBtn.addEventListener("click", stopPlayback);
+    if (el.mobileRenderPlayBtn) {
+      el.mobileRenderPlayBtn.addEventListener("click", () => {
+        ensureAudioContext();
+        renderAndPlay(true);
+      });
+    }
+    if (el.mobileStopBtn) {
+      el.mobileStopBtn.addEventListener("click", stopPlayback);
+    }
+    if (el.diffToggleBtn) {
+      el.diffToggleBtn.addEventListener("click", () => setDiffViewOpen(!diffViewOpen));
+    }
+    if (el.diffBackToEditBtn) {
+      el.diffBackToEditBtn.addEventListener("click", () => {
+        setDiffViewOpen(false);
+        el.codeEditor.focus();
+      });
+    }
+    if (el.diffChangesOnlyToggle) {
+      el.diffChangesOnlyToggle.addEventListener("change", () => updateDiffControls());
+    }
+    if (el.starterBtn) {
+      el.starterBtn.addEventListener("click", () => {
+        selectTemplate("hello", true);
+        el.codeEditor.focus();
+        showToast("Loaded 30-line Piano Starter — edit & press Cmd/Ctrl+Enter");
+      });
+    }
     el.loopWrapToggle.addEventListener("change", updateDirtyState);
     el.loopPlayToggle.addEventListener("change", () => {
       if (currentSource) currentSource.loop = el.loopPlayToggle.checked;
@@ -1413,6 +1991,14 @@
       if (lastErrorLine) jumpToLine(lastErrorLine);
     });
 
+    window.addEventListener("keydown", (e) => {
+      if (diffViewOpen && (e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        ensureAudioContext();
+        renderAndPlay(true);
+      }
+    });
+
     window.addEventListener("resize", () => drawWaveform(0));
   }
 
@@ -1421,6 +2007,13 @@
     wireExternalPlugins();
     worker = new Worker("./worker.js");
     worker.onmessage = (event) => {
+      if (event.data && event.data.progress) {
+        const entry = pending.get(event.data.id);
+        if (entry && typeof entry.onProgress === "function") {
+          entry.onProgress(event.data);
+        }
+        return;
+      }
       const { id, ok, result, error } = event.data;
       const entry = pending.get(id);
       if (!entry) return;
@@ -1434,10 +2027,11 @@
         code: "E_WORKER",
         message: (event && event.message) || "WASM worker crashed unexpectedly",
       };
+      stopProgressTracking();
+      lastCompileFailed = true;
       rejectAllPending(err);
       setBusy(false);
-      el.renderTimingPill.textContent = "Worker Error";
-      el.renderTimingPill.className = "pill err";
+      setStatusPill("Worker Error", "pill err");
       showError(err);
     };
     worker.onmessageerror = () => {
@@ -1446,10 +2040,11 @@
         code: "E_WORKER",
         message: "Failed to deserialize message from WASM worker",
       };
+      stopProgressTracking();
+      lastCompileFailed = true;
       rejectAllPending(err);
       setBusy(false);
-      el.renderTimingPill.textContent = "Worker Error";
-      el.renderTimingPill.className = "pill err";
+      setStatusPill("Worker Error", "pill err");
       showError(err);
     };
 
@@ -1491,9 +2086,12 @@
       const shared = decodeSourceFromHash(window.location.hash || "");
       if (shared) {
         selectTemplate("town-loop", false);
+        activeTemplateId = "shared";
+        updateTemplateTabs();
         el.codeEditor.value = shared;
         el.templateDesc.textContent = "Loaded shared MaaC score from URL hash";
         el.seasonalDiffBtn.classList.add("hidden");
+        setDiffViewOpen(false);
         updateGutter();
         updateCursor();
       } else {
@@ -1502,8 +2100,7 @@
 
       setBusy(false);
       await refreshExternalNodes();
-      el.renderTimingPill.textContent = "WASM Ready";
-      el.renderTimingPill.className = "pill ok";
+      setStatusPill("WASM Ready", "pill ok");
     } catch (err) {
       el.versionPill.textContent = "WASM load failed";
       el.versionPill.className = "pill err";

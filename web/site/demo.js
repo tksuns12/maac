@@ -3750,6 +3750,7 @@
 
     worker = new Worker("./worker.js");
     worker.onmessage = (event) => {
+      if (event.data && event.data.progress) return;
       const { id, ok, result, error } = event.data;
       const entry = pending.get(id);
       if (!entry) return;

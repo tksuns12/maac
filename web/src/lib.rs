@@ -69,6 +69,63 @@ thread_local! {
 #[link(wasm_import_module = "env")]
 extern "C" {
     fn js_panic(ptr: *const u8, len: usize);
+    fn js_progress(done: u32, total: u32, phase: u32, bar_cur: u32, bar_total: u32);
+}
+
+const PROGRESS_PHASE_COMPILE: u32 = 0;
+const PROGRESS_PHASE_RENDER: u32 = 1;
+const PROGRESS_PHASE_FINALIZE: u32 = 2;
+
+fn score_bar_count(plan: &PlanArtifact, meter: Option<&maac::music::MeterMap>) -> u32 {
+    let Some(meter) = meter else {
+        return 0;
+    };
+    let output = plan.output();
+    let Ok(start) = meter.q_to_bar(&output.score_start_q) else {
+        return 0;
+    };
+    let Ok(end) = meter.q_to_bar(&output.score_end_q) else {
+        return 0;
+    };
+    let span = end.bar.saturating_sub(start.bar);
+    let bars = if end.unit.numer() > end.unit.denom() {
+        span.saturating_add(1)
+    } else {
+        span
+    };
+    u32::try_from(bars.max(0)).unwrap_or(0)
+}
+
+fn bar_index_for_frame(done: u64, score_frames: u64, total_bars: u32) -> u32 {
+    if total_bars == 0 || score_frames == 0 {
+        return 0;
+    }
+    if done >= score_frames {
+        return total_bars.saturating_add(1);
+    }
+    let idx = done
+        .saturating_mul(u64::from(total_bars))
+        .checked_div(score_frames)
+        .unwrap_or(0)
+        .min(u64::from(total_bars - 1));
+    (idx as u32) + 1
+}
+
+fn emit_progress(done: u64, total: u64, phase: u32, bar_cur: u32, bar_total: u32) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let (d, t) = if total > u64::from(u32::MAX) {
+            let shift = (64 - total.leading_zeros()).saturating_sub(32);
+            ((done >> shift) as u32, (total >> shift) as u32)
+        } else {
+            (done.min(total) as u32, total as u32)
+        };
+        unsafe { js_progress(d, t, phase, bar_cur, bar_total) };
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (done, total, phase, bar_cur, bar_total);
+    }
 }
 
 #[no_mangle]
@@ -287,11 +344,30 @@ fn render_pcm_for_plan(
     loop_wrap: bool,
     limits: &PlanLimits,
 ) -> Result<Vec<f64>, PlaygroundError> {
+    let total_frames = plan.output().total_frames;
+    render_pcm_for_plan_with_progress(plan, loop_wrap, limits, total_frames, 0)
+}
+
+fn render_pcm_for_plan_with_progress(
+    plan: &PlanArtifact,
+    loop_wrap: bool,
+    limits: &PlanLimits,
+    score_frames: u64,
+    total_bars: u32,
+) -> Result<Vec<f64>, PlaygroundError> {
     let output = plan.output();
     let ch = usize::from(output.channels);
     let total_frames = output.total_frames;
     let mut engine = dsp::DspEngine::new_artifact_with_limits(plan, limits)
         .map_err(|err| simple_error(err.code(), err.to_string()))?;
+
+    emit_progress(
+        0,
+        total_frames,
+        PROGRESS_PHASE_RENDER,
+        bar_index_for_frame(0, score_frames, total_bars),
+        total_bars,
+    );
 
     if loop_wrap {
         let loop_frames = export::score_loop_frames_artifact(plan, limits)
@@ -311,9 +387,25 @@ fn render_pcm_for_plan(
                     folded[base + c] += s;
                 }
                 frame_idx += 1;
+                if (frame_idx & 4095) == 0 {
+                    emit_progress(
+                        frame_idx.min(total_frames),
+                        total_frames,
+                        PROGRESS_PHASE_RENDER,
+                        bar_index_for_frame(frame_idx, score_frames, total_bars),
+                        total_bars,
+                    );
+                }
                 Ok(())
             })
             .map_err(|err| simple_error(err.code(), err.to_string()))?;
+        emit_progress(
+            total_frames,
+            total_frames,
+            PROGRESS_PHASE_RENDER,
+            bar_index_for_frame(total_frames, score_frames, total_bars),
+            total_bars,
+        );
         Ok(folded)
     } else {
         let cap = usize::try_from(total_frames)
@@ -321,12 +413,30 @@ fn render_pcm_for_plan(
             .and_then(|f| f.checked_mul(ch))
             .ok_or_else(|| simple_error("E_RANGE", "render buffer size overflow"))?;
         let mut buf = Vec::with_capacity(cap);
+        let mut frame_idx = 0u64;
         engine
             .render(|frame| {
                 buf.extend_from_slice(frame);
+                frame_idx += 1;
+                if (frame_idx & 4095) == 0 {
+                    emit_progress(
+                        frame_idx.min(total_frames),
+                        total_frames,
+                        PROGRESS_PHASE_RENDER,
+                        bar_index_for_frame(frame_idx, score_frames, total_bars),
+                        total_bars,
+                    );
+                }
                 Ok(())
             })
             .map_err(|err| simple_error(err.code(), err.to_string()))?;
+        emit_progress(
+            total_frames,
+            total_frames,
+            PROGRESS_PHASE_RENDER,
+            bar_index_for_frame(total_frames, score_frames, total_bars),
+            total_bars,
+        );
         Ok(buf)
     }
 }
@@ -1442,12 +1552,16 @@ fn compile_and_render_to_cache(
     loop_wrap: bool,
     run_analyze: bool,
 ) -> Result<RenderMeta, PlaygroundError> {
+    emit_progress(0, 1, PROGRESS_PHASE_COMPILE, 0, 0);
     let (_bundle, plan, limits) = compile_source(source)?;
     let output = plan.output();
     let rate = output.sample_rate_hz;
     let channels = output.channels;
     let total_frames = output.total_frames;
     let score_frames = export::score_loop_frames_artifact(&plan, &limits).unwrap_or(total_frames);
+    let doc = syntax::parse(source).ok();
+    let meter = doc.as_ref().and_then(analyze::meter_of);
+    let total_bars = score_bar_count(&plan, meter.as_ref());
 
     let (notes, hits) = plan.note_and_hit_counts();
     let regions: Vec<RegionMeta> = plan
@@ -1469,15 +1583,34 @@ fn compile_and_render_to_cache(
     clear_cached_render();
 
     let (analysis, pcm_f64) = if run_analyze {
-        let doc = syntax::parse(source).ok();
-        let meter = doc.as_ref().and_then(analyze::meter_of);
         let opts = AnalyzeOptions {
             sections: SectionMode::Auto,
             ..AnalyzeOptions::default()
         };
-        let (report, pcm) =
-            analyze::analyze_artifact_with_pcm(&plan, meter.as_ref(), &opts, loop_wrap, &limits)
-                .map_err(|err| simple_error(err.code, err.message))?;
+        let (report, pcm) = analyze::analyze_artifact_with_pcm_progress(
+            &plan,
+            meter.as_ref(),
+            &opts,
+            loop_wrap,
+            &limits,
+            |done, total| {
+                emit_progress(
+                    done,
+                    total,
+                    PROGRESS_PHASE_RENDER,
+                    bar_index_for_frame(done, score_frames, total_bars),
+                    total_bars,
+                );
+            },
+        )
+        .map_err(|err| simple_error(err.code, err.message))?;
+        emit_progress(
+            total_frames,
+            total_frames,
+            PROGRESS_PHASE_FINALIZE,
+            total_bars,
+            total_bars,
+        );
         let output_src = report.sources.first();
         let summary = AnalysisSummary {
             integrated_lufs: output_src.and_then(|s| s.whole.integrated_lufs),
@@ -1508,7 +1641,15 @@ fn compile_and_render_to_cache(
         };
         (Some(summary), pcm)
     } else {
-        let pcm = render_pcm_for_plan(&plan, loop_wrap, &limits)?;
+        let pcm =
+            render_pcm_for_plan_with_progress(&plan, loop_wrap, &limits, score_frames, total_bars)?;
+        emit_progress(
+            total_frames,
+            total_frames,
+            PROGRESS_PHASE_FINALIZE,
+            total_bars,
+            total_bars,
+        );
         (None, pcm)
     };
 
@@ -2760,6 +2901,7 @@ fn sf2_render_override_to_cache(
         assets: emitted.assets,
     };
 
+    emit_progress(0, 1, PROGRESS_PHASE_COMPILE, 0, 0);
     let plan = compiler::compile_bundle_artifact_with_limits(&bundle, &limits)
         .map_err(|diags| error_from_patched_diagnostics(source, patch_map, &diags))?;
     let output = plan.output();
@@ -2767,6 +2909,9 @@ fn sf2_render_override_to_cache(
     let channels = output.channels;
     let total_frames = output.total_frames;
     let score_frames = export::score_loop_frames_artifact(&plan, &limits).unwrap_or(total_frames);
+    let doc = syntax::parse(&patched_source).ok();
+    let meter = doc.as_ref().and_then(analyze::meter_of);
+    let total_bars = score_bar_count(&plan, meter.as_ref());
     let (notes, hits) = plan.note_and_hit_counts();
     let regions: Vec<RegionMeta> = plan
         .region_frame_ranges(&limits)
@@ -2786,15 +2931,34 @@ fn sf2_render_override_to_cache(
     clear_cached_render();
 
     let (analysis, pcm_f64) = if run_analyze {
-        let doc = syntax::parse(&patched_source).ok();
-        let meter = doc.as_ref().and_then(analyze::meter_of);
         let opts = AnalyzeOptions {
             sections: SectionMode::Auto,
             ..AnalyzeOptions::default()
         };
-        let (report, pcm) =
-            analyze::analyze_artifact_with_pcm(&plan, meter.as_ref(), &opts, loop_wrap, &limits)
-                .map_err(|err| simple_error(err.code, err.message))?;
+        let (report, pcm) = analyze::analyze_artifact_with_pcm_progress(
+            &plan,
+            meter.as_ref(),
+            &opts,
+            loop_wrap,
+            &limits,
+            |done, total| {
+                emit_progress(
+                    done,
+                    total,
+                    PROGRESS_PHASE_RENDER,
+                    bar_index_for_frame(done, score_frames, total_bars),
+                    total_bars,
+                );
+            },
+        )
+        .map_err(|err| simple_error(err.code, err.message))?;
+        emit_progress(
+            total_frames,
+            total_frames,
+            PROGRESS_PHASE_FINALIZE,
+            total_bars,
+            total_bars,
+        );
         let output_src = report.sources.first();
         let summary_an = AnalysisSummary {
             integrated_lufs: output_src.and_then(|s| s.whole.integrated_lufs),
@@ -2825,7 +2989,15 @@ fn sf2_render_override_to_cache(
         };
         (Some(summary_an), pcm)
     } else {
-        let pcm = render_pcm_for_plan(&plan, loop_wrap, &limits)?;
+        let pcm =
+            render_pcm_for_plan_with_progress(&plan, loop_wrap, &limits, score_frames, total_bars)?;
+        emit_progress(
+            total_frames,
+            total_frames,
+            PROGRESS_PHASE_FINALIZE,
+            total_bars,
+            total_bars,
+        );
         (None, pcm)
     };
 
