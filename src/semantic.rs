@@ -1059,10 +1059,17 @@ impl<'a> Validator<'a> {
             }
             "note" | "chord" | "use" | "phrase" | "override" | "insert" => {
                 self.check_schema(object, &path, &[], &[], &[]);
+                let nesting_hint = match object.kind.as_str() {
+                    "note" | "chord" | "use" | "phrase" => {
+                        "place it inside a `pattern { ... }` block"
+                    }
+                    "override" | "insert" => "place it inside a `place { ... }` block",
+                    _ => "place it inside its declaring parent block",
+                };
                 self.push(
                     DiagnosticCode::Capability,
                     format!(
-                        "{} is only valid in its declared nesting location",
+                        "{} is only valid in its declared nesting location; hint: {nesting_hint}",
                         object.kind
                     ),
                     Some(object.kind_span),
@@ -1426,7 +1433,9 @@ impl<'a> Validator<'a> {
                         if !crate::extensions::is_supported(capability) {
                             self.push(
                                 DiagnosticCode::Capability,
-                                format!("unsupported required capability `{capability}`"),
+                                format!(
+                                    "unsupported required capability `{capability}`; hint: supported capabilities are \"maac.production/1\", \"maac.takes/1\", \"maac.takes/2\""
+                                ),
                                 Some(item.span),
                                 path.clone(),
                                 vec!["requires".into()],
@@ -2452,7 +2461,7 @@ impl<'a> Validator<'a> {
             if clock == Some("normalized") {
                 self.push(
                     DiagnosticCode::Capability,
-                    "normalized curves cannot be automation",
+                    "normalized curves cannot be automation; hint: use clock = score or clock = seconds for automation curves (clock = normalized is for per-note expression)",
                     Some(field.value.span),
                     path.to_vec(),
                     vec!["curve".into()],
@@ -2913,7 +2922,7 @@ impl<'a> Validator<'a> {
                 },
                 Some("normalized") => self.push(
                     DiagnosticCode::Capability,
-                    "normalized curves cannot be global automation",
+                    "normalized curves cannot be global automation; hint: use clock = score or clock = seconds for automation curves (clock = normalized is for per-note expression)",
                     Some(field.value.span),
                     path.to_vec(),
                     vec!["curve".into()],
@@ -3094,10 +3103,17 @@ impl<'a> Validator<'a> {
         let Some(processor) = ProcessorKind::parse(processor_name) else {
             self.reject_children(object, path);
             self.validate_generic_node_records(object, path);
+            let hint = if processor_name.starts_with("synth.") {
+                "synth.* processors are only valid inside an `instrument` or `effect` graph"
+            } else if processor_name.starts_with("production.") {
+                "native production processors use the `fx.*` prefix: fx.eq/1, fx.compressor/1, fx.reverb/1, fx.limiter/1 (with requires = [\"maac.production/1\"] on the project)"
+            } else {
+                "supported project processors are core.* (sine, kit, onepole, pan, sum, gain, fader, matrix, delay, noise) and fx.eq/1, fx.compressor/1, fx.reverb/1, fx.limiter/1 (with requires = [\"maac.production/1\"])"
+            };
             self.push(
                 DiagnosticCode::Capability,
                 format!(
-                    "processor `{processor_name}` is outside the foundation capability profile"
+                    "processor `{processor_name}` is outside the foundation capability profile; hint: {hint}"
                 ),
                 Some(type_field.value.span),
                 path.to_vec(),

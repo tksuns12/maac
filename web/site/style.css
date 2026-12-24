@@ -537,15 +537,14 @@ button.starter-btn:hover:not(:disabled) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px 10px;
   padding: 6px 14px;
   background: var(--surface);
   border-top: 1px solid var(--border);
   font-size: 11px;
   font-family: var(--mono);
   color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
+  flex-wrap: wrap;
   flex-shrink: 0;
 }
 
@@ -1220,7 +1219,8 @@ button.starter-btn:hover:not(:disabled) {
   }
 
   .mobile-play-row #mobileStatusPill {
-    max-width: 42%;
+    display: block;
+    max-width: 44%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

@@ -724,20 +724,167 @@ body.cinema .side-panel {
 }
 
 @media (max-width: 960px) {
+  html,
   body {
-    overflow: auto;
+    overflow-x: clip;
+    max-width: 100%;
     height: auto;
   }
 
+  body {
+    overflow-y: auto;
+  }
+
+  .topbar {
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    gap: 8px;
+  }
+
+  .brand {
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 100%;
+  }
+
+  .brand-title {
+    white-space: normal;
+  }
+
+  .pill {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .topbar-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .topbar-actions button,
+  .topbar-actions .btn-link {
+    padding: 5px 9px;
+    font-size: 11.5px;
+  }
+
   .stage-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    overflow: visible;
+    max-width: 100%;
+  }
+
+  .game-column,
+  .side-panel {
+    min-width: 0;
+    max-width: 100%;
+    border-right: none;
+  }
+
+  .game-column {
+    border-bottom: 1px solid var(--border);
   }
 
   .canvas-stage {
-    min-height: 400px;
+    flex: none;
+    height: clamp(320px, 52vh, 460px);
+    min-height: 300px;
+  }
+
+  .hud-overlay {
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .hud-box {
+    padding: 5px 8px;
+    gap: 8px;
+    font-size: 11px;
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .biome-bar {
+    top: auto;
+    bottom: 8px;
+    left: 8px;
+    right: 8px;
+    gap: 5px;
+  }
+
+  .biome-btn {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+
+  .sfx-feed {
+    bottom: 82px;
+    left: 8px;
+    right: 8px;
+  }
+
+  .boot-overlay {
+    padding: 12px;
+    align-items: flex-start;
+    overflow-y: auto;
+  }
+
+  .boot-card {
+    padding: 16px 14px;
+    margin: auto 0;
+    gap: 9px;
+  }
+
+  .boot-title {
+    font-size: 18px;
+  }
+
+  .boot-sub {
+    font-size: 12px;
+  }
+
+  .controls-dock {
+    padding: 8px 10px;
+    gap: 8px;
   }
 
   .side-panel {
-    min-height: 360px;
+    flex: none;
+    height: clamp(360px, 54vh, 520px);
+  }
+
+  .panel-tabs {
+    overflow-x: auto;
+    padding: 7px 10px;
+  }
+
+  .export-item {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .ext-select,
+  .ext-input {
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 600px) {
+  .key-hint {
+    display: none;
+  }
+
+  #cinemaBtn {
+    display: none;
+  }
+
+  .boot-badges {
+    display: none;
   }
 }

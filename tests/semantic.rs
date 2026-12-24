@@ -274,3 +274,61 @@ pattern ptn { length = 1q; note n { at = 0q; dur = 1/2q; pitch = C4; onset_offse
     validate_source(&parse(&source).unwrap())
         .expect("signed physical offsets and global bar anchors are valid");
 }
+
+#[test]
+fn capability_diagnostics_include_actionable_hints() {
+    let cap_msg = |src: &str| -> String {
+        let diags = validate_source(&parse(src).unwrap()).unwrap_err();
+        let msg = diags
+            .iter()
+            .find(|d| d.code == DiagnosticCode::Capability)
+            .expect("expected E_CAPABILITY diagnostic")
+            .message
+            .clone();
+        msg
+    };
+
+    let synth_top = cap_msg(&base(r#"node osc { type = "synth.saw/1"; }"#));
+    assert!(
+        synth_top.contains("instrument") && synth_top.contains("effect"),
+        "{synth_top}"
+    );
+
+    let prod_typo = cap_msg(&base(r#"node lim { type = "production.limiter/1"; }"#));
+    assert!(
+        prod_typo.contains("fx.limiter/1") && prod_typo.contains("maac.production/1"),
+        "{prod_typo}"
+    );
+
+    let unknown_proc = cap_msg(&base(r#"node mystery { type = "vendor.magic/1"; }"#));
+    assert!(
+        unknown_proc.contains("core.*") && unknown_proc.contains("fx.eq/1"),
+        "{unknown_proc}"
+    );
+
+    let bad_req = cap_msg(&base("").replace(
+        "project p {",
+        r#"project p { requires = ["maac.unknown/1"];"#,
+    ));
+    assert!(
+        bad_req.contains("maac.production/1") && bad_req.contains("maac.takes/2"),
+        "{bad_req}"
+    );
+
+    let top_note = cap_msg(&base("note n { at = 0q; dur = 1q; pitch = C4; }"));
+    assert!(top_note.contains("pattern"), "{top_note}");
+
+    let top_override = cap_msg(&base("override o { target = \"n\"; }"));
+    assert!(top_override.contains("place"), "{top_override}");
+
+    let norm_auto = cap_msg(&base(
+        r#"node filter { type = "core.onepole/1"; config = { channels = 1; }; params = { cutoff = 500Hz; }; }
+curve c { clock = normalized; points = [(0, 200Hz, linear), (1, 1000Hz, step)]; }
+automation a { target = &filter.params.cutoff; curve = &c; at = 0q; }
+"#,
+    ));
+    assert!(
+        norm_auto.contains("clock = score") && norm_auto.contains("clock = seconds"),
+        "{norm_auto}"
+    );
+}
