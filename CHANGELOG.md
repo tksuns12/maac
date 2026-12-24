@@ -5,6 +5,63 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.14.2] — 2026-12-24
+
+Patch release focused on developer/authoring diagnostics, faster bit-identical
+WebAssembly rendering, and Browser Playground & Arcade UX improvements.
+Existing `maac 1` scores remain 100% backward-compatible with unchanged
+execution hashes and bit-identical offline `f64` / WAV renders.
+
+### Added
+
+- **Streaming analysis progress API (`maac::analyze`):**
+  - Added `analyze::analyze_artifact_with_pcm_progress` reporting monotonic
+    frame progress during single-pass render + analysis with bit-identical PCM
+    and report output (`analyze_artifact_with_pcm` delegates to it).
+- **Actionable `E_CAPABILITY` diagnostics (`src/semantic.rs`):**
+  - Added explicit `; hint:` guidance when `synth.*` processors are placed at
+    project top-level, when `production.*` processor names are mistyped instead
+    of `fx.*`, when unsupported `project.requires` entries are listed, when
+    nested objects (`note`, `chord`, `use`, `phrase`, `override`, `insert`) are
+    placed at top-level, or when `clock = normalized` curves are used for
+    automation.
+- **Browser Playground UX (`web/`):**
+  - Added live WASM compile/render/analyze progress streaming (`bar N/M`, `%`,
+    elapsed seconds, and reverb-tail progress) via `env.js_progress` across both
+    `Analyze ON/OFF` and `.sf2` override paths.
+  - Added an inline line-by-line **Holiday Diff** viewer (`Changes + context`
+    hunk toggle, alignment-insensitive seasonal diff highlights, and edit-vs-base
+    diffing).
+  - Added a `Start Here (30L)` minimal piano starter button, an inline 1-page
+    **Cheatsheet** drawer with one-click snippet copy, direct `Production Rules`
+    / `Full Docs` links on compile errors, and scroll-synced gutter + line error
+    markers.
+
+### Fixed
+
+- **Playground stale error state & mobile layout (`web/`):**
+  - Disabled `.ogg` / `.wav` / `.mid` export buttons and SFX pads on compile
+    errors, visually marked previous telemetry/waveform as stale (`Stale · last
+    render`) so failed edits never appear clean or export stale audio.
+  - Added a sticky mobile quick-play bar, bounded editor/diff/cheatsheet pane
+    heights, eliminated horizontal overflow across both Playground and Arcade on
+    375px viewports, resolved mobile Arcade HUD/biome/SFX feed overlap, and
+    fixed bottom-of-file gutter scroll drift when a horizontal scrollbar is
+    present.
+- **Documentation (`docs/`):**
+  - Refreshed `docs/quickstart.md` and `docs/README.md` to cover `install.sh`,
+    `maac init`, `std/studio/1.2.0`, `maac analyze`, `maac watch`,
+    `maac sync-imports`, DAW plugins (`MaaC Arranger` / `MaaC Listen`), `MaaC
+    Studio`, and the Browser Playground & Arcade.
+
+### Performance
+
+- **WebAssembly DSP & Analysis (`web/`, `src/analyze/`):**
+  - Compiled core `maac` at `opt-level = 3` inside `web/Cargo.toml` (with
+    `wasm-opt -O3` in GitHub Pages deployment) and disabled unnecessary
+    multi-port batch copies on single-threaded `wasm32`, cutting WASM render
+    times by 26–36% across all starter presets with bit-identical PCM output.
+
 ## [0.14.1] — 2026-12-20
 
 Hardening and performance patch release resolving 24 stability, real-time

@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "maac"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "cap-std",
  "clap",
@@ -2565,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "maac-studio"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "cpal",
  "hound",
@@ -2585,7 +2585,7 @@ dependencies = [
 
 [[package]]
 name = "maac-workbench"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "maac",
  "notify",
