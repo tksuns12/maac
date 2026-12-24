@@ -1,106 +1,146 @@
 # Quick start
 
-From the repository root, build and install the MaaC executable:
+Get your first deterministic MaaC track rendered in under two minutes — either
+straight in your browser or offline from the CLI.
+
+> **Zero install:** Try the [**MaaC WASM Playground**](https://tksuns12.github.io/maac/)
+> or the [**4-Genre Game Arcade**](https://tksuns12.github.io/maac/demo.html)
+> directly in your browser.
+
+## 1. Install the `maac` CLI
+
+**One-line prebuilt binary (macOS Apple Silicon / Linux x86_64 & arm64):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tksuns12/maac/main/install.sh | sh
+```
+
+**Or install from crates.io:**
+
+```sh
+cargo install maac --locked
+```
+
+**Or build from a local repository clone (works offline once cached):**
 
 ```sh
 cargo build --release --locked
 cargo install --path . --locked
 ```
 
-Cargo may download dependencies during installation. `Cargo.lock` pins the
-resolved dependency versions. Once dependencies are cached, add `--offline` to
-Cargo commands. The installed compiler and renderer do not use the network.
-
-The executable includes 24 synthesized basic instruments. List them, inspect a
-sound, then build an audition or a short ensemble:
+Verify the installation:
 
 ```sh
-maac instruments
-maac instruments mellow_piano --json
-maac build examples/basic/mellow_piano.maac -o piano.wav --format pcm16
-maac build examples/basic/full_band.maac -o full-band.wav --format pcm16
+maac --version
 ```
 
-Each example imports `std/basic/1.0.0` from the executable. Its `.maac` file can
-be copied to an empty directory and rendered without library files or samples.
-The [basic instrument guide](basic-instruments.md) includes a complete source
-to save as your first composition, common controls, and fixed-tuning drum usage.
+The installed compiler and renderer do not use the network.
 
-The separate [acoustic guitar guide](acoustic-guitars.md) includes a complete
-string-model composition and expressive controls, verified with the installed
-executable. Exact library discovery is:
+## 2. Scaffold and render a starter project
+
+Generate a runnable starter score anywhere on disk with `maac init`:
+
+```sh
+maac init my-bgm --template game-bgm
+cd my-bgm
+maac build main.maac --loop-wrap --format ogg --profile song -o bgm.ogg
+```
+
+Available templates (`maac init --list`):
+- `hello` — minimal 30-line piano + drums starter
+- `game-bgm` — 16-bar seamless orchestral/studio BGM loop
+- `christmas` — additive seasonal variation layered over `game-bgm`
+- `game-stems` — vertical-remixing stems (`explore`, `combat`, `lead`, `kick`)
+- `sfx-pack` — multi-region game/UI SFX bank (slice with `maac export-sfx`)
+
+Or inspect the built-in instruments directly from the binary:
 
 ```sh
 maac instruments --libraries
-maac instruments --library std/acoustic/1.0.0
-maac instruments nylon_guitar --library std/acoustic/1.0.0 --json
+maac instruments --library std/studio/1.2.0
+maac instruments --library std/orchestra/1.0.0
+maac instruments piano --library std/studio/1.2.0 --json
 ```
 
-Without `--library`, discovery continues to select the basic collection.
+Built-in libraries (`std/studio/1.2.0`, `std/orchestra/1.0.0`,
+`std/acoustic/1.0.0`, `std/basic/1.1.0`) are embedded directly inside the
+`maac` binary, so scores using them compile and render offline without
+downloading external sample packs.
 
-For a project with a conventional `main.maac`, use these
-[entrypoint commands](project-entrypoint.md), verified through the
-[installed CLI](reports/project-entrypoint-delivery.md):
+## 3. Measure mixes and iterate live
+
+Run single-pass acoustic telemetry (ITU-R BS.1770-5 LUFS, 4× True Peak,
+10-octave spectrum, stereo phase, buried notes, and mix findings) while writing
+audio in the same render pass:
 
 ```sh
-maac check
-maac compile -o song.performance.json
-maac build . -o song.wav --format pcm16
+maac analyze main.maac --profile song --write-wav bgm.ogg --format ogg --loop-wrap
 ```
 
-Omitted input means the current directory's `main.maac`; a directory input
-means that directory's `main.maac`. No parent or recursive search occurs.
-`--project-root` controls containment without changing which entry is selected.
-Explicit filenames remain valid, and output paths remain relative to the shell's
-working directory.
+Auto-rebuild and inspect live telemetry on every save:
 
-From an existing project directory containing `main.maac`, explicitly select
-the finite song work budget when needed:
+```sh
+maac watch main.maac --profile song -o bgm.ogg --format ogg --loop-wrap
+```
+
+To share a reusable theme across multiple seasonal or mood variants (`library` +
+`import`), propagate SHA-256 import pins in one pass with:
+
+```sh
+maac sync-imports .
+```
+
+## 4. Drive real DAW instruments (`MaaC Arranger` & `MaaC Listen`)
+
+You do not need to give up Kontakt, Spitfire BBCSO, Serum, or your DAW mix bus.
+Prebuilt native **CLAP / VST3 / macOS AUv2** plugins are published alongside
+each release (see [docs/plugins.md](plugins.md)):
+
+- **`MaaC Arranger`** — loads a live `.maac` score inside REAPER, Logic Pro,
+  Ableton Live, FL Studio, Bitwig, or Cubase, syncs to host tempo/transport,
+  and routes multi-channel MIDI + expression (`CC1`/`CC11`/`CC74`/Pitch Bend)
+  straight into your existing DAW instruments.
+- **`MaaC Listen` + `maac listen`** — zero-latency mix telemetry plugin on your
+  DAW buses that streams bar-by-bar LUFS, True Peak, spectra, and cross-bus
+  masking clashes to your terminal.
+
+You can also export Format 1 MIDI or import an existing `.mid` sketch from the
+CLI:
+
+```sh
+maac import-midi sketch.mid -o song.maac
+maac export-midi song.maac -o song.mid
+```
+
+## 5. Project entrypoints, `--profile song`, and retained plans
+
+In a directory containing `main.maac`, omitting the filename targets
+`main.maac` directly (see [project-entrypoint.md](project-entrypoint.md)):
 
 ```sh
 maac check . --profile song
-maac build . --profile song -o song.wav --format pcm16
 maac compile . --profile song -o song.performance.json
-maac render song.performance.json --profile song -o retained.wav --format pcm16
+maac render song.performance.json --profile song -o song.wav --format pcm16
 ```
 
-`song` raises only execution work from the default 500 million to 100 billion
-units. All other bounds stay unchanged. `check` includes the chosen budget;
-a retained large plan needs the explicit profile again when rendered. The
-source or plan cannot grant itself a higher allowance. `render` and `hash`
-continue to require explicit file inputs.
+- `--profile song` raises only the execution work budget from the default 500M
+  to 100B units for multi-instrument full tracks; all other bounds stay
+  unchanged.
+- WAV export defaults to 48 kHz float32 (`--format pcm16` / `--format ogg` are
+  also supported). Existing output files require `--force`; failed renders leave
+  existing destinations intact.
+- Add `--json` to CLI commands (`maac check main.maac --json`,
+  `maac analyze main.maac --json`) for structured machine-readable diagnostics
+  and measurements.
 
-Check a composition, compile an inspectable plan, and render it:
+## Next steps
 
-```sh
-maac check spec/example.maac
-maac compile spec/example.maac -o example.performance.json
-maac render example.performance.json -o example.wav
-```
-
-The same compiler and renderer are available as one operation:
-
-```sh
-maac build examples/evening-window.maac -o evening-window.wav
-maac build spec/example.maac -o example.pcm16.wav --format pcm16
-```
-
-New WAV files use 48 kHz and float32 samples by default. PCM16 export rejects
-samples outside `[-1,1]`. Neither encoding normalizes, limits or dithers. Existing
-destinations require `--force`; a failed operation leaves the destination intact.
-
-`example.wav` contains 48 notes in 17 seconds including its tail.
-`evening-window.wav` contains 182 notes in 41 seconds including its tail. Open the
-WAV files in an audio player for listening. Automated output measurements and
-listening status are recorded separately in the release verification report.
-
-Use `--json` for machine-readable command results and diagnostics:
-
-```sh
-maac check spec/example.maac --json
-```
-
-Read the [authoring tutorial](tutorial.md), [capability matrix](capabilities.md),
-and [diagnostics guide](diagnostics.md) before using features beyond these examples.
-The [full specification](../MaaC-1-Specification.md) defines the language;
-foundation support is explicitly narrower than its conformance profiles.
+- [Authoring a first score](tutorial.md) — step-by-step introduction to
+  patterns, chords, voicings, overrides, and routing.
+- [CLI and library reference](reference.md) — full command flags and syntax.
+- [Production & mixing guide](production.md) — `requires = ["maac.production/1"]`,
+  `fx.eq/1`, `fx.compressor/1`, `fx.reverb/1`, `fx.limiter/1`, and `maac deliver`.
+- [Capability matrix](capabilities.md) and [diagnostics guide](diagnostics.md) —
+  exact feature scope and error codes.
+- [`maac-audio` agent skill](../skills/maac-audio/SKILL.md) — ready-to-use BGM,
+  stems, and SFX runbook for coding agents.

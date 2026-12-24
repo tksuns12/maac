@@ -79,6 +79,9 @@
           <button id="starterBtn" class="starter-btn" title="Load the minimal 30-line Piano Starter template to write your own score from scratch">
             Start Here (30L)
           </button>
+          <button id="cheatsheetBtn" class="cheatsheet-btn" title="Toggle inline 1-page MaaC syntax &amp; production cheatsheet">
+            Cheatsheet
+          </button>
           <button id="importMidiBtn" title="Convert a Standard MIDI File (.mid) into editable .maac source">
             Import .mid
           </button>
@@ -93,6 +96,8 @@
       </div>
 
       <div class="editor-wrap" id="editorDropZone">
+        <div class="editor-error-line hidden" id="editorErrorLine" aria-hidden="true"></div>
+        <div class="gutter-error-marker hidden" id="gutterErrorMarker" aria-hidden="true"></div>
         <div class="gutter" id="lineGutter" aria-hidden="true">1</div>
         <textarea
           id="codeEditor"
@@ -119,18 +124,130 @@
         <div class="diff-pane-body" id="diffViewBody"></div>
       </div>
 
+      <div class="cheatsheet-pane hidden" id="cheatsheetPane" aria-label="MaaC Syntax Cheatsheet">
+        <div class="cheatsheet-header">
+          <div class="cheatsheet-meta">
+            <span class="pill accent">MaaC 1 Quick Cheatsheet</span>
+            <a
+              class="footer-link"
+              href="https://github.com/tksuns12/maac/blob/main/docs/reference.md"
+              target="_blank"
+              rel="noopener"
+            >Full Reference ↗</a>
+            <a
+              class="footer-link"
+              href="https://github.com/tksuns12/maac/blob/main/docs/production.md"
+              target="_blank"
+              rel="noopener"
+            >Production FX ↗</a>
+          </div>
+          <button id="cheatsheetCloseBtn" class="diff-edit-btn">← Back to Editor</button>
+        </div>
+        <div class="cheatsheet-body" id="cheatsheetBody">
+          <div class="cs-card">
+            <div class="cs-head">
+              <span>1. Project Header, Tempo &amp; Meter</span>
+              <button class="cs-copy" data-copy="maac 1;
+
+project my_song {
+  score = [0q, 16q]; rate = 48000Hz; tail = 2s;
+  tempo = &amp;clock; meter = &amp;metre; output = &amp;mix:out;
+  requires = [&quot;maac.production/1&quot;]; // needed for fx.*
+}
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }">Copy</button>
+            </div>
+            <pre class="cs-code">maac 1;
+project my_song {
+  score = [0q, 16q]; rate = 48000Hz; tail = 2s;
+  tempo = &amp;clock; meter = &amp;metre; output = &amp;mix:out;
+  requires = ["maac.production/1"]; // needed for fx.*
+}
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }</pre>
+          </div>
+
+          <div class="cs-card">
+            <div class="cs-head">
+              <span>2. Built-in Instruments &amp; Routing</span>
+              <button class="cs-copy" data-copy="import studio { builtin = &quot;std/studio/1.2.0&quot;; }
+// Also built in: std/orchestra/1.0.0, std/acoustic/1.0.0, std/basic/1.1.0
+
+node piano { instrument = &amp;studio.piano; config = { voices = 16; }; }
+node drums { instrument = &amp;studio.drums; }
+node mix   { type = &quot;core.sum/1&quot;; config = { channels = 2; }; }
+connect c1 { from = &amp;piano:out; to = &amp;mix:in; }
+connect c2 { from = &amp;drums:out; to = &amp;mix:in; }">Copy</button>
+            </div>
+            <pre class="cs-code">import studio { builtin = "std/studio/1.2.0"; }
+// Also: std/orchestra/1.0.0, std/acoustic/1.0.0, std/basic/1.1.0
+node piano { instrument = &amp;studio.piano; config = { voices = 16; }; }
+node drums { instrument = &amp;studio.drums; }
+node mix   { type = "core.sum/1"; config = { channels = 2; }; }
+connect c1 { from = &amp;piano:out; to = &amp;mix:in; }
+connect c2 { from = &amp;drums:out; to = &amp;mix:in; }</pre>
+          </div>
+
+          <div class="cs-card">
+            <div class="cs-head">
+              <span>3. Patterns (Notes, Chords, Drum Hits) &amp; Placement</span>
+              <button class="cs-copy" data-copy="pattern melody { length = 4q;
+  note n1  { at = 0q;   dur = 1q;   pitch = D4; velocity = 0.7; }
+  chord c1 { at = 2q;   dur = 2q;   pitches = [D3, F#4, A4]; velocity = 0.6; }
+}
+pattern beat { length = 2q;
+  hit k { at = 0q;   key = &quot;kick&quot;;  velocity = 0.75; }
+  hit s { at = 1q;   key = &quot;snare&quot;; velocity = 0.65; }
+  hit h { at = 1/2q; key = &quot;hat&quot;;   velocity = 0.45; }
+}
+track keys { target = &amp;piano:events; }
+track kit  { target = &amp;drums:events; }
+place p1 { pattern = &amp;melody; track = &amp;keys; at = 0q; count = 4; }
+place p2 { pattern = &amp;beat;   track = &amp;kit;  at = 0q; count = 8; }">Copy</button>
+            </div>
+            <pre class="cs-code">pattern melody { length = 4q; // 1q = 1 quarter note, 1/2q = eighth
+  note n1  { at = 0q; dur = 1q; pitch = D4; velocity = 0.7; }
+  chord c1 { at = 2q; dur = 2q; pitches = [D3, F#4, A4]; velocity = 0.6; }
+}
+pattern beat { length = 2q;
+  hit k { at = 0q;   key = "kick";  velocity = 0.75; }
+  hit s { at = 1q;   key = "snare"; velocity = 0.65; }
+}
+track keys { target = &amp;piano:events; }
+place p1 { pattern = &amp;melody; track = &amp;keys; at = 0q; count = 4; }</pre>
+          </div>
+
+          <div class="cs-card">
+            <div class="cs-head">
+              <span>4. Mixing &amp; Mastering FX (requires maac.production/1)</span>
+              <button class="cs-copy" data-copy="node room { type = &quot;fx.reverb/1&quot;; config = { channels = 2; }; params = { decay = 1.6s; mix = 0.16; }; }
+node master { type = &quot;fx.limiter/1&quot;; config = { channels = 2; }; params = { ceiling = -1dB; release = 100ms; }; }
+connect c_r { from = &amp;mix:out;  to = &amp;room:in; }
+connect c_m { from = &amp;room:out; to = &amp;master:in; }">Copy</button>
+            </div>
+            <pre class="cs-code">// Add requires = ["maac.production/1"]; inside project { ... }
+// Processors: fx.eq/1, fx.compressor/1, fx.reverb/1, fx.limiter/1
+node room   { type = "fx.reverb/1";  config = { channels = 2; }; params = { decay = 1.6s; mix = 0.16; }; }
+node master { type = "fx.limiter/1"; config = { channels = 2; }; params = { ceiling = -1dB; release = 100ms; }; }
+connect c_r { from = &amp;mix:out;  to = &amp;room:in; }
+connect c_m { from = &amp;room:out; to = &amp;master:in; } // set output = &amp;master:out;</pre>
+          </div>
+        </div>
+      </div>
+
       <div class="error-banner" id="errorBanner" role="alert">
         <span id="errorText"></span>
         <div class="error-actions">
           <button id="errorJumpBtn" class="error-jump hidden">Go to line</button>
+          <button id="errorCheatsheetBtn" class="error-docs" title="Open inline MaaC syntax &amp; production cheatsheet">Cheatsheet</button>
           <a
             class="btn-link error-docs"
             id="errorDocsLink"
             href="https://github.com/tksuns12/maac/blob/main/docs/reference.md"
             target="_blank"
             rel="noopener"
-            title="Open MaaC language syntax &amp; production rules reference"
-          >Syntax Cheatsheet ↗</a>
+            title="Open full MaaC language reference on GitHub"
+          >Full Docs ↗</a>
         </div>
       </div>
 

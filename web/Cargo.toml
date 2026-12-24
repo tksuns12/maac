@@ -27,3 +27,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Optimize the core DSP & analysis crate for speed (~30% faster WASM renders,
+# bit-identical PCM) while keeping the web glue/template wrapper size-optimized.
+[profile.release.package.maac]
+opt-level = 3

@@ -7,10 +7,16 @@ first example.
 
 ## Getting started
 
-- [Quick start](quickstart.md): install, check, compile and render.
+- [Browser WASM Playground](https://tksuns12.github.io/maac/) &
+  [4-Genre Game Arcade](https://tksuns12.github.io/maac/demo.html): edit,
+  analyze, and export `.maac` scores locally in WebAssembly with zero install.
+- [Quick start](quickstart.md): install, scaffold (`maac init`), build, analyze,
+  and plug into a DAW.
 - [Authoring a first score](tutorial.md): the language, step by step.
 - [Feature tour](features.md): what MaaC can do, with a runnable example for
   each feature.
+- [`MaaC Studio`](../studio/README.md): companion desktop timeline, code editor,
+  and CLAP/AUv2/VST3 host GUI.
 - [`maac-audio` agent skill](../skills/maac-audio/SKILL.md): installable
   runbook and verified starter templates for game BGM, seasonal/mood
   variations, vertical-remixing stems, and custom synth SFX (`npx skills add

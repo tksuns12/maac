@@ -56,11 +56,11 @@ jobs:
           fi
           if command -v wasm-opt >/dev/null 2>&1; then
             BEFORE=$(stat -c%s web/site/maac_web.wasm)
-            if wasm-opt -Os --all-features web/site/maac_web.wasm -o web/site/maac_web.opt.wasm \
-              || wasm-opt -Os --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int web/site/maac_web.wasm -o web/site/maac_web.opt.wasm; then
+            if wasm-opt -O3 --all-features web/site/maac_web.wasm -o web/site/maac_web.opt.wasm \
+              || wasm-opt -O3 --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int web/site/maac_web.wasm -o web/site/maac_web.opt.wasm; then
               mv web/site/maac_web.opt.wasm web/site/maac_web.wasm
               AFTER=$(stat -c%s web/site/maac_web.wasm)
-              echo "wasm-opt -Os: ${BEFORE} -> ${AFTER} bytes"
+              echo "wasm-opt -O3: ${BEFORE} -> ${AFTER} bytes"
               ls -lh web/site/maac_web.wasm
             else
               rm -f web/site/maac_web.opt.wasm

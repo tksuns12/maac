@@ -15,6 +15,7 @@
     diffToggleBtn: $("diffToggleBtn"),
     seasonalDiffBtn: $("seasonalDiffBtn"),
     starterBtn: $("starterBtn"),
+    cheatsheetBtn: $("cheatsheetBtn"),
     importMidiBtn: $("importMidiBtn"),
     midiFileInput: $("midiFileInput"),
     copySourceBtn: $("copySourceBtn"),
@@ -22,6 +23,8 @@
     dirtyPill: $("dirtyPill"),
     cursorPill: $("cursorPill"),
     editorDropZone: $("editorDropZone"),
+    editorErrorLine: $("editorErrorLine"),
+    gutterErrorMarker: $("gutterErrorMarker"),
     lineGutter: $("lineGutter"),
     codeEditor: $("codeEditor"),
     diffViewPane: $("diffViewPane"),
@@ -29,9 +32,13 @@
     diffChangesOnlyToggle: $("diffChangesOnlyToggle"),
     diffBackToEditBtn: $("diffBackToEditBtn"),
     diffViewBody: $("diffViewBody"),
+    cheatsheetPane: $("cheatsheetPane"),
+    cheatsheetBody: $("cheatsheetBody"),
+    cheatsheetCloseBtn: $("cheatsheetCloseBtn"),
     errorBanner: $("errorBanner"),
     errorText: $("errorText"),
     errorJumpBtn: $("errorJumpBtn"),
+    errorCheatsheetBtn: $("errorCheatsheetBtn"),
     errorDocsLink: $("errorDocsLink"),
     renderPlayBtn: $("renderPlayBtn"),
     stopBtn: $("stopBtn"),
@@ -128,6 +135,7 @@
   let lastFindingsPillText = "—";
   let lastFindingsPillClass = "pill";
   let diffViewOpen = false;
+  let cheatsheetOpen = false;
   let lastMeta = null;
   let lastPeaks = null;
   let lastErrorLine = null;
@@ -426,6 +434,63 @@
     updateDiffControls();
   }
 
+  function getEditorMetrics() {
+    const cs = getComputedStyle(el.codeEditor);
+    const lh = parseFloat(cs.lineHeight) || 19.375;
+    const pt = parseFloat(cs.paddingTop) || 12;
+    return { lineHeight: lh, paddingTop: pt };
+  }
+
+  function updateErrorLineMarker() {
+    if (!el.gutterErrorMarker || !el.editorErrorLine) return;
+    if (!lastErrorLine || diffViewOpen || cheatsheetOpen) {
+      el.gutterErrorMarker.classList.add("hidden");
+      el.editorErrorLine.classList.add("hidden");
+      return;
+    }
+    const { lineHeight, paddingTop } = getEditorMetrics();
+    const top = paddingTop + (lastErrorLine - 1) * lineHeight - el.codeEditor.scrollTop;
+    const wrapH = el.editorDropZone ? el.editorDropZone.clientHeight : 0;
+    if (wrapH > 0 && (top + lineHeight < 0 || top > wrapH)) {
+      el.gutterErrorMarker.classList.add("hidden");
+      el.editorErrorLine.classList.add("hidden");
+      return;
+    }
+    el.gutterErrorMarker.textContent = String(lastErrorLine);
+    el.gutterErrorMarker.style.top = `${top}px`;
+    el.gutterErrorMarker.style.height = `${lineHeight}px`;
+    el.gutterErrorMarker.classList.remove("hidden");
+
+    el.editorErrorLine.style.top = `${top}px`;
+    el.editorErrorLine.style.height = `${lineHeight}px`;
+    el.editorErrorLine.classList.remove("hidden");
+  }
+
+  function syncEditorPaneVisibility() {
+    if (el.editorDropZone) {
+      el.editorDropZone.classList.toggle("hidden", diffViewOpen || cheatsheetOpen);
+    }
+    if (el.diffViewPane) {
+      el.diffViewPane.classList.toggle("hidden", !diffViewOpen || cheatsheetOpen);
+    }
+    if (el.cheatsheetPane) {
+      el.cheatsheetPane.classList.toggle("hidden", !cheatsheetOpen);
+    }
+    if (el.diffToggleBtn) {
+      el.diffToggleBtn.classList.toggle("active", diffViewOpen && !cheatsheetOpen);
+    }
+    if (el.cheatsheetBtn) {
+      el.cheatsheetBtn.classList.toggle("active", cheatsheetOpen);
+    }
+    updateErrorLineMarker();
+  }
+
+  function setCheatsheetOpen(open) {
+    cheatsheetOpen = Boolean(open);
+    if (cheatsheetOpen) diffViewOpen = false;
+    syncEditorPaneVisibility();
+  }
+
   function showError(err) {
     lastErrorLine = err && err.line ? err.line : null;
     const loc = err && err.line ? ` (line ${err.line}${err.col ? ":" + err.col : ""})` : "";
@@ -439,16 +504,19 @@
         /^E_(PROD|CAPABILITY)/i.test(code) ||
         /\b(production|limiter|true peak|lufs|profile|capability)\b/i.test(msg);
       el.errorDocsLink.href = isProdRule ? DOCS_PRODUCTION_URL : DOCS_REFERENCE_URL;
-      el.errorDocsLink.textContent = isProdRule ? "Production Rules ↗" : "Syntax Cheatsheet ↗";
+      el.errorDocsLink.textContent = isProdRule ? "Production Rules ↗" : "Full Docs ↗";
     }
+    updateErrorLineMarker();
   }
 
   function clearError() {
     lastErrorLine = null;
     el.errorBanner.classList.remove("visible");
+    updateErrorLineMarker();
   }
 
   function jumpToLine(lineNum) {
+    if (cheatsheetOpen) setCheatsheetOpen(false);
     if (diffViewOpen) setDiffViewOpen(false);
     const lines = el.codeEditor.value.split("\n");
     const target = Math.max(1, Math.min(lineNum, lines.length));
@@ -456,10 +524,11 @@
     for (let i = 0; i < target - 1; i++) offset += lines[i].length + 1;
     el.codeEditor.focus();
     el.codeEditor.setSelectionRange(offset, offset + lines[target - 1].length);
-    const lineHeight = 19.5;
+    const { lineHeight } = getEditorMetrics();
     el.codeEditor.scrollTop = Math.max(0, (target - 4) * lineHeight);
     el.lineGutter.scrollTop = el.codeEditor.scrollTop;
     updateCursor();
+    updateErrorLineMarker();
   }
 
   function setBusy(flag, label) {
@@ -712,9 +781,8 @@
   function setDiffViewOpen(open) {
     const ctx = open ? getDiffContext() : null;
     diffViewOpen = Boolean(open && ctx);
-    if (el.editorDropZone) el.editorDropZone.classList.toggle("hidden", diffViewOpen);
-    if (el.diffViewPane) el.diffViewPane.classList.toggle("hidden", !diffViewOpen);
-    if (el.diffToggleBtn) el.diffToggleBtn.classList.toggle("active", diffViewOpen);
+    if (diffViewOpen) cheatsheetOpen = false;
+    syncEditorPaneVisibility();
     updateDiffControls();
   }
 
@@ -725,8 +793,7 @@
       el.diffToggleBtn.classList.add("hidden");
       if (diffViewOpen) {
         diffViewOpen = false;
-        if (el.editorDropZone) el.editorDropZone.classList.remove("hidden");
-        if (el.diffViewPane) el.diffViewPane.classList.add("hidden");
+        syncEditorPaneVisibility();
       }
       return;
     }
@@ -736,7 +803,7 @@
         ? `+${diffData.added} / -${diffData.removed}`
         : `+${diffData.added}L`;
     el.diffToggleBtn.classList.remove("hidden");
-    el.diffToggleBtn.classList.toggle("active", diffViewOpen);
+    el.diffToggleBtn.classList.toggle("active", diffViewOpen && !cheatsheetOpen);
     el.diffToggleBtn.textContent = diffViewOpen
       ? `← Edit Source (${badge})`
       : `Show Diff vs ${ctx.baseLabel} (${badge})`;
@@ -1432,6 +1499,7 @@
       stopExternalStreams();
       resetSf2UiState();
       lastCompileFailed = false;
+      cheatsheetOpen = false;
       setDiffViewOpen(false);
       if (busy) setBusy(false);
       el.codeEditor.value = text;
@@ -1465,6 +1533,7 @@
       stopExternalStreams();
       resetSf2UiState();
       lastCompileFailed = false;
+      cheatsheetOpen = false;
       setDiffViewOpen(false);
       if (busy) setBusy(false);
       el.codeEditor.value = res.source;
@@ -1528,6 +1597,7 @@
       clearError();
       updateGutter();
       updateCursor();
+      cheatsheetOpen = false;
       setDiffViewOpen(Boolean(DIFF_BASE_PAIRS[tpl.id]));
       updateDirtyState();
       refreshExternalNodes();
@@ -1849,6 +1919,7 @@
     });
     el.codeEditor.addEventListener("scroll", () => {
       el.lineGutter.scrollTop = el.codeEditor.scrollTop;
+      updateErrorLineMarker();
     });
     el.codeEditor.addEventListener("keyup", updateCursor);
     el.codeEditor.addEventListener("click", updateCursor);
@@ -1899,9 +1970,35 @@
     }
     if (el.starterBtn) {
       el.starterBtn.addEventListener("click", () => {
+        setCheatsheetOpen(false);
         selectTemplate("hello", true);
         el.codeEditor.focus();
         showToast("Loaded 30-line Piano Starter — edit & press Cmd/Ctrl+Enter");
+      });
+    }
+    if (el.cheatsheetBtn) {
+      el.cheatsheetBtn.addEventListener("click", () => setCheatsheetOpen(!cheatsheetOpen));
+    }
+    if (el.cheatsheetCloseBtn) {
+      el.cheatsheetCloseBtn.addEventListener("click", () => {
+        setCheatsheetOpen(false);
+        el.codeEditor.focus();
+      });
+    }
+    if (el.errorCheatsheetBtn) {
+      el.errorCheatsheetBtn.addEventListener("click", () => setCheatsheetOpen(true));
+    }
+    if (el.cheatsheetBody) {
+      el.cheatsheetBody.querySelectorAll(".cs-copy").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const snippet = btn.dataset.copy || "";
+          try {
+            await navigator.clipboard.writeText(snippet);
+            showToast("Copied snippet to clipboard");
+          } catch (_) {
+            showToast("Clipboard copy blocked by browser");
+          }
+        });
       });
     }
     el.loopWrapToggle.addEventListener("change", updateDirtyState);
@@ -1992,14 +2089,20 @@
     });
 
     window.addEventListener("keydown", (e) => {
-      if (diffViewOpen && (e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      if ((diffViewOpen || cheatsheetOpen) && (e.metaKey || e.ctrlKey) && e.key === "Enter") {
         e.preventDefault();
         ensureAudioContext();
         renderAndPlay(true);
+      } else if (cheatsheetOpen && e.key === "Escape") {
+        setCheatsheetOpen(false);
+        el.codeEditor.focus();
       }
     });
 
-    window.addEventListener("resize", () => drawWaveform(0));
+    window.addEventListener("resize", () => {
+      drawWaveform(0);
+      updateErrorLineMarker();
+    });
   }
 
   async function boot() {

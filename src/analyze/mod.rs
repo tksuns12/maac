@@ -1044,7 +1044,7 @@ fn analyze_view(
 
     const METER_BATCH_FRAMES: usize = 1024;
     const PITCH_BATCH_SIZE: usize = 16;
-    let use_parallel_meters = meters.len() >= 2;
+    let use_parallel_meters = cfg!(not(target_arch = "wasm32")) && meters.len() >= 2;
     let port_channels: Vec<usize> = sources.iter().map(|s| usize::from(s.channels)).collect();
     let mut batch_samples: Vec<Vec<f64>> = if use_parallel_meters {
         port_channels
