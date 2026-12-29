@@ -44,7 +44,7 @@ use sha2::{Digest, Sha256};
 
 use crate::plugins::rack_file::{
     extract_vst3_component_state, load_rack_file, load_rack_file_from_path, RackFile,
-    RackSlotRecord,
+    RackParamAutomation, RackParamShape, RackSlotRecord,
 };
 use crate::plugins::{
     apply_named_params, instantiate_plugin, resolve_slot_state_bytes, scan_installed_plugins_for,
@@ -2229,6 +2229,7 @@ fn compute_rack_stem_key(
     if let Some(db) = rec.gain_db {
         tag(&mut h, "gain_db", &db.to_bits().to_le_bytes());
     }
+    hash_param_automations(&mut h, &rec.param_automations);
     tag(
         &mut h,
         "n_cnt",
@@ -2343,6 +2344,7 @@ fn compute_rack_insert_key(
     if let Some(db) = rec.gain_db {
         tag(&mut h, "gain_db", &db.to_bits().to_le_bytes());
     }
+    hash_param_automations(&mut h, &rec.param_automations);
     let digest = h.finalize();
     let mut hex = String::with_capacity(64);
     for b in digest {
@@ -2350,6 +2352,167 @@ fn compute_rack_insert_key(
         let _ = write!(&mut hex, "{b:02x}");
     }
     hex
+}
+
+fn hash_param_automations(h: &mut Sha256, automations: &[RackParamAutomation]) {
+    if automations.is_empty() {
+        return;
+    }
+    let tag = |hasher: &mut Sha256, k: &str, v: &[u8]| {
+        hasher.update((k.len() as u64).to_le_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update((v.len() as u64).to_le_bytes());
+        hasher.update(v);
+    };
+    tag(h, "pa_cnt", &(automations.len() as u64).to_le_bytes());
+    for lane in automations {
+        if let Some(id) = lane.param_id {
+            tag(h, "pa_id", &id.to_le_bytes());
+        } else {
+            tag(h, "pa_id", &[]);
+        }
+        if let Some(name) = &lane.param {
+            tag(h, "pa_nm", name.as_bytes());
+        } else {
+            tag(h, "pa_nm", &[]);
+        }
+        tag(h, "pa_pts", &(lane.points.len() as u64).to_le_bytes());
+        for pt in &lane.points {
+            let mut buf = [0u8; 13];
+            buf[0..8].copy_from_slice(&pt.q.to_bits().to_le_bytes());
+            buf[8..12].copy_from_slice(&pt.value.to_bits().to_le_bytes());
+            buf[12] = match pt.shape {
+                RackParamShape::Step => 0,
+                RackParamShape::Linear => 1,
+            };
+            h.update(buf);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedParamKnot {
+    frame: u64,
+    value: f32,
+    shape: RackParamShape,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedParamLane {
+    param_id: u32,
+    min: f32,
+    max: f32,
+    knots: Vec<ResolvedParamKnot>,
+    last_sent: Option<f32>,
+}
+
+impl ResolvedParamLane {
+    fn eval_at_frame(&self, frame: u64) -> Option<f32> {
+        let first = self.knots.first()?;
+        let idx = self.knots.partition_point(|k| k.frame <= frame);
+        let raw = if idx == 0 {
+            first.value
+        } else {
+            let left = &self.knots[idx - 1];
+            match self.knots.get(idx) {
+                None => left.value,
+                Some(right) if right.frame <= left.frame => right.value,
+                Some(right) => match left.shape {
+                    RackParamShape::Step => left.value,
+                    RackParamShape::Linear => {
+                        let u = ((frame - left.frame) as f64 / (right.frame - left.frame) as f64)
+                            .clamp(0.0, 1.0) as f32;
+                        left.value + (right.value - left.value) * u
+                    }
+                },
+            }
+        };
+        if raw.is_finite() {
+            Some(raw.clamp(self.min, self.max))
+        } else {
+            None
+        }
+    }
+}
+
+fn resolve_param_automations(
+    inst: &dyn PluginInstance,
+    automations: &[RackParamAutomation],
+    timeline: &ScoreTimeline,
+    warnings: &mut Vec<String>,
+) -> Vec<ResolvedParamLane> {
+    let params = inst.params();
+    let mut lanes = Vec::new();
+    for auto in automations {
+        if auto.points.is_empty() {
+            continue;
+        }
+        let resolved_desc = if let Some(pid) = auto.param_id {
+            params.iter().find(|p| p.id == pid)
+        } else if let Some(name) = auto.param.as_deref() {
+            let target = name.trim().to_ascii_lowercase();
+            params
+                .iter()
+                .find(|p| p.name.trim().to_ascii_lowercase() == target)
+                .or_else(|| {
+                    params
+                        .iter()
+                        .find(|p| p.name.trim().to_ascii_lowercase().contains(&target))
+                })
+        } else {
+            None
+        };
+        let (param_id, min, max) = match (auto.param_id, resolved_desc) {
+            (_, Some(desc)) => (desc.id, desc.min, desc.max),
+            (Some(pid), None) => (pid, f32::NEG_INFINITY, f32::INFINITY),
+            (None, None) => {
+                let label = auto.param.as_deref().unwrap_or("<unnamed>");
+                warnings.push(format!(
+                    "param_automation target `{label}` not found on `{}`",
+                    inst.descriptor().name
+                ));
+                continue;
+            }
+        };
+        let mut knots: Vec<ResolvedParamKnot> = auto
+            .points
+            .iter()
+            .filter(|pt| pt.q.is_finite() && pt.value.is_finite())
+            .map(|pt| ResolvedParamKnot {
+                frame: timeline.q_to_frame(pt.q),
+                value: pt.value,
+                shape: pt.shape,
+            })
+            .collect();
+        if knots.is_empty() {
+            continue;
+        }
+        knots.sort_by_key(|k| k.frame);
+        lanes.push(ResolvedParamLane {
+            param_id,
+            min,
+            max,
+            knots,
+            last_sent: None,
+        });
+    }
+    lanes
+}
+
+fn apply_param_automations_at_frame(
+    inst: &mut dyn PluginInstance,
+    lanes: &mut [ResolvedParamLane],
+    frame: u64,
+) {
+    for lane in lanes {
+        let Some(val) = lane.eval_at_frame(frame) else {
+            continue;
+        };
+        if lane.last_sent.is_none_or(|prev| (val - prev).abs() > 1e-6) {
+            inst.set_param(lane.param_id, val);
+            lane.last_sent = Some(val);
+        }
+    }
 }
 
 fn fast_hash_f32_bytes(state: &mut u64, bytes: &[u8]) {
@@ -3391,6 +3554,13 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
                     inst.set_param(pid, val);
                 }
                 warnings.extend(apply_named_params(&mut *inst, &rec.named_params));
+                let mut param_lanes = resolve_param_automations(
+                    &*inst,
+                    &rec.param_automations,
+                    &timeline,
+                    &mut warnings,
+                );
+                apply_param_automations_at_frame(&mut *inst, &mut param_lanes, render_span.start);
                 warmup_plugin(
                     &mut *inst,
                     rec.warmup_ms.unwrap_or(args.warmup_ms.min(500)),
@@ -3400,6 +3570,7 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
                 while cursor < span_frames {
                     let n = BLOCK_FRAMES.min(span_frames - cursor);
                     let frame_pos = render_span.start + cursor as u64;
+                    apply_param_automations_at_frame(&mut *inst, &mut param_lanes, frame_pos);
                     let ctx = HostBlockContext {
                         start_frame: frame_pos,
                         frames: n,
@@ -3736,12 +3907,15 @@ fn render_external_instrument_slot(
         inst.set_param(pid, val);
     }
     warnings.extend(apply_named_params(&mut *inst, &rec.named_params));
+    let mut param_lanes =
+        resolve_param_automations(&*inst, &rec.param_automations, timeline, warnings);
+    apply_param_automations_at_frame(&mut *inst, &mut param_lanes, span.start);
     warmup_plugin(
         &mut *inst,
         rec.warmup_ms.unwrap_or(default_warmup_ms),
         f64::from(rate),
     );
-    let out = render_instance_over_span(
+    let out = render_instance_over_span_with_automations(
         &mut *inst,
         f64::from(rate),
         channels,
@@ -3749,6 +3923,7 @@ fn render_external_instrument_slot(
         timeline,
         ev_timeline,
         rec.gain_db,
+        &mut param_lanes,
     );
     inst.reset();
     if !plugin_pool.contains_key(&desc.id) {
@@ -3946,6 +4121,9 @@ fn render_external_effect_slot(
         inst.set_param(pid, val);
     }
     warnings.extend(apply_named_params(&mut *inst, &rec.named_params));
+    let mut param_lanes =
+        resolve_param_automations(&*inst, &rec.param_automations, timeline, warnings);
+    apply_param_automations_at_frame(&mut *inst, &mut param_lanes, span.start);
     warmup_plugin(
         &mut *inst,
         rec.warmup_ms.unwrap_or(default_warmup_ms.min(500)),
@@ -3957,6 +4135,7 @@ fn render_external_effect_slot(
     while cursor < span_frames {
         let n = BLOCK_FRAMES.min(span_frames - cursor);
         let frame_pos = span.start + cursor as u64;
+        apply_param_automations_at_frame(&mut *inst, &mut param_lanes, frame_pos);
         let ctx = HostBlockContext {
             start_frame: frame_pos,
             frames: n,
@@ -3982,6 +4161,7 @@ fn render_external_effect_slot(
     Ok(out)
 }
 
+#[cfg(test)]
 fn render_instance_over_span(
     inst: &mut dyn PluginInstance,
     sample_rate_hz: f64,
@@ -3990,6 +4170,29 @@ fn render_instance_over_span(
     timeline: &ScoreTimeline,
     ev_timeline: &TrackEventTimeline,
     gain_db: Option<f32>,
+) -> Vec<f64> {
+    render_instance_over_span_with_automations(
+        inst,
+        sample_rate_hz,
+        channels,
+        span,
+        timeline,
+        ev_timeline,
+        gain_db,
+        &mut [],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_instance_over_span_with_automations(
+    inst: &mut dyn PluginInstance,
+    sample_rate_hz: f64,
+    channels: usize,
+    span: RenderSpan,
+    timeline: &ScoreTimeline,
+    ev_timeline: &TrackEventTimeline,
+    gain_db: Option<f32>,
+    param_lanes: &mut [ResolvedParamLane],
 ) -> Vec<f64> {
     let total_frames = (span.end - span.start) as usize;
     let mut buf = vec![0.0_f64; total_frames * channels];
@@ -4004,6 +4207,7 @@ fn render_instance_over_span(
     while pos < span.end {
         let end = (pos + BLOCK_FRAMES as u64).min(span.end);
         let n = (end - pos) as usize;
+        apply_param_automations_at_frame(inst, param_lanes, pos);
         block_notes.clear();
         while note_cursor < ev_timeline.notes.len() && ev_timeline.notes[note_cursor].0 < pos {
             note_cursor += 1;
@@ -5264,5 +5468,205 @@ place pl { pattern = &p_expr; track = &t_vln; at = 0q; }
             cc11s.first().unwrap(),
             cc11s.last().unwrap()
         );
+    }
+
+    struct AutomatedGainMockFx {
+        desc: PluginDescriptor,
+        params: Vec<crate::plugins::PluginParamDescriptor>,
+        gain: f32,
+        history: Vec<(u64, u32, f32)>,
+    }
+
+    impl PluginInstance for AutomatedGainMockFx {
+        fn descriptor(&self) -> &PluginDescriptor {
+            &self.desc
+        }
+        fn activate(&mut self, _sr: f64, _max: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn reset(&mut self) {}
+        fn params(&self) -> &[crate::plugins::PluginParamDescriptor] {
+            &self.params
+        }
+        fn get_param(&self, id: u32) -> Option<f32> {
+            (id == 7).then_some(self.gain)
+        }
+        fn set_param(&mut self, id: u32, val: f32) {
+            if id == 7 {
+                self.gain = val;
+            }
+            self.history.push((self.history.len() as u64, id, val));
+        }
+        fn process_instrument(
+            &mut self,
+            _ctx: HostBlockContext,
+            _events: &[HostNoteEvent],
+            _ch: usize,
+            _out: &mut [f64],
+        ) {
+        }
+        fn process_effect(&mut self, _ctx: HostBlockContext, _ch: usize, io: &mut [f64]) {
+            let g = f64::from(self.gain);
+            for s in io {
+                *s *= g;
+            }
+        }
+        fn save_state(&self) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+        fn load_state(&mut self, _bytes: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn param_automations_step_and_linear_drive_plugin_params_and_invalidate_cache() {
+        use crate::plugins::rack_file::RackParamPoint;
+        use crate::plugins::PluginParamDescriptor;
+
+        let src = r#"maac 1;
+project p {
+  score = [0q, 4q];
+  rate = 48000Hz;
+  tempo = &clock;
+  meter = &metre;
+  output = &osc:out;
+  tail = 0s;
+  requires = ["maac.production/1"];
+}
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+node osc { type = "core.sine/1"; config = { voices = 1; }; }
+pattern pat { length = 4q; note n1 { at = 0q; dur = 4q; pitch = A4; velocity = 0.8; } }
+track t { target = &osc:events; }
+place pl { pattern = &pat; track = &t; at = 0q; }
+"#;
+        let plan = compile_bundle_artifact(&SourceBundle::new("main.maac", src)).unwrap();
+        let timeline = ScoreTimeline::from_plan(&plan);
+        let span = RenderSpan {
+            start: 0,
+            end: plan.output().total_frames,
+        };
+
+        let mut fx = AutomatedGainMockFx {
+            desc: PluginDescriptor {
+                id: "clap:test.gain".into(),
+                name: "Test Gain".into(),
+                vendor: "Test".into(),
+                format: PluginFormat::Clap,
+                kind: PluginKind::Effect,
+                path: None,
+            },
+            params: vec![PluginParamDescriptor {
+                id: 7,
+                name: "Decay".into(),
+                unit_label: "s".into(),
+                min: 0.1,
+                max: 5.0,
+                default: 1.0,
+                logarithmic: false,
+            }],
+            gain: 1.0,
+            history: Vec::new(),
+        };
+
+        let autos = vec![
+            RackParamAutomation {
+                param: Some("decay".into()),
+                param_id: None,
+                points: vec![
+                    RackParamPoint {
+                        q: 0.0,
+                        value: 1.0,
+                        shape: RackParamShape::Linear,
+                    },
+                    RackParamPoint {
+                        q: 2.0,
+                        value: 3.0,
+                        shape: RackParamShape::Step,
+                    },
+                    RackParamPoint {
+                        q: 3.0,
+                        value: 9.0, // clamped to max 5.0
+                        shape: RackParamShape::Step,
+                    },
+                ],
+            },
+            RackParamAutomation {
+                param: Some("Nonexistent Knob".into()),
+                param_id: None,
+                points: vec![RackParamPoint {
+                    q: 0.0,
+                    value: 0.5,
+                    shape: RackParamShape::Step,
+                }],
+            },
+        ];
+
+        let mut warnings = Vec::new();
+        let mut lanes = resolve_param_automations(&fx, &autos, &timeline, &mut warnings);
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Nonexistent Knob"));
+
+        // At q=0 (frame 0): 1.0; at q=1 (frame 24000): linear midpoint 2.0;
+        // at q=2.5 (frame 60000): step holds 3.0; at q=3.5 (frame 84000): clamped to 5.0.
+        apply_param_automations_at_frame(&mut fx, &mut lanes, 0);
+        assert!((fx.gain - 1.0).abs() < 1e-5);
+        apply_param_automations_at_frame(&mut fx, &mut lanes, 24_000);
+        assert!((fx.gain - 2.0).abs() < 1e-3, "midpoint gain={}", fx.gain);
+        apply_param_automations_at_frame(&mut fx, &mut lanes, 60_000);
+        assert!((fx.gain - 3.0).abs() < 1e-5);
+        apply_param_automations_at_frame(&mut fx, &mut lanes, 84_000);
+        assert!((fx.gain - 5.0).abs() < 1e-5);
+
+        // Cache key changes when param_automations change, and stays unchanged without them.
+        let rec_plain = RackSlotRecord {
+            target: SlotTarget::NodeInsert("osc".into()),
+            plugin_id: "clap:test.gain".into(),
+            plugin_name: "Test Gain".into(),
+            format: PluginFormat::Clap,
+            ..RackSlotRecord::default_extras()
+        };
+        let mut rec_auto_a = rec_plain.clone();
+        rec_auto_a.param_automations = vec![autos[0].clone()];
+        let mut rec_auto_b = rec_auto_a.clone();
+        rec_auto_b.param_automations[0].points[1].value = 3.5;
+
+        let k_plain = compute_rack_insert_key(
+            "up",
+            "clap:test.gain",
+            PluginFormat::Clap,
+            &rec_plain,
+            None,
+            48_000,
+            2,
+            span,
+            &plan,
+        );
+        let k_a = compute_rack_insert_key(
+            "up",
+            "clap:test.gain",
+            PluginFormat::Clap,
+            &rec_auto_a,
+            None,
+            48_000,
+            2,
+            span,
+            &plan,
+        );
+        let k_b = compute_rack_insert_key(
+            "up",
+            "clap:test.gain",
+            PluginFormat::Clap,
+            &rec_auto_b,
+            None,
+            48_000,
+            2,
+            span,
+            &plan,
+        );
+        assert_ne!(k_plain, k_a);
+        assert_ne!(k_a, k_b);
     }
 }

@@ -2976,6 +2976,204 @@ fn automation_cut_findings(
     found
 }
 
+/// Thresholds for `unison_stereo_clone` (fake double-tracking where two
+/// opposite-panned tracks play identical notes at 0 ms timing spread).
+const UNISON_CLONE_MIN_NOTES: usize = 8;
+const UNISON_CLONE_MIN_BALANCE_DB: f64 = 2.0;
+const UNISON_CLONE_MIN_RATIO: f64 = 0.85;
+const UNISON_CLONE_MAX_VEL_DIFF: f64 = 0.01;
+const UNISON_CLONE_MAX_PITCH_DIFF_CENTS: i64 = 2;
+
+#[derive(Clone, Copy, Debug)]
+struct CloneNote {
+    on_frame: u64,
+    pitch_cents: i64,
+    velocity: f64,
+}
+
+/// Detect pairs of note-playing tracks panned to opposite stereo sides that
+/// play essentially identical note timings, pitches, and velocities (0 ms
+/// spread) — a common MIDI fake-double-tracking artifact that MaaC's `vary`
+/// or alternate voicings resolve cleanly.
+fn unison_stereo_clone_findings(
+    view: &PlanView<'_>,
+    reports: &[SourceReport],
+    positions: &PositionMap<'_>,
+    (win_start, win_end): (u64, u64),
+) -> Vec<Finding> {
+    let rate = view.output.sample_rate_hz.max(1);
+    let frame_tol = (u64::from(rate) / 1000).max(1);
+
+    // 1) Collect compiled notes per target node inside the analysed window.
+    let mut notes_by_node: BTreeMap<&str, Vec<CloneNote>> = BTreeMap::new();
+    for ev in view.events() {
+        let EventKind::Note {
+            pitch_hz, velocity, ..
+        } = ev.kind
+        else {
+            continue;
+        };
+        let off = ev.off_frame.unwrap_or(ev.on_frame);
+        if off <= ev.on_frame || ev.on_frame < win_start || ev.on_frame >= win_end {
+            continue;
+        }
+        if !pitch_hz.is_finite() || *pitch_hz <= 0.0 {
+            continue;
+        }
+        let pitch_cents = (1200.0 * (*pitch_hz / 440.0).log2()).round() as i64;
+        let vel = velocity.to_f64().unwrap_or(0.0);
+        notes_by_node
+            .entry(ev.target.node.as_str())
+            .or_default()
+            .push(CloneNote {
+                on_frame: ev.on_frame,
+                pitch_cents,
+                velocity: vel,
+            });
+    }
+    notes_by_node.retain(|_, ns| ns.len() >= UNISON_CLONE_MIN_NOTES);
+    if notes_by_node.len() < 2 {
+        return Vec::new();
+    }
+    for ns in notes_by_node.values_mut() {
+        ns.sort_by_key(|n| (n.on_frame, n.pitch_cents));
+    }
+
+    // 2) Propagate upstream note-playing sources through audio connections
+    //    (excluding sidechain detector inputs) so we find each note source's
+    //    exclusive stereo stem port and measured stereo balance.
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for conn in view.connections {
+        if conn.to.port == "sidechain" {
+            continue;
+        }
+        adj.entry(conn.from.node.as_str())
+            .or_default()
+            .push(conn.to.node.as_str());
+    }
+    let mut upstream_sources: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for &src in notes_by_node.keys() {
+        let mut seen = BTreeSet::from([src]);
+        let mut stack = vec![src];
+        while let Some(cur) = stack.pop() {
+            upstream_sources.entry(cur).or_default().insert(src);
+            if let Some(nexts) = adj.get(cur) {
+                for &nxt in nexts {
+                    if seen.insert(nxt) {
+                        stack.push(nxt);
+                    }
+                }
+            }
+        }
+    }
+
+    // Map each note source to its best exclusive stereo SourceReport `(port, balance_db)`.
+    let mut stereo_by_src: BTreeMap<&str, (&str, f64, bool)> = BTreeMap::new();
+    for rep in reports {
+        if rep.channels != 2 || !rep.whole.is_active() {
+            continue;
+        }
+        let Some((node_id, _)) = rep.port.split_once(':') else {
+            continue;
+        };
+        let Some(bal) = rep.whole.stereo.as_ref().and_then(|s| s.balance_db) else {
+            continue;
+        };
+        let Some(srcs) = upstream_sources.get(node_id) else {
+            continue;
+        };
+        if srcs.len() != 1 {
+            continue;
+        }
+        let src = *srcs.iter().next().expect("checked len == 1");
+        let is_stem = rep.role == "stem";
+        stereo_by_src
+            .entry(src)
+            .and_modify(|cur| {
+                // Prefer `stem` role (post-panner), or larger |balance_db| within the same role.
+                if (is_stem && !cur.2) || (is_stem == cur.2 && bal.abs() > cur.1.abs()) {
+                    *cur = (rep.port.as_str(), bal, is_stem);
+                }
+            })
+            .or_insert((rep.port.as_str(), bal, is_stem));
+    }
+
+    let candidates: Vec<(&str, &str, f64)> = stereo_by_src
+        .into_iter()
+        .filter_map(|(src, (port, bal, _))| {
+            (bal.abs() >= UNISON_CLONE_MIN_BALANCE_DB).then_some((src, port, bal))
+        })
+        .collect();
+    if candidates.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut found = Vec::new();
+    for i in 0..candidates.len() {
+        let (src_a, port_a, bal_a) = candidates[i];
+        let notes_a = &notes_by_node[src_a];
+        for &(src_b, port_b, bal_b) in &candidates[i + 1..] {
+            // Require opposite stereo sides (one left-weighted, one right-weighted).
+            if bal_a.signum() == bal_b.signum() {
+                continue;
+            }
+            let notes_b = &notes_by_node[src_b];
+            let mut matched = 0usize;
+            let mut first_match_frame = None;
+            let mut used_b = vec![false; notes_b.len()];
+            let mut j_start = 0usize;
+            for na in notes_a {
+                while j_start < notes_b.len()
+                    && notes_b[j_start].on_frame.saturating_add(frame_tol) < na.on_frame
+                {
+                    j_start += 1;
+                }
+                let mut j = j_start;
+                while j < notes_b.len()
+                    && notes_b[j].on_frame <= na.on_frame.saturating_add(frame_tol)
+                {
+                    if !used_b[j]
+                        && (notes_b[j].pitch_cents - na.pitch_cents).abs()
+                            <= UNISON_CLONE_MAX_PITCH_DIFF_CENTS
+                        && (notes_b[j].velocity - na.velocity).abs() <= UNISON_CLONE_MAX_VEL_DIFF
+                    {
+                        used_b[j] = true;
+                        matched += 1;
+                        if first_match_frame.is_none() {
+                            first_match_frame = Some(na.on_frame);
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            let denom = notes_a.len().min(notes_b.len());
+            let ratio = matched as f64 / denom.max(1) as f64;
+            if matched >= UNISON_CLONE_MIN_NOTES && ratio >= UNISON_CLONE_MIN_RATIO {
+                let pct = round2(ratio * 100.0);
+                let _ = port_b;
+                found.push(Finding {
+                    kind: "unison_stereo_clone",
+                    event: None,
+                    severity: "warning",
+                    source: port_a.to_owned(),
+                    section: None,
+                    at: first_match_frame.map(|f| positions.at(f)),
+                    value: pct,
+                    threshold: round2(UNISON_CLONE_MIN_RATIO * 100.0),
+                    message: format!(
+                        "`{src_a}` ({bal_a:+.1} dB) and `{src_b}` ({bal_b:+.1} dB) play {matched} \
+                         identical notes ({pct:.0}%) at 0 ms timing spread on opposite stereo sides; \
+                         add distinct `vary` seeds (e.g. timing = 8-12ms) or alternate voicings for \
+                         true double-tracking"
+                    ),
+                });
+            }
+        }
+    }
+    found
+}
+
 /// Parts that disagree about swing in one section: some play off-beat eighths
 /// straight (x + 1/2q) while others swing them (x + 2/3q). At 90 bpm the two
 /// positions are 111 ms apart.
@@ -3974,6 +4172,9 @@ fn findings(
 ) -> (Vec<Finding>, usize) {
     let mut found = groove_findings(view, sections, positions, analysed);
     found.extend(extra);
+    found.extend(unison_stereo_clone_findings(
+        view, reports, positions, analysed,
+    ));
     let output = &reports[0];
     let section_start = |id: &str| {
         sections
@@ -4782,6 +4983,119 @@ automation a_drop { target = &lead_fader.params.level; curve = &c_drop; at = 0q;
                 .any(|f| f.kind == "automation_cuts_note" && f.source == "lead_fader:out"),
             "expected automation_cuts_note for mid-note fader mute, got: {:?}",
             rep_fader.findings
+        );
+    }
+
+    #[test]
+    fn unison_stereo_clone_flags_identical_opposite_panned_tracks_and_clears_with_vary() {
+        let build = |extra_decls: &str,
+                     pl_r_extra: &str,
+                     r_pan_coeffs: &str,
+                     r_pitch_shift: &str| {
+            format!(
+                r#"maac 1;
+project dbl {{
+  score = [0q, 8q];
+  rate = 48000Hz;
+  tail = 1/4s;
+  tempo = &clock;
+  meter = &metre;
+  output = &mix:out;
+  requires = ["maac.production/1"];
+}}
+tempo clock {{ points = [(0q, 120bpm, step)]; }}
+meter metre {{ points = [(0q, 4, 4)]; }}
+node gtr_l {{ type = "core.sine/1"; config = {{ voices = 4; }}; }}
+node gtr_r {{ type = "core.sine/1"; config = {{ voices = 4; }}; }}
+node pan_l {{ type = "core.matrix/1"; config = {{ inputs = 1; outputs = 2; coefficients = [[9/10], [1/10]]; }}; }}
+node pan_r {{ type = "core.matrix/1"; config = {{ inputs = 1; outputs = 2; coefficients = {r_pan_coeffs}; }}; }}
+node mix {{ type = "core.sum/1"; config = {{ channels = 2; }}; }}
+connect c1 {{ from = &gtr_l:out; to = &pan_l:in; }}
+connect c2 {{ from = &pan_l:out; to = &mix:in; }}
+connect c3 {{ from = &gtr_r:out; to = &pan_r:in; }}
+connect c4 {{ from = &pan_r:out; to = &mix:in; }}
+pattern riff {{
+  length = 4q;
+  note n1 {{ at = 0q;   dur = 1/2q; pitch = A3; velocity = 0.8; }}
+  note n2 {{ at = 1/2q; dur = 1/2q; pitch = A3; velocity = 0.7; }}
+  note n3 {{ at = 1q;   dur = 1/2q; pitch = C4; velocity = 0.8; }}
+  note n4 {{ at = 3/2q; dur = 1/2q; pitch = D4; velocity = 0.75; }}
+  note n5 {{ at = 2q;   dur = 1/2q; pitch = E4; velocity = 0.8; }}
+  note n6 {{ at = 5/2q; dur = 1/2q; pitch = D4; velocity = 0.7; }}
+  note n7 {{ at = 3q;   dur = 1/2q; pitch = C4; velocity = 0.8; }}
+  note n8 {{ at = 7/2q; dur = 1/2q; pitch = A3; velocity = 0.75; }}
+}}
+{extra_decls}
+track tl {{ target = &gtr_l:events; }}
+track tr {{ target = &gtr_r:events; }}
+place pl_l {{ pattern = &riff; track = &tl; at = 0q; }}
+place pl_r {{ pattern = &riff; track = &tr; at = 0q; {r_pitch_shift} {pl_r_extra} }}
+"#
+            )
+        };
+        let run = |src: &str| {
+            let bundle = crate::SourceBundle::new("dbl.maac", src);
+            let limits = PlanLimits::default();
+            let plan = crate::compile_bundle_artifact_with_limits(&bundle, &limits).unwrap();
+            let meter = crate::syntax::parse(src).ok().and_then(|d| meter_of(&d));
+            analyze_artifact(&plan, meter.as_ref(), &AnalyzeOptions::default(), &limits).unwrap()
+        };
+
+        // 1) Identical 0ms notes panned L and R trigger `unison_stereo_clone`.
+        let cloned = build("", "", "[[1/10], [9/10]]", "");
+        let rep_cloned = run(&cloned);
+        let hits: Vec<_> = rep_cloned
+            .findings
+            .iter()
+            .filter(|f| f.kind == "unison_stereo_clone")
+            .collect();
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected 1 unison_stereo_clone finding, got: {:?}",
+            rep_cloned.findings
+        );
+        assert_eq!(hits[0].source, "pan_l:out");
+
+        // 2) Adding `vary` on the right guitar clears `unison_stereo_clone`.
+        let varied = build(
+            "vary v_r { seed = 202; velocity = 1/20; timing = 10ms; }",
+            "vary = &v_r;",
+            "[[1/10], [9/10]]",
+            "",
+        );
+        let rep_varied = run(&varied);
+        assert!(
+            !rep_varied
+                .findings
+                .iter()
+                .any(|f| f.kind == "unison_stereo_clone"),
+            "expected no unison_stereo_clone when varied, got: {:?}",
+            rep_varied.findings
+        );
+
+        // 3) Opposite-panned harmony (transposed a 3rd) produces zero warnings.
+        let harmony = build("", "", "[[1/10], [9/10]]", "transpose = 300ct;");
+        let rep_harm = run(&harmony);
+        assert!(
+            !rep_harm
+                .findings
+                .iter()
+                .any(|f| f.kind == "unison_stereo_clone"),
+            "expected no unison_stereo_clone for harmony parts, got: {:?}",
+            rep_harm.findings
+        );
+
+        // 4) Same-side/centered unison layering produces zero warnings.
+        let same_side = build("", "", "[[9/10], [1/10]]", "");
+        let rep_same = run(&same_side);
+        assert!(
+            !rep_same
+                .findings
+                .iter()
+                .any(|f| f.kind == "unison_stereo_clone"),
+            "expected no unison_stereo_clone when both tracks sit on the same side, got: {:?}",
+            rep_same.findings
         );
     }
 }

@@ -15,6 +15,37 @@ pub struct RackFile {
     pub slots: Vec<RackSlotRecord>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RackParamShape {
+    #[default]
+    Step,
+    Linear,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RackParamPoint {
+    /// Score position in quarter notes (`q`).
+    pub q: f64,
+    /// Target parameter value in the plugin's native units.
+    pub value: f32,
+    /// Interpolation mode to the next point (`"step"` or `"linear"`).
+    #[serde(default)]
+    pub shape: RackParamShape,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RackParamAutomation {
+    /// Case-insensitive parameter name matched against `PluginInstance::params()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
+    /// Explicit numeric plugin parameter ID (takes precedence over `param` name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_id: Option<u32>,
+    /// Breakpoints ordered by score quarter note `q`.
+    pub points: Vec<RackParamPoint>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RackSlotRecord {
     pub target: SlotTarget,
@@ -57,6 +88,10 @@ pub struct RackSlotRecord {
     /// `bend_up=1200 / bend_down=-1200`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pitch_bend_range: Option<f32>,
+    /// Optional score-clocked plugin parameter automations evaluated per block
+    /// during offline `maac-rack` rendering (TrackInstrument, NodeInsert, MasterInsert).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_automations: Vec<RackParamAutomation>,
 }
 
 impl RackSlotRecord {
@@ -78,6 +113,7 @@ impl RackSlotRecord {
             gain_db: None,
             role: None,
             pitch_bend_range: None,
+            param_automations: Vec::new(),
         }
     }
 }
@@ -302,6 +338,22 @@ mod tests {
                     bypassed: true,
                     params: BTreeMap::new(),
                     state_b64: None,
+                    param_automations: vec![RackParamAutomation {
+                        param: Some("Decay".into()),
+                        param_id: None,
+                        points: vec![
+                            RackParamPoint {
+                                q: 0.0,
+                                value: 1.5,
+                                shape: RackParamShape::Linear,
+                            },
+                            RackParamPoint {
+                                q: 16.0,
+                                value: 3.2,
+                                shape: RackParamShape::Step,
+                            },
+                        ],
+                    }],
                     ..RackSlotRecord::default_extras()
                 },
             ],
@@ -320,6 +372,16 @@ mod tests {
         );
         assert!(loaded.slots[1].bypassed);
         assert_eq!(loaded.slots[1].format, PluginFormat::Vst3);
+        assert_eq!(loaded.slots[1].param_automations.len(), 1);
+        assert_eq!(
+            loaded.slots[1].param_automations[0].param.as_deref(),
+            Some("Decay")
+        );
+        assert_eq!(loaded.slots[1].param_automations[0].points.len(), 2);
+        assert_eq!(
+            loaded.slots[1].param_automations[0].points[0].shape,
+            RackParamShape::Linear
+        );
 
         // Saving an empty rack removes the sidecar file cleanly.
         save_rack_file(&entry, &RackFile::default()).expect("save empty rack");
