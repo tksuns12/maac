@@ -5,6 +5,78 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-29
+
+Feature and performance release introducing a content-addressed per-node stem
+cache, the headless `maac-rack` external-plugin hybrid renderer & 24-bit
+mastering exporter, expanded mixing/arrangement diagnostics in `maac analyze`,
+and a §9.4 `vary` clamping amendment for events at `score_start`.
+
+### Added
+
+- **Content-addressed per-node stem cache (`maac::stem_cache`, `maac render`, `maac analyze`):**
+  - Added a deterministic sparse `f64` per-node stem cache (`--cache-dir`,
+    2 GiB LRU cap, `--no-cache` opt-out) keyed by node definition, schedule,
+    tempo, and upstream inputs so editing mix FX, buses, or a single track
+    reuses unchanged built-in instruments and kits (including per-piece kit
+    sub-ports) with bit-identical `f64` output.
+- **Headless external-plugin hybrid CLI (`maac-rack` in `studio/`):**
+  - Added `maac-rack` (`scan`, `inspect`, `probe`, `render`) to render local
+    macOS AUv2, CLAP, and VST3 instruments (`TrackInstrument`), per-node and
+    bus insert chains (`NodeInsert`), and `MasterInsert` effects from
+    `<song>.maac-rack.json` directly inside MaaC's mix graph and single-pass
+    `maac::analyze`.
+  - Added continuous MIDI expression translation from MaaC expressions
+    (`pressure` → CC1, `gain` → CC11, `timbre` → CC74, `pitch` bends/vibrato/slides
+    → 14-bit pitch bend with configurable `pitch_bend_range`), articulation
+    keyswitches, score-clock `param_automations` (`step`/`linear`), and a
+    self-verifying sparse `f32` per-stage `rack-stems/` cache (`--no-plugin-cache`).
+  - Added native 24-bit mastering export (`--format pcm24`, `--target-lufs`,
+    `--ceiling-dbtp`) backed by a 4× oversampled ITU-R BS.1770-4 Annex 2
+    lookahead true-peak limiter (`maac::production_limiter::limit_true_peak_offline`).
+- **Expanded mix & arrangement analysis (`maac::analyze`):**
+  - Added `automation_cuts_note` (detects downstream gain automation silencing
+    a sustaining note early), `unison_stereo_clone` (detects identical L/R
+    double-tracked parts collapsing toward mono), `low_end_stereo` (measures
+    sub-120 Hz `low_side_to_mid_db` and `low_correlation` on mix/output buses),
+    `climax_below_peak` (flags a final chorus falling below earlier chorus
+    loudness), and per-section loudness/true-peak/balance/S-M summaries in CLI
+    output.
+- **32 MiB `song` profile plan budget (`src/plan.rs`):**
+  - Raised the `song` execution profile's compiled-plan JSON limit to 32 MiB
+    to support full-length multi-track arrangements with dense expression and
+    humanization.
+
+### Changed
+
+- **`vary` timing clamping at `score_start` (`MaaC-1-Specification.md` §9.4, `src/compiler.rs`):**
+  - Negative `vary` timing draws on events placed at `score_start` (`0q`) now
+    clamp so `onset_offset` stays at `0s` instead of failing with `E_INTERVAL`,
+    preserving touching-note handoffs, positive draws, and explicit negative
+    `onset_offset` errors.
+
+### Fixed
+
+- **Mid/Side matrix false positives in `maac analyze` (`src/analyze/`):**
+  - Suppressed false `mono_cancellation` and `stereo_imbalance` warnings on
+    intermediate Mid/Side encoder/decoder matrix nodes (`core.matrix/1`) while
+    preserving real phase and balance diagnostics on stereo buses and outputs.
+
+### Performance
+
+- **Multi-port upstream-cone pruning & safe parallel `maac-rack` rendering (`src/dsp.rs`, `studio/src/rack_cli.rs`):**
+  - Added `DspEngine::node_reaches` and `DspEngine::render_ports_span_with_node_replacements`
+    with exact upstream-cone pruning (stopping at replaced nodes across both
+    captured ports and gain-reduction taps), `O(1)` replacement lookup, `Copy`
+    `StepProcessor` dispatch, and instrument-only `block_horizon` calculation
+    — verified bit-for-bit identical (`f64::to_bits()`) against unpruned renders.
+  - Batched independent standalone `NodeInsert` buses into topological waves
+    (one pruned capture pass per wave) and added `--jobs` / `-j` (default
+    `min(cores, 4)`) cross-`plugin_id` pipelined parallel rendering with
+    main-thread plugin instantiation/disposal affinity and per-`plugin_id`
+    instance pooling, cutting warm window renders by ~1.8× (`2.3×` DSP) and
+    full-song hybrid renders by ~2×.
+
 ## [0.14.2] — 2026-12-24
 
 Patch release focused on developer/authoring diagnostics, faster bit-identical
