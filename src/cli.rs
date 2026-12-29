@@ -1968,11 +1968,13 @@ fn format_analysis(input: &str, report: &crate::analyze::AnalysisReport) -> Stri
         ));
         for section in &output.sections {
             text.push_str(&format!(
-                "\n  {}: short-term {} LUFS, peak {} dBFS, balance {} dB, beat dip {} dB",
+                "\n  {}: integrated {} LUFS, short-term {} LUFS, peak {} dBFS, balance {} dB, S/M {} dB, beat dip {} dB",
                 section.section,
+                value(section.measures.integrated_lufs),
                 value(section.measures.max_short_term_lufs),
                 value(section.measures.sample_peak_dbfs),
                 value(section.measures.stereo.as_ref().and_then(|s| s.balance_db)),
+                value(section.measures.stereo.as_ref().and_then(|s| s.side_to_mid_db)),
                 value(section.measures.beat_dip_db)
             ));
         }

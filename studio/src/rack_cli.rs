@@ -127,6 +127,7 @@ impl ProfileArg {
 pub enum OutFormatArg {
     Float32,
     Pcm16,
+    Pcm24,
     Ogg,
 }
 
@@ -241,9 +242,15 @@ pub enum RackCommand {
         /// Output audio path (`.wav` or `.ogg`).
         #[arg(short = 'o', long)]
         output: PathBuf,
-        /// Output encoding (`float32`, `pcm16`, or `ogg`; inferred from extension if omitted).
+        /// Output encoding (`float32`, `pcm16`, `pcm24`, or `ogg`; inferred from extension if omitted).
         #[arg(long, value_enum)]
         format: Option<OutFormatArg>,
+        /// Master output to a target integrated loudness in LUFS (e.g. `-14.0` or `-18.0`); applies lossless linear gain when peaks stay within `--ceiling-dbtp`, or 4x true-peak lookahead limiting otherwise.
+        #[arg(long, value_name = "LUFS", allow_hyphen_values = true)]
+        target_lufs: Option<f64>,
+        /// True-peak ceiling in dBTP (`-24.0..=0.0`, defaults to `-1.0` when `--target-lufs` is set).
+        #[arg(long, value_name = "DBTP", allow_hyphen_values = true)]
+        ceiling_dbtp: Option<f64>,
         /// Render only a score window: `region:ID` or `bars:FIRST-LAST`.
         #[arg(long)]
         window: Option<String>,
@@ -374,6 +381,22 @@ pub struct MixAnalysisSummary {
     pub clipped_samples: usize,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct MasteringSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_lufs: Option<f64>,
+    pub ceiling_dbtp: f64,
+    pub applied_gain_db: f64,
+    pub max_gain_reduction_db: f64,
+    pub limited: bool,
+    pub pre_lufs: Option<f64>,
+    pub pre_true_peak_dbtp: Option<f64>,
+    pub post_lufs: Option<f64>,
+    pub post_true_peak_dbtp: Option<f64>,
+    pub post_sample_peak_dbfs: Option<f64>,
+    pub post_clipped_samples: usize,
+}
+
 #[derive(Serialize)]
 struct RenderOutput {
     ok: bool,
@@ -390,6 +413,8 @@ struct RenderOutput {
     external_slots: Vec<SlotRenderSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     maac_stem_cache: Option<StemCacheStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mastering: Option<MasteringSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     analysis: Option<MixAnalysisSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -533,6 +558,8 @@ fn dispatch(cli: RackCli) -> Result<(), String> {
             project_root,
             output,
             format,
+            target_lufs,
+            ceiling_dbtp,
             window,
             preroll,
             warmup_ms,
@@ -552,6 +579,8 @@ fn dispatch(cli: RackCli) -> Result<(), String> {
             project_root: project_root.as_deref(),
             output: &output,
             format,
+            target_lufs,
+            ceiling_dbtp,
             window: window.as_deref(),
             preroll,
             warmup_ms,
@@ -2769,6 +2798,8 @@ struct RenderArgs<'a> {
     project_root: Option<&'a Path>,
     output: &'a Path,
     format: Option<OutFormatArg>,
+    target_lufs: Option<f64>,
+    ceiling_dbtp: Option<f64>,
     window: Option<&'a str>,
     preroll: Option<f64>,
     warmup_ms: u64,
@@ -2948,6 +2979,7 @@ fn resolve_analyze_leads(
 fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
     let started = Instant::now();
     check_output_guard(args.output, args.force)?;
+    validate_mastering_args(args.target_lufs, args.ceiling_dbtp)?;
     let section_mode =
         SectionMode::parse(args.section).map_err(|e| format!("invalid --section: {e}"))?;
 
@@ -3686,6 +3718,21 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
         out[slice_start..slice_end.min(out.len())].to_vec()
     };
 
+    let (final_samples_vec, mastering) =
+        if args.target_lufs.is_some() || args.ceiling_dbtp.is_some() {
+            let (mastered, summary) = apply_mastering(
+                &final_samples_vec,
+                rate,
+                master_channels,
+                args.target_lufs,
+                args.ceiling_dbtp,
+                &mut warnings,
+            )?;
+            (mastered, Some(summary))
+        } else {
+            (final_samples_vec, None)
+        };
+
     let final_samples = final_samples_vec.as_slice();
     let final_frames = (final_samples.len() / master_channels) as u64;
 
@@ -3710,7 +3757,14 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
     )?;
 
     let analysis = if args.analyze {
-        if !has_master_inserts {
+        if let Some(m) = &mastering {
+            Some(MixAnalysisSummary {
+                integrated_lufs: m.post_lufs,
+                true_peak_dbtp: m.post_true_peak_dbtp,
+                sample_peak_dbfs: m.post_sample_peak_dbfs,
+                clipped_samples: m.post_clipped_samples,
+            })
+        } else if !has_master_inserts {
             if let Some(whole) = full_analysis
                 .as_ref()
                 .and_then(|r| r.sources.first())
@@ -3735,6 +3789,7 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
     let fmt_str = match out_format {
         OutFormatArg::Float32 => "float32",
         OutFormatArg::Pcm16 => "pcm16",
+        OutFormatArg::Pcm24 => "pcm24",
         OutFormatArg::Ogg => "ogg",
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -3754,6 +3809,7 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
             rack_file: rack_file_path.map(|p| p.display().to_string()),
             external_slots: slot_summaries,
             maac_stem_cache: (!maac_cache_stats.is_empty()).then_some(maac_cache_stats),
+            mastering,
             analysis,
             leads_inferred,
             full_analysis,
@@ -3799,6 +3855,35 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
                 pk
             );
         }
+        if let Some(m) = &mastering {
+            let pre_l = m
+                .pre_lufs
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "n/a".into());
+            let post_l = m
+                .post_lufs
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "n/a".into());
+            let post_tp = m
+                .post_true_peak_dbtp
+                .map(|v| format!("{v:.2} dBTP"))
+                .unwrap_or_else(|| "n/a".into());
+            let mode = if m.limited {
+                format!("limited, maxGR -{:.2} dB", m.max_gain_reduction_db)
+            } else {
+                "linear, 0 limiting".into()
+            };
+            println!(
+                "  mastering: {} -> {} LUFS | gain {:+.2} dB | ceiling {:.2} dBTP | {} | TP {} | clips {}",
+                pre_l,
+                post_l,
+                m.applied_gain_db,
+                m.ceiling_dbtp,
+                mode,
+                post_tp,
+                m.post_clipped_samples
+            );
+        }
         if let Some(a) = &analysis {
             let lufs = a
                 .integrated_lufs
@@ -3814,6 +3899,41 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
             );
         }
         if let Some(report) = &full_analysis {
+            if let Some(out_src) = report.sources.first() {
+                if !out_src.sections.is_empty() {
+                    println!("  sections ({}):", out_src.sections.len());
+                    for sec in &out_src.sections {
+                        let lufs = sec
+                            .measures
+                            .integrated_lufs
+                            .map(|v| format!("{v:.2} LUFS"))
+                            .unwrap_or_else(|| "n/a".into());
+                        let tp = sec
+                            .measures
+                            .true_peak_dbtp
+                            .map(|v| format!("{v:.2} dBTP"))
+                            .unwrap_or_else(|| "n/a".into());
+                        let bal = sec
+                            .measures
+                            .stereo
+                            .as_ref()
+                            .and_then(|s| s.balance_db)
+                            .map(|v| format!("{v:+.2} dB"))
+                            .unwrap_or_else(|| "n/a".into());
+                        let sm = sec
+                            .measures
+                            .stereo
+                            .as_ref()
+                            .and_then(|s| s.side_to_mid_db)
+                            .map(|v| format!("{v:.2} dB"))
+                            .unwrap_or_else(|| "n/a".into());
+                        println!(
+                            "    {:<14} {} | TP {} | bal {} | S/M {}",
+                            sec.section, lufs, tp, bal, sm
+                        );
+                    }
+                }
+            }
             if !report.leads.is_empty() {
                 let tag = if leads_inferred == Some(true) {
                     " (auto-inferred)"
@@ -4329,6 +4449,214 @@ fn analyze_buffer(
     })
 }
 
+fn validate_mastering_args(
+    target_lufs: Option<f64>,
+    ceiling_dbtp: Option<f64>,
+) -> Result<(), String> {
+    if let Some(t) = target_lufs {
+        if !t.is_finite() || !(-60.0..=-1.0).contains(&t) {
+            return Err(format!(
+                "--target-lufs must be finite and within [-60.0, -1.0] LUFS (got {t})"
+            ));
+        }
+    }
+    if let Some(c) = ceiling_dbtp {
+        if !c.is_finite() || !(-24.0..=0.0).contains(&c) {
+            return Err(format!(
+                "--ceiling-dbtp must be finite and within [-24.0, 0.0] dBTP (got {c})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn round2_master(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+const DEFAULT_MASTER_CEILING_DBTP: f64 = -1.0;
+const MASTER_LIMITER_RELEASE_S: f64 = 0.08;
+
+fn apply_mastering(
+    samples: &[f64],
+    rate: u32,
+    channels: usize,
+    target_lufs: Option<f64>,
+    ceiling_dbtp: Option<f64>,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<f64>, MasteringSummary), String> {
+    validate_mastering_args(target_lufs, ceiling_dbtp)?;
+    let ceiling = ceiling_dbtp.unwrap_or(DEFAULT_MASTER_CEILING_DBTP);
+    let pre = analyze_buffer(samples, rate, channels)?;
+
+    if samples.is_empty() {
+        return Ok((
+            Vec::new(),
+            MasteringSummary {
+                target_lufs,
+                ceiling_dbtp: ceiling,
+                applied_gain_db: 0.0,
+                max_gain_reduction_db: 0.0,
+                limited: false,
+                pre_lufs: pre.integrated_lufs,
+                pre_true_peak_dbtp: pre.true_peak_dbtp,
+                post_lufs: pre.integrated_lufs,
+                post_true_peak_dbtp: pre.true_peak_dbtp,
+                post_sample_peak_dbfs: pre.sample_peak_dbfs,
+                post_clipped_samples: pre.clipped_samples,
+            },
+        ));
+    }
+
+    if let Some(target) = target_lufs {
+        let Some(pre_lufs) = pre.integrated_lufs else {
+            warnings.push(
+                "--target-lufs skipped because rendered audio is silent or below BS.1770 loudness gate"
+                    .into(),
+            );
+            return Ok((
+                samples.to_vec(),
+                MasteringSummary {
+                    target_lufs,
+                    ceiling_dbtp: ceiling,
+                    applied_gain_db: 0.0,
+                    max_gain_reduction_db: 0.0,
+                    limited: false,
+                    pre_lufs: pre.integrated_lufs,
+                    pre_true_peak_dbtp: pre.true_peak_dbtp,
+                    post_lufs: pre.integrated_lufs,
+                    post_true_peak_dbtp: pre.true_peak_dbtp,
+                    post_sample_peak_dbfs: pre.sample_peak_dbfs,
+                    post_clipped_samples: pre.clipped_samples,
+                },
+            ));
+        };
+
+        let initial_gain_db = (target - pre_lufs).clamp(-36.0, 36.0);
+        let projected_tp = pre.true_peak_dbtp.unwrap_or(-120.0) + initial_gain_db;
+        if projected_tp <= ceiling - 0.01 {
+            let lin = 10.0_f64.powf(initial_gain_db / 20.0);
+            let out: Vec<f64> = samples.iter().map(|&s| s * lin).collect();
+            let post = analyze_buffer(&out, rate, channels)?;
+            if post.true_peak_dbtp.is_none_or(|tp| tp <= ceiling + 0.005) {
+                return Ok((
+                    out,
+                    MasteringSummary {
+                        target_lufs,
+                        ceiling_dbtp: ceiling,
+                        applied_gain_db: round2_master(initial_gain_db),
+                        max_gain_reduction_db: 0.0,
+                        limited: false,
+                        pre_lufs: pre.integrated_lufs,
+                        pre_true_peak_dbtp: pre.true_peak_dbtp,
+                        post_lufs: post.integrated_lufs,
+                        post_true_peak_dbtp: post.true_peak_dbtp,
+                        post_sample_peak_dbfs: post.sample_peak_dbfs,
+                        post_clipped_samples: post.clipped_samples,
+                    },
+                ));
+            }
+        }
+
+        // Iterative gain + Annex 2 4x lookahead true-peak limiting so achieved
+        // integrated loudness converges onto `target` while strictly holding `ceiling`.
+        let mut gain_db = initial_gain_db;
+        let mut best_buf = Vec::new();
+        let mut best_post = pre.clone();
+        let mut best_gr = 0.0_f64;
+        let mut best_gain = gain_db;
+        for iter in 0..3 {
+            let mut buf = samples.to_vec();
+            let gr = maac::production_limiter::limit_true_peak_offline(
+                &mut buf,
+                rate,
+                channels as u8,
+                gain_db,
+                ceiling,
+                MASTER_LIMITER_RELEASE_S,
+            )
+            .map_err(|e| format!("mastering limiter failed: {e}"))?;
+            let post = analyze_buffer(&buf, rate, channels)?;
+            best_buf = buf;
+            best_gr = gr;
+            best_gain = gain_db;
+            best_post = post;
+            let Some(post_lufs) = best_post.integrated_lufs else {
+                break;
+            };
+            let err = target - post_lufs;
+            if err.abs() <= 0.05 || iter == 2 {
+                break;
+            }
+            gain_db = (gain_db + err.clamp(-6.0, 6.0)).clamp(-36.0, 36.0);
+        }
+        return Ok((
+            best_buf,
+            MasteringSummary {
+                target_lufs,
+                ceiling_dbtp: ceiling,
+                applied_gain_db: round2_master(best_gain),
+                max_gain_reduction_db: round2_master(best_gr),
+                limited: best_gr > 0.001,
+                pre_lufs: pre.integrated_lufs,
+                pre_true_peak_dbtp: pre.true_peak_dbtp,
+                post_lufs: best_post.integrated_lufs,
+                post_true_peak_dbtp: best_post.true_peak_dbtp,
+                post_sample_peak_dbfs: best_post.sample_peak_dbfs,
+                post_clipped_samples: best_post.clipped_samples,
+            },
+        ));
+    }
+
+    // `--ceiling-dbtp` only (no loudness lift): transparent true-peak guard.
+    if pre.true_peak_dbtp.is_some_and(|tp| tp > ceiling) {
+        let mut buf = samples.to_vec();
+        let gr = maac::production_limiter::limit_true_peak_offline(
+            &mut buf,
+            rate,
+            channels as u8,
+            0.0,
+            ceiling,
+            MASTER_LIMITER_RELEASE_S,
+        )
+        .map_err(|e| format!("mastering limiter failed: {e}"))?;
+        let post = analyze_buffer(&buf, rate, channels)?;
+        Ok((
+            buf,
+            MasteringSummary {
+                target_lufs: None,
+                ceiling_dbtp: ceiling,
+                applied_gain_db: 0.0,
+                max_gain_reduction_db: round2_master(gr),
+                limited: gr > 0.001,
+                pre_lufs: pre.integrated_lufs,
+                pre_true_peak_dbtp: pre.true_peak_dbtp,
+                post_lufs: post.integrated_lufs,
+                post_true_peak_dbtp: post.true_peak_dbtp,
+                post_sample_peak_dbfs: post.sample_peak_dbfs,
+                post_clipped_samples: post.clipped_samples,
+            },
+        ))
+    } else {
+        Ok((
+            samples.to_vec(),
+            MasteringSummary {
+                target_lufs: None,
+                ceiling_dbtp: ceiling,
+                applied_gain_db: 0.0,
+                max_gain_reduction_db: 0.0,
+                limited: false,
+                pre_lufs: pre.integrated_lufs,
+                pre_true_peak_dbtp: pre.true_peak_dbtp,
+                post_lufs: pre.integrated_lufs,
+                post_true_peak_dbtp: pre.true_peak_dbtp,
+                post_sample_peak_dbfs: pre.sample_peak_dbfs,
+                post_clipped_samples: pre.clipped_samples,
+            },
+        ))
+    }
+}
+
 fn check_output_guard(path: &Path, force: bool) -> Result<(), String> {
     if path.exists() && !force {
         return Err(format!(
@@ -4416,6 +4744,33 @@ fn write_audio_output(
                     0.0
                 };
                 let v = (clamped * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+                writer
+                    .write_sample(v)
+                    .map_err(|e| format!("WAV write failed: {e}"))?;
+            }
+            writer
+                .finalize()
+                .map_err(|e| format!("WAV finalize failed: {e}"))?;
+            Ok(())
+        })(),
+        OutFormatArg::Pcm24 => (|| {
+            let spec = WavSpec {
+                channels: channels as u16,
+                sample_rate: rate,
+                bits_per_sample: 24,
+                sample_format: SampleFormat::Int,
+            };
+            let mut writer = WavWriter::create(&tmp, spec)
+                .map_err(|e| format!("failed to create WAV {}: {e}", tmp.display()))?;
+            for &s in samples {
+                let clamped = if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                let v = (clamped * 8_388_607.0)
+                    .round()
+                    .clamp(-8_388_608.0, 8_388_607.0) as i32;
                 writer
                     .write_sample(v)
                     .map_err(|e| format!("WAV write failed: {e}"))?;
@@ -5035,6 +5390,8 @@ place pb { pattern = &p_gtr; track = &tb; at = 0q; }
             project_root: Some(&tmp),
             output: &wav1,
             format: Some(OutFormatArg::Float32),
+            target_lufs: None,
+            ceiling_dbtp: None,
             window: None,
             preroll: None,
             warmup_ms: 100,
@@ -5070,6 +5427,8 @@ place pb { pattern = &p_gtr; track = &tb; at = 0q; }
             project_root: Some(&tmp),
             output: &wav2,
             format: Some(OutFormatArg::Float32),
+            target_lufs: None,
+            ceiling_dbtp: None,
             window: None,
             preroll: None,
             warmup_ms: 100,
@@ -5668,5 +6027,107 @@ place pl { pattern = &pat; track = &t; at = 0q; }
         );
         assert_ne!(k_plain, k_a);
         assert_ne!(k_a, k_b);
+    }
+
+    #[test]
+    fn pcm24_wav_roundtrips_24bit_signed_samples_and_cli_accepts_negative_lufs_flags() {
+        let cli = RackCli::try_parse_from([
+            "maac-rack",
+            "render",
+            "song.maac",
+            "-o",
+            "out.wav",
+            "--format",
+            "pcm24",
+            "--target-lufs",
+            "-14.0",
+            "--ceiling-dbtp",
+            "-1.0",
+        ])
+        .expect("clap parses negative mastering flags and pcm24 format");
+        match cli.command {
+            RackCommand::Render {
+                format,
+                target_lufs,
+                ceiling_dbtp,
+                ..
+            } => {
+                assert_eq!(format, Some(OutFormatArg::Pcm24));
+                assert_eq!(target_lufs, Some(-14.0));
+                assert_eq!(ceiling_dbtp, Some(-1.0));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let wav_path =
+            std::env::temp_dir().join(format!("maac-rack-pcm24-test-{}.wav", std::process::id()));
+        let input = [0.0_f64, 0.5, -0.5, 1.0, -1.0, 0.1234567];
+        write_audio_output(&wav_path, OutFormatArg::Pcm24, 48_000, 2, &input).unwrap();
+
+        let mut reader = hound::WavReader::open(&wav_path).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.bits_per_sample, 24);
+        assert_eq!(spec.sample_format, SampleFormat::Int);
+        assert_eq!(spec.channels, 2);
+        assert_eq!(spec.sample_rate, 48_000);
+        let decoded: Vec<f64> = reader
+            .samples::<i32>()
+            .map(|s| f64::from(s.unwrap()) / 8_388_607.0)
+            .collect();
+        let _ = fs::remove_file(&wav_path);
+        assert_eq!(decoded.len(), input.len());
+        for (a, b) in input.iter().zip(decoded.iter()) {
+            assert!((a - b).abs() < 1e-6, "expected {a}, got {b}");
+        }
+    }
+
+    #[test]
+    fn apply_mastering_supports_lossless_linear_lift_and_true_peak_limited_target_lufs() {
+        // 1.2s stereo 440 Hz sine at -24 dBFS peak (~ -24 LUFS) with realistic transient peaks.
+        let sr = 48_000_u32;
+        let frames = (sr as usize) * 12 / 10;
+        let mut raw = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let t = n as f64 / f64::from(sr);
+            let env = if n % 12_000 < 200 { 3.5 } else { 1.0 };
+            let s = (0.06 * env * (2.0 * std::f64::consts::PI * 440.0 * t).sin()).clamp(-0.9, 0.9);
+            raw.push(s);
+            raw.push(s * 0.95);
+        }
+
+        // Case 1: Linear lift within ceiling (-18 LUFS / -3 dBTP) -> 0 limiting.
+        let mut warnings = Vec::new();
+        let (_, lin_sum) =
+            apply_mastering(&raw, sr, 2, Some(-18.0), Some(-3.0), &mut warnings).unwrap();
+        assert!(warnings.is_empty());
+        assert!(!lin_sum.limited);
+        assert_eq!(lin_sum.max_gain_reduction_db, 0.0);
+        let post_lufs = lin_sum.post_lufs.unwrap();
+        assert!((post_lufs - (-18.0)).abs() <= 0.1, "got {post_lufs}");
+        assert!(lin_sum.post_true_peak_dbtp.unwrap() <= -2.99);
+        assert_eq!(lin_sum.post_clipped_samples, 0);
+
+        // Case 2: Hot target (-10 LUFS / -1 dBTP) -> iterative lookahead true-peak limiting.
+        let (_, lim_sum) =
+            apply_mastering(&raw, sr, 2, Some(-10.0), Some(-1.0), &mut warnings).unwrap();
+        assert!(lim_sum.limited);
+        assert!(lim_sum.max_gain_reduction_db > 1.0);
+        let post_lim_lufs = lim_sum.post_lufs.unwrap();
+        assert!(
+            (post_lim_lufs - (-10.0)).abs() <= 0.15,
+            "got {post_lim_lufs}"
+        );
+        assert!(
+            lim_sum.post_true_peak_dbtp.unwrap() <= -0.95,
+            "got {:?}",
+            lim_sum.post_true_peak_dbtp
+        );
+        assert_eq!(lim_sum.post_clipped_samples, 0);
+
+        // Case 3: Ceiling-only guard on already-quiet signal is a no-op.
+        let (_, noop_sum) = apply_mastering(&raw, sr, 2, None, Some(-1.0), &mut warnings).unwrap();
+        assert!(!noop_sum.limited);
+        assert_eq!(noop_sum.applied_gain_db, 0.0);
+        assert_eq!(noop_sum.max_gain_reduction_db, 0.0);
     }
 }

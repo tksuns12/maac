@@ -488,6 +488,99 @@ impl Limiter {
     }
 }
 
+/// Offline lookahead true-peak limiting with zero-latency delay compensation.
+///
+/// Applies `gain_db` linearly and limits any 4x Annex 2 true peaks exceeding
+/// `ceiling_dbtp` while compensating for the limiter's lookahead delay so the
+/// output stays phase-aligned and identical in frame count to `samples`.
+/// Returns the maximum gain reduction applied in dB (`>= 0.0`).
+pub fn limit_true_peak_offline(
+    samples: &mut [f64],
+    sample_rate_hz: u32,
+    channels: u8,
+    gain_db: f64,
+    ceiling_dbtp: f64,
+    release_seconds: f64,
+) -> Result<f64> {
+    if !(1..=2).contains(&channels) {
+        return Err(RenderError::RenderState(
+            "offline limiter requires mono or stereo audio".into(),
+        ));
+    }
+    if sample_rate_hz == 0 {
+        return Err(RenderError::RenderState(
+            "offline limiter requires a positive sample rate".into(),
+        ));
+    }
+    let ch = usize::from(channels);
+    if !samples.len().is_multiple_of(ch) {
+        return Err(RenderError::RenderState(
+            "offline limiter buffer length is not a multiple of channel count".into(),
+        ));
+    }
+    if !gain_db.is_finite() {
+        return Err(RenderError::Nonfinite(
+            "offline limiter gain_db is not finite".into(),
+        ));
+    }
+    if !ceiling_dbtp.is_finite() || !(-24.0..=0.0).contains(&ceiling_dbtp) {
+        return Err(RenderError::Nonfinite(
+            "offline limiter ceiling_dbtp must be finite and within [-24, 0] dBTP".into(),
+        ));
+    }
+    if !release_seconds.is_finite() || !(0.001..=5.0).contains(&release_seconds) {
+        return Err(RenderError::Nonfinite(
+            "offline limiter release_seconds must be finite and within [0.001, 5] s".into(),
+        ));
+    }
+    if samples.is_empty() {
+        return Ok(0.0);
+    }
+
+    let drive = finite(10.0_f64.powf(gain_db / 20.0), "offline drive")?;
+    let lookahead_frames = ((f64::from(sample_rate_hz) * 0.005).round() as u32)
+        .clamp(MIN_LOOKAHEAD_FRAMES, MAX_LOOKAHEAD_FRAMES);
+    let lookahead = lookahead_frames as usize;
+    // `Limiter::process` uses `48_000.0` in its release time constant; scale
+    // `release` proportionally so the physical release time holds at any rate.
+    let scaled_release =
+        (release_seconds * (f64::from(sample_rate_hz) / 48_000.0)).clamp(0.001, 5.0);
+    let params = LimiterParams {
+        gain: 0.0,
+        ceiling: ceiling_dbtp,
+        release: scaled_release,
+    };
+
+    let mut limiter = Limiter::new(channels, lookahead_frames)?;
+    let total_frames = samples.len() / ch;
+    let mut out = vec![0.0_f64; samples.len()];
+    let mut max_gr_db = 0.0_f64;
+    let mut driven = [0.0_f64; 2];
+
+    for frame_idx in 0..(total_frames + lookahead) {
+        if frame_idx < total_frames {
+            let base = frame_idx * ch;
+            for c in 0..ch {
+                driven[c] = finite(
+                    finite(samples[base + c], "offline input")? * drive,
+                    "offline driven input",
+                )?;
+            }
+        } else {
+            driven = [0.0; 2];
+        }
+        let limited = limiter.process(&driven[..ch], params)?;
+        if frame_idx >= lookahead {
+            let out_base = (frame_idx - lookahead) * ch;
+            out[out_base..(out_base + ch)].copy_from_slice(&limited[..ch]);
+            max_gr_db = max_gr_db.max(limiter.reduction());
+        }
+    }
+
+    samples.copy_from_slice(&out);
+    Ok(max_gr_db)
+}
+
 fn finite(value: f64, context: &str) -> Result<f64> {
     if value.is_finite() {
         Ok(value)
@@ -711,5 +804,44 @@ mod tests {
             assert_eq!(a[0].to_bits(), b[0].to_bits());
             assert_eq!(a[1].to_bits(), b[1].to_bits());
         }
+    }
+
+    #[test]
+    fn offline_limiter_compensates_lookahead_and_enforces_true_peak_ceiling() {
+        // 1) Impulse alignment: peak stays at exact input frame 10 (0 latency shift).
+        let mut imp = vec![0.0_f64; 200];
+        imp[10] = 1.0;
+        let gr = limit_true_peak_offline(&mut imp, 48_000, 1, 0.0, -1.0, 0.08).unwrap();
+        let ceiling = 10.0_f64.powf(-1.0 / 20.0);
+        let peak = imp.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        let peak_idx = imp.iter().position(|x| x.abs() == peak).unwrap();
+        assert_eq!(peak_idx, 10, "lookahead delay must be fully compensated");
+        assert!(peak <= ceiling + 1e-12);
+        assert!(gr > 0.9);
+
+        // 2) Hot stereo signal stays strictly under -1.0 dBTP when checked by Analyzer.
+        let mut hot = Vec::with_capacity(4800 * 2);
+        for n in 0..4800 {
+            let t = n as f64 / 48_000.0;
+            let s = 0.8 * (2.0 * std::f64::consts::PI * 997.0 * t).sin();
+            hot.push(s);
+            hot.push(s * 0.9);
+        }
+        let gr_hot = limit_true_peak_offline(&mut hot, 48_000, 2, 6.0, -1.0, 0.08).unwrap();
+        assert!(gr_hot > 3.0);
+        let mut analyzer = crate::production_analysis::Analyzer::new(48_000, 2).unwrap();
+        for frame in hot.as_chunks::<2>().0 {
+            analyzer.push_frame(frame).unwrap();
+        }
+        let rep = analyzer.finish().unwrap();
+        let tp = rep.true_peak.value.unwrap();
+        assert!(tp <= -0.99, "expected true peak <= -1.0 dBTP, got {tp}");
+
+        // 3) Quiet signal below ceiling incurs zero gain reduction.
+        let mut quiet = vec![0.05_f64; 512 * 2];
+        let gr_quiet = limit_true_peak_offline(&mut quiet, 48_000, 2, 6.0, -1.0, 0.08).unwrap();
+        assert_eq!(gr_quiet, 0.0);
+        let expected = 0.05 * 10.0_f64.powf(6.0 / 20.0);
+        assert!((quiet[256] - expected).abs() < 1e-12);
     }
 }

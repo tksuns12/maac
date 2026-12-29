@@ -29,6 +29,12 @@ const FLOOR_FRACTION: f64 = 0.1;
 const FLOOR_MIN_BLOCKS: usize = 10;
 /// The block range runs from the floor percentile to this one.
 const RANGE_HIGH: f64 = 0.95;
+/// Low-end stereo check cutoff frequency (4th-order Butterworth LPF, 24 dB/oct).
+const LOW_END_CUTOFF_HZ: f64 = 120.0;
+/// Low-end energy must exceed -45 dBFS and sit within 24 dB of broadband RMS
+/// before low-end stereo ratios are reported (prevents high-only filter bleed).
+const LOW_END_MIN_MEAN_SQUARE: f64 = 3.1622776601683795e-5; // -45 dBFS
+const LOW_END_MIN_SHARE_OF_RMS: f64 = 3.981071705534973e-3; // -24 dB
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Block {
@@ -38,6 +44,9 @@ pub(super) struct Block {
     pub k: f64,
     pub sq: [f64; 2],
     pub lr: f64,
+    /// Low-pass filtered (<120 Hz) squared and cross sums (populated on stereo output).
+    pub low_sq: [f64; 2],
+    pub low_lr: f64,
     pub peak: f64,
     pub true_peak: f64,
     pub clipped: u64,
@@ -82,6 +91,54 @@ impl Band {
     }
 }
 
+/// Cascaded 4th-order Butterworth low-pass filter (two 2nd-order biquad stages,
+/// 24 dB/oct) for measuring low-end (<120 Hz) stereo spread on the project output.
+#[derive(Clone, Copy)]
+struct LowPass4 {
+    b: [f64; 3],
+    a: [f64; 3],
+    z1: [f64; 4],
+    z2: [f64; 4],
+}
+
+impl LowPass4 {
+    fn new(cutoff_hz: f64, rate: u32) -> Option<Self> {
+        let nyquist = f64::from(rate) / 2.0;
+        if cutoff_hz <= 0.0 || cutoff_hz >= nyquist {
+            return None;
+        }
+        let w0 = 2.0 * std::f64::consts::PI * cutoff_hz / f64::from(rate);
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / std::f64::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        let b1 = (1.0 - cos_w0) / a0;
+        Some(Self {
+            b: [b1 / 2.0, b1, b1 / 2.0],
+            a: [1.0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0],
+            z1: [0.0; 4],
+            z2: [0.0; 4],
+        })
+    }
+
+    #[inline]
+    fn process_stage(b: [f64; 3], a: [f64; 3], z: &mut [f64; 4], x: f64) -> f64 {
+        let [x1, x2, y1, y2] = *z;
+        let y = b[0] * x + b[1] * x1 + b[2] * x2 - a[1] * y1 - a[2] * y2;
+        *z = [x, x1, y, y1];
+        y
+    }
+
+    fn process(&mut self, x: f64) -> f64 {
+        let y1 = Self::process_stage(self.b, self.a, &mut self.z1, x);
+        Self::process_stage(self.b, self.a, &mut self.z2, y1)
+    }
+
+    #[inline]
+    fn is_zero(&self) -> bool {
+        self.z1.iter().all(|&v| v == 0.0) && self.z2.iter().all(|&v| v == 0.0)
+    }
+}
+
 /// Which octave bands exist below the Nyquist frequency at `rate`.
 pub(super) fn available_bands(rate: u32) -> [bool; 10] {
     BAND_CENTERS_HZ.map(|center| Band::new(center, rate).is_some())
@@ -92,6 +149,7 @@ pub(super) struct SourceMeter {
     hop: u64,
     k: Vec<[Biquad; 2]>,
     bands: Vec<[Option<Band>; 10]>,
+    low_pass: Option<[LowPass4; 2]>,
     interpolator: Interpolator,
     silent_state: bool,
     zero_input_streak: u32,
@@ -115,6 +173,7 @@ impl SourceMeter {
             bands: (0..channels)
                 .map(|_| BAND_CENTERS_HZ.map(|center| Band::new(center, rate)))
                 .collect(),
+            low_pass: None,
             interpolator: Interpolator::default(),
             silent_state: true,
             zero_input_streak: 12,
@@ -126,6 +185,16 @@ impl SourceMeter {
             spectrogram,
             error: None,
         }
+    }
+
+    /// Enable <120 Hz stereo spread tracking on a stereo project output meter.
+    pub fn with_low_end_stereo(mut self, rate: u32) -> Self {
+        if self.channels == 2 {
+            if let Some(lp) = LowPass4::new(LOW_END_CUTOFF_HZ, rate) {
+                self.low_pass = Some([lp, lp]);
+            }
+        }
+        self
     }
 
     /// Add up the exact frames of `count` sections, as [`push`](Self::push)
@@ -232,6 +301,18 @@ impl SourceMeter {
         }
         if self.channels == 2 {
             this.lr += frame[0] * frame[1];
+            if let Some([lp_l, lp_r]) = &mut self.low_pass {
+                if !(exact_zero && lp_l.is_zero() && lp_r.is_zero()) {
+                    let yl = lp_l.process(frame[0]);
+                    let yr = lp_r.process(frame[1]);
+                    this.low_sq[0] += yl * yl;
+                    this.low_sq[1] += yr * yr;
+                    this.low_lr += yl * yr;
+                    if !lp_l.is_zero() || !lp_r.is_zero() {
+                        all_bands_zero = false;
+                    }
+                }
+            }
         }
         if !(exact_zero && self.zero_input_streak >= 12) {
             match self.interpolator.push(input, self.channels) {
@@ -391,6 +472,10 @@ impl Block {
             *total += value;
         }
         self.lr += other.lr;
+        for (total, value) in self.low_sq.iter_mut().zip(other.low_sq) {
+            *total += value;
+        }
+        self.low_lr += other.low_lr;
         self.peak = self.peak.max(other.peak);
         self.true_peak = self.true_peak.max(other.true_peak);
         self.clipped += other.clipped;
@@ -529,6 +614,8 @@ pub(super) fn measures(
     let Block {
         sq,
         lr,
+        low_sq,
+        low_lr,
         bands,
         peak,
         clipped,
@@ -600,11 +687,37 @@ pub(super) fn measures(
         let (l, r) = (sq[0], sq[1]);
         let mid = (l + r + 2.0 * lr) / 4.0;
         let side = (l + r - 2.0 * lr) / 4.0;
+        let low_mean_sq = if sums.frames == 0 {
+            0.0
+        } else {
+            (low_sq[0] + low_sq[1]) / (sums.frames as f64 * 2.0)
+        };
+        let low_present = low_mean_sq >= LOW_END_MIN_MEAN_SQUARE
+            && mean_square > 0.0
+            && (low_mean_sq / mean_square) >= LOW_END_MIN_SHARE_OF_RMS;
+        let (low_side_to_mid_db, low_correlation) = if low_present {
+            let (ll, rr) = (low_sq[0], low_sq[1]);
+            let l_mid = (ll + rr + 2.0 * low_lr) / 4.0;
+            let l_side = (ll + rr - 2.0 * low_lr) / 4.0;
+            let s_to_m = if l_mid > 0.0 {
+                Some(round2(db_power(l_side.max(0.0) / l_mid)))
+            } else if l_side > 0.0 {
+                Some(120.0)
+            } else {
+                None
+            };
+            let corr = (ll > 0.0 && rr > 0.0).then(|| round3(low_lr / (ll * rr).sqrt()));
+            (s_to_m, corr)
+        } else {
+            (None, None)
+        };
         Stereo {
             balance_db: (l > 0.0 && r > 0.0).then(|| round2(db_power(l / r))),
             correlation: (l > 0.0 && r > 0.0).then(|| round3(lr / (l * r).sqrt())),
             side_to_mid_db: (mid > 0.0).then(|| round2(db_power(side.max(0.0) / mid))),
             mono_loss_db: (l + r > 0.0).then(|| round2(db_power(mid.max(0.0) / ((l + r) / 2.0)))),
+            low_side_to_mid_db,
+            low_correlation,
         }
     });
 

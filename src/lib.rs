@@ -81,7 +81,7 @@ pub mod production_data;
 pub mod production_delivery;
 mod production_eq;
 pub mod production_identity;
-mod production_limiter;
+pub mod production_limiter;
 mod production_reverb;
 pub mod sample_instrument;
 pub mod sampler_import;

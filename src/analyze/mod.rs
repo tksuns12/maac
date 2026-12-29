@@ -99,6 +99,13 @@ const PUMP_MIN_REDUCTION_DB: f64 = 3.0;
 /// the owner heard no pump in drops that dip 4.7 to 5.8 dB and liked pumps
 /// at 12.1 to 13.0 dB; the trials' songs without a pump dip at most 5.6 dB.
 const PUMP_HEARD_DB: f64 = 8.0;
+/// Below 120 Hz on the stereo project output, side energy above -6 dB relative
+/// to mid or L/R correlation below +0.5 indicates muddy/phase-cancelling bass.
+const LOW_END_SIDE_LIMIT_DB: f64 = -6.0;
+const LOW_END_CORRELATION_MIN: f64 = 0.5;
+/// An explicit climax section (e.g. `final_chorus`) sitting at least this many
+/// LU below an earlier non-climax section triggers an informational notice.
+const CLIMAX_DIP_LU: f64 = 1.0;
 
 /// How the piece is divided into sections.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -418,6 +425,10 @@ pub struct Stereo {
     pub correlation: Option<f64>,
     pub side_to_mid_db: Option<f64>,
     pub mono_loss_db: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub low_side_to_mid_db: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub low_correlation: Option<f64>,
 }
 
 /// A rendered frame, with the bar and the quarter-note grid point at or
@@ -1346,14 +1357,20 @@ fn analyze_view(
     let ports: Vec<PortRef> = sources.iter().map(|source| source.port.clone()).collect();
     let mut meters: Vec<SourceMeter> = sources
         .iter()
-        .map(|source| {
+        .enumerate()
+        .map(|(index, source)| {
             let spectrogram = options
                 .images
                 .as_ref()
                 .map(|_| Spectrogram::new(rate, columns_hop));
-            SourceMeter::new(rate, source.channels, hop, spectrogram)
+            let meter = SourceMeter::new(rate, source.channels, hop, spectrogram)
                 .starting_at(window_start)
-                .with_sections(sections.len())
+                .with_sections(sections.len());
+            if index == 0 {
+                meter.with_low_end_stereo(rate)
+            } else {
+                meter
+            }
         })
         .collect();
     let mut windows = note_windows(&view, &sources, rate, window_start, window_end);
@@ -4154,6 +4171,169 @@ fn noise_findings(
     found
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatrixStereoRole {
+    /// 2x2 involutive M/S transform (one row sums L+R, the other diffs L-R).
+    MsInvolutive,
+    /// 2x2 rank-1 anti-phase Side-to-L/R spreader (`[[s, 0], [-s, 0]]` or `[[0, s], [0, -s]]`).
+    SideSpreader,
+}
+
+fn classify_2x2_ms_matrix(coefficients: &[Vec<Rational>]) -> Option<MatrixStereoRole> {
+    if coefficients.len() != 2 || coefficients[0].len() != 2 || coefficients[1].len() != 2 {
+        return None;
+    }
+    let a = coefficients[0][0].to_f64()?;
+    let b = coefficients[0][1].to_f64()?;
+    let c = coefficients[1][0].to_f64()?;
+    let d = coefficients[1][1].to_f64()?;
+    if ![a, b, c, d].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let r0_same = a * b > 0.0;
+    let r0_opp = a * b < 0.0;
+    let r1_same = c * d > 0.0;
+    let r1_opp = c * d < 0.0;
+    if (r0_same && r1_opp) || (r0_opp && r1_same) {
+        return Some(MatrixStereoRole::MsInvolutive);
+    }
+    let col0_anti = a * c < 0.0 && b == 0.0 && d == 0.0;
+    let col1_anti = b * d < 0.0 && a == 0.0 && c == 0.0;
+    if col0_anti || col1_anti {
+        return Some(MatrixStereoRole::SideSpreader);
+    }
+    None
+}
+
+/// Non-output nodes carrying intermediate Mid/Side encoded signals or anti-phase
+/// Side-only branches that recombine downstream before the project output.
+/// Checking these ports as L/R stereo buses produces structural false positives
+/// (`stereo_imbalance` on `[Mid, Side]` and `-120 dB mono_cancellation` on `[+S, -S]`),
+/// while downstream decoded buses and the project output remain fully checked.
+fn ms_intermediate_nodes<'a>(view: &PlanView<'a>) -> BTreeSet<&'a str> {
+    let output_node = view.output.output.node.as_str();
+    let mut all_nodes: BTreeSet<&'a str> = BTreeSet::new();
+    let mut matrix_role: BTreeMap<&'a str, MatrixStereoRole> = BTreeMap::new();
+    for node in view.nodes.iter() {
+        let id = node.id.as_str();
+        all_nodes.insert(id);
+        if let ProcessorView::Core(Processor::Matrix {
+            inputs: 2,
+            outputs: 2,
+            coefficients,
+        }) = &node.processor
+        {
+            if let Some(role) = classify_2x2_ms_matrix(coefficients) {
+                matrix_role.insert(id, role);
+            }
+        }
+    }
+
+    let mut outgoing: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+    let mut incoming: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+    for conn in view.connections {
+        if conn.to.port == "sidechain" {
+            continue;
+        }
+        let from = conn.from.node.as_str();
+        let to = conn.to.node.as_str();
+        outgoing.entry(from).or_default().push(to);
+        incoming.entry(to).or_default().push(from);
+    }
+
+    // Kahn topological order over audio edges.
+    let mut indegree: BTreeMap<&'a str, usize> = all_nodes
+        .iter()
+        .map(|&id| (id, incoming.get(id).map_or(0, Vec::len)))
+        .collect();
+    let mut ready: Vec<&'a str> = indegree
+        .iter()
+        .filter_map(|(&id, &deg)| (deg == 0).then_some(id))
+        .collect();
+    let mut topo: Vec<&'a str> = Vec::with_capacity(all_nodes.len());
+    while let Some(cur) = ready.pop() {
+        topo.push(cur);
+        if let Some(nexts) = outgoing.get(cur) {
+            for &nxt in nexts {
+                if let Some(deg) = indegree.get_mut(nxt) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.push(nxt);
+                    }
+                }
+            }
+        }
+    }
+
+    let recombines_downstream = |start: &'a str| -> bool {
+        let mut seen = BTreeSet::from([start]);
+        let mut stack = vec![start];
+        while let Some(cur) = stack.pop() {
+            if let Some(nexts) = outgoing.get(cur) {
+                for &nxt in nexts {
+                    if incoming.get(nxt).map_or(0, Vec::len) >= 2 {
+                        return true;
+                    }
+                    if seen.insert(nxt) {
+                        stack.push(nxt);
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    let mut in_ms_domain: BTreeMap<&'a str, bool> = BTreeMap::new();
+    let mut intermediate: BTreeSet<&'a str> = BTreeSet::new();
+    for id in topo {
+        let srcs = incoming.get(id).map(Vec::as_slice).unwrap_or(&[]);
+        let any_ms = srcs
+            .iter()
+            .any(|s| in_ms_domain.get(s).copied().unwrap_or(false));
+        let all_ms = !srcs.is_empty()
+            && srcs
+                .iter()
+                .all(|s| in_ms_domain.get(s).copied().unwrap_or(false));
+        let role = matrix_role.get(id).copied();
+        match role {
+            Some(MatrixStereoRole::MsInvolutive) => {
+                let next_ms = !any_ms;
+                in_ms_domain.insert(id, next_ms);
+                if next_ms && id != output_node {
+                    intermediate.insert(id);
+                }
+            }
+            Some(MatrixStereoRole::SideSpreader) => {
+                in_ms_domain.insert(id, false);
+                if id != output_node && recombines_downstream(id) {
+                    intermediate.insert(id);
+                }
+            }
+            None => {
+                if all_ms && srcs.len() == 1 {
+                    in_ms_domain.insert(id, true);
+                    if id != output_node {
+                        intermediate.insert(id);
+                    }
+                } else {
+                    in_ms_domain.insert(id, false);
+                }
+            }
+        }
+    }
+    intermediate
+}
+
+fn is_climax_section(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower == "climax"
+        || lower == "finale"
+        || lower.contains("final_chorus")
+        || lower.contains("last_chorus")
+        || lower.contains("chorus_final")
+        || lower.contains("climax")
+}
+
 fn severity_rank(severity: &str) -> u8 {
     match severity {
         "error" => 0,
@@ -4259,8 +4439,140 @@ fn findings(
             }
         }
     }
+    // Climax energy dip: explicit climax section (`final_chorus`, `climax`, ...)
+    // sitting below an earlier non-climax section's loudness.
+    {
+        let section_lufs = |id: &str| {
+            output
+                .sections
+                .iter()
+                .find(|s| s.section == id)
+                .and_then(|s| {
+                    s.measures
+                        .integrated_lufs
+                        .or(s.measures.max_short_term_lufs)
+                })
+        };
+        let mut peak_prev: Option<(&str, f64)> = None;
+        for sec in &ordered {
+            let Some(lufs) = section_lufs(&sec.id) else {
+                continue;
+            };
+            if is_climax_section(&sec.id) {
+                if let Some((peak_id, peak_lufs)) = peak_prev {
+                    let delta = round2(lufs - peak_lufs);
+                    if delta <= -CLIMAX_DIP_LU {
+                        found.push(Finding {
+                            kind: "climax_below_peak",
+                            event: None,
+                            severity: "info",
+                            source: output.port.clone(),
+                            section: Some(sec.id.clone()),
+                            at: section_start(&sec.id),
+                            value: delta,
+                            threshold: -CLIMAX_DIP_LU,
+                            message: format!(
+                                "climax section `{}` ({lufs} LUFS) sits {} LU below earlier section `{peak_id}` ({peak_lufs} LUFS)",
+                                sec.id,
+                                round2(peak_lufs - lufs)
+                            ),
+                        });
+                    }
+                }
+            } else if peak_prev.is_none_or(|(_, best)| lufs > best) {
+                peak_prev = Some((sec.id.as_str(), lufs));
+            }
+        }
+    }
+    // Low-end (<120 Hz) stereo spread on the stereo project output.
+    if output.channels == 2 {
+        let low_spans: Vec<(Option<&str>, &Measures)> = if output.sections.is_empty() {
+            vec![(None, &output.whole)]
+        } else {
+            output
+                .sections
+                .iter()
+                .filter(|s| {
+                    s.measures
+                        .rms_dbfs
+                        .is_some_and(|rms| rms > AUDIBLE_RMS_DBFS)
+                })
+                .map(|s| (Some(s.section.as_str()), &s.measures))
+                .collect()
+        };
+        struct WorstLowEnd<'a> {
+            section: Option<&'a str>,
+            score: f64,
+            side_to_mid: Option<f64>,
+            correlation: Option<f64>,
+        }
+        let mut worst_low: Option<WorstLowEnd<'_>> = None;
+        for (sec_id, m) in low_spans {
+            let Some(st) = &m.stereo else {
+                continue;
+            };
+            let sm_over = st
+                .low_side_to_mid_db
+                .filter(|&sm| sm > LOW_END_SIDE_LIMIT_DB);
+            let corr_under = st.low_correlation.filter(|&c| c < LOW_END_CORRELATION_MIN);
+            if sm_over.is_none() && corr_under.is_none() {
+                continue;
+            }
+            // Rank severity by excess side-to-mid ratio (or correlation deficit).
+            let score = sm_over
+                .map(|sm| sm - LOW_END_SIDE_LIMIT_DB)
+                .unwrap_or(0.0)
+                .max(
+                    corr_under
+                        .map(|c| (LOW_END_CORRELATION_MIN - c) * 20.0)
+                        .unwrap_or(0.0),
+                );
+            if worst_low.as_ref().is_none_or(|best| score > best.score) {
+                worst_low = Some(WorstLowEnd {
+                    section: sec_id,
+                    score,
+                    side_to_mid: st.low_side_to_mid_db,
+                    correlation: st.low_correlation,
+                });
+            }
+        }
+        if let Some(worst) = worst_low {
+            let (sec_id, sm, corr) = (worst.section, worst.side_to_mid, worst.correlation);
+            let (value, threshold) = match (sm, corr) {
+                (Some(sm_val), _) if sm_val > LOW_END_SIDE_LIMIT_DB => {
+                    (sm_val, LOW_END_SIDE_LIMIT_DB)
+                }
+                (_, Some(c_val)) => (c_val, LOW_END_CORRELATION_MIN),
+                _ => (0.0, LOW_END_SIDE_LIMIT_DB),
+            };
+            let sm_str = sm.map_or_else(|| "n/a".into(), |v| format!("{v} dB"));
+            let corr_str = corr.map_or_else(|| "n/a".into(), |v| format!("{v}"));
+            found.push(Finding {
+                kind: "low_end_stereo",
+                event: None,
+                severity: "warning",
+                source: output.port.clone(),
+                section: sec_id.map(str::to_owned),
+                at: sec_id.and_then(section_start),
+                value,
+                threshold,
+                message: format!(
+                    "low end (<120 Hz) is overly wide or out of phase (S/M {sm_str}, correlation {corr_str}); tighten or mono-sum bass below 120 Hz"
+                ),
+            });
+        }
+    }
     // Stereo problems: the worst audible section of each stereo source.
+    let ms_skip = ms_intermediate_nodes(view);
     for report in reports.iter().filter(|r| r.channels == 2) {
+        if report.role != "output"
+            && report
+                .port
+                .split_once(':')
+                .is_some_and(|(node, _)| ms_skip.contains(node))
+        {
+            continue;
+        }
         let audible = report.sections.iter().filter(|s| {
             s.measures
                 .rms_dbfs
@@ -5096,6 +5408,216 @@ place pl_r {{ pattern = &riff; track = &tr; at = 0q; {r_pitch_shift} {pl_r_extra
                 .any(|f| f.kind == "unison_stereo_clone"),
             "expected no unison_stereo_clone when both tracks sit on the same side, got: {:?}",
             rep_same.findings
+        );
+    }
+
+    #[test]
+    fn ms_matrix_intermediate_nodes_do_not_trigger_stereo_false_positives_while_broken_output_still_does(
+    ) {
+        let run = |src: &str| {
+            let bundle = crate::SourceBundle::new("ms.maac", src);
+            let limits = PlanLimits::default();
+            let plan = crate::compile_bundle_artifact_with_limits(&bundle, &limits).unwrap();
+            let meter = crate::syntax::parse(src).ok().and_then(|d| meter_of(&d));
+            analyze_artifact(&plan, meter.as_ref(), &AnalyzeOptions::default(), &limits).unwrap()
+        };
+
+        // 1) Proper M/S chain: ms_enc -> ms_side_hpf -> ms_side_to_lr + ms_mid_to_lr -> ms_dec.
+        //    No stereo_imbalance or mono_cancellation warnings on intermediate M/S nodes!
+        let valid_ms = r#"maac 1;
+project ms_ok {
+  score = [0q, 4q];
+  rate = 48000Hz;
+  tail = 1/4s;
+  tempo = &clock;
+  meter = &metre;
+  output = &ms_dec:out;
+  requires = ["maac.production/1"];
+}
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+node src_l { type = "core.sine/1"; config = { voices = 4; }; }
+node src_r { type = "core.sine/1"; config = { voices = 4; }; }
+node pan_l { type = "core.matrix/1"; config = { inputs = 1; outputs = 2; coefficients = [[3/4], [1/4]]; }; }
+node pan_r { type = "core.matrix/1"; config = { inputs = 1; outputs = 2; coefficients = [[1/4], [3/4]]; }; }
+node pre_mix { type = "core.sum/1"; config = { channels = 2; }; }
+node ms_enc { type = "core.matrix/1"; config = { inputs = 2; outputs = 2; coefficients = [[1/2, 1/2], [1/2, -1/2]]; }; }
+node ms_side_hpf { type = "fx.eq/1"; config = { channels = 2; mode = high_pass; }; params = { frequency = 135Hz; q = 707/1000; }; }
+node ms_mid_to_lr { type = "core.matrix/1"; config = { inputs = 2; outputs = 2; coefficients = [[1, 0], [1, 0]]; }; }
+node ms_side_to_lr { type = "core.matrix/1"; config = { inputs = 2; outputs = 2; coefficients = [[0, 1], [0, -1]]; }; }
+node ms_dec { type = "core.sum/1"; config = { channels = 2; }; }
+connect c1 { from = &src_l:out; to = &pan_l:in; }
+connect c2 { from = &src_r:out; to = &pan_r:in; }
+connect c3 { from = &pan_l:out; to = &pre_mix:in; }
+connect c4 { from = &pan_r:out; to = &pre_mix:in; }
+connect c5 { from = &pre_mix:out; to = &ms_enc:in; }
+connect c6 { from = &ms_enc:out; to = &ms_mid_to_lr:in; }
+connect c7 { from = &ms_enc:out; to = &ms_side_hpf:in; }
+connect c8 { from = &ms_side_hpf:out; to = &ms_side_to_lr:in; }
+connect c9 { from = &ms_mid_to_lr:out; to = &ms_dec:in; }
+connect c10 { from = &ms_side_to_lr:out; to = &ms_dec:in; }
+pattern p_l { length = 4q; note n { at = 0q; dur = 4q; pitch = A4; velocity = 0.6; } }
+pattern p_r { length = 4q; note n { at = 0q; dur = 4q; pitch = C5; velocity = 0.6; } }
+track tl { target = &src_l:events; }
+track tr { target = &src_r:events; }
+place pl_l { pattern = &p_l; track = &tl; at = 0q; }
+place pl_r { pattern = &p_r; track = &tr; at = 0q; }
+"#;
+        let rep_ok = run(valid_ms);
+        let bad: Vec<_> = rep_ok
+            .findings
+            .iter()
+            .filter(|f| matches!(f.kind, "stereo_imbalance" | "mono_cancellation"))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "expected no stereo false positives on intermediate M/S nodes, got: {bad:?}"
+        );
+
+        // 2) Broken output directly exposing anti-phase Side still triggers `mono_cancellation`.
+        let broken_ms = valid_ms.replace("output = &ms_dec:out;", "output = &ms_side_to_lr:out;");
+        let rep_broken = run(&broken_ms);
+        assert!(
+            rep_broken
+                .findings
+                .iter()
+                .any(|f| f.kind == "mono_cancellation" && f.source == "ms_side_to_lr:out"),
+            "expected mono_cancellation on anti-phase output, got: {:?}",
+            rep_broken.findings
+        );
+    }
+
+    #[test]
+    fn low_end_stereo_flags_inverted_or_wide_sub_and_ignores_mono_bass_and_high_only_mix() {
+        let make = |pitch: &str, matrix: &str| {
+            format!(
+                r#"maac 1;
+project low_check {{
+  score = [0q, 4q];
+  rate = 48000Hz;
+  tail = 1/4s;
+  tempo = &clock;
+  meter = &metre;
+  output = &out_mat:out;
+  requires = ["maac.production/1"];
+}}
+tempo clock {{ points = [(0q, 120bpm, step)]; }}
+meter metre {{ points = [(0q, 4, 4)]; }}
+node sub {{ type = "core.sine/1"; config = {{ voices = 2; }}; }}
+node out_mat {{ type = "core.matrix/1"; config = {{ inputs = 1; outputs = 2; coefficients = {matrix}; }}; }}
+connect c1 {{ from = &sub:out; to = &out_mat:in; }}
+pattern p {{ length = 4q; note n {{ at = 0q; dur = 4q; pitch = {pitch}; velocity = 0.6; }} }}
+track t {{ target = &sub:events; }}
+place pl {{ pattern = &p; track = &t; at = 0q; }}
+"#
+            )
+        };
+        let run = |src: &str| {
+            let bundle = crate::SourceBundle::new("low.maac", src);
+            let limits = PlanLimits::default();
+            let plan = crate::compile_bundle_artifact_with_limits(&bundle, &limits).unwrap();
+            let meter = crate::syntax::parse(src).ok().and_then(|d| meter_of(&d));
+            analyze_artifact(&plan, meter.as_ref(), &AnalyzeOptions::default(), &limits).unwrap()
+        };
+
+        // 1) Mono sub (E2 = 82.4 Hz) -> low_correlation ~ 1.0, no low_end_stereo warning.
+        let rep_mono = run(&make("E2", "[[1/2], [1/2]]"));
+        let st_mono = rep_mono.sources[0].whole.stereo.as_ref().unwrap();
+        assert!(
+            st_mono.low_correlation.is_some_and(|c| c > 0.99),
+            "expected high low-end correlation for mono bass, got: {st_mono:?}"
+        );
+        assert!(
+            !rep_mono.findings.iter().any(|f| f.kind == "low_end_stereo"),
+            "unexpected low_end_stereo on mono bass: {:?}",
+            rep_mono.findings
+        );
+
+        // 2) Anti-phase sub (E2, [[1/2], [-1/2]]) -> triggers low_end_stereo.
+        let rep_inv = run(&make("E2", "[[1/2], [-1/2]]"));
+        assert!(
+            rep_inv.findings.iter().any(|f| f.kind == "low_end_stereo"),
+            "expected low_end_stereo on inverted sub, got: {:?}",
+            rep_inv.findings
+        );
+
+        // 3) Hard-panned sub (E2, [[1/2], [0]]) -> S/M = 0 dB > -6 dB, triggers low_end_stereo.
+        let rep_pan = run(&make("E2", "[[1/2], [0]]"));
+        assert!(
+            rep_pan.findings.iter().any(|f| f.kind == "low_end_stereo"),
+            "expected low_end_stereo on hard-panned sub, got: {:?}",
+            rep_pan.findings
+        );
+
+        // 4) High-only wide note (A5 = 880 Hz, anti-phase) -> 4th-order 120 Hz LPF blocks bleed,
+        //    so low_end_stereo does NOT falsely fire.
+        let rep_high = run(&make("A5", "[[1/2], [-1/2]]"));
+        assert!(
+            !rep_high.findings.iter().any(|f| f.kind == "low_end_stereo"),
+            "expected no low_end_stereo on high-only audio, got: {:?}",
+            rep_high.findings
+        );
+    }
+
+    #[test]
+    fn climax_below_peak_flags_dipped_final_chorus_and_clears_when_final_chorus_peaks() {
+        let make = |solo_vel: &str, final_vel: &str| {
+            format!(
+                r#"maac 1;
+project arc {{
+  score = [0q, 16q];
+  rate = 48000Hz;
+  tail = 1/4s;
+  tempo = &clock;
+  meter = &metre;
+  output = &mix:out;
+  requires = ["maac.production/1"];
+}}
+tempo clock {{ points = [(0q, 120bpm, step)]; }}
+meter metre {{ points = [(0q, 4, 4)]; }}
+region solo {{ span = [0q, 8q]; }}
+region final_chorus {{ span = [8q, 16q]; }}
+node lead {{ type = "core.sine/1"; config = {{ voices = 2; }}; }}
+node mix {{ type = "core.matrix/1"; config = {{ inputs = 1; outputs = 2; coefficients = [[1/2], [1/2]]; }}; }}
+connect c1 {{ from = &lead:out; to = &mix:in; }}
+pattern p_solo {{ length = 8q; note n {{ at = 0q; dur = 8q; pitch = A4; velocity = {solo_vel}; }} }}
+pattern p_final {{ length = 8q; note n {{ at = 0q; dur = 8q; pitch = A4; velocity = {final_vel}; }} }}
+track t {{ target = &lead:events; }}
+place pl1 {{ pattern = &p_solo; track = &t; at = 0q; }}
+place pl2 {{ pattern = &p_final; track = &t; at = 8q; }}
+"#
+            )
+        };
+        let run = |src: &str| {
+            let bundle = crate::SourceBundle::new("arc.maac", src);
+            let limits = PlanLimits::default();
+            let plan = crate::compile_bundle_artifact_with_limits(&bundle, &limits).unwrap();
+            let meter = crate::syntax::parse(src).ok().and_then(|d| meter_of(&d));
+            analyze_artifact(&plan, meter.as_ref(), &AnalyzeOptions::default(), &limits).unwrap()
+        };
+
+        // Solo louder than final_chorus -> triggers informational `climax_below_peak`.
+        let rep_dip = run(&make("0.8", "0.4"));
+        assert!(
+            rep_dip
+                .findings
+                .iter()
+                .any(|f| f.kind == "climax_below_peak"
+                    && f.severity == "info"
+                    && f.section.as_deref() == Some("final_chorus")),
+            "expected climax_below_peak when final_chorus is quieter than solo, got: {:?}",
+            rep_dip.findings
+        );
+
+        // Final chorus louder than solo -> clears cleanly.
+        let rep_peak = run(&make("0.4", "0.8"));
+        assert!(
+            !rep_peak
+                .findings
+                .iter()
+                .any(|f| f.kind == "climax_below_peak"),
+            "unexpected climax_below_peak when final_chorus peaks: {:?}",
+            rep_peak.findings
         );
     }
 }
