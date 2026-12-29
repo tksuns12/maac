@@ -1466,19 +1466,60 @@ impl<'a> DspEngine<'a> {
         false
     }
 
-    /// Render `span` and capture a single `port` while replacing the audio
-    /// output of every node in `node_ids` via `fill(position, frame_index, dst)`.
-    pub fn render_port_span_with_node_replacements<F, R>(
+    /// Returns `true` if `from_id` reaches `to_id` along any audio, sidechain,
+    /// modulation, or delay connection in this plan's graph.
+    pub fn node_reaches(&self, from_id: &str, to_id: &str) -> bool {
+        let (Some(&start), Some(&target)) =
+            (self.node_indices.get(from_id), self.node_indices.get(to_id))
+        else {
+            return false;
+        };
+        if start == target {
+            return true;
+        }
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(cur) = stack.pop() {
+            for edge in self.connections.iter().filter(|e| e.from == cur) {
+                if edge.to == target {
+                    return true;
+                }
+                if !seen[edge.to] {
+                    seen[edge.to] = true;
+                    stack.push(edge.to);
+                }
+            }
+            for edge in self.modulations.iter().filter(|e| e.from == cur) {
+                if edge.to == target {
+                    return true;
+                }
+                if !seen[edge.to] {
+                    seen[edge.to] = true;
+                    stack.push(edge.to);
+                }
+            }
+        }
+        false
+    }
+
+    /// Render `span` and capture multiple `ports` simultaneously while replacing
+    /// the audio output of every node in `node_ids` via `fill(position, frame_index, dst)`.
+    ///
+    /// Only nodes in the backward-reachable upstream cone of `ports` (stopping at
+    /// replaced nodes) are evaluated, yielding bit-identical port audio without
+    /// stepping dead branches or downstream buses.
+    pub fn render_ports_span_with_node_replacements<F, R>(
         &mut self,
-        port: &PortRef,
+        ports: &[PortRef],
         span: RenderSpan,
         node_ids: &[String],
         mut fill: R,
-        mut callback: F,
+        callback: F,
     ) -> Result<()>
     where
         R: FnMut(usize, u64, &mut [f64]) -> Result<()>,
-        F: FnMut(&[f64]) -> Result<()>,
+        F: FnMut(&[Vec<f64>]) -> Result<()>,
     {
         let mut indices = Vec::with_capacity(node_ids.len());
         for id in node_ids {
@@ -1495,13 +1536,38 @@ impl<'a> DspEngine<'a> {
                 fill: &mut fill,
             })
         };
-        self.render_ports_inner(
-            std::slice::from_ref(port),
+        let mut cb = callback;
+        self.render_ports_inner_impl(
+            ports,
             &[],
             false,
             replacement,
             Some(span),
-            |outputs, _| callback(&outputs[0]),
+            true,
+            |outputs, _| cb(outputs),
+        )
+    }
+
+    /// Render `span` and capture a single `port` while replacing the audio
+    /// output of every node in `node_ids` via `fill(position, frame_index, dst)`.
+    pub fn render_port_span_with_node_replacements<F, R>(
+        &mut self,
+        port: &PortRef,
+        span: RenderSpan,
+        node_ids: &[String],
+        fill: R,
+        mut callback: F,
+    ) -> Result<()>
+    where
+        R: FnMut(usize, u64, &mut [f64]) -> Result<()>,
+        F: FnMut(&[f64]) -> Result<()>,
+    {
+        self.render_ports_span_with_node_replacements(
+            std::slice::from_ref(port),
+            span,
+            node_ids,
+            fill,
+            |outputs| callback(&outputs[0]),
         )
     }
 
@@ -1598,7 +1664,16 @@ impl<'a> DspEngine<'a> {
                 fill: &mut fill,
             })
         };
-        self.render_ports_inner(ports, &tap_indices, true, replacement, span, callback)
+        let prune_unneeded = replacement.is_some();
+        self.render_ports_inner_impl(
+            ports,
+            &tap_indices,
+            true,
+            replacement,
+            span,
+            prune_unneeded,
+            callback,
+        )
     }
 
     fn resolve_tap_indices(&self, taps: &[String]) -> Result<Vec<usize>> {
@@ -1839,8 +1914,33 @@ impl<'a> DspEngine<'a> {
         ports: &[PortRef],
         taps: &[usize],
         charge_capture: bool,
+        replacement: Option<NodeReplacement<'_>>,
+        span: Option<RenderSpan>,
+        callback: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[Vec<f64>], &[f64]) -> Result<()>,
+    {
+        self.render_ports_inner_impl(
+            ports,
+            taps,
+            charge_capture,
+            replacement,
+            span,
+            false,
+            callback,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_ports_inner_impl<F>(
+        &mut self,
+        ports: &[PortRef],
+        taps: &[usize],
+        charge_capture: bool,
         mut replacement: Option<NodeReplacement<'_>>,
         span: Option<RenderSpan>,
+        prune_unneeded: bool,
         mut callback: F,
     ) -> Result<()>
     where
@@ -2025,14 +2125,103 @@ impl<'a> DspEngine<'a> {
 
         let mut skip_synth: Vec<bool> = vec![false; self.nodes.len()];
         let mut any_skipped = false;
+        let mut replacement_pos: Vec<Option<usize>> = vec![None; self.nodes.len()];
         if let Some(repl) = &replacement {
-            for &idx in &repl.indices {
+            for (pos, &idx) in repl.indices.iter().enumerate() {
                 if let Some(slot) = skip_synth.get_mut(idx) {
                     *slot = true;
                     any_skipped = true;
                 }
+                if let Some(slot) = replacement_pos.get_mut(idx) {
+                    if slot.is_none() {
+                        *slot = Some(pos);
+                    }
+                }
             }
         }
+
+        // Exact upstream-cone pruning for multi-port capture with node replacements:
+        // walk backward from `selections` and `taps` (audio, sidechain, modulation,
+        // delay inputs) and stop at any replaced node, since replaced nodes ignore
+        // their inputs and do not step their built-in processors.
+        let active_mask: Option<Vec<bool>> =
+            if prune_unneeded && matches!(self.checkpoint_rule, CheckpointRule::Off) {
+                let mut mask = vec![false; self.nodes.len()];
+                let mut stack: Vec<usize> = Vec::with_capacity(selections.len() + taps.len());
+                for &(node_index, _) in &selections {
+                    if !mask[node_index] {
+                        mask[node_index] = true;
+                        stack.push(node_index);
+                    }
+                }
+                for &tap_node in taps {
+                    if !mask[tap_node] {
+                        mask[tap_node] = true;
+                        stack.push(tap_node);
+                    }
+                }
+                while let Some(cur) = stack.pop() {
+                    if replacement_pos[cur].is_some() {
+                        continue;
+                    }
+                    for &conn_idx in &self.incoming[cur] {
+                        let src = self.connections[conn_idx].from;
+                        if !mask[src] {
+                            mask[src] = true;
+                            stack.push(src);
+                        }
+                    }
+                    for &mod_idx in &self.incoming_modulations[cur] {
+                        let src = self.modulations[mod_idx].from;
+                        if !mask[src] {
+                            mask[src] = true;
+                            stack.push(src);
+                        }
+                    }
+                }
+                for (idx, &active) in mask.iter().enumerate() {
+                    if !active {
+                        skip_synth[idx] = true;
+                        any_skipped = true;
+                    }
+                }
+                Some(mask)
+            } else {
+                None
+            };
+        let eval_mask: Option<Vec<bool>> = active_mask.as_ref().map(|mask| {
+            mask.iter()
+                .enumerate()
+                .map(|(idx, &active)| active && replacement_pos[idx].is_none())
+                .collect()
+        });
+        let active_topo: Vec<usize> = match &active_mask {
+            Some(mask) => self
+                .topo_order
+                .iter()
+                .copied()
+                .filter(|&idx| mask[idx])
+                .collect(),
+            None => self.topo_order.clone(),
+        };
+        let active_delays: Vec<usize> = (0..self.nodes.len())
+            .filter(|&idx| {
+                self.nodes[idx].delay.is_some()
+                    && replacement_pos[idx].is_none()
+                    && active_mask.as_ref().is_none_or(|mask| mask[idx])
+            })
+            .collect();
+        let active_voice_nodes: Vec<usize> = (0..self.nodes.len())
+            .filter(|&idx| {
+                !skip_synth[idx]
+                    && (self.nodes[idx].instrument.is_some()
+                        || self.nodes[idx].kit_instrument.is_some()
+                        || matches!(
+                            self.nodes[idx].processor,
+                            RuntimeProcessor::Core(Processor::Sine { .. })
+                        ))
+            })
+            .collect();
 
         #[cfg(feature = "native")]
         let stem_cache_cfg = if resume_frame.is_none()
@@ -2175,8 +2364,8 @@ impl<'a> DspEngine<'a> {
             if frame_index > span.start && self.checkpoint_rule.due(frame_index) {
                 self.take_checkpoint(frame_index)?;
             }
-            self.read_delays();
-            self.evaluate_parameters(frame_index)?;
+            self.read_delays_for(&active_delays);
+            self.evaluate_parameters_masked(frame_index, eval_mask.as_deref())?;
 
             // The score schedule requires every note-off to be applied before
             // any note-on at a shared frame.  This is also what makes a just
@@ -2197,11 +2386,8 @@ impl<'a> DspEngine<'a> {
             // nonzero envelope.  It must be retired before same-frame note-ons
             // so a voice whose envelope reaches zero at this frame is free for
             // the new event.
-            for (idx, node) in self.nodes.iter_mut().enumerate() {
-                if skip_synth[idx] {
-                    continue;
-                }
-                node.prune_finished_voices(frame_index, self.rate)?;
+            for &idx in &active_voice_nodes {
+                self.nodes[idx].prune_finished_voices(frame_index, self.rate)?;
             }
             if frame_index == span.start {
                 for event_index in std::mem::take(&mut carried) {
@@ -2232,8 +2418,7 @@ impl<'a> DspEngine<'a> {
                     self.prefill_instruments(frame_index)?;
                 }
             }
-            for order_index in 0..self.topo_order.len() {
-                let node_index = self.topo_order[order_index];
+            for &node_index in &active_topo {
                 #[cfg(feature = "native")]
                 if let Some(reader) = stem_readers[node_index].as_mut() {
                     let node = &mut self.nodes[node_index];
@@ -2263,12 +2448,8 @@ impl<'a> DspEngine<'a> {
                     }
                     continue;
                 }
-                if let Some(replacement) = &mut replacement {
-                    if let Some(position) = replacement
-                        .indices
-                        .iter()
-                        .position(|&index| node_index == index)
-                    {
+                if let Some(position) = replacement_pos[node_index] {
+                    if let Some(replacement) = &mut replacement {
                         let node = &mut self.nodes[node_index];
                         node.output.fill(f64::NAN);
                         (replacement.fill)(position, frame_index, &mut node.output)?;
@@ -2300,15 +2481,17 @@ impl<'a> DspEngine<'a> {
                     self.apply_live_mute_gain(node_index);
                 }
             }
-            self.commit_delays()?;
+            self.commit_delays_for(&active_delays)?;
 
-            self.frame.copy_from_slice(
-                &self.nodes[output_node].port_output(self.output_piece)[..self.channels],
-            );
-            if self.frame.iter().any(|sample| !sample.is_finite()) {
-                return Err(RenderError::Nonfinite(format!(
-                    "nonfinite output at frame {frame_index}"
-                )));
+            if active_mask.as_ref().is_none_or(|mask| mask[output_node]) {
+                self.frame.copy_from_slice(
+                    &self.nodes[output_node].port_output(self.output_piece)[..self.channels],
+                );
+                if self.frame.iter().any(|sample| !sample.is_finite()) {
+                    return Err(RenderError::Nonfinite(format!(
+                        "nonfinite output at frame {frame_index}"
+                    )));
+                }
             }
             for (output, &(index, piece)) in outputs.iter_mut().zip(&selections) {
                 output.copy_from_slice(self.nodes[index].port_output(piece));
@@ -3709,8 +3892,9 @@ impl<'a> DspEngine<'a> {
         self.live_tainted = self.has_live_mutes || self.has_live_params();
     }
 
-    fn read_delays(&mut self) {
-        for node in &mut self.nodes {
+    fn read_delays_for(&mut self, indices: &[usize]) {
+        for &index in indices {
+            let node = &mut self.nodes[index];
             if let Some(delay) = &node.delay {
                 let output = delay.read();
                 node.output.copy_from_slice(&output[..delay.channels]);
@@ -3718,8 +3902,8 @@ impl<'a> DspEngine<'a> {
         }
     }
 
-    fn commit_delays(&mut self) -> Result<()> {
-        for index in 0..self.nodes.len() {
+    fn commit_delays_for(&mut self, indices: &[usize]) -> Result<()> {
+        for &index in indices {
             let Some(channels) = self.nodes[index].delay.as_ref().map(|delay| delay.channels)
             else {
                 continue;
@@ -3735,19 +3919,22 @@ impl<'a> DspEngine<'a> {
                 .expect("delay state exists")
                 .stage(&input[..channels])?;
         }
-        for node in &mut self.nodes {
-            if let Some(delay) = &mut node.delay {
+        for &index in indices {
+            if let Some(delay) = &mut self.nodes[index].delay {
                 delay.commit();
             }
         }
         Ok(())
     }
 
-    fn evaluate_parameters(&mut self, frame: u64) -> Result<()> {
+    fn evaluate_parameters_masked(&mut self, frame: u64, mask: Option<&[bool]>) -> Result<()> {
         if self.plan.version == 7 {
-            return self.evaluate_modulated_parameters(frame);
+            return self.evaluate_modulated_parameters_masked(frame, mask);
         }
         for (index, node) in self.nodes.iter_mut().enumerate() {
+            if mask.is_some_and(|m| !m[index]) {
+                continue;
+            }
             // A fixed node's parameters equal its base parameters on every
             // frame, so evaluating them again would repeat the same work.
             if self.fixed_parameters[index] && self.parameters_settled[index] {
@@ -3800,8 +3987,15 @@ impl<'a> DspEngine<'a> {
 
     /// V7 controls have only control parents. Evaluate their DAG before audio,
     /// then apply audio targets before the existing note-off/note-on sequence.
-    fn evaluate_modulated_parameters(&mut self, frame: u64) -> Result<()> {
+    fn evaluate_modulated_parameters_masked(
+        &mut self,
+        frame: u64,
+        mask: Option<&[bool]>,
+    ) -> Result<()> {
         for (index, node) in self.nodes.iter_mut().enumerate() {
+            if mask.is_some_and(|m| !m[index]) {
+                continue;
+            }
             if (self.fixed_parameters[index] && self.parameters_settled[index])
                 || frame < self.parameters_valid_until[index]
             {
@@ -3827,6 +4021,9 @@ impl<'a> DspEngine<'a> {
         }
         for order_index in 0..self.control_order.len() {
             let index = self.control_order[order_index];
+            if mask.is_some_and(|m| !m[index]) {
+                continue;
+            }
             self.apply_modulations(index)?;
             let node = &mut self.nodes[index];
             node.validate_modulated_parameters(self.rate)?;
@@ -3840,6 +4037,9 @@ impl<'a> DspEngine<'a> {
             }
         }
         for index in 0..self.nodes.len() {
+            if mask.is_some_and(|m| !m[index]) {
+                continue;
+            }
             if self.nodes[index].control.is_some()
                 || (self.fixed_parameters[index] && self.parameters_settled[index])
                 || frame < self.parameters_valid_until[index]
@@ -4615,55 +4815,73 @@ impl<'a> DspEngine<'a> {
             return Ok(());
         }
         // Instruments render first: their processor carries strings, and
-        // cloning it every frame allocated.
-        let horizon = self.block_horizon(node_index, frame);
-        let voice_threads = if self.threads > 1
-            && self.incoming_modulations[node_index].is_empty()
-            && self.nodes[node_index].control.is_none()
-        {
-            self.threads
-        } else {
-            1
-        };
-        let mut voice_stats = (0u64, 0usize);
-        let node = &mut self.nodes[node_index];
-        let output = match node.processor {
-            RuntimeProcessor::Core(Processor::Instrument { .. }) => {
-                let instrument = node.instrument.as_mut().ok_or_else(|| {
-                    RenderError::RenderState(format!(
-                        "instrument node {} has no runtime state",
-                        node.id
-                    ))
-                })?;
-                let rendered =
-                    instrument.render_until_with_threads(frame, horizon, voice_threads)?;
-                let pair = [rendered[0], rendered.get(1).copied().unwrap_or(0.0)];
-                voice_stats = instrument.take_parallel_stats();
-                Some(pair)
-            }
-            RuntimeProcessor::Core(Processor::KitInstrument { .. }) => {
-                let rendered = node
-                    .kit_instrument
-                    .as_mut()
-                    .ok_or_else(|| {
+        // cloning it every frame allocated. Compute `block_horizon` only for
+        // instruments/kits that actually consume it.
+        if matches!(
+            self.nodes[node_index].processor,
+            RuntimeProcessor::Core(Processor::Instrument { .. } | Processor::KitInstrument { .. })
+        ) {
+            let horizon = self.block_horizon(node_index, frame);
+            let voice_threads = if self.threads > 1
+                && self.incoming_modulations[node_index].is_empty()
+                && self.nodes[node_index].control.is_none()
+            {
+                self.threads
+            } else {
+                1
+            };
+            let mut voice_stats = (0u64, 0usize);
+            let node = &mut self.nodes[node_index];
+            let pair = match node.processor {
+                RuntimeProcessor::Core(Processor::Instrument { .. }) => {
+                    let instrument = node.instrument.as_mut().ok_or_else(|| {
                         RenderError::RenderState(format!(
-                            "kit node {} has no runtime state",
+                            "instrument node {} has no runtime state",
                             node.id
                         ))
-                    })?
-                    .render_until(frame, horizon)?;
-                Some([rendered[0], rendered.get(1).copied().unwrap_or(0.0)])
-            }
-            _ => None,
-        };
-        if let Some(output) = output {
+                    })?;
+                    let rendered =
+                        instrument.render_until_with_threads(frame, horizon, voice_threads)?;
+                    let pair = [rendered[0], rendered.get(1).copied().unwrap_or(0.0)];
+                    voice_stats = instrument.take_parallel_stats();
+                    pair
+                }
+                RuntimeProcessor::Core(Processor::KitInstrument { .. }) => {
+                    let rendered = node
+                        .kit_instrument
+                        .as_mut()
+                        .ok_or_else(|| {
+                            RenderError::RenderState(format!(
+                                "kit node {} has no runtime state",
+                                node.id
+                            ))
+                        })?
+                        .render_until(frame, horizon)?;
+                    [rendered[0], rendered.get(1).copied().unwrap_or(0.0)]
+                }
+                _ => unreachable!(),
+            };
             let channels = node.output.len();
-            node.output.copy_from_slice(&output[..channels]);
+            node.output.copy_from_slice(&pair[..channels]);
             self.parallel_batches += voice_stats.0;
             self.widest_batch = self.widest_batch.max(voice_stats.1);
             return Ok(());
         }
-        let processor = match self.nodes[node_index].processor.clone() {
+        #[derive(Clone, Copy)]
+        enum StepProcessor {
+            Sine,
+            OnePole(u8),
+            Gain(u8),
+            Fader(u8),
+            Eq(u8),
+            Compressor(u8),
+            Reverb(u8),
+            Limiter(u8),
+            Pan,
+            Sum(u8),
+            Noise(u8),
+        }
+        let step = match &self.nodes[node_index].processor {
             RuntimeProcessor::Control => {
                 return Err(RenderError::RenderState(
                     "control entered audio evaluation".into(),
@@ -4680,7 +4898,6 @@ impl<'a> DspEngine<'a> {
                 node.output.copy_from_slice(&output[..channels]);
                 return Ok(());
             }
-            RuntimeProcessor::Core(processor) => processor,
             RuntimeProcessor::Kit => {
                 let node = &mut self.nodes[node_index];
                 let level = node.current_param("level");
@@ -4693,15 +4910,50 @@ impl<'a> DspEngine<'a> {
                 node.output.copy_from_slice(&output[..channels]);
                 return Ok(());
             }
+            RuntimeProcessor::Core(Processor::Sine { .. }) => StepProcessor::Sine,
+            RuntimeProcessor::Core(Processor::OnePole { channels }) => {
+                StepProcessor::OnePole(*channels)
+            }
+            RuntimeProcessor::Core(Processor::Gain { channels }) => StepProcessor::Gain(*channels),
+            RuntimeProcessor::Core(Processor::Fader { channels }) => {
+                StepProcessor::Fader(*channels)
+            }
+            RuntimeProcessor::Core(Processor::Eq { channels, .. }) => StepProcessor::Eq(*channels),
+            RuntimeProcessor::Core(Processor::Compressor { channels, .. }) => {
+                StepProcessor::Compressor(*channels)
+            }
+            RuntimeProcessor::Core(Processor::Reverb { channels, .. }) => {
+                StepProcessor::Reverb(*channels)
+            }
+            RuntimeProcessor::Core(Processor::Limiter { channels, .. }) => {
+                StepProcessor::Limiter(*channels)
+            }
+            RuntimeProcessor::Core(Processor::Pan) => StepProcessor::Pan,
+            RuntimeProcessor::Core(Processor::Sum { channels }) => StepProcessor::Sum(*channels),
+            RuntimeProcessor::Core(Processor::Noise { channels, .. }) => {
+                StepProcessor::Noise(*channels)
+            }
+            RuntimeProcessor::Core(Processor::Matrix { .. }) => {
+                unreachable!("matrix uses its prepared runtime")
+            }
+            RuntimeProcessor::Core(Processor::Delay { .. }) => {
+                unreachable!("delay uses the frame scheduler")
+            }
+            RuntimeProcessor::Core(
+                Processor::Instrument { .. } | Processor::KitInstrument { .. },
+            ) => unreachable!("instruments render before the processor dispatch"),
+            RuntimeProcessor::Core(Processor::Effect { .. }) => {
+                unreachable!("effects process before the processor dispatch")
+            }
         };
         let incoming = &self.incoming[node_index];
-        match processor {
-            Processor::Sine { .. } => {
+        match step {
+            StepProcessor::Sine => {
                 let level = self.nodes[node_index].current_param("level");
                 let output = self.nodes[node_index].sine_sample(frame, self.rate, level)?;
                 self.nodes[node_index].output[0] = output;
             }
-            Processor::OnePole { channels } => {
+            StepProcessor::OnePole(channels) => {
                 let cutoff = self.nodes[node_index].current_param("cutoff");
                 let mut input = [0.0; 2];
                 for &connection_index in incoming {
@@ -4729,7 +4981,7 @@ impl<'a> DspEngine<'a> {
                     node.output[channel] = output;
                 }
             }
-            Processor::Gain { channels } => {
+            StepProcessor::Gain(channels) => {
                 let gain = self.nodes[node_index].current_param("gain");
                 let mut output = [0.0; 2];
                 let connection = &self.connections[incoming[0]];
@@ -4748,7 +5000,7 @@ impl<'a> DspEngine<'a> {
                     .output
                     .copy_from_slice(&output[..usize::from(channels)]);
             }
-            Processor::Fader { channels } => {
+            StepProcessor::Fader(channels) => {
                 let level = self.nodes[node_index].current_param("level");
                 let factor = 10.0_f64.powf(level / 20.0);
                 if !factor.is_finite() {
@@ -4774,10 +5026,10 @@ impl<'a> DspEngine<'a> {
                     .output
                     .copy_from_slice(&output[..usize::from(channels)]);
             }
-            Processor::Eq { channels, .. }
-            | Processor::Compressor { channels, .. }
-            | Processor::Reverb { channels, .. }
-            | Processor::Limiter { channels, .. } => {
+            StepProcessor::Eq(channels)
+            | StepProcessor::Compressor(channels)
+            | StepProcessor::Reverb(channels)
+            | StepProcessor::Limiter(channels) => {
                 let channels = usize::from(channels);
                 let main = incoming
                     .iter()
@@ -4799,8 +5051,8 @@ impl<'a> DspEngine<'a> {
                     output.len()
                 });
                 let node = &mut self.nodes[node_index];
-                let output = match &processor {
-                    Processor::Eq { .. } => {
+                let output = match step {
+                    StepProcessor::Eq(_) => {
                         let frequency = node.current_param("frequency");
                         let q = node.current_params.get("q").copied().unwrap_or(1.0);
                         let gain = node.current_params.get("gain").copied().unwrap_or(0.0);
@@ -4809,7 +5061,7 @@ impl<'a> DspEngine<'a> {
                             .ok_or_else(|| RenderError::RenderState("EQ state missing".into()))?
                             .process(&input[..channels], frequency, q, gain)?
                     }
-                    Processor::Compressor { .. } => {
+                    StepProcessor::Compressor(_) => {
                         let params = CompressorParams {
                             threshold: node.current_param("threshold"),
                             ratio: node.current_param("ratio"),
@@ -4829,7 +5081,7 @@ impl<'a> DspEngine<'a> {
                                 params,
                             )?
                     }
-                    Processor::Reverb { .. } => {
+                    StepProcessor::Reverb(_) => {
                         let decay = node.current_param("decay");
                         let mix = node.current_param("mix");
                         node.reverb
@@ -4837,7 +5089,7 @@ impl<'a> DspEngine<'a> {
                             .ok_or_else(|| RenderError::RenderState("reverb state missing".into()))?
                             .process(&input[..channels], decay, mix)?
                     }
-                    Processor::Limiter { .. } => {
+                    StepProcessor::Limiter(_) => {
                         let params = LimiterParams {
                             gain: node.current_param("gain"),
                             ceiling: node.current_param("ceiling"),
@@ -4854,7 +5106,7 @@ impl<'a> DspEngine<'a> {
                 };
                 node.output.copy_from_slice(&output[..channels]);
             }
-            Processor::Pan => {
+            StepProcessor::Pan => {
                 let mut input = 0.0;
                 for &connection_index in incoming {
                     let connection = &self.connections[connection_index];
@@ -4865,7 +5117,7 @@ impl<'a> DspEngine<'a> {
                 self.nodes[node_index].output[0] = pair[0];
                 self.nodes[node_index].output[1] = pair[1];
             }
-            Processor::Sum { channels } => {
+            StepProcessor::Sum(channels) => {
                 for channel in 0..usize::from(channels) {
                     let mut sum = 0.0;
                     for &connection_index in incoming {
@@ -4882,7 +5134,7 @@ impl<'a> DspEngine<'a> {
                     self.nodes[node_index].output[channel] = sum;
                 }
             }
-            Processor::Noise { channels, .. } => {
+            StepProcessor::Noise(channels) => {
                 let node = &mut self.nodes[node_index];
                 let noise = node
                     .noise
@@ -4892,14 +5144,6 @@ impl<'a> DspEngine<'a> {
                 {
                     *output = noise.sample(frame, channel as u32);
                 }
-            }
-            Processor::Matrix { .. } => unreachable!("matrix uses its prepared runtime"),
-            Processor::Delay { .. } => unreachable!("delay uses the frame scheduler"),
-            Processor::Instrument { .. } | Processor::KitInstrument { .. } => {
-                unreachable!("instruments render before the processor dispatch")
-            }
-            Processor::Effect { .. } => {
-                unreachable!("effects process before the processor dispatch")
             }
         }
         Ok(())
@@ -7909,5 +8153,164 @@ place play { pattern=&phrase;track=&notes;at=0q; }
             )
             .unwrap();
         assert!(restored.checkpoints.is_empty());
+    }
+
+    #[test]
+    fn pruned_multi_port_replacement_matches_unpruned_bit_for_bit() {
+        let src = r#"maac 1;
+project p {
+  score = [0q, 1/4q];
+  rate = 48000Hz;
+  tail = 1/20s;
+  tempo = &t;
+  meter = &m;
+  output = &master:out;
+  requires = ["maac.production/1"];
+}
+tempo t { points = [(0q, 120bpm, step)]; }
+meter m { points = [(0q, 4, 4)]; }
+node a { type = "core.sine/1"; params = { attack = 0s; release = 0s; level = 0.4; }; }
+node b { type = "core.sine/1"; params = { attack = 0s; release = 0s; level = 0.3; }; }
+node pan_a { type = "core.pan/1"; params = { pan = -0.3; }; }
+node pan_b { type = "core.pan/1"; params = { pan = 0.3; }; }
+node bus_a { type = "fx.eq/1"; config = { channels = 2; mode = high_pass; }; params = { frequency = 120Hz; q = 0.707; }; }
+node bus_b { type = "core.delay/1"; config = { channels = 2; frames = 4; }; }
+node mix { type = "core.sum/1"; config = { channels = 2; }; }
+node glue { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.85; }; }
+node master { type = "fx.eq/1"; config = { channels = 2; mode = low_pass; }; params = { frequency = 8000Hz; q = 0.707; }; }
+connect c1 { from = &a:out; to = &pan_a:in; }
+connect c2 { from = &b:out; to = &pan_b:in; }
+connect c3 { from = &pan_a:out; to = &bus_a:in; }
+connect c4 { from = &pan_b:out; to = &bus_b:in; }
+connect c5 { from = &bus_a:out; to = &mix:in; }
+connect c6 { from = &bus_b:out; to = &mix:in; }
+connect c7 { from = &mix:out; to = &glue:in; }
+connect c8 { from = &glue:out; to = &master:in; }
+pattern pa { length = 1/4q; note n { at = 0q; dur = 1/4q; pitch = A4; velocity = 0.8; } }
+pattern pb { length = 1/4q; note n { at = 0q; dur = 1/4q; pitch = E5; velocity = 0.7; } }
+track ta { target = &a:events; }
+track tb { target = &b:events; }
+place pla { pattern = &pa; track = &ta; at = 0q; }
+place plb { pattern = &pb; track = &tb; at = 0q; }
+"#;
+        let bundle = crate::SourceBundle::new("main.maac", src);
+        let plan = crate::compile_bundle_artifact(&bundle).unwrap();
+        let total = plan.output().total_frames;
+        let span = RenderSpan {
+            start: 0,
+            end: total,
+        };
+
+        let mut engine = DspEngine::new_artifact(&plan).unwrap();
+        assert!(engine.node_reaches("bus_a", "glue"));
+        assert!(engine.node_reaches("bus_b", "master"));
+        assert!(!engine.node_reaches("bus_a", "bus_b"));
+        assert!(!engine.node_reaches("bus_b", "bus_a"));
+
+        let repl_ids = vec!["a".to_string()];
+        let ext_a: Vec<f64> = (0..total).map(|f| 0.25 * (f as f64 * 0.09).sin()).collect();
+        let ports = [
+            PortRef::new("bus_a", "out").unwrap(),
+            PortRef::new("bus_b", "out").unwrap(),
+        ];
+
+        // 1) Multi-port pruned capture vs unpruned capture must be bit-identical on every f64.
+        let mut pruned_a = Vec::new();
+        let mut pruned_b = Vec::new();
+        engine
+            .render_ports_span_with_node_replacements(
+                &ports,
+                span,
+                &repl_ids,
+                |pos, f, dst| {
+                    assert_eq!(pos, 0);
+                    dst[0] = ext_a[f as usize];
+                    Ok(())
+                },
+                |outs| {
+                    pruned_a.extend_from_slice(&outs[0]);
+                    pruned_b.extend_from_slice(&outs[1]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let mut unpruned_a = Vec::new();
+        let mut unpruned_b = Vec::new();
+        engine
+            .render_ports_tapped_with_node_replacements(
+                &ports,
+                &[],
+                Some(span),
+                &repl_ids,
+                |pos, f, dst| {
+                    assert_eq!(pos, 0);
+                    dst[0] = ext_a[f as usize];
+                    Ok(())
+                },
+                |outs, _| {
+                    unpruned_a.extend_from_slice(&outs[0]);
+                    unpruned_b.extend_from_slice(&outs[1]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(pruned_a.len(), unpruned_a.len());
+        assert_eq!(pruned_b.len(), unpruned_b.len());
+        for (x, y) in pruned_a.iter().zip(&unpruned_a) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        for (x, y) in pruned_b.iter().zip(&unpruned_b) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+
+        // 2) Replacing `glue` and capturing `master:out` (pruning everything upstream of `glue`)
+        //    must match unpruned `master:out` bit-for-bit.
+        let glue_ext: Vec<f64> = (0..total * 2)
+            .map(|i| 0.3 * (i as f64 * 0.07).cos())
+            .collect();
+        let glue_ids = vec!["glue".to_string()];
+        let master_port = PortRef::new("master", "out").unwrap();
+        let mut pruned_m = Vec::new();
+        engine
+            .render_port_span_with_node_replacements(
+                &master_port,
+                span,
+                &glue_ids,
+                |_, f, dst| {
+                    let i = f as usize * 2;
+                    dst[0] = glue_ext[i];
+                    dst[1] = glue_ext[i + 1];
+                    Ok(())
+                },
+                |out| {
+                    pruned_m.extend_from_slice(out);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let mut unpruned_m = Vec::new();
+        engine
+            .render_ports_tapped_with_node_replacements(
+                std::slice::from_ref(&master_port),
+                &[],
+                Some(span),
+                &glue_ids,
+                |_, f, dst| {
+                    let i = f as usize * 2;
+                    dst[0] = glue_ext[i];
+                    dst[1] = glue_ext[i + 1];
+                    Ok(())
+                },
+                |outs, _| {
+                    unpruned_m.extend_from_slice(&outs[0]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(pruned_m.len(), unpruned_m.len());
+        for (x, y) in pruned_m.iter().zip(&unpruned_m) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
     }
 }

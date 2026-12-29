@@ -182,13 +182,12 @@ listen before you call a track finished.
   amount, and each repetition differently; the same seed always gives the
   same performance. Write the accents you mean as velocities and let the
   variation scatter around them. In T7 velocities set by rule were heard as
-  "too uniform". Change `seed` for another take. With `timing`, a note at the
-  very start of the score can move to before it, and `maac check` then fails
-  with `E_INTERVAL` ("resolved onset lies outside score interval"). Each note
-  of a chord gets its own draw of plus or minus `timing`, so for a chord at the
-  start most seeds fail (17 of 20 in a test, with `timing` at 20 ms and at
-  2 ms alike): changing the seed or the amount does not help. Give the
-  placement that starts the score a `vary` with `velocity` and no `timing`.
+  "too uniform". Change `seed` for another take. At the exact start of the
+  score (`score_start`), a negative `timing` draw clamps so `onset_offset`
+  does not fall below `0s` (§9.4), so notes and chords at `0q` can use `vary`
+  with `timing` directly. A note placed slightly after `score_start` (within
+  `timing` ms of `0s`) can still be pulled before `0s` and fail with
+  `E_INTERVAL`.
 - Shape each phrase of a melody with a `phrase`, not a curve per note. Its
   `dynamics` curve multiplies the velocities written under it, and its
   `pressure` curve is one breath that every note reads in turn:

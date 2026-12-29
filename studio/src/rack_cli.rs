@@ -9,6 +9,8 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Condvar, Mutex};
 use std::time::{Instant, SystemTime};
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -61,6 +63,58 @@ const RACK_STEM_TRAILER: &[u8; 8] = b"RACKEND1";
 const RACK_STEM_BLOCK_FRAMES: usize = 4096;
 const RACK_STEM_EXT: &str = "rack-stem";
 const DEFAULT_WARMUP_MS: u64 = 1500;
+
+/// Serializes external plugin instantiation & state loading across worker threads
+/// so AUv2/VST3/CLAP bundles never race on ObjC/Cocoa/JUCE static initialization,
+/// while heavy offline DSP rendering executes lock-free in parallel across distinct
+/// `plugin_id` groups.
+static PLUGIN_INIT_LOCK: Mutex<()> = Mutex::new(());
+static RACK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn resolve_worker_jobs(requested: usize) -> usize {
+    if requested > 0 {
+        return requested;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 4)
+}
+
+/// Counting semaphore bounding the number of external plugins actively rendering
+/// concurrently across worker threads.
+struct RenderSemaphore {
+    available: Mutex<usize>,
+    cvar: Condvar,
+}
+
+struct RenderPermit<'a>(&'a RenderSemaphore);
+
+impl RenderSemaphore {
+    fn new(limit: usize) -> Self {
+        Self {
+            available: Mutex::new(limit.max(1)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> RenderPermit<'_> {
+        let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            avail = self.cvar.wait(avail).unwrap_or_else(|e| e.into_inner());
+        }
+        *avail -= 1;
+        RenderPermit(self)
+    }
+}
+
+impl Drop for RenderPermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.0.available.lock().unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.0.cvar.notify_one();
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -287,6 +341,9 @@ pub enum RackCommand {
         /// Override cache root directory (also `MAAC_CACHE_DIR`).
         #[arg(long, value_name = "DIR")]
         cache_dir: Option<PathBuf>,
+        /// Parallel worker count across distinct external plugin IDs (`0` = auto `min(cores, 4)`, `1` = sequential).
+        #[arg(short = 'j', long, default_value_t = 0)]
+        jobs: usize,
         /// Overwrite existing output file.
         #[arg(long)]
         force: bool,
@@ -572,6 +629,7 @@ fn dispatch(cli: RackCli) -> Result<(), String> {
             no_cache,
             no_plugin_cache,
             cache_dir,
+            jobs,
             force,
         } => cmd_render(RenderArgs {
             input: input.as_deref(),
@@ -593,6 +651,7 @@ fn dispatch(cli: RackCli) -> Result<(), String> {
             no_cache,
             no_plugin_cache,
             cache_dir: cache_dir.as_deref(),
+            jobs,
             force,
             json,
         }),
@@ -2668,25 +2727,23 @@ fn read_rack_stem_cache(
     Some(out)
 }
 
-fn write_rack_stem_cache(
+fn write_rack_stem_file(
     dir: &Path,
     key: &str,
     channels: usize,
     total_frames: u64,
     samples: &[f64],
-    protect: &mut BTreeSet<PathBuf>,
-) {
+) -> Option<PathBuf> {
     if samples.len() != total_frames as usize * channels {
-        return;
+        return None;
     }
     if fs::create_dir_all(dir).is_err() {
-        return;
+        return None;
     }
     let final_path = dir.join(format!("{key}.{RACK_STEM_EXT}"));
-    let tmp_path = dir.join(format!(".tmp-{key}-{}.part", std::process::id()));
-    let Ok(file) = File::create(&tmp_path) else {
-        return;
-    };
+    let seq = RACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".tmp-{key}-{}-{seq}.part", std::process::id()));
+    let file = File::create(&tmp_path).ok()?;
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
     let mut header = [0u8; 25];
     header[0..8].copy_from_slice(RACK_STEM_MAGIC);
@@ -2696,7 +2753,7 @@ fn write_rack_stem_cache(
     header[21..25].copy_from_slice(&(RACK_STEM_BLOCK_FRAMES as u32).to_le_bytes());
     if writer.write_all(&header).is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return;
+        return None;
     }
     let mut hash_state = 0xBF58_476D_1CE4_E5B9_u64;
     fast_hash_f32_bytes(&mut hash_state, &header);
@@ -2712,14 +2769,14 @@ fn write_rack_stem_cache(
             let tag = [0u8; 1];
             if writer.write_all(&tag).is_err() {
                 let _ = fs::remove_file(&tmp_path);
-                return;
+                return None;
             }
             fast_hash_f32_bytes(&mut hash_state, &tag);
         } else {
             let tag = [1u8; 1];
             if writer.write_all(&tag).is_err() {
                 let _ = fs::remove_file(&tmp_path);
-                return;
+                return None;
             }
             fast_hash_f32_bytes(&mut hash_state, &tag);
             raw_buf.clear();
@@ -2729,7 +2786,7 @@ fn write_rack_stem_cache(
             }
             if writer.write_all(&raw_buf).is_err() {
                 let _ = fs::remove_file(&tmp_path);
-                return;
+                return None;
             }
             fast_hash_f32_bytes(&mut hash_state, &raw_buf);
         }
@@ -2740,14 +2797,44 @@ fn write_rack_stem_cache(
     trailer[8..16].copy_from_slice(&hash_state.to_le_bytes());
     if writer.write_all(&trailer).is_err() || writer.flush().is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return;
+        return None;
     }
     drop(writer);
     if fs::rename(&tmp_path, &final_path).is_ok() {
-        protect.insert(final_path);
-        evict_rack_cache_lru(dir, DEFAULT_MAX_CACHE_BYTES, protect);
+        Some(final_path)
     } else {
         let _ = fs::remove_file(&tmp_path);
+        None
+    }
+}
+
+#[cfg(test)]
+fn write_rack_stem_cache(
+    dir: &Path,
+    key: &str,
+    channels: usize,
+    total_frames: u64,
+    samples: &[f64],
+    protect: &mut BTreeSet<PathBuf>,
+) {
+    if let Some(final_path) = write_rack_stem_file(dir, key, channels, total_frames, samples) {
+        protect.insert(final_path);
+        evict_rack_cache_lru(dir, DEFAULT_MAX_CACHE_BYTES, protect);
+    }
+}
+
+fn write_rack_stem_cache_sync(
+    dir: &Path,
+    key: &str,
+    channels: usize,
+    total_frames: u64,
+    samples: &[f64],
+    protect: &Mutex<BTreeSet<PathBuf>>,
+) {
+    if let Some(final_path) = write_rack_stem_file(dir, key, channels, total_frames, samples) {
+        let mut guard = protect.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(final_path);
+        evict_rack_cache_lru(dir, DEFAULT_MAX_CACHE_BYTES, &guard);
     }
 }
 
@@ -2812,6 +2899,7 @@ struct RenderArgs<'a> {
     no_cache: bool,
     no_plugin_cache: bool,
     cache_dir: Option<&'a Path>,
+    jobs: usize,
     force: bool,
     json: bool,
 }
@@ -3175,10 +3263,11 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
             plan.note_joins()
         };
 
+        let worker_jobs = resolve_worker_jobs(args.jobs);
         let mut replaced_ids: Vec<String> = Vec::new();
         let mut replaced_bufs: Vec<Vec<f64>> = Vec::new();
         let mut handled_insert_nodes: BTreeSet<String> = BTreeSet::new();
-        let mut rack_protected: BTreeSet<PathBuf> = BTreeSet::new();
+        let rack_protected: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
         // Pool/retain external plugin instances across slots so plugins with
         // shared global worker pools (e.g. Spitfire BBCSO Discover) never cycle
         // global shutdown/re-init (1->0->1) mid-render.
@@ -3186,6 +3275,10 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
         let mut retained_instances: Vec<Box<dyn PluginInstance>> = Vec::new();
         let span_frames = (render_span.end - render_span.start) as usize;
 
+        // Phase 1A: Prepare all TrackInstrument slots + chained NodeInserts on the
+        // main thread (resolve cache hits without plugin scanning, and resolve
+        // PluginDescriptors once on the main thread for any cache misses).
+        let mut prepared_tracks: Vec<PreparedTrackItem<'_>> = Vec::new();
         for rec in &active_slots {
             let SlotTarget::TrackInstrument(node_id) = &rec.target else {
                 continue;
@@ -3193,7 +3286,6 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
             let ch = probe_engine.node_channels(node_id).ok_or_else(|| {
                 format!("rack TrackInstrument target node `{node_id}` does not exist in score")
             })?;
-
             let state_bytes = resolve_slot_state_bytes(rec, rack_base_dir)?;
 
             // Resolve articulation binding for this track (slot override > sidecar file).
@@ -3265,144 +3357,688 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
                 &ev_timeline,
             );
 
-            let mut cached_hit = false;
-            let mut stage_key = cache_key.clone();
-            let mut buf = if let Some(dir) = &rack_cache_dir {
-                if let Some(hit_buf) =
-                    read_rack_stem_cache(dir, &cache_key, ch, span_frames as u64, span_frames)
-                {
-                    rack_protected.insert(dir.join(format!("{cache_key}.{RACK_STEM_EXT}")));
-                    cached_hit = true;
-                    hit_buf
-                } else {
-                    let desc = match resolved_desc.take() {
-                        Some(d) => d,
-                        None => resolve_slot_desc(rec)?,
-                    };
-                    let final_key = if desc.id == cache_plugin_id {
-                        cache_key
-                    } else {
-                        compute_rack_stem_key(
-                            &desc.id,
-                            desc.format,
-                            rec,
-                            state_bytes.as_deref(),
-                            rate,
-                            ch,
-                            render_span,
-                            &plan,
-                            &ev_timeline,
-                        )
-                    };
-                    stage_key = final_key.clone();
-                    let rendered = render_external_instrument_slot(
-                        &desc,
-                        rec,
-                        state_bytes.as_deref(),
-                        args.warmup_ms,
-                        rate,
-                        ch,
-                        render_span,
-                        &timeline,
-                        &ev_timeline,
-                        &mut plugin_pool,
-                        &mut retained_instances,
-                        &mut warnings,
-                    )?;
-                    write_rack_stem_cache(
-                        dir,
-                        &final_key,
-                        ch,
-                        span_frames as u64,
-                        &rendered,
-                        &mut rack_protected,
-                    );
-                    resolved_desc = Some(desc);
-                    rendered
+            let cached_hit_buf = rack_cache_dir.as_deref().and_then(|dir| {
+                let hit =
+                    read_rack_stem_cache(dir, &cache_key, ch, span_frames as u64, span_frames)?;
+                rack_protected
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(dir.join(format!("{cache_key}.{RACK_STEM_EXT}")));
+                Some(hit)
+            });
+
+            let mut stage = if let Some(hit_buf) = cached_hit_buf {
+                let (slot_plugin_id, slot_plugin_name, slot_format) = match resolved_desc {
+                    Some(d) => (d.id, d.name, d.format),
+                    None => (cache_plugin_id, rec.plugin_name.clone(), rec.format),
+                };
+                let (peak_dbfs, rms_dbfs) = measure_peak_rms(&hit_buf);
+                let silent = peak_dbfs.is_none();
+                let mut item_warnings = Vec::new();
+                if silent && ev_timeline.musical_note_count > 0 {
+                    item_warnings.push(format!(
+                        "slot `{node_id}` ({slot_plugin_name}) rendered complete silence despite {} notes — try increasing --warmup-ms or checking preset/CC1",
+                        ev_timeline.musical_note_count
+                    ));
+                }
+                let summary = SlotRenderSummary {
+                    target: format!("track:{node_id}"),
+                    plugin_id: slot_plugin_id,
+                    plugin_name: slot_plugin_name,
+                    format: slot_format,
+                    cached: true,
+                    notes: ev_timeline.musical_note_count,
+                    keyswitches: ev_timeline.keyswitch_count,
+                    cc_events: ev_timeline.cc_count,
+                    pitch_bends: ev_timeline.pitch_bend_count,
+                    peak_dbfs,
+                    rms_dbfs,
+                    silent,
+                    elapsed_ms: slot_t0.elapsed().as_millis() as u64,
+                };
+                PreparedTrackStage::Cached {
+                    buf: hit_buf,
+                    stage_key: cache_key,
+                    summary,
+                    warnings: item_warnings,
                 }
             } else {
                 let desc = match resolved_desc.take() {
                     Some(d) => d,
                     None => resolve_slot_desc(rec)?,
                 };
-                let rendered = render_external_instrument_slot(
-                    &desc,
+                let final_key = if desc.id == cache_plugin_id {
+                    cache_key
+                } else {
+                    compute_rack_stem_key(
+                        &desc.id,
+                        desc.format,
+                        rec,
+                        state_bytes.as_deref(),
+                        rate,
+                        ch,
+                        render_span,
+                        &plan,
+                        &ev_timeline,
+                    )
+                };
+                PreparedTrackStage::Pending {
                     rec,
-                    state_bytes.as_deref(),
-                    args.warmup_ms,
-                    rate,
-                    ch,
-                    render_span,
-                    &timeline,
-                    &ev_timeline,
-                    &mut plugin_pool,
-                    &mut retained_instances,
-                    &mut warnings,
-                )?;
-                resolved_desc = Some(desc);
-                rendered
+                    desc,
+                    state_bytes,
+                    ev_timeline,
+                    final_key,
+                    precreated: None,
+                }
             };
 
-            let (slot_plugin_id, slot_plugin_name, slot_format) = match resolved_desc {
-                Some(d) => (d.id, d.name, d.format),
-                None => (cache_plugin_id, rec.plugin_name.clone(), rec.format),
-            };
+            let (hit_insert_summaries, pending_inserts) =
+                if let Some(inserts) = node_inserts_by_target.get(node_id) {
+                    handled_insert_nodes.insert(node_id.clone());
+                    let current_buf = match &mut stage {
+                        PreparedTrackStage::Cached { buf, stage_key, .. } => {
+                            Some((std::mem::take(buf), std::mem::take(stage_key)))
+                        }
+                        PreparedTrackStage::Pending { .. } => None,
+                    };
+                    let (after_buf, hit_sums, pending) = prepare_node_insert_chain(
+                        node_id,
+                        inserts,
+                        current_buf,
+                        ch,
+                        span_frames,
+                        rate,
+                        render_span,
+                        rack_base_dir,
+                        rack_cache_dir.as_deref(),
+                        &plan,
+                        &mut resolve_slot_desc,
+                        &rack_protected,
+                    )?;
+                    if let (
+                        PreparedTrackStage::Cached { buf, stage_key, .. },
+                        Some((new_buf, new_key)),
+                    ) = (&mut stage, after_buf)
+                    {
+                        *buf = new_buf;
+                        *stage_key = new_key;
+                    }
+                    (hit_sums, pending)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
 
-            let (peak_dbfs, rms_dbfs) = measure_peak_rms(&buf);
-            let silent = peak_dbfs.is_none();
-            if silent && ev_timeline.musical_note_count > 0 {
-                warnings.push(format!(
-                    "slot `{node_id}` ({slot_plugin_name}) rendered complete silence despite {} notes — try increasing --warmup-ms or checking preset/CC1",
-                    ev_timeline.musical_note_count
-                ));
+            prepared_tracks.push(PreparedTrackItem {
+                node_id: node_id.clone(),
+                channels: ch,
+                stage,
+                hit_insert_summaries,
+                pending_inserts,
+            });
+        }
+
+        // Phase 1B: Execute pending TrackInstruments and chained NodeInserts.
+        // Distinct `plugin_id` groups run in parallel up to `worker_jobs`, with
+        // disjoint chained-insert plugins (e.g. sfizz -> NeuralAmpModeler)
+        // pipelined via channels while same-`plugin_id` slots stay strictly
+        // serialized on one thread reusing their pooled instance.
+        let mut phase1_results: Vec<Option<CompletedNodeItem>> =
+            (0..prepared_tracks.len()).map(|_| None).collect();
+
+        let mut track_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut insert_item_indices: Vec<usize> = Vec::new();
+        let mut insert_item_pids: Vec<BTreeSet<String>> = Vec::new();
+        for (idx, item) in prepared_tracks.iter().enumerate() {
+            if let PreparedTrackStage::Pending { desc, .. } = &item.stage {
+                track_groups.entry(desc.id.clone()).or_default().push(idx);
             }
-            slot_summaries.push(SlotRenderSummary {
-                target: format!("track:{node_id}"),
-                plugin_id: slot_plugin_id,
-                plugin_name: slot_plugin_name,
-                format: slot_format,
-                cached: cached_hit,
-                notes: ev_timeline.musical_note_count,
-                keyswitches: ev_timeline.keyswitch_count,
-                cc_events: ev_timeline.cc_count,
-                pitch_bends: ev_timeline.pitch_bend_count,
-                peak_dbfs,
-                rms_dbfs,
-                silent,
-                elapsed_ms: slot_t0.elapsed().as_millis() as u64,
+            if !item.pending_inserts.is_empty() {
+                let pids: BTreeSet<String> = item
+                    .pending_inserts
+                    .iter()
+                    .map(|s| s.desc.id.clone())
+                    .collect();
+                insert_item_indices.push(idx);
+                insert_item_pids.push(pids);
+            }
+        }
+
+        let insert_components: Vec<Vec<usize>> =
+            group_disjoint_plugin_components(&insert_item_pids)
+                .into_iter()
+                .map(|comp| {
+                    comp.into_iter()
+                        .map(|pos| insert_item_indices[pos])
+                        .collect()
+                })
+                .collect();
+        let mut pipelined_components: Vec<Vec<usize>> = Vec::new();
+        let mut deferred_components: Vec<Vec<usize>> = Vec::new();
+        for comp in insert_components {
+            let overlaps_track = comp.iter().any(|&item_idx| {
+                prepared_tracks[item_idx]
+                    .pending_inserts
+                    .iter()
+                    .any(|s| track_groups.contains_key(&s.desc.id))
+            });
+            if overlaps_track {
+                deferred_components.push(comp);
+            } else {
+                pipelined_components.push(comp);
+            }
+        }
+
+        let parallel_units = track_groups.len() + pipelined_components.len();
+        let run_phase1_parallel =
+            worker_jobs > 1 && (parallel_units > 1 || deferred_components.len() > 1);
+
+        if !run_phase1_parallel {
+            for (idx, item) in prepared_tracks.into_iter().enumerate() {
+                let (mut buf, stage_key, mut summaries, mut item_warnings) = match item.stage {
+                    PreparedTrackStage::Cached {
+                        buf,
+                        stage_key,
+                        summary,
+                        warnings: w,
+                    } => {
+                        let mut sums = Vec::with_capacity(1 + item.hit_insert_summaries.len());
+                        sums.push(summary);
+                        sums.extend(item.hit_insert_summaries);
+                        (buf, stage_key, sums, w)
+                    }
+                    PreparedTrackStage::Pending {
+                        rec,
+                        desc,
+                        state_bytes,
+                        ev_timeline,
+                        final_key,
+                        precreated,
+                    } => {
+                        let (rendered, summary, w) = execute_pending_track_slot(
+                            &item.node_id,
+                            item.channels,
+                            span_frames,
+                            rate,
+                            render_span,
+                            args.warmup_ms,
+                            rack_cache_dir.as_deref(),
+                            &timeline,
+                            rec,
+                            &desc,
+                            state_bytes.as_deref(),
+                            &ev_timeline,
+                            &final_key,
+                            precreated,
+                            &mut plugin_pool,
+                            &mut retained_instances,
+                            &rack_protected,
+                            None,
+                        )?;
+                        let mut sums = Vec::with_capacity(1 + item.hit_insert_summaries.len());
+                        sums.push(summary);
+                        sums.extend(item.hit_insert_summaries);
+                        (rendered, final_key, sums, w)
+                    }
+                };
+                if !item.pending_inserts.is_empty() {
+                    let mut pending_inserts = item.pending_inserts;
+                    buf = run_prepared_insert_chain(
+                        &item.node_id,
+                        &mut pending_inserts,
+                        buf,
+                        stage_key,
+                        item.channels,
+                        span_frames,
+                        rate,
+                        render_span,
+                        args.warmup_ms,
+                        rack_cache_dir.as_deref(),
+                        &plan,
+                        &timeline,
+                        &mut plugin_pool,
+                        &mut retained_instances,
+                        &rack_protected,
+                        None,
+                        &mut summaries,
+                        &mut item_warnings,
+                    )?;
+                }
+                phase1_results[idx] = Some(CompletedNodeItem {
+                    node_id: item.node_id,
+                    buf,
+                    summaries,
+                    warnings: item_warnings,
+                });
+            }
+        } else {
+            let mut item_slots: Vec<Option<PreparedTrackItem<'_>>> =
+                prepared_tracks.into_iter().map(Some).collect();
+            let mut item_pipe_comp: Vec<Option<usize>> = vec![None; item_slots.len()];
+            for (c_idx, comp) in pipelined_components.iter().enumerate() {
+                for &item_idx in comp {
+                    item_pipe_comp[item_idx] = Some(c_idx);
+                }
+            }
+            let mut item_has_deferred: Vec<bool> = vec![false; item_slots.len()];
+            for comp in &deferred_components {
+                for &item_idx in comp {
+                    item_has_deferred[item_idx] = true;
+                }
+            }
+
+            // Inside each track `plugin_id` group, render tracks that feed a
+            // pipelined insert worker first so downstream inserts (e.g. NAM)
+            // begin immediately without sitting idle.
+            for group in track_groups.values_mut() {
+                group.sort_by_key(|&idx| (item_pipe_comp[idx].is_none(), idx));
+            }
+
+            let mut deferred_inputs: BTreeMap<usize, PipelinedInsertMsg> = BTreeMap::new();
+            let mut deferred_pending_map: BTreeMap<usize, Vec<PreparedInsertSlot<'_>>> =
+                BTreeMap::new();
+            for comp in &deferred_components {
+                for &item_idx in comp {
+                    if let Some(item) = item_slots[item_idx].as_mut() {
+                        deferred_pending_map
+                            .insert(item_idx, std::mem::take(&mut item.pending_inserts));
+                    }
+                }
+            }
+
+            // Pre-instantiate every plugin needed by Phase 1 workers on the
+            // main thread so AUv2/VST3/CLAP (e.g. JUCE v8 BBCSO Discover) always
+            // execute both creation and destruction on the main thread while
+            // heavy DSP processing runs concurrently on worker threads.
+            for item in item_slots.iter_mut().flatten() {
+                if let PreparedTrackStage::Pending {
+                    desc,
+                    state_bytes,
+                    precreated,
+                    ..
+                } = &mut item.stage
+                {
+                    *precreated = preinstantiate_slot_instance(
+                        desc,
+                        state_bytes.as_deref(),
+                        rate,
+                        &mut plugin_pool,
+                    )?;
+                }
+                for slot in &mut item.pending_inserts {
+                    slot.precreated = preinstantiate_slot_instance(
+                        &slot.desc,
+                        slot.state_bytes.as_deref(),
+                        rate,
+                        &mut plugin_pool,
+                    )?;
+                }
+            }
+
+            let sem = RenderSemaphore::new(worker_jobs);
+            let mut first_err: Option<String> = None;
+
+            std::thread::scope(|scope| {
+                let mut pipe_txs: Vec<mpsc::Sender<PipelinedInsertMsg>> =
+                    Vec::with_capacity(pipelined_components.len());
+                let mut pipe_handles = Vec::with_capacity(pipelined_components.len());
+
+                for comp in &pipelined_components {
+                    let (tx, rx) = mpsc::channel::<PipelinedInsertMsg>();
+                    pipe_txs.push(tx);
+
+                    let mut comp_pending: BTreeMap<usize, Vec<PreparedInsertSlot<'_>>> =
+                        BTreeMap::new();
+                    let mut comp_pids: BTreeSet<String> = BTreeSet::new();
+                    for &item_idx in comp {
+                        if let Some(item) = item_slots[item_idx].as_mut() {
+                            let pending = std::mem::take(&mut item.pending_inserts);
+                            for slot in &pending {
+                                comp_pids.insert(slot.desc.id.clone());
+                            }
+                            comp_pending.insert(item_idx, pending);
+                        }
+                    }
+                    let mut local_pool: BTreeMap<String, Box<dyn PluginInstance>> = BTreeMap::new();
+                    for pid in &comp_pids {
+                        if let Some(inst) = plugin_pool.remove(pid) {
+                            local_pool.insert(pid.clone(), inst);
+                        }
+                    }
+
+                    let plan_ref = &plan;
+                    let timeline_ref = &timeline;
+                    let rack_cache_ref = rack_cache_dir.as_deref();
+                    let rack_protected_ref = &rack_protected;
+                    let sem_ref = &sem;
+                    let warmup_ms = args.warmup_ms;
+
+                    pipe_handles.push(scope.spawn(move || {
+                        let mut local_retained: Vec<Box<dyn PluginInstance>> = Vec::new();
+                        let mut done: Vec<(usize, CompletedNodeItem)> = Vec::new();
+                        for mut msg in rx {
+                            let mut pending =
+                                comp_pending.remove(&msg.item_idx).unwrap_or_default();
+                            let processed = run_prepared_insert_chain(
+                                &msg.node_id,
+                                &mut pending,
+                                msg.buf,
+                                msg.stage_key,
+                                msg.channels,
+                                span_frames,
+                                rate,
+                                render_span,
+                                warmup_ms,
+                                rack_cache_ref,
+                                plan_ref,
+                                timeline_ref,
+                                &mut local_pool,
+                                &mut local_retained,
+                                rack_protected_ref,
+                                Some(sem_ref),
+                                &mut msg.summaries,
+                                &mut msg.warnings,
+                            );
+                            for slot in pending {
+                                if let Some(inst) = slot.precreated {
+                                    local_retained.push(inst);
+                                }
+                            }
+                            match processed {
+                                Ok(buf) => {
+                                    done.push((
+                                        msg.item_idx,
+                                        CompletedNodeItem {
+                                            node_id: msg.node_id,
+                                            buf,
+                                            summaries: msg.summaries,
+                                            warnings: msg.warnings,
+                                        },
+                                    ));
+                                }
+                                Err(e) => {
+                                    for slots in comp_pending.into_values() {
+                                        for slot in slots {
+                                            if let Some(inst) = slot.precreated {
+                                                local_retained.push(inst);
+                                            }
+                                        }
+                                    }
+                                    return (Err(e), local_pool, local_retained);
+                                }
+                            }
+                        }
+                        for slots in comp_pending.into_values() {
+                            for slot in slots {
+                                if let Some(inst) = slot.precreated {
+                                    local_retained.push(inst);
+                                }
+                            }
+                        }
+                        (Ok(done), local_pool, local_retained)
+                    }));
+                }
+
+                // Dispatch already-cached tracks immediately (either finished,
+                // pushed into a pipelined insert channel, or staged for deferred inserts).
+                for idx in 0..item_slots.len() {
+                    let is_cached = matches!(
+                        item_slots[idx].as_ref().map(|i| &i.stage),
+                        Some(PreparedTrackStage::Cached { .. })
+                    );
+                    if !is_cached {
+                        continue;
+                    }
+                    let item = item_slots[idx].take().unwrap();
+                    let PreparedTrackStage::Cached {
+                        buf,
+                        stage_key,
+                        summary,
+                        warnings: item_warnings,
+                    } = item.stage
+                    else {
+                        unreachable!()
+                    };
+                    let mut summaries = Vec::with_capacity(1 + item.hit_insert_summaries.len());
+                    summaries.push(summary);
+                    summaries.extend(item.hit_insert_summaries);
+                    if let Some(c_idx) = item_pipe_comp[idx] {
+                        let _ = pipe_txs[c_idx].send(PipelinedInsertMsg {
+                            item_idx: idx,
+                            node_id: item.node_id,
+                            channels: item.channels,
+                            buf,
+                            stage_key,
+                            summaries,
+                            warnings: item_warnings,
+                        });
+                    } else if item_has_deferred[idx] {
+                        deferred_inputs.insert(
+                            idx,
+                            PipelinedInsertMsg {
+                                item_idx: idx,
+                                node_id: item.node_id,
+                                channels: item.channels,
+                                buf,
+                                stage_key,
+                                summaries,
+                                warnings: item_warnings,
+                            },
+                        );
+                    } else {
+                        phase1_results[idx] = Some(CompletedNodeItem {
+                            node_id: item.node_id,
+                            buf,
+                            summaries,
+                            warnings: item_warnings,
+                        });
+                    }
+                }
+
+                // Spawn one serialized worker per distinct pending track `plugin_id`.
+                let mut track_handles = Vec::with_capacity(track_groups.len());
+                for (pid, group_indices) in track_groups {
+                    let mut group_jobs = Vec::with_capacity(group_indices.len());
+                    for idx in group_indices {
+                        let item = item_slots[idx].take().unwrap();
+                        let tx_opt = item_pipe_comp[idx].map(|c| pipe_txs[c].clone());
+                        let is_deferred = item_has_deferred[idx];
+                        group_jobs.push((idx, item, tx_opt, is_deferred));
+                    }
+                    let mut local_pool: BTreeMap<String, Box<dyn PluginInstance>> = BTreeMap::new();
+                    if let Some(inst) = plugin_pool.remove(&pid) {
+                        local_pool.insert(pid, inst);
+                    }
+                    let timeline_ref = &timeline;
+                    let rack_cache_ref = rack_cache_dir.as_deref();
+                    let rack_protected_ref = &rack_protected;
+                    let sem_ref = &sem;
+                    let warmup_ms = args.warmup_ms;
+
+                    track_handles.push(scope.spawn(move || {
+                        let mut local_retained: Vec<Box<dyn PluginInstance>> = Vec::new();
+                        let mut done: Vec<(usize, CompletedNodeItem)> = Vec::new();
+                        let mut defer: Vec<PipelinedInsertMsg> = Vec::new();
+                        let mut jobs_iter = group_jobs.into_iter();
+                        while let Some((idx, item, tx_opt, is_deferred)) = jobs_iter.next() {
+                            let PreparedTrackStage::Pending {
+                                rec,
+                                desc,
+                                state_bytes,
+                                ev_timeline,
+                                final_key,
+                                precreated,
+                            } = item.stage
+                            else {
+                                unreachable!()
+                            };
+                            let rendered_res = execute_pending_track_slot(
+                                &item.node_id,
+                                item.channels,
+                                span_frames,
+                                rate,
+                                render_span,
+                                warmup_ms,
+                                rack_cache_ref,
+                                timeline_ref,
+                                rec,
+                                &desc,
+                                state_bytes.as_deref(),
+                                &ev_timeline,
+                                &final_key,
+                                precreated,
+                                &mut local_pool,
+                                &mut local_retained,
+                                rack_protected_ref,
+                                Some(sem_ref),
+                            );
+                            match rendered_res {
+                                Ok((buf, summary, item_warnings)) => {
+                                    let mut summaries =
+                                        Vec::with_capacity(1 + item.hit_insert_summaries.len());
+                                    summaries.push(summary);
+                                    summaries.extend(item.hit_insert_summaries);
+                                    if let Some(tx) = tx_opt {
+                                        let _ = tx.send(PipelinedInsertMsg {
+                                            item_idx: idx,
+                                            node_id: item.node_id,
+                                            channels: item.channels,
+                                            buf,
+                                            stage_key: final_key,
+                                            summaries,
+                                            warnings: item_warnings,
+                                        });
+                                    } else if is_deferred {
+                                        defer.push(PipelinedInsertMsg {
+                                            item_idx: idx,
+                                            node_id: item.node_id,
+                                            channels: item.channels,
+                                            buf,
+                                            stage_key: final_key,
+                                            summaries,
+                                            warnings: item_warnings,
+                                        });
+                                    } else {
+                                        done.push((
+                                            idx,
+                                            CompletedNodeItem {
+                                                node_id: item.node_id,
+                                                buf,
+                                                summaries,
+                                                warnings: item_warnings,
+                                            },
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    for (_, rem_item, _, _) in jobs_iter {
+                                        if let PreparedTrackStage::Pending {
+                                            precreated: Some(inst),
+                                            ..
+                                        } = rem_item.stage
+                                        {
+                                            local_retained.push(inst);
+                                        }
+                                    }
+                                    return (Err(e), local_pool, local_retained);
+                                }
+                            }
+                        }
+                        (Ok((done, defer)), local_pool, local_retained)
+                    }));
+                }
+
+                // Drop main-thread sender copies so insert channels close cleanly
+                // as soon as all track workers finish.
+                drop(pipe_txs);
+
+                for handle in track_handles {
+                    let (res, local_pool, local_retained) =
+                        handle.join().expect("track render worker panicked");
+                    merge_plugin_pools(
+                        &mut plugin_pool,
+                        &mut retained_instances,
+                        local_pool,
+                        local_retained,
+                    );
+                    match res {
+                        Ok((done, defer)) => {
+                            for (idx, item) in done {
+                                phase1_results[idx] = Some(item);
+                            }
+                            for msg in defer {
+                                deferred_inputs.insert(msg.item_idx, msg);
+                            }
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                for handle in pipe_handles {
+                    let (res, local_pool, local_retained) =
+                        handle.join().expect("insert pipeline worker panicked");
+                    merge_plugin_pools(
+                        &mut plugin_pool,
+                        &mut retained_instances,
+                        local_pool,
+                        local_retained,
+                    );
+                    match res {
+                        Ok(done) => {
+                            for (idx, item) in done {
+                                phase1_results[idx] = Some(item);
+                            }
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
             });
 
-            if let Some(inserts) = node_inserts_by_target.get(node_id) {
-                buf = apply_node_insert_chain(
-                    node_id,
-                    inserts,
-                    buf,
-                    stage_key,
-                    ch,
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+
+            // Run any deferred chained-insert components (ones that shared a
+            // `plugin_id` with a pending TrackInstrument) now that track pools
+            // are returned.
+            if !deferred_components.is_empty() {
+                run_disjoint_insert_components(
+                    &deferred_components,
+                    &mut deferred_inputs,
+                    &mut deferred_pending_map,
+                    &mut phase1_results,
+                    worker_jobs,
                     span_frames,
                     rate,
                     render_span,
                     args.warmup_ms,
-                    rack_base_dir,
                     rack_cache_dir.as_deref(),
                     &plan,
                     &timeline,
-                    &mut resolve_slot_desc,
                     &mut plugin_pool,
                     &mut retained_instances,
-                    &mut rack_protected,
-                    &mut slot_summaries,
-                    &mut warnings,
+                    &rack_protected,
                 )?;
-                handled_insert_nodes.insert(node_id.clone());
             }
-
-            replaced_ids.push(node_id.clone());
-            replaced_bufs.push(buf);
         }
 
-        // Phase 2: Standalone NodeInsert chains targeting built-in synths or buses
-        // (ordered topologically so upstream inserts feed downstream bus captures).
+        for done in phase1_results.into_iter().flatten() {
+            slot_summaries.extend(done.summaries);
+            warnings.extend(done.warnings);
+            replaced_ids.push(done.node_id);
+            replaced_bufs.push(done.buf);
+        }
+
+        // Phase 2: Standalone NodeInsert chains targeting built-in synths or buses,
+        // batched into topological dependency waves so independent buses (e.g.
+        // parallel reverb sends) are captured in a single pruned DspEngine pass
+        // and processed concurrently across disjoint `plugin_id` groups.
         let mut standalone_inserts: Vec<(usize, String, &[&RackSlotRecord])> =
             node_inserts_by_target
                 .iter()
@@ -3415,17 +4051,29 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
                 .collect();
         standalone_inserts.sort_by_key(|(pos, _, _)| *pos);
 
-        for (_, node_id, inserts) in standalone_inserts {
-            let ch = probe_engine.node_channels(&node_id).ok_or_else(|| {
-                format!("rack NodeInsert target node `{node_id}` does not exist in score")
-            })?;
-            let port = PortRef::new(&node_id, "out")
-                .map_err(|e| format!("invalid NodeInsert port `{node_id}:out`: {}", e.message))?;
+        let standalone_waves = partition_standalone_waves(&probe_engine, standalone_inserts);
+        for wave in standalone_waves {
+            let mut wave_ports: Vec<PortRef> = Vec::with_capacity(wave.len());
+            let mut wave_channels: Vec<usize> = Vec::with_capacity(wave.len());
+            for (node_id, _) in &wave {
+                let ch = probe_engine.node_channels(node_id).ok_or_else(|| {
+                    format!("rack NodeInsert target node `{node_id}` does not exist in score")
+                })?;
+                let port = PortRef::new(node_id, "out").map_err(|e| {
+                    format!("invalid NodeInsert port `{node_id}:out`: {}", e.message)
+                })?;
+                wave_ports.push(port);
+                wave_channels.push(ch);
+            }
+
             let (cap_res, _) = with_active_cache(maac_cache_cfg.clone(), || {
-                let mut captured = Vec::with_capacity(span_frames * ch);
+                let mut captured: Vec<Vec<f64>> = wave_channels
+                    .iter()
+                    .map(|&ch| Vec::with_capacity(span_frames * ch))
+                    .collect();
                 probe_engine
-                    .render_port_span_with_node_replacements(
-                        &port,
+                    .render_ports_span_with_node_replacements(
+                        &wave_ports,
                         render_span,
                         &replaced_ids,
                         |pos, frame_index, dst| {
@@ -3435,41 +4083,112 @@ fn cmd_render(args: RenderArgs<'_>) -> Result<(), String> {
                             dst.copy_from_slice(src);
                             Ok(())
                         },
-                        |frame| {
-                            captured.extend_from_slice(frame);
+                        |outputs| {
+                            for (buf, frame) in captured.iter_mut().zip(outputs.iter()) {
+                                buf.extend_from_slice(frame);
+                            }
                             Ok(())
                         },
                     )
                     .map_err(|e| {
-                        format!("failed to capture NodeInsert input `{node_id}:out`: {e}")
+                        let names: Vec<&str> = wave.iter().map(|(id, _)| id.as_str()).collect();
+                        format!(
+                            "failed to capture NodeInsert inputs [{}]: {e}",
+                            names.join(", ")
+                        )
                     })?;
-                Ok::<Vec<f64>, String>(captured)
+                Ok::<Vec<Vec<f64>>, String>(captured)
             });
-            let captured = cap_res?;
-            let upstream_key = hash_f64_buffer_hex(&captured);
-            let processed = apply_node_insert_chain(
-                &node_id,
-                inserts,
-                captured,
-                upstream_key,
-                ch,
-                span_frames,
-                rate,
-                render_span,
-                args.warmup_ms,
-                rack_base_dir,
-                rack_cache_dir.as_deref(),
-                &plan,
-                &timeline,
-                &mut resolve_slot_desc,
-                &mut plugin_pool,
-                &mut retained_instances,
-                &mut rack_protected,
-                &mut slot_summaries,
-                &mut warnings,
-            )?;
-            replaced_ids.push(node_id);
-            replaced_bufs.push(processed);
+            let captured_bufs = cap_res?;
+
+            let mut wave_results: Vec<Option<CompletedNodeItem>> =
+                (0..wave.len()).map(|_| None).collect();
+            let mut wave_pending_inputs: BTreeMap<usize, PipelinedInsertMsg> = BTreeMap::new();
+            let mut wave_pending_slots: BTreeMap<usize, Vec<PreparedInsertSlot<'_>>> =
+                BTreeMap::new();
+            let mut pending_indices: Vec<usize> = Vec::new();
+            let mut pending_pids: Vec<BTreeSet<String>> = Vec::new();
+
+            for (idx, (((node_id, inserts), ch), captured)) in wave
+                .into_iter()
+                .zip(wave_channels)
+                .zip(captured_bufs)
+                .enumerate()
+            {
+                let upstream_key = hash_f64_buffer_hex(&captured);
+                let (after_buf, hit_sums, pending) = prepare_node_insert_chain(
+                    &node_id,
+                    inserts,
+                    Some((captured, upstream_key)),
+                    ch,
+                    span_frames,
+                    rate,
+                    render_span,
+                    rack_base_dir,
+                    rack_cache_dir.as_deref(),
+                    &plan,
+                    &mut resolve_slot_desc,
+                    &rack_protected,
+                )?;
+                let (buf, stage_key) = after_buf.expect("wave input buffer present");
+                if pending.is_empty() {
+                    wave_results[idx] = Some(CompletedNodeItem {
+                        node_id,
+                        buf,
+                        summaries: hit_sums,
+                        warnings: Vec::new(),
+                    });
+                } else {
+                    let pids: BTreeSet<String> =
+                        pending.iter().map(|s| s.desc.id.clone()).collect();
+                    pending_indices.push(idx);
+                    pending_pids.push(pids);
+                    wave_pending_slots.insert(idx, pending);
+                    wave_pending_inputs.insert(
+                        idx,
+                        PipelinedInsertMsg {
+                            item_idx: idx,
+                            node_id,
+                            channels: ch,
+                            buf,
+                            stage_key,
+                            summaries: hit_sums,
+                            warnings: Vec::new(),
+                        },
+                    );
+                }
+            }
+
+            if !pending_indices.is_empty() {
+                let components: Vec<Vec<usize>> = group_disjoint_plugin_components(&pending_pids)
+                    .into_iter()
+                    .map(|comp| comp.into_iter().map(|pos| pending_indices[pos]).collect())
+                    .collect();
+                run_disjoint_insert_components(
+                    &components,
+                    &mut wave_pending_inputs,
+                    &mut wave_pending_slots,
+                    &mut wave_results,
+                    worker_jobs,
+                    span_frames,
+                    rate,
+                    render_span,
+                    args.warmup_ms,
+                    rack_cache_dir.as_deref(),
+                    &plan,
+                    &timeline,
+                    &mut plugin_pool,
+                    &mut retained_instances,
+                    &rack_protected,
+                )?;
+            }
+
+            for done in wave_results.into_iter().flatten() {
+                slot_summaries.extend(done.summaries);
+                warnings.extend(done.warnings);
+                replaced_ids.push(done.node_id);
+                replaced_bufs.push(done.buf);
+            }
         }
 
         // Run MaaC graph with external track buffers injected & Axis 1 stem_cache active!
@@ -4004,32 +4723,39 @@ fn render_external_instrument_slot(
     span: RenderSpan,
     timeline: &ScoreTimeline,
     ev_timeline: &TrackEventTimeline,
+    precreated: Option<Box<dyn PluginInstance>>,
     plugin_pool: &mut BTreeMap<String, Box<dyn PluginInstance>>,
     retained_instances: &mut Vec<Box<dyn PluginInstance>>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<f64>, String> {
     let reuse_pooled = state_bytes.is_some();
-    let mut inst = if reuse_pooled {
-        if let Some(mut existing) = plugin_pool.remove(&desc.id) {
-            existing.reset();
+    let mut param_lanes;
+    let mut inst = {
+        let _init_guard = PLUGIN_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inst = if let Some(existing) = precreated {
             existing
+        } else if reuse_pooled {
+            if let Some(mut existing) = plugin_pool.remove(&desc.id) {
+                existing.reset();
+                existing
+            } else {
+                instantiate_plugin(desc, f64::from(rate), BLOCK_FRAMES)?
+            }
         } else {
             instantiate_plugin(desc, f64::from(rate), BLOCK_FRAMES)?
+        };
+        inst.set_offline_render(true);
+        if let Some(sb) = state_bytes {
+            inst.load_state(sb)?;
         }
-    } else {
-        instantiate_plugin(desc, f64::from(rate), BLOCK_FRAMES)?
+        for (&pid, &val) in &rec.params {
+            inst.set_param(pid, val);
+        }
+        warnings.extend(apply_named_params(&mut *inst, &rec.named_params));
+        param_lanes = resolve_param_automations(&*inst, &rec.param_automations, timeline, warnings);
+        apply_param_automations_at_frame(&mut *inst, &mut param_lanes, span.start);
+        inst
     };
-    inst.set_offline_render(true);
-    if let Some(sb) = state_bytes {
-        inst.load_state(sb)?;
-    }
-    for (&pid, &val) in &rec.params {
-        inst.set_param(pid, val);
-    }
-    warnings.extend(apply_named_params(&mut *inst, &rec.named_params));
-    let mut param_lanes =
-        resolve_param_automations(&*inst, &rec.param_automations, timeline, warnings);
-    apply_param_automations_at_frame(&mut *inst, &mut param_lanes, span.start);
     warmup_plugin(
         &mut *inst,
         rec.warmup_ms.unwrap_or(default_warmup_ms),
@@ -4054,31 +4780,265 @@ fn render_external_instrument_slot(
     Ok(out)
 }
 
+enum PreparedTrackStage<'a> {
+    Cached {
+        buf: Vec<f64>,
+        stage_key: String,
+        summary: SlotRenderSummary,
+        warnings: Vec<String>,
+    },
+    Pending {
+        rec: &'a RackSlotRecord,
+        desc: PluginDescriptor,
+        state_bytes: Option<Vec<u8>>,
+        ev_timeline: TrackEventTimeline,
+        final_key: String,
+        precreated: Option<Box<dyn PluginInstance>>,
+    },
+}
+
+struct PreparedTrackItem<'a> {
+    node_id: String,
+    channels: usize,
+    stage: PreparedTrackStage<'a>,
+    hit_insert_summaries: Vec<SlotRenderSummary>,
+    pending_inserts: Vec<PreparedInsertSlot<'a>>,
+}
+
+struct PreparedInsertSlot<'a> {
+    rec: &'a RackSlotRecord,
+    desc: PluginDescriptor,
+    state_bytes: Option<Vec<u8>>,
+    cache_plugin_id: String,
+    precreated: Option<Box<dyn PluginInstance>>,
+}
+
+/// Pre-instantiate an external plugin on the main thread before spawning worker
+/// threads so plugins with main-thread creation/disposal affinity (e.g. JUCE v8
+/// AUv2 instruments such as Spitfire BBCSO Discover) never deadlock on drop.
+fn preinstantiate_slot_instance(
+    desc: &PluginDescriptor,
+    state_bytes: Option<&[u8]>,
+    rate: u32,
+    plugin_pool: &mut BTreeMap<String, Box<dyn PluginInstance>>,
+) -> Result<Option<Box<dyn PluginInstance>>, String> {
+    if state_bytes.is_some() {
+        if !plugin_pool.contains_key(&desc.id) {
+            let inst = instantiate_plugin(desc, f64::from(rate), BLOCK_FRAMES)?;
+            plugin_pool.insert(desc.id.clone(), inst);
+        }
+        Ok(None)
+    } else {
+        Ok(Some(instantiate_plugin(
+            desc,
+            f64::from(rate),
+            BLOCK_FRAMES,
+        )?))
+    }
+}
+
+struct PipelinedInsertMsg {
+    item_idx: usize,
+    node_id: String,
+    channels: usize,
+    buf: Vec<f64>,
+    stage_key: String,
+    summaries: Vec<SlotRenderSummary>,
+    warnings: Vec<String>,
+}
+
+struct CompletedNodeItem {
+    node_id: String,
+    buf: Vec<f64>,
+    summaries: Vec<SlotRenderSummary>,
+    warnings: Vec<String>,
+}
+
+fn merge_plugin_pools(
+    dst_pool: &mut BTreeMap<String, Box<dyn PluginInstance>>,
+    dst_retained: &mut Vec<Box<dyn PluginInstance>>,
+    src_pool: BTreeMap<String, Box<dyn PluginInstance>>,
+    src_retained: Vec<Box<dyn PluginInstance>>,
+) {
+    for (pid, inst) in src_pool {
+        if let std::collections::btree_map::Entry::Vacant(e) = dst_pool.entry(pid) {
+            e.insert(inst);
+        } else {
+            dst_retained.push(inst);
+        }
+    }
+    dst_retained.extend(src_retained);
+}
+
+/// Partition topologically sorted standalone `NodeInsert` targets into waves
+/// such that no target in a wave reaches any other target in the same wave.
+fn partition_standalone_waves<'a>(
+    probe_engine: &DspEngine<'_>,
+    standalone: Vec<(usize, String, &'a [&'a RackSlotRecord])>,
+) -> Vec<Vec<(String, &'a [&'a RackSlotRecord])>> {
+    let mut waves: Vec<Vec<(String, &'a [&'a RackSlotRecord])>> = Vec::new();
+    let mut placed: Vec<(usize, String)> = Vec::with_capacity(standalone.len());
+    for (_, node_id, inserts) in standalone {
+        let mut wave_idx = 0usize;
+        for (prev_wave, prev_id) in &placed {
+            if probe_engine.node_reaches(prev_id, &node_id) {
+                wave_idx = wave_idx.max(prev_wave + 1);
+            }
+        }
+        while waves.len() <= wave_idx {
+            waves.push(Vec::new());
+        }
+        waves[wave_idx].push((node_id.clone(), inserts));
+        placed.push((wave_idx, node_id));
+    }
+    waves
+}
+
+/// Group items into connected components whose `plugin_id` sets are pairwise
+/// disjoint, preserving ascending item index order within each component and
+/// ordering components by their minimum item index.
+fn group_disjoint_plugin_components(item_plugins: &[BTreeSet<String>]) -> Vec<Vec<usize>> {
+    let n = item_plugins.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let mut owner: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, pids) in item_plugins.iter().enumerate() {
+        for pid in pids {
+            if let Some(&prev) = owner.get(pid.as_str()) {
+                let ra = find(&mut parent, prev);
+                let rb = find(&mut parent, idx);
+                if ra != rb {
+                    parent[rb] = ra;
+                }
+            } else {
+                owner.insert(pid.as_str(), idx);
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for idx in 0..n {
+        let root = find(&mut parent, idx);
+        groups.entry(root).or_default().push(idx);
+    }
+    let mut out: Vec<Vec<usize>> = groups.into_values().collect();
+    out.sort_by_key(|g| g[0]);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
-fn apply_node_insert_chain<F>(
+fn execute_pending_track_slot(
     node_id: &str,
-    inserts: &[&RackSlotRecord],
-    mut buf: Vec<f64>,
-    mut upstream_key: String,
     channels: usize,
     span_frames: usize,
     rate: u32,
     render_span: RenderSpan,
     default_warmup_ms: u64,
+    rack_cache_dir: Option<&Path>,
+    timeline: &ScoreTimeline,
+    rec: &RackSlotRecord,
+    desc: &PluginDescriptor,
+    state_bytes: Option<&[u8]>,
+    ev_timeline: &TrackEventTimeline,
+    final_key: &str,
+    precreated: Option<Box<dyn PluginInstance>>,
+    plugin_pool: &mut BTreeMap<String, Box<dyn PluginInstance>>,
+    retained_instances: &mut Vec<Box<dyn PluginInstance>>,
+    rack_protected: &Mutex<BTreeSet<PathBuf>>,
+    sem: Option<&RenderSemaphore>,
+) -> Result<(Vec<f64>, SlotRenderSummary, Vec<String>), String> {
+    let mut item_warnings = Vec::new();
+    let permit = sem.map(RenderSemaphore::acquire);
+    let slot_t0 = Instant::now();
+    let rendered = render_external_instrument_slot(
+        desc,
+        rec,
+        state_bytes,
+        default_warmup_ms,
+        rate,
+        channels,
+        render_span,
+        timeline,
+        ev_timeline,
+        precreated,
+        plugin_pool,
+        retained_instances,
+        &mut item_warnings,
+    )?;
+    drop(permit);
+    if let Some(dir) = rack_cache_dir {
+        write_rack_stem_cache_sync(
+            dir,
+            final_key,
+            channels,
+            span_frames as u64,
+            &rendered,
+            rack_protected,
+        );
+    }
+    let (peak_dbfs, rms_dbfs) = measure_peak_rms(&rendered);
+    let silent = peak_dbfs.is_none();
+    if silent && ev_timeline.musical_note_count > 0 {
+        item_warnings.push(format!(
+            "slot `{node_id}` ({}) rendered complete silence despite {} notes — try increasing --warmup-ms or checking preset/CC1",
+            desc.name, ev_timeline.musical_note_count
+        ));
+    }
+    let summary = SlotRenderSummary {
+        target: format!("track:{node_id}"),
+        plugin_id: desc.id.clone(),
+        plugin_name: desc.name.clone(),
+        format: desc.format,
+        cached: false,
+        notes: ev_timeline.musical_note_count,
+        keyswitches: ev_timeline.keyswitch_count,
+        cc_events: ev_timeline.cc_count,
+        pitch_bends: ev_timeline.pitch_bend_count,
+        peak_dbfs,
+        rms_dbfs,
+        silent,
+        elapsed_ms: slot_t0.elapsed().as_millis() as u64,
+    };
+    Ok((rendered, summary, item_warnings))
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn prepare_node_insert_chain<'a, F>(
+    node_id: &str,
+    inserts: &'a [&'a RackSlotRecord],
+    mut current: Option<(Vec<f64>, String)>,
+    channels: usize,
+    span_frames: usize,
+    rate: u32,
+    render_span: RenderSpan,
     rack_base_dir: Option<&Path>,
     rack_cache_dir: Option<&Path>,
     plan: &PlanArtifact,
-    timeline: &ScoreTimeline,
     resolve_slot_desc: &mut F,
-    plugin_pool: &mut BTreeMap<String, Box<dyn PluginInstance>>,
-    retained_instances: &mut Vec<Box<dyn PluginInstance>>,
-    rack_protected: &mut BTreeSet<PathBuf>,
-    slot_summaries: &mut Vec<SlotRenderSummary>,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<f64>, String>
+    rack_protected: &Mutex<BTreeSet<PathBuf>>,
+) -> Result<
+    (
+        Option<(Vec<f64>, String)>,
+        Vec<SlotRenderSummary>,
+        Vec<PreparedInsertSlot<'a>>,
+    ),
+    String,
+>
 where
     F: FnMut(&RackSlotRecord) -> Result<PluginDescriptor, String>,
 {
+    let mut hit_summaries = Vec::new();
+    let mut pending = Vec::new();
+    let mut missed = current.is_none();
+
     for &rec in inserts {
         let slot_t0 = Instant::now();
         let state_bytes = resolve_slot_state_bytes(rec, rack_base_dir)?;
@@ -4092,12 +5052,103 @@ where
             resolved_desc = Some(desc);
             id
         };
+
+        if !missed {
+            if let (Some(dir), Some((_, upstream_key))) = (rack_cache_dir, current.as_ref()) {
+                let insert_key = compute_rack_insert_key(
+                    upstream_key,
+                    &cache_plugin_id,
+                    rec.format,
+                    rec,
+                    state_bytes.as_deref(),
+                    rate,
+                    channels,
+                    render_span,
+                    plan,
+                );
+                if let Some(hit_buf) = read_rack_stem_cache(
+                    dir,
+                    &insert_key,
+                    channels,
+                    span_frames as u64,
+                    span_frames,
+                ) {
+                    rack_protected
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(dir.join(format!("{insert_key}.{RACK_STEM_EXT}")));
+                    let (slot_plugin_id, slot_plugin_name, slot_format) = match resolved_desc {
+                        Some(d) => (d.id, d.name, d.format),
+                        None => (cache_plugin_id, rec.plugin_name.clone(), rec.format),
+                    };
+                    let (peak_dbfs, rms_dbfs) = measure_peak_rms(&hit_buf);
+                    hit_summaries.push(SlotRenderSummary {
+                        target: format!("insert:{node_id}"),
+                        plugin_id: slot_plugin_id,
+                        plugin_name: slot_plugin_name,
+                        format: slot_format,
+                        cached: true,
+                        notes: 0,
+                        keyswitches: 0,
+                        cc_events: 0,
+                        pitch_bends: 0,
+                        peak_dbfs,
+                        rms_dbfs,
+                        silent: peak_dbfs.is_none(),
+                        elapsed_ms: slot_t0.elapsed().as_millis() as u64,
+                    });
+                    current = Some((hit_buf, insert_key));
+                    continue;
+                }
+            }
+            missed = true;
+        }
+
+        let desc = match resolved_desc.take() {
+            Some(d) => d,
+            None => resolve_slot_desc(rec)?,
+        };
+        pending.push(PreparedInsertSlot {
+            rec,
+            desc,
+            state_bytes,
+            cache_plugin_id,
+            precreated: None,
+        });
+    }
+
+    Ok((current, hit_summaries, pending))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_prepared_insert_chain(
+    node_id: &str,
+    pending: &mut [PreparedInsertSlot<'_>],
+    mut buf: Vec<f64>,
+    mut upstream_key: String,
+    channels: usize,
+    span_frames: usize,
+    rate: u32,
+    render_span: RenderSpan,
+    default_warmup_ms: u64,
+    rack_cache_dir: Option<&Path>,
+    plan: &PlanArtifact,
+    timeline: &ScoreTimeline,
+    plugin_pool: &mut BTreeMap<String, Box<dyn PluginInstance>>,
+    retained_instances: &mut Vec<Box<dyn PluginInstance>>,
+    rack_protected: &Mutex<BTreeSet<PathBuf>>,
+    sem: Option<&RenderSemaphore>,
+    slot_summaries: &mut Vec<SlotRenderSummary>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<f64>, String> {
+    for slot in pending.iter_mut() {
+        let mut slot_t0 = Instant::now();
         let insert_key = compute_rack_insert_key(
             &upstream_key,
-            &cache_plugin_id,
-            rec.format,
-            rec,
-            state_bytes.as_deref(),
+            &slot.cache_plugin_id,
+            slot.rec.format,
+            slot.rec,
+            slot.state_bytes.as_deref(),
             rate,
             channels,
             render_span,
@@ -4110,23 +5161,25 @@ where
             if let Some(hit_buf) =
                 read_rack_stem_cache(dir, &insert_key, channels, span_frames as u64, span_frames)
             {
-                rack_protected.insert(dir.join(format!("{insert_key}.{RACK_STEM_EXT}")));
+                if let Some(inst) = slot.precreated.take() {
+                    retained_instances.push(inst);
+                }
+                rack_protected
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(dir.join(format!("{insert_key}.{RACK_STEM_EXT}")));
                 cached_hit = true;
                 hit_buf
             } else {
-                let desc = match resolved_desc.take() {
-                    Some(d) => d,
-                    None => resolve_slot_desc(rec)?,
-                };
-                let final_key = if desc.id == cache_plugin_id {
+                let final_key = if slot.desc.id == slot.cache_plugin_id {
                     insert_key
                 } else {
                     compute_rack_insert_key(
                         &upstream_key,
-                        &desc.id,
-                        desc.format,
-                        rec,
-                        state_bytes.as_deref(),
+                        &slot.desc.id,
+                        slot.desc.format,
+                        slot.rec,
+                        slot.state_bytes.as_deref(),
                         rate,
                         channels,
                         render_span,
@@ -4134,21 +5187,26 @@ where
                     )
                 };
                 next_key = final_key.clone();
+                let precreated = slot.precreated.take();
+                let permit = sem.map(RenderSemaphore::acquire);
+                slot_t0 = Instant::now();
                 let rendered = render_external_effect_slot(
-                    &desc,
-                    rec,
-                    state_bytes.as_deref(),
+                    &slot.desc,
+                    slot.rec,
+                    slot.state_bytes.as_deref(),
                     default_warmup_ms,
                     rate,
                     channels,
                     render_span,
                     timeline,
                     &buf,
+                    precreated,
                     plugin_pool,
                     retained_instances,
                     warnings,
                 )?;
-                write_rack_stem_cache(
+                drop(permit);
+                write_rack_stem_cache_sync(
                     dir,
                     &final_key,
                     channels,
@@ -4156,42 +5214,37 @@ where
                     &rendered,
                     rack_protected,
                 );
-                resolved_desc = Some(desc);
                 rendered
             }
         } else {
-            let desc = match resolved_desc.take() {
-                Some(d) => d,
-                None => resolve_slot_desc(rec)?,
-            };
+            let precreated = slot.precreated.take();
+            let permit = sem.map(RenderSemaphore::acquire);
+            slot_t0 = Instant::now();
             let rendered = render_external_effect_slot(
-                &desc,
-                rec,
-                state_bytes.as_deref(),
+                &slot.desc,
+                slot.rec,
+                slot.state_bytes.as_deref(),
                 default_warmup_ms,
                 rate,
                 channels,
                 render_span,
                 timeline,
                 &buf,
+                precreated,
                 plugin_pool,
                 retained_instances,
                 warnings,
             )?;
-            resolved_desc = Some(desc);
+            drop(permit);
             rendered
         };
 
-        let (slot_plugin_id, slot_plugin_name, slot_format) = match resolved_desc {
-            Some(d) => (d.id, d.name, d.format),
-            None => (cache_plugin_id, rec.plugin_name.clone(), rec.format),
-        };
         let (peak_dbfs, rms_dbfs) = measure_peak_rms(&buf);
         slot_summaries.push(SlotRenderSummary {
             target: format!("insert:{node_id}"),
-            plugin_id: slot_plugin_id,
-            plugin_name: slot_plugin_name,
-            format: slot_format,
+            plugin_id: slot.desc.id.clone(),
+            plugin_name: slot.desc.name.clone(),
+            format: slot.desc.format,
             cached: cached_hit,
             notes: 0,
             keyswitches: 0,
@@ -4208,6 +5261,183 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_disjoint_insert_components(
+    components: &[Vec<usize>],
+    inputs: &mut BTreeMap<usize, PipelinedInsertMsg>,
+    pending_slots: &mut BTreeMap<usize, Vec<PreparedInsertSlot<'_>>>,
+    results: &mut [Option<CompletedNodeItem>],
+    worker_jobs: usize,
+    span_frames: usize,
+    rate: u32,
+    render_span: RenderSpan,
+    default_warmup_ms: u64,
+    rack_cache_dir: Option<&Path>,
+    plan: &PlanArtifact,
+    timeline: &ScoreTimeline,
+    plugin_pool: &mut BTreeMap<String, Box<dyn PluginInstance>>,
+    retained_instances: &mut Vec<Box<dyn PluginInstance>>,
+    rack_protected: &Mutex<BTreeSet<PathBuf>>,
+) -> Result<(), String> {
+    if worker_jobs <= 1 || components.len() <= 1 {
+        for comp in components {
+            for &item_idx in comp {
+                let mut msg = inputs.remove(&item_idx).expect("insert component input");
+                let mut pending = pending_slots.remove(&item_idx).unwrap_or_default();
+                let buf = run_prepared_insert_chain(
+                    &msg.node_id,
+                    &mut pending,
+                    msg.buf,
+                    msg.stage_key,
+                    msg.channels,
+                    span_frames,
+                    rate,
+                    render_span,
+                    default_warmup_ms,
+                    rack_cache_dir,
+                    plan,
+                    timeline,
+                    plugin_pool,
+                    retained_instances,
+                    rack_protected,
+                    None,
+                    &mut msg.summaries,
+                    &mut msg.warnings,
+                )?;
+                results[item_idx] = Some(CompletedNodeItem {
+                    node_id: msg.node_id,
+                    buf,
+                    summaries: msg.summaries,
+                    warnings: msg.warnings,
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    // Pre-instantiate every insert plugin on the main thread before spawning
+    // parallel workers so creation and drop stay main-thread-affine.
+    for comp in components {
+        for &item_idx in comp {
+            if let Some(slots) = pending_slots.get_mut(&item_idx) {
+                for slot in slots.iter_mut() {
+                    slot.precreated = preinstantiate_slot_instance(
+                        &slot.desc,
+                        slot.state_bytes.as_deref(),
+                        rate,
+                        plugin_pool,
+                    )?;
+                }
+            }
+        }
+    }
+
+    let sem = RenderSemaphore::new(worker_jobs);
+    let mut first_err: Option<String> = None;
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(components.len());
+        for comp in components {
+            let mut comp_jobs = Vec::with_capacity(comp.len());
+            let mut comp_pids: BTreeSet<String> = BTreeSet::new();
+            for &item_idx in comp {
+                let msg = inputs.remove(&item_idx).expect("insert component input");
+                let pending = pending_slots.remove(&item_idx).unwrap_or_default();
+                for slot in &pending {
+                    comp_pids.insert(slot.desc.id.clone());
+                }
+                comp_jobs.push((item_idx, msg, pending));
+            }
+            let mut local_pool: BTreeMap<String, Box<dyn PluginInstance>> = BTreeMap::new();
+            for pid in &comp_pids {
+                if let Some(inst) = plugin_pool.remove(pid) {
+                    local_pool.insert(pid.clone(), inst);
+                }
+            }
+            let sem_ref = &sem;
+            handles.push(scope.spawn(move || {
+                let mut local_retained: Vec<Box<dyn PluginInstance>> = Vec::new();
+                let mut done: Vec<(usize, CompletedNodeItem)> = Vec::new();
+                let mut jobs_iter = comp_jobs.into_iter();
+                while let Some((item_idx, mut msg, mut pending)) = jobs_iter.next() {
+                    let res = run_prepared_insert_chain(
+                        &msg.node_id,
+                        &mut pending,
+                        msg.buf,
+                        msg.stage_key,
+                        msg.channels,
+                        span_frames,
+                        rate,
+                        render_span,
+                        default_warmup_ms,
+                        rack_cache_dir,
+                        plan,
+                        timeline,
+                        &mut local_pool,
+                        &mut local_retained,
+                        rack_protected,
+                        Some(sem_ref),
+                        &mut msg.summaries,
+                        &mut msg.warnings,
+                    );
+                    for slot in pending {
+                        if let Some(inst) = slot.precreated {
+                            local_retained.push(inst);
+                        }
+                    }
+                    match res {
+                        Ok(buf) => {
+                            done.push((
+                                item_idx,
+                                CompletedNodeItem {
+                                    node_id: msg.node_id,
+                                    buf,
+                                    summaries: msg.summaries,
+                                    warnings: msg.warnings,
+                                },
+                            ));
+                        }
+                        Err(e) => {
+                            for (_, _, rem_pending) in jobs_iter {
+                                for slot in rem_pending {
+                                    if let Some(inst) = slot.precreated {
+                                        local_retained.push(inst);
+                                    }
+                                }
+                            }
+                            return (Err(e), local_pool, local_retained);
+                        }
+                    }
+                }
+                (Ok(done), local_pool, local_retained)
+            }));
+        }
+
+        for handle in handles {
+            let (res, local_pool, local_retained) =
+                handle.join().expect("standalone insert worker panicked");
+            merge_plugin_pools(plugin_pool, retained_instances, local_pool, local_retained);
+            match res {
+                Ok(done) => {
+                    for (idx, item) in done {
+                        results[idx] = Some(item);
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+    });
+
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_external_effect_slot(
     desc: &PluginDescriptor,
     rec: &RackSlotRecord,
@@ -4218,32 +5448,39 @@ fn render_external_effect_slot(
     span: RenderSpan,
     timeline: &ScoreTimeline,
     input: &[f64],
+    precreated: Option<Box<dyn PluginInstance>>,
     plugin_pool: &mut BTreeMap<String, Box<dyn PluginInstance>>,
     retained_instances: &mut Vec<Box<dyn PluginInstance>>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<f64>, String> {
     let reuse_pooled = state_bytes.is_some();
-    let mut inst = if reuse_pooled {
-        if let Some(mut existing) = plugin_pool.remove(&desc.id) {
-            existing.reset();
+    let mut param_lanes;
+    let mut inst = {
+        let _init_guard = PLUGIN_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inst = if let Some(existing) = precreated {
             existing
+        } else if reuse_pooled {
+            if let Some(mut existing) = plugin_pool.remove(&desc.id) {
+                existing.reset();
+                existing
+            } else {
+                instantiate_plugin(desc, f64::from(rate), BLOCK_FRAMES)?
+            }
         } else {
             instantiate_plugin(desc, f64::from(rate), BLOCK_FRAMES)?
+        };
+        inst.set_offline_render(true);
+        if let Some(sb) = state_bytes {
+            inst.load_state(sb)?;
         }
-    } else {
-        instantiate_plugin(desc, f64::from(rate), BLOCK_FRAMES)?
+        for (&pid, &val) in &rec.params {
+            inst.set_param(pid, val);
+        }
+        warnings.extend(apply_named_params(&mut *inst, &rec.named_params));
+        param_lanes = resolve_param_automations(&*inst, &rec.param_automations, timeline, warnings);
+        apply_param_automations_at_frame(&mut *inst, &mut param_lanes, span.start);
+        inst
     };
-    inst.set_offline_render(true);
-    if let Some(sb) = state_bytes {
-        inst.load_state(sb)?;
-    }
-    for (&pid, &val) in &rec.params {
-        inst.set_param(pid, val);
-    }
-    warnings.extend(apply_named_params(&mut *inst, &rec.named_params));
-    let mut param_lanes =
-        resolve_param_automations(&*inst, &rec.param_automations, timeline, warnings);
-    apply_param_automations_at_frame(&mut *inst, &mut param_lanes, span.start);
     warmup_plugin(
         &mut *inst,
         rec.warmup_ms.unwrap_or(default_warmup_ms.min(500)),
@@ -5404,6 +6641,7 @@ place pb { pattern = &p_gtr; track = &tb; at = 0q; }
             no_cache: false,
             no_plugin_cache: false,
             cache_dir: Some(&cache_dir),
+            jobs: 0,
             force: true,
             json: false,
         })
@@ -5441,6 +6679,7 @@ place pb { pattern = &p_gtr; track = &tb; at = 0q; }
             no_cache: false,
             no_plugin_cache: false,
             cache_dir: Some(&cache_dir),
+            jobs: 0,
             force: true,
             json: false,
         })
@@ -6129,5 +7368,293 @@ place pl { pattern = &pat; track = &t; at = 0q; }
         assert!(!noop_sum.limited);
         assert_eq!(noop_sum.applied_gain_db, 0.0);
         assert_eq!(noop_sum.max_gain_reduction_db, 0.0);
+    }
+
+    #[test]
+    fn resolve_worker_jobs_defaults_and_overrides() {
+        let auto = resolve_worker_jobs(0);
+        assert!(
+            (1..=4).contains(&auto),
+            "auto jobs should be in 1..=4, got {auto}"
+        );
+        assert_eq!(resolve_worker_jobs(1), 1);
+        assert_eq!(resolve_worker_jobs(6), 6);
+    }
+
+    #[test]
+    fn group_disjoint_plugin_components_merges_overlapping_plugins() {
+        let sets: Vec<BTreeSet<String>> = vec![
+            ["p_a".into(), "p_b".into()].into_iter().collect(),
+            ["p_c".into()].into_iter().collect(),
+            ["p_b".into(), "p_d".into()].into_iter().collect(),
+            ["p_e".into()].into_iter().collect(),
+            ["p_d".into()].into_iter().collect(),
+        ];
+        let comps = group_disjoint_plugin_components(&sets);
+        assert_eq!(comps, vec![vec![0, 2, 4], vec![1], vec![3]]);
+    }
+
+    #[test]
+    fn partition_standalone_waves_batches_independent_buses_and_orders_downstream() {
+        let src = r#"maac 1;
+import basic { builtin = "std/basic/1.1.0"; }
+project p {
+  score = [0q, 2q];
+  rate = 48000Hz;
+  tempo = &clock;
+  meter = &metre;
+  output = &master:out;
+  tail = 1/4s;
+  requires = ["maac.production/1"];
+}
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+node src_a { instrument = &basic.synth_lead; params = { level = 0.5; }; }
+node src_b { instrument = &basic.synth_lead; params = { level = 0.5; }; }
+node bus_a { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 1; }; }
+node bus_b { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 1; }; }
+node glue_sum { type = "core.sum/1"; config = { channels = 2; }; }
+node glue { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 1; }; }
+node master { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 1; }; }
+connect c1 { from = &src_a:out; to = &bus_a:in; }
+connect c2 { from = &src_b:out; to = &bus_b:in; }
+connect c3 { from = &bus_a:out; to = &glue_sum:in; }
+connect c4 { from = &bus_b:out; to = &glue_sum:in; }
+connect c5 { from = &glue_sum:out; to = &glue:in; }
+connect c6 { from = &glue:out; to = &master:in; }
+"#;
+        let plan = compile_bundle_artifact(&SourceBundle::new("main.maac", src)).unwrap();
+        let engine = DspEngine::new_artifact(&plan).unwrap();
+        let empty: [&RackSlotRecord; 0] = [];
+        let mut standalone = vec![
+            (
+                engine.node_topo_position("bus_a").unwrap(),
+                "bus_a".to_owned(),
+                empty.as_slice(),
+            ),
+            (
+                engine.node_topo_position("bus_b").unwrap(),
+                "bus_b".to_owned(),
+                empty.as_slice(),
+            ),
+            (
+                engine.node_topo_position("glue").unwrap(),
+                "glue".to_owned(),
+                empty.as_slice(),
+            ),
+        ];
+        standalone.sort_by_key(|(pos, _, _)| *pos);
+        let waves = partition_standalone_waves(&engine, standalone);
+        assert_eq!(
+            waves.len(),
+            2,
+            "independent buses must batch into wave 0 before downstream glue"
+        );
+        let wave0: BTreeSet<&str> = waves[0].iter().map(|(id, _)| id.as_str()).collect();
+        let wave1: Vec<&str> = waves[1].iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(wave0, BTreeSet::from(["bus_a", "bus_b"]));
+        assert_eq!(wave1, vec!["glue"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parallel_jobs_and_wave_batching_match_sequential_bit_for_bit() {
+        let au_catalog = scan_installed_plugins_for(&[PluginFormat::Au]);
+        let dls = au_catalog
+            .iter()
+            .find(|p| p.kind == PluginKind::Instrument && p.name.contains("DLSMusicDevice"))
+            .expect("built-in macOS DLSMusicDevice AU");
+        let midisynth = au_catalog
+            .iter()
+            .find(|p| p.kind == PluginKind::Instrument && p.name.contains("AUMIDISynth"));
+        let delay = au_catalog
+            .iter()
+            .find(|p| p.kind == PluginKind::Effect && p.name.contains("AUDelay"))
+            .expect("built-in macOS AUDelay AU");
+        let lowpass = au_catalog
+            .iter()
+            .find(|p| p.kind == PluginKind::Effect && p.name.contains("AULowpass"))
+            .expect("built-in macOS AULowpass AU");
+        let hipass = au_catalog
+            .iter()
+            .find(|p| p.kind == PluginKind::Effect && p.name.contains("AUHipass"))
+            .expect("built-in macOS AUHipass AU");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "maac-rack-parallel-wave-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src = r#"maac 1;
+import basic { builtin = "std/basic/1.1.0"; }
+
+project p {
+  score = [0q, 2q];
+  rate = 48000Hz;
+  tempo = &clock;
+  meter = &metre;
+  output = &master:out;
+  tail = 1/4s;
+  requires = ["maac.production/1"];
+}
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+region chorus { span = [0q, 2q]; }
+
+node lead_a { instrument = &basic.synth_lead; params = { level = 0.6; }; }
+node lead_b { instrument = &basic.synth_lead; params = { level = 0.5; }; }
+node pad { instrument = &basic.synth_lead; params = { level = 0.4; }; }
+node bus_a { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.8; }; }
+node bus_b { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.8; }; }
+node glue_sum { type = "core.sum/1"; config = { channels = 2; }; }
+node glue { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 0.9; }; }
+node master { type = "core.gain/1"; config = { channels = 2; }; params = { gain = 1; }; }
+
+connect c1 { from = &lead_a:out; to = &glue_sum:in; }
+connect c2 { from = &lead_b:out; to = &bus_a:in; }
+connect c3 { from = &pad:out; to = &bus_b:in; }
+connect c4 { from = &bus_a:out; to = &glue_sum:in; }
+connect c5 { from = &bus_b:out; to = &glue_sum:in; }
+connect c6 { from = &glue_sum:out; to = &glue:in; }
+connect c7 { from = &glue:out; to = &master:in; }
+
+pattern p_a {
+  length = 2q;
+  note n1 { at = 0q; dur = 1q; pitch = A4; velocity = 0.85; }
+  note n2 { at = 1q; dur = 1q; pitch = C5; velocity = 0.85; }
+}
+pattern p_b {
+  length = 2q;
+  note n1 { at = 0q; dur = 2q; pitch = E4; velocity = 0.8; }
+}
+track ta { target = &lead_a:events; }
+track tb { target = &lead_b:events; }
+track tp { target = &pad:events; }
+place pa { pattern = &p_a; track = &ta; at = 0q; }
+place pb { pattern = &p_b; track = &tb; at = 0q; }
+place pp { pattern = &p_b; track = &tp; at = 0q; }
+"#;
+        let score_path = tmp.join("song.maac");
+        fs::write(&score_path, src).unwrap();
+
+        let mut slots = vec![
+            RackSlotRecord {
+                target: SlotTarget::TrackInstrument("lead_a".into()),
+                plugin_id: dls.id.clone(),
+                plugin_name: dls.name.clone(),
+                format: PluginFormat::Au,
+                warmup_ms: Some(50),
+                ..RackSlotRecord::default_extras()
+            },
+            RackSlotRecord {
+                target: SlotTarget::NodeInsert("lead_a".into()),
+                plugin_id: delay.id.clone(),
+                plugin_name: delay.name.clone(),
+                format: PluginFormat::Au,
+                warmup_ms: Some(25),
+                gain_db: Some(-1.0),
+                ..RackSlotRecord::default_extras()
+            },
+            RackSlotRecord {
+                target: SlotTarget::NodeInsert("bus_a".into()),
+                plugin_id: lowpass.id.clone(),
+                plugin_name: lowpass.name.clone(),
+                format: PluginFormat::Au,
+                warmup_ms: Some(25),
+                ..RackSlotRecord::default_extras()
+            },
+            RackSlotRecord {
+                target: SlotTarget::NodeInsert("bus_b".into()),
+                plugin_id: hipass.id.clone(),
+                plugin_name: hipass.name.clone(),
+                format: PluginFormat::Au,
+                warmup_ms: Some(25),
+                ..RackSlotRecord::default_extras()
+            },
+            RackSlotRecord {
+                target: SlotTarget::NodeInsert("glue".into()),
+                plugin_id: delay.id.clone(),
+                plugin_name: delay.name.clone(),
+                format: PluginFormat::Au,
+                warmup_ms: Some(25),
+                gain_db: Some(-0.5),
+                ..RackSlotRecord::default_extras()
+            },
+        ];
+        if let Some(ms) = midisynth {
+            slots.insert(
+                1,
+                RackSlotRecord {
+                    target: SlotTarget::TrackInstrument("lead_b".into()),
+                    plugin_id: ms.id.clone(),
+                    plugin_name: ms.name.clone(),
+                    format: PluginFormat::Au,
+                    warmup_ms: Some(50),
+                    ..RackSlotRecord::default_extras()
+                },
+            );
+        }
+        let rack = RackFile { version: 1, slots };
+        let rack_path = tmp.join("song.maac-rack.json");
+        fs::write(&rack_path, serde_json::to_vec_pretty(&rack).unwrap()).unwrap();
+
+        let wav_seq = tmp.join("seq.wav");
+        let wav_par = tmp.join("par.wav");
+        let wav_par_an = tmp.join("par_an.wav");
+        let wav_seq_an = tmp.join("seq_an.wav");
+
+        for (out_path, jobs, analyze) in [
+            (&wav_seq, 1usize, false),
+            (&wav_par, 4usize, false),
+            (&wav_seq_an, 1usize, true),
+            (&wav_par_an, 4usize, true),
+        ] {
+            cmd_render(RenderArgs {
+                input: Some(&score_path),
+                rack: Some(&rack_path),
+                project_root: Some(&tmp),
+                output: out_path,
+                format: Some(OutFormatArg::Float32),
+                target_lufs: None,
+                ceiling_dbtp: None,
+                window: None,
+                preroll: None,
+                warmup_ms: 50,
+                profile: ProfileArg::Default,
+                artic_map: None,
+                analyze,
+                leads: &[],
+                no_auto_lead: false,
+                section: "auto",
+                no_cache: true,
+                no_plugin_cache: true,
+                cache_dir: None,
+                jobs,
+                force: true,
+                json: false,
+            })
+            .unwrap();
+        }
+
+        let seq_bytes = fs::read(&wav_seq).unwrap();
+        let par_bytes = fs::read(&wav_par).unwrap();
+        let seq_an_bytes = fs::read(&wav_seq_an).unwrap();
+        let par_an_bytes = fs::read(&wav_par_an).unwrap();
+        assert!(!seq_bytes.is_empty());
+        assert_eq!(
+            seq_bytes, par_bytes,
+            "--jobs 4 parallel + wave-batched render must match --jobs 1 byte-for-byte"
+        );
+        assert_eq!(
+            seq_bytes, seq_an_bytes,
+            "--analyze path must produce identical audio to non-analyze path"
+        );
+        assert_eq!(
+            seq_an_bytes, par_an_bytes,
+            "--jobs 4 --analyze render must match --jobs 1 --analyze byte-for-byte"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

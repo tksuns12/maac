@@ -243,16 +243,107 @@ fn a_varied_placement_is_not_materialized() {
     assert_eq!(error.code, "E_CAPABILITY");
 }
 
+/// §9.4: a negative timing draw at `score_start` clamps `onset_offset` to `0s`
+/// while preserving touching-note alignment and positive draws, and without
+/// masking a pre-existing negative onset offset.
+#[test]
+fn negative_timing_draw_at_score_start_is_clamped_to_zero() {
+    let timing = rational("1/125");
+    let neg_seed = (1..100)
+        .find(|&seed| offset(seed, "opening/0/a", "timing", &timing).is_negative())
+        .expect("a seed that draws the opening note early");
+    let pos_seed = (1..100)
+        .find(|&seed| offset(seed, "opening/0/a", "timing", &timing).is_positive())
+        .expect("a seed that draws the opening note late");
+
+    let touching = r#"  note a { at = 0q; dur = 1q; pitch = C4; velocity = 3/5; }
+  note b { at = 1q; dur = 1q; pitch = D4; velocity = 3/5; }"#;
+    let place = "place opening { pattern = &line; track = &t; at = 0q; vary = &loose; }";
+
+    // Negative draw at 0q clamps to 0s under both steady tempo and a linear ramp,
+    // and touching note `a` still hands off cleanly to `b`.
+    let steady = source("", touching, place).replace("seed = 7;", &format!("seed = {neg_seed};"));
+    let ramp = steady.replace(
+        "(0q, 120bpm, step)",
+        "(0q, 120bpm, linear), (32q, 132bpm, step)",
+    );
+    for text in [steady, ramp] {
+        let evs = events(&text);
+        let a = event(&evs, "opening/0/a");
+        let b = event(&evs, "opening/0/b");
+        assert_eq!(onset(&evs, "opening/0/a"), rational("0"));
+        assert_eq!(a["on_frame"], 0);
+        assert_eq!(a["release_offset_seconds"], b["onset_offset_seconds"]);
+        assert_eq!(a["off_frame"], b["on_frame"]);
+    }
+
+    // Standalone note at 0q with negative draw keeps its full gate (0s release offset).
+    let alone = "  note a { at = 0q; dur = 1q; pitch = C4; velocity = 3/5; }";
+    let alone_evs =
+        events(&source("", alone, place).replace("seed = 7;", &format!("seed = {neg_seed};")));
+    assert_eq!(onset(&alone_evs, "opening/0/a"), rational("0"));
+    assert_eq!(
+        rational(
+            event(&alone_evs, "opening/0/a")["release_offset_seconds"]
+                .as_str()
+                .unwrap()
+        ),
+        rational("0")
+    );
+
+    // Positive draw at 0q is NOT clamped.
+    let pos_evs =
+        events(&source("", alone, place).replace("seed = 7;", &format!("seed = {pos_seed};")));
+    assert_eq!(
+        onset(&pos_evs, "opening/0/a"),
+        offset(pos_seed, "opening/0/a", "timing", &timing)
+    );
+
+    // Pre-existing positive onset_offset at 0q clamps down to 0s rather than going negative.
+    let with_pos_off =
+        "  note a { at = 0q; dur = 1q; pitch = C4; velocity = 3/5; onset_offset = 1ms; }";
+    let neg_big_seed = (1..200)
+        .find(|&seed| offset(seed, "opening/0/a", "timing", &timing) < rational("-1/500"))
+        .expect("a seed drawing earlier than -2ms");
+    let pos_off_evs = events(
+        &source("", with_pos_off, place).replace("seed = 7;", &format!("seed = {neg_big_seed};")),
+    );
+    assert_eq!(onset(&pos_off_evs, "opening/0/a"), rational("0"));
+
+    // A 4-note chord at 0q compiles across all seeds 1..=20 (previously ~17/20 failed).
+    let chord_pat = "  chord c { at = 0q; dur = 2q; pitches = [C4, E4, G4, B4]; velocity = 3/5; }";
+    for seed in 1..=20 {
+        let text = source("", chord_pat, place).replace("seed = 7;", &format!("seed = {seed};"));
+        let evs = events(&text);
+        assert_eq!(evs.len(), 4, "seed {seed}");
+        for ev in &evs {
+            assert!(
+                !rational(ev["onset_offset_seconds"].as_str().unwrap()).is_negative(),
+                "seed {seed}: {ev}"
+            );
+        }
+    }
+
+    // A pre-existing negative onset_offset at 0q is NOT silently rescued by vary.
+    let neg_off =
+        "  note a { at = 0q; dur = 1q; pitch = C4; velocity = 3/5; onset_offset = -5ms; }";
+    let err_codes =
+        codes(&source("", neg_off, place).replace("seed = 7;", &format!("seed = {neg_seed};")));
+    assert!(err_codes.contains(&DiagnosticCode::Interval));
+}
+
 /// F67: a draw that moves an event outside the score names that event, not
 /// the plan's event list (§23), under a steady tempo and under a ramp, which
 /// schedule events by different routes.
 #[test]
 fn an_event_moved_out_of_the_score_is_named() {
     let timing = rational("1/125");
-    let seed = (1..100)
-        .find(|&seed| offset(seed, "opening/0/n", "timing", &timing).is_negative())
-        .expect("a seed that draws the first note early");
-    let pattern = "  note n { at = 0q; dur = 1q; pitch = C4; }";
+    // Place the note 1/1000q (0.5 ms at 120 bpm) after score_start so a draw
+    // earlier than -1 ms still crosses below 0s and exercises F67 naming.
+    let seed = (1..200)
+        .find(|&seed| offset(seed, "opening/0/n", "timing", &timing) < rational("-1/500"))
+        .expect("a seed that draws the near-start note before score_start");
+    let pattern = "  note n { at = 1/1000q; dur = 1q; pitch = C4; }";
     let place = "place opening { pattern = &line; track = &t; at = 0q; vary = &loose; }";
     let steady = source("", pattern, place).replace("seed = 7;", &format!("seed = {seed};"));
     let ramp = steady.replace(

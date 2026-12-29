@@ -3854,9 +3854,23 @@ impl<'a> Compiler<'a> {
                 .map_or("0", |(_, member)| member)
                 .to_owned()
         };
+        let zero = Rational::zero();
         let timing: Vec<Rational> = self.events[first..]
             .iter()
-            .map(|event| vary.offset(&event.address, "timing", &vary.timing))
+            .map(|event| {
+                let draw = vary.offset(&event.address, "timing", &vary.timing);
+                // §9.4: At the score start, clamp a negative timing draw so a
+                // nonnegative pre-variation onset_offset cannot drop below 0s.
+                if event.score_on_q == self.score_start
+                    && event.onset_offset_seconds >= zero
+                    && draw.is_negative()
+                    && (&event.onset_offset_seconds + &draw).is_negative()
+                {
+                    -&event.onset_offset_seconds
+                } else {
+                    draw
+                }
+            })
             .collect();
         let mut starts: HashMap<(Rational, String), Vec<usize>> = HashMap::new();
         for (index, event) in self.events[first..].iter().enumerate() {

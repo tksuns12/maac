@@ -774,11 +774,14 @@ near 0.
 
 Each note, chord member and hit of the placement's expansion adds its
 velocity offset to its velocity, clamped to `[0,1]`, and its timing offset to
-its `onset_offset`. A note's `release_offset` gains the timing offset of the
-note whose onset its gate end touches, when exactly one note of the
-placement with the same chord member index (§8.3) starts there in score
-time, and its own offset otherwise: notes that touch still touch, and
-connected notes still join. Messages and audio leaves are not varied.
+its `onset_offset`. For an event at the score's start whose pre-variation
+`onset_offset` is nonnegative, a negative timing draw is clamped so the
+resulting `onset_offset` does not fall below `0s`. A note's `release_offset`
+gains the timing offset of the note whose onset its gate end touches, when
+exactly one note of the placement with the same chord member index (§8.3)
+starts there in score time, and its own offset otherwise: notes that touch
+still touch, and connected notes still join. Messages and audio leaves are not
+varied.
 
 Variation applies after expansion, stretch, transposition, phrases and the
 groove with its delay, and before overrides and inserts: an override's value
