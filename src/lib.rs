@@ -89,6 +89,8 @@ mod seeded;
 pub mod semantic;
 pub mod sfx_export;
 pub mod stdlib;
+#[cfg(feature = "native")]
+pub mod stem_cache;
 mod succession;
 #[cfg(feature = "native")]
 pub mod sync_imports;

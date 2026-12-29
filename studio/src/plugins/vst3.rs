@@ -20,7 +20,9 @@ use vst3_host::plugin::{Plugin, TransportPosition};
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use super::native_window::NativePluginWindow;
-use super::{PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamDescriptor};
+use super::{
+    HostMidiCc, PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamDescriptor,
+};
 
 /// VST3 `ParameterFlags::kIsHidden` (`1 << 4`).
 const VST3_PARAM_FLAG_HIDDEN: u32 = 1 << 4;
@@ -477,6 +479,29 @@ impl PluginInstance for Vst3Instance {
         channels: usize,
         out: &mut [f64],
     ) {
+        self.process_instrument_with_cc(ctx, events, &[], channels, out);
+    }
+
+    fn process_instrument_with_cc(
+        &mut self,
+        ctx: HostBlockContext,
+        events: &[HostNoteEvent],
+        cc_events: &[HostMidiCc],
+        channels: usize,
+        out: &mut [f64],
+    ) {
+        self.process_instrument_with_midi(ctx, events, cc_events, &[], channels, out);
+    }
+
+    fn process_instrument_with_midi(
+        &mut self,
+        ctx: HostBlockContext,
+        events: &[HostNoteEvent],
+        cc_events: &[HostMidiCc],
+        pitch_bends: &[super::HostMidiPitchBend],
+        channels: usize,
+        out: &mut [f64],
+    ) {
         if channels == 0 || ctx.frames == 0 {
             return;
         }
@@ -492,6 +517,8 @@ impl PluginInstance for Vst3Instance {
 
         let channel = MidiChannel::from_index(0).expect("MIDI channel 1 (index 0) is valid");
         let max_offset = frames.saturating_sub(1);
+        let mut ordered: Vec<(i32, u8, MidiEvent)> =
+            Vec::with_capacity(events.len() + cc_events.len() + pitch_bends.len());
         for ev in events {
             let note = ev.midi_note.min(127);
             let vel = if ev.velocity.is_finite() {
@@ -499,20 +526,53 @@ impl PluginInstance for Vst3Instance {
             } else {
                 0
             };
-            let midi_ev = if ev.is_note_on {
-                MidiEvent::NoteOn {
-                    channel,
-                    note,
-                    velocity: vel.max(1),
-                }
+            let (prio, midi_ev) = if ev.is_note_on {
+                (
+                    3u8,
+                    MidiEvent::NoteOn {
+                        channel,
+                        note,
+                        velocity: vel.max(1),
+                    },
+                )
             } else {
-                MidiEvent::NoteOff {
-                    channel,
-                    note,
-                    velocity: vel,
-                }
+                (
+                    0u8,
+                    MidiEvent::NoteOff {
+                        channel,
+                        note,
+                        velocity: vel,
+                    },
+                )
             };
             let offset = ev.frame_offset.min(max_offset) as i32;
+            ordered.push((offset, prio, midi_ev));
+        }
+        for cc in cc_events {
+            let offset = cc.frame_offset.min(max_offset) as i32;
+            ordered.push((
+                offset,
+                1u8,
+                MidiEvent::ControlChange {
+                    channel,
+                    controller: cc.cc.min(127),
+                    value: cc.value.min(127),
+                },
+            ));
+        }
+        for pb in pitch_bends {
+            let offset = pb.frame_offset.min(max_offset) as i32;
+            ordered.push((
+                offset,
+                2u8,
+                MidiEvent::PitchBend {
+                    channel,
+                    value: pb.value.min(16383),
+                },
+            ));
+        }
+        ordered.sort_by_key(|&(offset, prio, _)| (offset, prio));
+        for (offset, _, midi_ev) in ordered {
             let _ = self.plugin.send_midi_event_at(midi_ev, offset);
         }
 
@@ -743,6 +803,7 @@ mod tests {
                 bypassed: false,
                 params: BTreeMap::from([(1u32, 0.75f32)]),
                 state_b64: Some("AQID".into()),
+                ..RackSlotRecord::default_extras()
             }],
         };
         let json = serde_json::to_string(&rack).expect("serialize VST3 rack");

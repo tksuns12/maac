@@ -298,12 +298,13 @@ cargo install --path . --locked
 
 This puts `maac` on your path. `maac` never contacts the network.
 
-### Agent Skill (Game BGM, Video Music & SFX)
+### Agent Skill (Melody Co-Production, Game BGM & SFX)
 
-If you already use Claude Code, Codex, Cursor, or Antigravity to build games or
-content, install the [`maac-audio`](skills/maac-audio/SKILL.md) skill with
-starter templates for BGM, seasonal/mood variations, zero-bleed game stems, and
-custom synth SFX:
+If you already use Claude Code, Codex, Cursor, or Antigravity to co-produce
+music around your own melodies or build games/content, install the
+[`maac-audio`](skills/maac-audio/SKILL.md) skill with guarded-melody arranging
+workflows and starter templates for BGM, seasonal/mood variations, zero-bleed
+game stems, and custom synth SFX:
 
 ```sh
 npx skills add tksuns12/maac

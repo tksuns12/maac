@@ -27,8 +27,8 @@ use serde::Serialize;
 use crate::exact::Rational;
 use crate::music::MeterMap;
 use crate::plan::{
-    EventKind, EventView, PitchExpression, PlanError, PlanLimits, PlanView, PortRef, Processor,
-    ProcessorView,
+    AutomationAnchorView, AutomationClock, EventKind, EventView, Interpolation, PitchExpression,
+    PlanError, PlanLimits, PlanView, PortRef, Processor, ProcessorView,
 };
 use crate::plan_artifact::PlanArtifact;
 use crate::plan_v3::TimingContext;
@@ -649,6 +649,361 @@ where
         },
     )?;
     Ok((report, pcm))
+}
+
+/// Analyse a compiled plan while replacing the audio output of every node in
+/// `node_ids` with external samples provided by `fill(position, frame_index, dst)`.
+pub fn analyze_artifact_with_node_replacements<R>(
+    plan: &PlanArtifact,
+    meter: Option<&MeterMap>,
+    options: &AnalyzeOptions,
+    limits: &PlanLimits,
+    node_ids: &[String],
+    fill: R,
+) -> Result<AnalysisReport, AnalyzeError>
+where
+    R: FnMut(usize, u64, &mut [f64]) -> crate::dsp::Result<()>,
+{
+    let bytes = plan
+        .to_json_with_limits(limits)
+        .map_err(AnalyzeError::plan)?;
+    analyze_view(
+        plan.view(),
+        crate::bundle::sha256_digest(&bytes),
+        meter,
+        options,
+        None,
+        None,
+        limits,
+        |ports, taps, span, callback| {
+            crate::dsp::render_ports_artifact_tapped_with_node_replacements_and_limits(
+                plan, limits, ports, taps, span, node_ids, fill, callback,
+            )
+        },
+    )
+}
+
+/// Analyse a compiled plan with external node replacements and capture its
+/// interleaved master `f64` PCM over the analysed window in the same single
+/// render pass.
+pub fn analyze_artifact_with_pcm_and_node_replacements<R>(
+    plan: &PlanArtifact,
+    meter: Option<&MeterMap>,
+    options: &AnalyzeOptions,
+    loop_wrap: bool,
+    limits: &PlanLimits,
+    node_ids: &[String],
+    fill: R,
+) -> Result<(AnalysisReport, Vec<f64>), AnalyzeError>
+where
+    R: FnMut(usize, u64, &mut [f64]) -> crate::dsp::Result<()>,
+{
+    let mut pcm = Vec::new();
+    let bytes = plan
+        .to_json_with_limits(limits)
+        .map_err(AnalyzeError::plan)?;
+    let report = analyze_view(
+        plan.view(),
+        crate::bundle::sha256_digest(&bytes),
+        meter,
+        options,
+        None,
+        Some((&mut pcm, loop_wrap)),
+        limits,
+        |ports, taps, span, callback| {
+            crate::dsp::render_ports_artifact_tapped_with_node_replacements_and_limits(
+                plan, limits, ports, taps, span, node_ids, fill, callback,
+            )
+        },
+    )?;
+    Ok((report, pcm))
+}
+
+fn has_lead_name_token(id: &str) -> bool {
+    id.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            matches!(
+                tok.to_ascii_lowercase().as_str(),
+                "melody"
+                    | "mel"
+                    | "lead"
+                    | "vocal"
+                    | "vox"
+                    | "voice"
+                    | "singer"
+                    | "topline"
+                    | "solo"
+            )
+        })
+}
+
+fn has_lead_program_token(program: &str) -> bool {
+    program
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| matches!(tok.to_ascii_lowercase().as_str(), "lead" | "vocal" | "vox"))
+}
+
+fn inferred_lead_node_ids<'a>(
+    view: &PlanView<'a>,
+    upstream: &BTreeSet<&'a str>,
+    note_targets: &BTreeSet<&'a str>,
+) -> Vec<&'a str> {
+    let output_node = view.output.output.node.as_str();
+    let mut out = Vec::new();
+    for node in view.nodes.iter() {
+        let id = node.id.as_str();
+        if id == output_node || !upstream.contains(id) || !note_targets.contains(id) {
+            continue;
+        }
+        let program_is_lead = matches!(
+            node.processor,
+            ProcessorView::Core(Processor::Instrument { program, .. })
+                if has_lead_program_token(program)
+        );
+        if has_lead_name_token(id) || program_is_lead {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn upstream_audio_generators<'a>(
+    view: &PlanView<'a>,
+    target_node: &'a str,
+    generators: &BTreeSet<&'a str>,
+) -> BTreeSet<&'a str> {
+    let mut seen = BTreeSet::from([target_node]);
+    let mut pending = vec![target_node];
+    let mut found = BTreeSet::new();
+    while let Some(current) = pending.pop() {
+        if generators.contains(current) {
+            found.insert(current);
+        }
+        for conn in view.connections {
+            if conn.to.node == current
+                && conn.to.port != "sidechain"
+                && seen.insert(conn.from.node.as_str())
+            {
+                pending.push(conn.from.node.as_str());
+            }
+        }
+    }
+    found
+}
+
+fn upstream_note_nodes<'a>(
+    view: &PlanView<'a>,
+    target_node: &'a str,
+    note_targets: &BTreeSet<&'a str>,
+) -> BTreeSet<&'a str> {
+    let mut seen = BTreeSet::from([target_node]);
+    let mut pending = vec![target_node];
+    while let Some(current) = pending.pop() {
+        for conn in view.connections {
+            if conn.to.node == current && seen.insert(conn.from.node.as_str()) {
+                pending.push(conn.from.node.as_str());
+            }
+        }
+    }
+    seen.retain(|n| note_targets.contains(n));
+    seen
+}
+
+fn walk_lead_stem_port<'a>(
+    view: &PlanView<'a>,
+    start_node: &'a str,
+    upstream: &BTreeSet<&'a str>,
+    note_targets: &BTreeSet<&'a str>,
+    generators: &BTreeSet<&'a str>,
+    allowed_leads: &BTreeSet<&'a str>,
+) -> Option<PortRef> {
+    let output = &view.output.output;
+    if start_node == output.node || !upstream.contains(start_node) {
+        return None;
+    }
+    let mut inputs: BTreeMap<&str, usize> = BTreeMap::new();
+    for conn in view.connections {
+        if conn.to.port != "sidechain" && upstream.contains(conn.from.node.as_str()) {
+            *inputs.entry(conn.to.node.as_str()).or_default() += 1;
+        }
+    }
+
+    let mut current = start_node;
+    let mut visited = BTreeSet::from([current]);
+    loop {
+        let mut next_nodes: Vec<&str> = Vec::new();
+        for conn in view.connections {
+            if conn.from.node == current
+                && conn.from.port == "out"
+                && conn.to.port != "sidechain"
+                && upstream.contains(conn.to.node.as_str())
+                && !next_nodes.contains(&conn.to.node.as_str())
+            {
+                next_nodes.push(conn.to.node.as_str());
+            }
+        }
+        // Stop right before any downstream mix point that blends in non-lead
+        // accompaniment (or right before the project output, or when fanning
+        // out into multiple parallel destinations such as main mix + reverb).
+        if next_nodes.len() != 1 {
+            break;
+        }
+        let next = next_nodes[0];
+        if next == output.node || !visited.insert(next) {
+            break;
+        }
+        let in_count = inputs.get(next).copied().unwrap_or(0);
+        if in_count <= 1 {
+            current = next;
+            continue;
+        }
+        let next_gens = upstream_audio_generators(view, next, generators);
+        if !next_gens.is_empty() && next_gens.iter().all(|g| allowed_leads.contains(g)) {
+            // Pure lead submix (e.g. `melody_lead + melody_overlap -> mel_sum`):
+            // keep walking so the lead is compared against the accompaniment mix,
+            // not against its own secondary voice.
+            current = next;
+        } else {
+            break;
+        }
+    }
+
+    let port = PortRef::new(current, "out").ok()?;
+    if &port == output {
+        return None;
+    }
+    if !matches!(view.audio_output_channels(&port), Ok(1..=2)) {
+        return None;
+    }
+    let reaches_output = view
+        .connections
+        .iter()
+        .any(|c| c.from == port && upstream.contains(c.to.node.as_str()));
+    if !reaches_output {
+        return None;
+    }
+    let notes = upstream_note_nodes(view, current, note_targets);
+    if notes.is_empty() {
+        return None;
+    }
+    Some(port)
+}
+
+fn graph_lead_context<'a>(
+    view: &PlanView<'a>,
+) -> (BTreeSet<&'a str>, BTreeSet<&'a str>, BTreeSet<&'a str>) {
+    let output = &view.output.output;
+    let mut upstream = BTreeSet::from([output.node.as_str()]);
+    loop {
+        let before = upstream.len();
+        for conn in view.connections {
+            if upstream.contains(conn.to.node.as_str()) {
+                upstream.insert(conn.from.node.as_str());
+            }
+        }
+        if upstream.len() == before {
+            break;
+        }
+    }
+    let note_targets: BTreeSet<&str> = view
+        .events()
+        .filter(|event| matches!(event.kind, EventKind::Note { .. }))
+        .map(|event| event.target.node.as_str())
+        .collect();
+    let mut has_incoming_audio: BTreeSet<&str> = BTreeSet::new();
+    for conn in view.connections {
+        if conn.to.port != "sidechain" {
+            has_incoming_audio.insert(conn.to.node.as_str());
+        }
+    }
+    let generators: BTreeSet<&str> = view
+        .nodes
+        .iter()
+        .map(|n| n.id.as_str())
+        .filter(|id| upstream.contains(id) && !has_incoming_audio.contains(id))
+        .collect();
+    (upstream, note_targets, generators)
+}
+
+/// Resolve a lead node ID (e.g. `melody_lead`) to its downstream stem `:out`
+/// port right before it mixes with non-lead accompaniment (walking through
+/// single-input FX chains and lead-only submixes such as `mel_sum -> mel_hpf
+/// -> mel_pres`).
+pub fn resolve_lead_stem_port(
+    plan: &PlanArtifact,
+    node_id: &str,
+    extra_lead_nodes: &[String],
+) -> Option<PortRef> {
+    let view = plan.view();
+    let (upstream, note_targets, generators) = graph_lead_context(&view);
+    let mut allowed: BTreeSet<&str> = inferred_lead_node_ids(&view, &upstream, &note_targets)
+        .into_iter()
+        .collect();
+    for extra in extra_lead_nodes {
+        if let Some(node) = view.nodes.iter().find(|n| n.id.as_str() == extra.as_str()) {
+            allowed.insert(node.id.as_str());
+        }
+    }
+    let start = view
+        .nodes
+        .iter()
+        .find(|n| n.id.as_str() == node_id)?
+        .id
+        .as_str();
+    allowed.insert(start);
+    walk_lead_stem_port(
+        &view,
+        start,
+        &upstream,
+        &note_targets,
+        &generators,
+        &allowed,
+    )
+}
+
+/// Automatically infer candidate lead stem ports in `plan` based on node names
+/// (`melody`, `lead`, `vocal`, `solo`, ...) or lead instrument program names,
+/// resolved to each lead's stem port entering the accompaniment mix.
+pub fn infer_lead_ports(plan: &PlanArtifact) -> Vec<PortRef> {
+    let view = plan.view();
+    let (upstream, note_targets, generators) = graph_lead_context(&view);
+    let candidates = inferred_lead_node_ids(&view, &upstream, &note_targets);
+    let allowed: BTreeSet<&str> = candidates.iter().copied().collect();
+
+    let mut ports: Vec<PortRef> = Vec::new();
+    let mut claimed_note_nodes: BTreeSet<&str> = BTreeSet::new();
+    for node_id in candidates {
+        let Some(port) = walk_lead_stem_port(
+            &view,
+            node_id,
+            &upstream,
+            &note_targets,
+            &generators,
+            &allowed,
+        ) else {
+            continue;
+        };
+        if ports.contains(&port) {
+            continue;
+        }
+        let Some(port_node_id) = view
+            .nodes
+            .iter()
+            .find(|n| n.id.as_str() == port.node.as_str())
+            .map(|n| n.id.as_str())
+        else {
+            continue;
+        };
+        let port_notes = upstream_note_nodes(&view, port_node_id, &note_targets);
+        if !port_notes.is_disjoint(&claimed_note_nodes) {
+            continue;
+        }
+        claimed_note_nodes.extend(port_notes);
+        ports.push(port);
+    }
+    ports
 }
 
 fn analyze_artifact_inner(
@@ -1435,6 +1790,13 @@ fn analyze_view(
         }
     }
     extra.extend(pump_findings(&view, &reports, &sections, &positions));
+    extra.extend(automation_cut_findings(
+        &view,
+        &timing,
+        &sections,
+        &positions,
+        (window_start, window_end),
+    ));
     let noise = noise_findings(
         &sources, &blocks, &sections, &ranges, hop, available, &positions,
     );
@@ -2195,6 +2557,420 @@ fn pump_findings(
                      300 Hz dips only {dip} dB over the beat{own_dip}"
                 ),
             });
+        }
+    }
+    found
+}
+
+/// Gain-automation truncation thresholds for `automation_cuts_note`.
+const AUTO_CUT_AUDIBLE_LINEAR: f64 = 0.05;
+const AUTO_CUT_MUTE_LINEAR: f64 = 0.01;
+const AUTO_CUT_SLOW_FADE_SECONDS: f64 = 1.5;
+const AUTO_CUT_SUSTAINED_NOTE_SECONDS: f64 = 0.45;
+const AUTO_CUT_DEFAULT_TAIL_SECONDS: f64 = 0.25;
+const AUTO_CUT_MIN_TAIL_SECONDS: f64 = 0.15;
+const AUTO_CUT_MAX_TAIL_SECONDS: f64 = 0.50;
+const AUTO_CUT_REST_AFTER_SECONDS: f64 = 0.40;
+
+#[derive(Clone, Copy, Debug)]
+struct GainKnot {
+    frame: u64,
+    gain: f64,
+    shape: Interpolation,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FastMuteDrop {
+    mute_frame: u64,
+    ramp_seconds: f64,
+}
+
+fn eval_gain_knots(knots: &[GainKnot], frame: u64) -> f64 {
+    if knots.is_empty() {
+        return 1.0;
+    }
+    let idx = knots.partition_point(|k| k.frame <= frame);
+    if idx == 0 {
+        return knots[0].gain;
+    }
+    let left = knots[idx - 1];
+    let Some(&right) = knots.get(idx) else {
+        return left.gain;
+    };
+    if right.frame <= left.frame {
+        return right.gain;
+    }
+    let u = ((frame - left.frame) as f64 / (right.frame - left.frame) as f64).clamp(0.0, 1.0);
+    match left.shape {
+        Interpolation::Step => left.gain,
+        Interpolation::Linear => left.gain + (right.gain - left.gain) * u,
+        Interpolation::Exponential => {
+            if left.gain > 0.0 && right.gain > 0.0 {
+                left.gain * (right.gain / left.gain).powf(u)
+            } else {
+                left.gain + (right.gain - left.gain) * u
+            }
+        }
+    }
+}
+
+fn gain_node_is_dominator(
+    adj: &BTreeMap<&str, Vec<&str>>,
+    source: &str,
+    gain_node: &str,
+    output: &str,
+) -> bool {
+    let reachable = |from: &str, to: &str, skip: Option<&str>| -> bool {
+        if skip == Some(from) || skip == Some(to) {
+            return false;
+        }
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut stack = vec![from];
+        seen.insert(from);
+        while let Some(cur) = stack.pop() {
+            if cur == to {
+                return true;
+            }
+            if let Some(nexts) = adj.get(cur) {
+                for &nxt in nexts {
+                    if skip != Some(nxt) && seen.insert(nxt) {
+                        stack.push(nxt);
+                    }
+                }
+            }
+        }
+        false
+    };
+    reachable(source, gain_node, None)
+        && reachable(gain_node, output, None)
+        && !reachable(source, output, Some(gain_node))
+}
+
+fn automation_knot_frame(
+    lane: &crate::plan::AutomationView<'_>,
+    offset: &Rational,
+    timing: &TimingContext,
+    rate: u32,
+) -> Option<u64> {
+    let raw = match (lane.clock, lane.anchor) {
+        (AutomationClock::Score, AutomationAnchorView::Score(q)) => timing
+            .frame_at_score(&(q + offset), &Rational::zero(), u64::from(rate))
+            .ok()?,
+        (AutomationClock::Seconds, AutomationAnchorView::Score(q)) => {
+            let coord = timing.relative_at_score(q, offset).ok()?;
+            timing.ceil_time(&coord, u64::from(rate)).ok()?
+        }
+        (AutomationClock::Seconds, AutomationAnchorView::Seconds(s)) => {
+            let coord = timing.relative_at_seconds(&(s + offset)).ok()?;
+            timing.ceil_time(&coord, u64::from(rate)).ok()?
+        }
+        _ => return None,
+    };
+    Some(raw.to_u64().unwrap_or(0))
+}
+
+fn param_to_linear_gain(is_fader_db: bool, value: &Rational) -> Option<f64> {
+    let raw = value.to_f64()?;
+    if !raw.is_finite() {
+        return None;
+    }
+    if is_fader_db {
+        Some(10.0_f64.powf(raw / 20.0))
+    } else {
+        Some(raw.max(0.0))
+    }
+}
+
+/// Detect downstream serial `core.gain/1` or `core.fader/1` automations that
+/// rapidly drop to mute while an active note is still playing or before a
+/// held phrase-ending note's release tail can decay.
+fn automation_cut_findings(
+    view: &PlanView<'_>,
+    timing: &TimingContext,
+    sections: &[Section],
+    positions: &PositionMap<'_>,
+    (win_start, win_end): (u64, u64),
+) -> Vec<Finding> {
+    let rate = view.output.sample_rate_hz;
+    let rate_f = f64::from(rate.max(1));
+    let output_node = view.output.output.node.as_str();
+
+    // Map automated gain/fader nodes to their `(is_fader_db, base_gain, lanes)`.
+    let mut gain_nodes: BTreeMap<&str, (bool, f64, Vec<crate::plan::AutomationView<'_>>)> =
+        BTreeMap::new();
+    for lane in view.automations() {
+        let Some(node) = view
+            .nodes
+            .iter()
+            .find(|n| n.id == lane.target.node.as_str())
+        else {
+            continue;
+        };
+        let is_fader_db = match (&node.processor, lane.target.port.as_str()) {
+            (ProcessorView::Core(Processor::Gain { .. }), "gain") => false,
+            (ProcessorView::Core(Processor::Fader { .. }), "level") => true,
+            _ => continue,
+        };
+        let base_gain = node
+            .params
+            .get(&lane.target.port)
+            .and_then(|v| param_to_linear_gain(is_fader_db, v))
+            .unwrap_or(1.0);
+        gain_nodes
+            .entry(node.id)
+            .or_insert_with(|| (is_fader_db, base_gain, Vec::new()))
+            .2
+            .push(lane);
+    }
+    if gain_nodes.is_empty() {
+        return Vec::new();
+    }
+
+    // Build flat knot timelines and fast mute-drop events per automated gain node.
+    let mut node_timelines: BTreeMap<&str, (Vec<GainKnot>, Vec<FastMuteDrop>)> = BTreeMap::new();
+    for (node_id, (is_fader_db, base_gain, lanes)) in gain_nodes {
+        let mut lane_knots: Vec<Vec<GainKnot>> = Vec::new();
+        for lane in &lanes {
+            let mut ks = Vec::new();
+            for pt in lane.points {
+                let Some(frame) = automation_knot_frame(lane, &pt.position, timing, rate) else {
+                    continue;
+                };
+                let Some(gain) = param_to_linear_gain(is_fader_db, &pt.value) else {
+                    continue;
+                };
+                ks.push(GainKnot {
+                    frame,
+                    gain,
+                    shape: pt.shape,
+                });
+            }
+            if !ks.is_empty() {
+                lane_knots.push(ks);
+            }
+        }
+        if lane_knots.is_empty() {
+            continue;
+        }
+        lane_knots.sort_by_key(|ks| ks[0].frame);
+
+        let mut merged: Vec<GainKnot> = Vec::new();
+        if lane_knots[0][0].frame > 0 {
+            merged.push(GainKnot {
+                frame: 0,
+                gain: base_gain,
+                shape: Interpolation::Step,
+            });
+        }
+        for ks in lane_knots {
+            let start_f = ks[0].frame;
+            // Truncate any previous lane segment that extends beyond the new lane's start.
+            if let Some(prev) = merged.last().copied() {
+                if prev.frame < start_f {
+                    let pre_val = eval_gain_knots(&merged, start_f);
+                    if (pre_val - ks[0].gain).abs() > 1e-9 {
+                        merged.push(GainKnot {
+                            frame: start_f,
+                            gain: pre_val,
+                            shape: Interpolation::Step,
+                        });
+                    }
+                }
+            }
+            merged.extend(ks);
+        }
+
+        // Extract fast drops from audible (>= 0.05) down to mute (<= 0.01),
+        // tracking multi-segment ramps so intermediate points (e.g. 0.03) are not missed
+        // and smooth multi-segment fade-outs measure their full fade duration.
+        let mut drops: Vec<FastMuteDrop> = Vec::new();
+        let mut was_audible = merged
+            .first()
+            .is_some_and(|k| k.gain >= AUTO_CUT_AUDIBLE_LINEAR);
+        let mut fade_start: Option<u64> = None;
+        for i in 0..merged.len().saturating_sub(1) {
+            let left = merged[i];
+            let right = merged[i + 1];
+            if left.gain >= AUTO_CUT_AUDIBLE_LINEAR {
+                was_audible = true;
+            }
+            if left.shape == Interpolation::Step {
+                fade_start = None;
+            } else if right.gain < left.gain {
+                if fade_start.is_none() {
+                    fade_start = Some(left.frame);
+                }
+            } else {
+                fade_start = None;
+            }
+            if was_audible && left.gain > AUTO_CUT_MUTE_LINEAR && right.gain <= AUTO_CUT_MUTE_LINEAR
+            {
+                let (drop_start, mute_frame) = match left.shape {
+                    Interpolation::Step => (right.frame, right.frame),
+                    Interpolation::Linear => {
+                        let denom = (left.gain - right.gain).max(1e-12);
+                        let u = ((left.gain - AUTO_CUT_MUTE_LINEAR) / denom).clamp(0.0, 1.0);
+                        let mf = left.frame.saturating_add(
+                            ((right.frame.saturating_sub(left.frame)) as f64 * u).round() as u64,
+                        );
+                        (fade_start.unwrap_or(left.frame), mf)
+                    }
+                    Interpolation::Exponential => {
+                        let u = if left.gain > 0.0 && right.gain > 0.0 && right.gain < left.gain {
+                            ((AUTO_CUT_MUTE_LINEAR / left.gain).ln()
+                                / (right.gain / left.gain).ln())
+                            .clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let mf = left.frame.saturating_add(
+                            ((right.frame.saturating_sub(left.frame)) as f64 * u).round() as u64,
+                        );
+                        (fade_start.unwrap_or(left.frame), mf)
+                    }
+                };
+                let ramp_seconds = mute_frame.saturating_sub(drop_start) as f64 / rate_f;
+                if ramp_seconds < AUTO_CUT_SLOW_FADE_SECONDS {
+                    drops.push(FastMuteDrop {
+                        mute_frame,
+                        ramp_seconds,
+                    });
+                }
+                was_audible = false;
+                fade_start = None;
+            } else if right.gain >= AUTO_CUT_AUDIBLE_LINEAR {
+                was_audible = true;
+                if right.gain > left.gain {
+                    fade_start = None;
+                }
+            }
+        }
+        if !drops.is_empty() {
+            node_timelines.insert(node_id, (merged, drops));
+        }
+    }
+    if node_timelines.is_empty() {
+        return Vec::new();
+    }
+
+    // Build signal graph (excluding sidechain detector feeds).
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for conn in view.connections {
+        if conn.to.port == "sidechain" {
+            continue;
+        }
+        adj.entry(conn.from.node.as_str())
+            .or_default()
+            .push(conn.to.node.as_str());
+    }
+
+    // Group active notes by source node.
+    let mut notes_by_node: BTreeMap<&str, Vec<EventView<'_>>> = BTreeMap::new();
+    for ev in view.events() {
+        if !matches!(ev.kind, EventKind::Note { .. }) {
+            continue;
+        }
+        let off = ev.off_frame.unwrap_or(ev.on_frame);
+        if off <= ev.on_frame || off <= win_start || ev.on_frame >= win_end {
+            continue;
+        }
+        notes_by_node
+            .entry(ev.target.node.as_str())
+            .or_default()
+            .push(ev);
+    }
+
+    let rest_frames = (AUTO_CUT_REST_AFTER_SECONDS * rate_f).round() as u64;
+    let mut found = Vec::new();
+
+    for (src_id, mut notes) in notes_by_node {
+        notes.sort_by_key(|n| (n.on_frame, n.off_frame.unwrap_or(n.on_frame)));
+        let dominating: Vec<&str> = node_timelines
+            .keys()
+            .copied()
+            .filter(|&gn| gain_node_is_dominator(&adj, src_id, gn, output_node))
+            .collect();
+        if dominating.is_empty() {
+            continue;
+        }
+        let tail_guard_s = view
+            .nodes
+            .iter()
+            .find(|n| n.id == src_id)
+            .and_then(|n| n.params.get("release"))
+            .and_then(|r| r.to_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(AUTO_CUT_MIN_TAIL_SECONDS, AUTO_CUT_MAX_TAIL_SECONDS))
+            .unwrap_or(AUTO_CUT_DEFAULT_TAIL_SECONDS);
+        let tail_guard_frames = (tail_guard_s * rate_f).round() as u64;
+
+        for (idx, ev) in notes.iter().enumerate() {
+            let on = ev.on_frame;
+            let off = ev.off_frame.unwrap_or(on);
+            let gate_s = (off - on) as f64 / rate_f;
+            let next_on = notes.get(idx + 1).map(|n| n.on_frame);
+            let is_phrase_ending =
+                next_on.is_none_or(|n_on| n_on >= off.saturating_add(rest_frames));
+
+            'gain_loop: for &gain_id in &dominating {
+                let (knots, drops) = &node_timelines[gain_id];
+                if eval_gain_knots(knots, on) < AUTO_CUT_AUDIBLE_LINEAR {
+                    continue;
+                }
+                let is_channel_dropout = next_on.is_some_and(|n_on| {
+                    n_on < off.saturating_add(rest_frames)
+                        && eval_gain_knots(knots, n_on) <= AUTO_CUT_MUTE_LINEAR
+                });
+                if is_channel_dropout {
+                    continue;
+                }
+                for drop in drops {
+                    if drop.mute_frame < win_start || drop.mute_frame >= win_end {
+                        continue;
+                    }
+                    let mid_note_cut = drop.mute_frame > on && drop.mute_frame < off;
+                    let tail_choke = is_phrase_ending
+                        && gate_s >= AUTO_CUT_SUSTAINED_NOTE_SECONDS
+                        && drop.mute_frame >= off
+                        && drop.mute_frame < off.saturating_add(tail_guard_frames);
+                    if !mid_note_cut && !tail_choke {
+                        continue;
+                    }
+                    let tail_ms = (drop.mute_frame as i128 - off as i128) as f64 * 1000.0 / rate_f;
+                    let section = sections
+                        .iter()
+                        .find(|s| s.start_frame <= drop.mute_frame && drop.mute_frame < s.end_frame)
+                        .map(|s| s.id.clone());
+                    let detail = if tail_ms < 0.0 {
+                        format!(
+                            "reaches mute {:.0} ms before note-off (fade {:.2}s)",
+                            -tail_ms, drop.ramp_seconds
+                        )
+                    } else {
+                        format!(
+                            "reaches mute {:.0} ms after note-off, leaving less than {:.0} ms of release tail (fade {:.2}s)",
+                            tail_ms,
+                            tail_guard_s * 1000.0,
+                            drop.ramp_seconds
+                        )
+                    };
+                    found.push(Finding {
+                        kind: "automation_cuts_note",
+                        event: Some(ev.address.to_owned()),
+                        severity: "warning",
+                        source: format!("{gain_id}:out"),
+                        section,
+                        at: Some(positions.at(drop.mute_frame)),
+                        value: round2(tail_ms),
+                        threshold: round2(tail_guard_s * 1000.0),
+                        message: format!(
+                            "downstream gain automation on `{gain_id}` cuts `{}` on `{src_id}`: {detail}",
+                            ev.address
+                        ),
+                    });
+                    break 'gain_loop;
+                }
+            }
         }
     }
     found
@@ -3727,6 +4503,285 @@ place pl { pattern = &melody; track = &tr; at = 0q; count = 1; }
         assert_eq!(
             serde_json::to_value(&base_report).unwrap(),
             serde_json::to_value(&prog_report).unwrap()
+        );
+    }
+
+    #[test]
+    fn infer_lead_ports_walks_lead_submix_and_fx_to_accompaniment_mix() {
+        let src = r#"maac 1;
+project p { score = [0q, 4q]; rate = 48000Hz; tempo = &t; meter = &m; output = &master:out; tail = 0s; requires = ["maac.production/1"]; }
+tempo t { points = [(0q, 120bpm, step)]; }
+meter m { points = [(0q, 4, 4)]; }
+node melody_lead { type = "core.sine/1"; params = { attack = 5ms; release = 20ms; level = 0.25; }; }
+node melody_overlap { type = "core.sine/1"; params = { attack = 5ms; release = 20ms; level = 0.25; }; }
+node backing { type = "core.sine/1"; params = { attack = 5ms; release = 20ms; level = 0.25; }; }
+node mel_sum { type = "core.sum/1"; config = { channels = 1; }; }
+node mel_pres { type = "core.gain/1"; config = { channels = 1; }; params = { gain = 1; }; }
+node mix_bus { type = "core.sum/1"; config = { channels = 1; }; }
+node master { type = "core.gain/1"; config = { channels = 1; }; params = { gain = 1; }; }
+connect c1 { from = &melody_lead:out; to = &mel_sum:in; }
+connect c2 { from = &melody_overlap:out; to = &mel_sum:in; }
+connect c3 { from = &mel_sum:out; to = &mel_pres:in; }
+connect c4 { from = &mel_pres:out; to = &mix_bus:in; }
+connect c5 { from = &backing:out; to = &mix_bus:in; }
+connect c6 { from = &mix_bus:out; to = &master:in; }
+pattern p_mel {
+  length = 4q;
+  note n1 { at = 0q; dur = 1q; pitch = A4; velocity = 0.9; }
+  note n2 { at = 1q; dur = 1q; pitch = B4; velocity = 0.9; }
+  note n3 { at = 2q; dur = 1q; pitch = C5; velocity = 0.9; }
+  note n4 { at = 3q; dur = 1q; pitch = D5; velocity = 0.9; }
+}
+pattern p_ov {
+  length = 4q;
+  note o1 { at = 3q; dur = 1q; pitch = E5; velocity = 0.9; }
+}
+pattern p_back {
+  length = 4q;
+  note b1 { at = 0q; dur = 4q; pitch = A4; velocity = 0.9; }
+}
+track t_mel { target = &melody_lead:events; }
+track t_ov  { target = &melody_overlap:events; }
+track t_bak { target = &backing:events; }
+place pl1 { pattern = &p_mel; track = &t_mel; at = 0q; }
+place pl2 { pattern = &p_ov;  track = &t_ov;  at = 0q; }
+place pl3 { pattern = &p_back; track = &t_bak; at = 0q; }
+"#;
+        let bundle = crate::SourceBundle::new("lead_submix.maac", src);
+        let limits = PlanLimits::default();
+        let plan = crate::compile_bundle_artifact_with_limits(&bundle, &limits).unwrap();
+        let inferred = infer_lead_ports(&plan);
+        assert_eq!(inferred, vec![PortRef::new("mel_pres", "out").unwrap()]);
+        assert_eq!(
+            resolve_lead_stem_port(&plan, "melody_lead", &[]),
+            Some(PortRef::new("mel_pres", "out").unwrap())
+        );
+    }
+
+    #[test]
+    fn analyze_artifact_with_pcm_and_node_replacements_detects_buried_external_lead() {
+        let src = r#"maac 1;
+project p { score = [0q, 4q]; rate = 48000Hz; tempo = &t; meter = &m; output = &master:out; tail = 0s; requires = ["maac.production/1"]; }
+tempo t { points = [(0q, 120bpm, step)]; }
+meter m { points = [(0q, 4, 4)]; }
+region chorus { span = [0q, 4q]; }
+node melody_lead { type = "core.sine/1"; params = { attack = 5ms; release = 20ms; level = 0.5; }; }
+node backing { type = "core.sine/1"; params = { attack = 5ms; release = 20ms; level = 0.5; }; }
+node mix_bus { type = "core.sum/1"; config = { channels = 1; }; }
+node master { type = "core.gain/1"; config = { channels = 1; }; params = { gain = 1; }; }
+connect c1 { from = &melody_lead:out; to = &mix_bus:in; }
+connect c2 { from = &backing:out; to = &mix_bus:in; }
+connect c3 { from = &mix_bus:out; to = &master:in; }
+pattern p_mel {
+  length = 4q;
+  note n1 { at = 0q; dur = 3/4q; pitch = A4; velocity = 0.9; }
+  note n2 { at = 1q; dur = 3/4q; pitch = A4; velocity = 0.9; }
+  note n3 { at = 2q; dur = 3/4q; pitch = A4; velocity = 0.9; }
+  note n4 { at = 3q; dur = 3/4q; pitch = A4; velocity = 0.9; }
+}
+pattern p_back {
+  length = 4q;
+  note b1 { at = 0q; dur = 4q; pitch = A4; velocity = 0.9; }
+}
+track t_mel { target = &melody_lead:events; }
+track t_bak { target = &backing:events; }
+place pl1 { pattern = &p_mel; track = &t_mel; at = 0q; }
+place pl2 { pattern = &p_back; track = &t_bak; at = 0q; }
+"#;
+        let bundle = crate::SourceBundle::new("ext_lead.maac", src);
+        let limits = PlanLimits::default();
+        let plan = crate::compile_bundle_artifact_with_limits(&bundle, &limits).unwrap();
+        let meter = crate::syntax::parse(src)
+            .ok()
+            .and_then(|doc| meter_of(&doc));
+        let leads = infer_lead_ports(&plan);
+        assert_eq!(leads, vec![PortRef::new("melody_lead", "out").unwrap()]);
+        let opts = AnalyzeOptions {
+            sections: SectionMode::Auto,
+            leads,
+            ..AnalyzeOptions::default()
+        };
+        let replaced = vec!["melody_lead".to_owned()];
+
+        // 1) Quiet external lead replacement (-20 dB below backing) triggers `lead_under`.
+        let (buried_report, buried_pcm) = analyze_artifact_with_pcm_and_node_replacements(
+            &plan,
+            meter.as_ref(),
+            &opts,
+            false,
+            &limits,
+            &replaced,
+            |_pos, frame, dst| {
+                let s = 0.04 * (2.0 * std::f64::consts::PI * 440.0 * frame as f64 / 48000.0).sin();
+                dst.fill(s);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(buried_pcm.len(), plan.output().total_frames as usize);
+        assert!(
+            buried_report
+                .findings
+                .iter()
+                .any(|f| f.kind == "lead_under" && f.source == "melody_lead:out"),
+            "expected lead_under finding for buried external lead, got: {:?}",
+            buried_report.findings
+        );
+
+        // 2) Prominent external lead replacement (+6 dB above backing) clears `lead_under`.
+        let (clear_report, _) = analyze_artifact_with_pcm_and_node_replacements(
+            &plan,
+            meter.as_ref(),
+            &opts,
+            false,
+            &limits,
+            &replaced,
+            |_pos, frame, dst| {
+                let s = 0.8 * (2.0 * std::f64::consts::PI * 440.0 * frame as f64 / 48000.0).sin();
+                dst.fill(s);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            !clear_report.findings.iter().any(|f| f.kind == "lead_under"),
+            "expected no lead_under finding when external lead leads, got: {:?}",
+            clear_report.findings
+        );
+    }
+
+    #[test]
+    fn automation_cuts_note_detects_abrupt_mute_and_ignores_slow_fade_and_parallel_sends() {
+        let base_score = |automation: &str, routing: &str| {
+            format!(
+                r#"maac 1;
+project cut_check {{
+  score = [0q, 16q];
+  rate = 48000Hz;
+  tail = 1s;
+  tempo = &clock;
+  meter = &metre;
+  output = &mix:out;
+  requires = ["maac.production/1"];
+}}
+tempo clock {{ points = [(0q, 120bpm, step)]; }}
+meter metre {{ points = [(0q, 4, 4)]; }}
+node lead {{ type = "core.sine/1"; config = {{ voices = 4; }}; params = {{ release = 240ms; }}; }}
+node lead_gain {{ type = "core.gain/1"; config = {{ channels = 1; }}; params = {{ gain = 0.7; }}; }}
+node mix {{ type = "core.sum/1"; config = {{ channels = 1; }}; }}
+{routing}
+pattern p {{
+  length = 4q;
+  note landing {{ at = 0q; dur = 3q; pitch = D4; velocity = 0.8; }}
+}}
+track t {{ target = &lead:events; }}
+place pl {{ pattern = &p; track = &t; at = 0q; }}
+{automation}
+"#
+            )
+        };
+        let serial_route = r#"
+connect c1 { from = &lead:out; to = &lead_gain:in; }
+connect c2 { from = &lead_gain:out; to = &mix:in; }
+"#;
+        let run = |src: &str| {
+            let bundle = crate::SourceBundle::new("cut_check.maac", src);
+            let limits = PlanLimits::default();
+            let plan = crate::compile_bundle_artifact_with_limits(&bundle, &limits).unwrap();
+            let meter = crate::syntax::parse(src).ok().and_then(|d| meter_of(&d));
+            analyze_artifact(&plan, meter.as_ref(), &AnalyzeOptions::default(), &limits).unwrap()
+        };
+
+        // 1) Abrupt ramp to 0.0 right at note-off (3q) cuts the ringing landing note.
+        let abrupt = base_score(
+            r#"curve c_cut { clock = score; points = [(0q, 0.7, step), (1q, 0.7, linear), (3q, 0.0, step)]; }
+automation a_cut { target = &lead_gain.params.gain; curve = &c_cut; at = 0q; }"#,
+            serial_route,
+        );
+        let rep_abrupt = run(&abrupt);
+        let cut_findings: Vec<_> = rep_abrupt
+            .findings
+            .iter()
+            .filter(|f| f.kind == "automation_cuts_note")
+            .collect();
+        assert_eq!(
+            cut_findings.len(),
+            1,
+            "expected 1 automation_cuts_note warning, got: {:?}",
+            rep_abrupt.findings
+        );
+        assert_eq!(cut_findings[0].source, "lead_gain:out");
+        assert_eq!(cut_findings[0].event.as_deref(), Some("pl/0/landing"));
+
+        // 2) Graceful slow fade (>= 1.5s, ending well after note-off) produces zero warnings.
+        let smooth = base_score(
+            r#"curve c_smooth { clock = score; points = [(0q, 0.7, step), (2q, 0.7, linear), (4q, 0.35, linear), (6q, 0.12, linear), (8q, 0.0, step)]; }
+automation a_smooth { target = &lead_gain.params.gain; curve = &c_smooth; at = 0q; }"#,
+            serial_route,
+        );
+        let rep_smooth = run(&smooth);
+        assert!(
+            !rep_smooth
+                .findings
+                .iter()
+                .any(|f| f.kind == "automation_cuts_note"),
+            "expected no warning on slow graceful fade, got: {:?}",
+            rep_smooth.findings
+        );
+
+        // 3) Parallel FX send throw dropping to 0.0 while dry path stays open produces zero warnings.
+        let parallel_route = r#"
+node fx_send { type = "core.gain/1"; config = { channels = 1; }; params = { gain = 0.5; }; }
+connect c1 { from = &lead:out; to = &lead_gain:in; }
+connect c2 { from = &lead_gain:out; to = &mix:in; }
+connect c3 { from = &lead:out; to = &fx_send:in; }
+connect c4 { from = &fx_send:out; to = &mix:in; }
+"#;
+        let send_throw = base_score(
+            r#"curve c_throw { clock = score; points = [(0q, 0.5, step), (1q, 0.0, step)]; }
+automation a_throw { target = &fx_send.params.gain; curve = &c_throw; at = 0q; }"#,
+            parallel_route,
+        );
+        let rep_send = run(&send_throw);
+        assert!(
+            !rep_send
+                .findings
+                .iter()
+                .any(|f| f.kind == "automation_cuts_note"),
+            "expected no warning on parallel FX send throw, got: {:?}",
+            rep_send.findings
+        );
+
+        // 4) Serial `core.fader/1` stepping to -60 dB mid-note also triggers `automation_cuts_note`.
+        let fader_src = r#"maac 1;
+project fader_cut {
+  score = [0q, 8q];
+  rate = 48000Hz;
+  tail = 1s;
+  tempo = &clock;
+  meter = &metre;
+  output = &lead_fader:out;
+  requires = ["maac.production/1"];
+}
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+node lead { type = "core.sine/1"; config = { voices = 4; }; }
+node lead_fader { type = "core.fader/1"; config = { channels = 1; }; params = { level = 0dB; }; }
+connect c1 { from = &lead:out; to = &lead_fader:in; }
+pattern p { length = 4q; note held { at = 0q; dur = 4q; pitch = A4; velocity = 0.8; } }
+track t { target = &lead:events; }
+place pl { pattern = &p; track = &t; at = 0q; }
+curve c_drop { clock = score; points = [(0q, 0dB, step), (2q, -60dB, step)]; }
+automation a_drop { target = &lead_fader.params.level; curve = &c_drop; at = 0q; }
+"#;
+        let rep_fader = run(fader_src);
+        assert!(
+            rep_fader
+                .findings
+                .iter()
+                .any(|f| f.kind == "automation_cuts_note" && f.source == "lead_fader:out"),
+            "expected automation_cuts_note for mid-note fader mute, got: {:?}",
+            rep_fader.findings
         );
     }
 }

@@ -2567,6 +2567,7 @@ dependencies = [
 name = "maac-studio"
 version = "0.14.2"
 dependencies = [
+ "clap",
  "cpal",
  "hound",
  "iced",
@@ -2580,6 +2581,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "vst3-host",
 ]
 

@@ -24,6 +24,7 @@ pub const CLAP_EVENT_NOTE_ON: u16 = 0;
 pub const CLAP_EVENT_NOTE_OFF: u16 = 1;
 pub const CLAP_EVENT_PARAM_VALUE: u16 = 5;
 pub const CLAP_EVENT_TRANSPORT: u16 = 9;
+pub const CLAP_EVENT_MIDI: u16 = 10;
 
 pub const CLAP_PROCESS_ERROR: i32 = 0;
 pub const CLAP_PROCESS_CONTINUE: i32 = 1;
@@ -43,6 +44,10 @@ pub const CLAP_EXT_PARAMS: &std::ffi::CStr = c"clap.params";
 pub const CLAP_EXT_STATE: &std::ffi::CStr = c"clap.state";
 pub const CLAP_EXT_AUDIO_PORTS: &std::ffi::CStr = c"clap.audio-ports";
 pub const CLAP_EXT_GUI: &std::ffi::CStr = c"clap.gui";
+pub const CLAP_EXT_RENDER: &std::ffi::CStr = c"clap.render";
+
+pub const CLAP_RENDER_REALTIME: i32 = 0;
+pub const CLAP_RENDER_OFFLINE: i32 = 1;
 
 pub const CLAP_WINDOW_API_COCOA: &std::ffi::CStr = c"cocoa";
 pub const CLAP_WINDOW_API_WIN32: &std::ffi::CStr = c"win32";
@@ -197,6 +202,14 @@ pub struct clap_event_param_value_t {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct clap_event_midi_t {
+    pub header: clap_event_header_t,
+    pub port_index: u16,
+    pub data: [u8; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct clap_event_transport_t {
     pub header: clap_event_header_t,
     pub flags: u32,
@@ -343,6 +356,13 @@ pub struct clap_plugin_state_t {
     pub load: Option<
         unsafe extern "C" fn(plugin: *const clap_plugin_t, stream: *const clap_istream_t) -> bool,
     >,
+}
+
+#[repr(C)]
+pub struct clap_plugin_render_t {
+    pub has_hard_realtime_requirement:
+        Option<unsafe extern "C" fn(plugin: *const clap_plugin_t) -> bool>,
+    pub set: Option<unsafe extern "C" fn(plugin: *const clap_plugin_t, mode: i32) -> bool>,
 }
 
 #[repr(C)]

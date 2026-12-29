@@ -59,13 +59,17 @@ fn caller_can_explicitly_authorize_song_sized_work() {
 }
 
 #[test]
-fn song_changes_only_execution_work_and_keeps_a_finite_hard_ceiling() {
+fn song_changes_only_song_profile_caps_and_keeps_finite_hard_ceilings() {
     assert_eq!(PlanLimits::MAX_EXECUTION_WORK, 500_000_000);
     assert_eq!(maac::graph::MAX_EXECUTION_WORK, 500_000_000);
     assert_eq!(PlanLimits::MAX_SONG_EXECUTION_WORK, 100_000_000_000);
+    assert_eq!(PlanLimits::MAX_JSON_BYTES, 4 * 1024 * 1024);
+    assert_eq!(PlanLimits::MAX_SONG_JSON_BYTES, 32 * 1024 * 1024);
     let mut song = PlanLimits::song();
     assert_eq!(song.max_execution_work, 100_000_000_000);
+    assert_eq!(song.max_json_bytes, 32 * 1024 * 1024);
     song.max_execution_work = PlanLimits::MAX_EXECUTION_WORK;
+    song.max_json_bytes = PlanLimits::MAX_JSON_BYTES;
     assert_eq!(song, PlanLimits::default());
 
     // Fifty instances each charge 25 shared visits per frame. Across 80 million
@@ -191,9 +195,14 @@ fn explicit_json_round_trip_never_authorizes_default_or_serde_loading() {
         max_json_bytes: usize::MAX,
         ..song
     };
-    let oversized = vec![b' '; PlanLimits::MAX_JSON_BYTES + 1];
+    let oversized_default = vec![b' '; PlanLimits::MAX_JSON_BYTES + 1];
     assert_eq!(
-        Plan::from_json_with_limits(&oversized, &enlarged_byte_limit)
+        Plan::from_json(&oversized_default).unwrap_err().code,
+        "E_RESOURCE_LIMIT"
+    );
+    let oversized_song = vec![b' '; PlanLimits::MAX_SONG_JSON_BYTES + 1];
+    assert_eq!(
+        Plan::from_json_with_limits(&oversized_song, &enlarged_byte_limit)
             .unwrap_err()
             .code,
         "E_RESOURCE_LIMIT"
@@ -465,4 +474,69 @@ place play { pattern = &phrase; track = &t; at = 0q; }
     );
     resource_error(Plan::from_json_with_limits(&default.to_json().unwrap(), &tight).map(|_| ()));
     assert!(DspEngine::new_with_limits(&default, &tight).is_err());
+}
+
+fn dense_plan_json_source() -> String {
+    let mut src = String::from(
+        r#"maac 1;
+project dense_json { score = [0q, 2q]; rate = 48000Hz; tail = 0s; tempo = &clock; meter = &metre; output = &sound:out; }
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+node sound { type = "core.sine/1"; config = { voices = 4; }; params = { attack = 0s; release = 0s; }; }
+node ctrl { type = "core.constant/1"; params = { value = 0; }; }
+pattern p10 {
+  length = 1/1000q;
+"#,
+    );
+    for i in 0..10 {
+        src.push_str(&format!(
+            "  note n{i} {{ at = {i}/10000q; dur = 1/10000q; pitch = A4; velocity = 0.5; }}\n"
+        ));
+    }
+    src.push_str("}\npattern p100 { length = 1/100q;\n");
+    for i in 0..10 {
+        src.push_str(&format!(
+            "  use u{i} {{ pattern = &p10; at = {i}/1000q; }}\n"
+        ));
+    }
+    src.push_str("}\npattern p1000 { length = 1/10q;\n");
+    for i in 0..10 {
+        src.push_str(&format!(
+            "  use v{i} {{ pattern = &p100; at = {i}/100q; }}\n"
+        ));
+    }
+    src.push_str("}\ntrack t { target = &sound:events; }\n");
+    for i in 0..15 {
+        src.push_str(&format!(
+            "place pl_dense_section_{i:02} {{ pattern = &p1000; track = &t; at = {i}/10q; }}\n"
+        ));
+    }
+    src
+}
+
+#[test]
+fn song_profile_allows_plan_json_above_default_4mib_while_default_rejects_it() {
+    let bundle = SourceBundle::new("main.maac", dense_plan_json_source());
+    let default_err = maac::compile_bundle_artifact(&bundle).unwrap_err();
+    assert_eq!(
+        default_err.first().unwrap().code,
+        DiagnosticCode::ResourceLimit
+    );
+
+    let song = PlanLimits::song();
+    let artifact = maac::compile_bundle_artifact_with_limits(&bundle, &song).unwrap();
+    assert_eq!(artifact.event_count(), 15_000);
+    let bytes = artifact.to_json_with_limits(&song).unwrap();
+    assert!(
+        bytes.len() > PlanLimits::MAX_JSON_BYTES && bytes.len() <= PlanLimits::MAX_SONG_JSON_BYTES,
+        "expected >4 MiB and <=32 MiB plan JSON, got {} bytes",
+        bytes.len()
+    );
+    assert_eq!(
+        maac::PlanArtifact::from_json(&bytes).unwrap_err().code,
+        "E_RESOURCE_LIMIT"
+    );
+    assert_eq!(artifact.to_json().unwrap_err().code, "E_RESOURCE_LIMIT");
+    let decoded = maac::PlanArtifact::from_json_with_limits(&bytes, &song).unwrap();
+    assert_eq!(decoded.event_count(), 15_000);
 }

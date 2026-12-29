@@ -9,7 +9,9 @@ use std::ptr;
 use maac::dsp::{HostBlockContext, HostNoteEvent};
 
 use super::native_window::{open_au_native_window, NativePluginWindow};
-use super::{PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamDescriptor};
+use super::{
+    HostMidiCc, PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamDescriptor,
+};
 
 type OSStatus = i32;
 type OSType = u32;
@@ -37,6 +39,7 @@ const K_AUDIO_UNIT_PROPERTY_PARAMETER_INFO: AudioUnitPropertyID = 4;
 const K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT: AudioUnitPropertyID = 8;
 const K_AUDIO_UNIT_PROPERTY_MAXIMUM_FRAMES_PER_SLICE: AudioUnitPropertyID = 14;
 const K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: AudioUnitPropertyID = 23;
+const K_AUDIO_UNIT_PROPERTY_OFFLINE_RENDER: AudioUnitPropertyID = 37;
 
 const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
 const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
@@ -258,6 +261,19 @@ extern "C" {
     fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: isize) -> CFDataRef;
     fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
     fn CFDataGetLength(the_data: CFDataRef) -> isize;
+    static kCFRunLoopDefaultMode: CFStringRef;
+    fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source_handled: u8) -> i32;
+}
+
+/// Pump the macOS default CoreFoundation RunLoop briefly so JUCE/Spitfire/AU
+/// async sample loaders and timers advance inside headless CLI processes.
+pub(crate) fn pump_cf_runloop_once(seconds: f64) {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return;
+    }
+    unsafe {
+        let _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, 0);
+    }
 }
 
 fn fourcc_to_hex(code: OSType) -> String {
@@ -526,6 +542,7 @@ pub struct AuInstance {
     descriptor: PluginDescriptor,
     unit: AudioUnit,
     initialized: bool,
+    offline_render: bool,
     sample_rate: f64,
     max_block: usize,
     params: Vec<PluginParamDescriptor>,
@@ -568,6 +585,7 @@ impl AuInstance {
             descriptor: descriptor.clone(),
             unit,
             initialized: false,
+            offline_render: false,
             sample_rate: 48_000.0,
             max_block: 512,
             params: Vec::new(),
@@ -712,6 +730,20 @@ impl AuInstance {
         self.render_sample_time += frames as f64;
         status == 0
     }
+
+    fn apply_offline_render(&self) {
+        let offline: u32 = u32::from(self.offline_render);
+        unsafe {
+            let _ = AudioUnitSetProperty(
+                self.unit,
+                K_AUDIO_UNIT_PROPERTY_OFFLINE_RENDER,
+                K_AUDIO_UNIT_SCOPE_GLOBAL,
+                0,
+                &offline as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+        }
+    }
 }
 
 impl PluginInstance for AuInstance {
@@ -823,6 +855,8 @@ impl PluginInstance for AuInstance {
             )
         };
 
+        self.apply_offline_render();
+
         let st_init = unsafe { AudioUnitInitialize(self.unit) };
         if st_init != 0 {
             return Err(format!(
@@ -834,6 +868,26 @@ impl PluginInstance for AuInstance {
         self.render_sample_time = 0.0;
         self.discover_parameters();
         Ok(())
+    }
+
+    fn set_offline_render(&mut self, offline: bool) {
+        if self.offline_render == offline {
+            return;
+        }
+        self.offline_render = offline;
+        if self.initialized {
+            // Steinberg VST3-to-AU wrappers (such as `sfizz.component`) only propagate
+            // `kAudioUnitProperty_OfflineRender` into `setupProcessing(kOffline)` during
+            // `AudioUnitInitialize`, so toggle initialization cleanly around the change.
+            unsafe {
+                AudioUnitUninitialize(self.unit);
+            }
+            self.apply_offline_render();
+            let st_init = unsafe { AudioUnitInitialize(self.unit) };
+            self.initialized = st_init == 0;
+        } else {
+            self.apply_offline_render();
+        }
     }
 
     fn reset(&mut self) {
@@ -880,6 +934,29 @@ impl PluginInstance for AuInstance {
         channels: usize,
         out: &mut [f64],
     ) {
+        self.process_instrument_with_cc(ctx, events, &[], channels, out);
+    }
+
+    fn process_instrument_with_cc(
+        &mut self,
+        ctx: HostBlockContext,
+        events: &[HostNoteEvent],
+        cc_events: &[HostMidiCc],
+        channels: usize,
+        out: &mut [f64],
+    ) {
+        self.process_instrument_with_midi(ctx, events, cc_events, &[], channels, out);
+    }
+
+    fn process_instrument_with_midi(
+        &mut self,
+        ctx: HostBlockContext,
+        events: &[HostNoteEvent],
+        cc_events: &[HostMidiCc],
+        pitch_bends: &[super::HostMidiPitchBend],
+        channels: usize,
+        out: &mut [f64],
+    ) {
         if channels == 0 || ctx.frames == 0 {
             return;
         }
@@ -891,25 +968,55 @@ impl PluginInstance for AuInstance {
             out[..frames * channels].fill(0.0);
             return;
         }
+        // Order same-sample events deterministically: NoteOff (0) < CC (1) < PitchBend (2) < NoteOn (3),
+        // so expression/UACC CC and pre-bend/slide updates arrive before a coincident note attacks.
+        let mut ordered: Vec<(u32, u8, u32, u32, u32)> =
+            Vec::with_capacity(events.len() + cc_events.len() + pitch_bends.len());
         for ev in events {
-            let (status, data2) = if ev.is_note_on {
+            let offset = clamp_au_frame_offset(ev.frame_offset, frames);
+            let (prio, status, data2) = if ev.is_note_on {
                 let vel = if ev.velocity.is_finite() {
                     ((ev.velocity.clamp(0.0, 1.0) * 127.0).round() as u32).clamp(1, 127)
                 } else {
                     1
                 };
-                (0x90_u32, vel)
+                (3u8, 0x90_u32, vel)
             } else {
-                (0x80_u32, 0_u32)
+                (0u8, 0x80_u32, 0_u32)
             };
+            ordered.push((
+                offset,
+                prio,
+                status,
+                clamp_au_midi_note(ev.midi_note),
+                data2,
+            ));
+        }
+        for cc in cc_events {
+            let offset = clamp_au_frame_offset(cc.frame_offset, frames);
+            ordered.push((
+                offset,
+                1u8,
+                0xB0_u32,
+                u32::from(cc.cc.min(127)),
+                u32::from(cc.value.min(127)),
+            ));
+        }
+        for pb in pitch_bends {
+            let offset = clamp_au_frame_offset(pb.frame_offset, frames);
+            let val = pb.value.min(16383);
+            ordered.push((
+                offset,
+                2u8,
+                0xE0_u32,
+                u32::from(val & 0x7F),
+                u32::from((val >> 7) & 0x7F),
+            ));
+        }
+        ordered.sort_by_key(|&(offset, prio, _, _, _)| (offset, prio));
+        for (offset, _, status, data1, data2) in ordered {
             unsafe {
-                let _ = MusicDeviceMIDIEvent(
-                    self.unit,
-                    status,
-                    clamp_au_midi_note(ev.midi_note),
-                    data2,
-                    clamp_au_frame_offset(ev.frame_offset, frames),
-                );
+                let _ = MusicDeviceMIDIEvent(self.unit, status, data1, data2, offset);
             }
         }
         if !self.render_stereo(frames) {
@@ -1059,6 +1166,9 @@ impl PluginInstance for AuInstance {
         if st != 0 {
             return Err(format!("failed to apply AU ClassInfo (OSStatus {st})"));
         }
+        if self.offline_render {
+            self.apply_offline_render();
+        }
         Ok(())
     }
 
@@ -1106,6 +1216,8 @@ impl Drop for AuInstance {
     fn drop(&mut self) {
         self.close_native_ui();
         if self.initialized {
+            self.reset();
+            pump_cf_runloop_once(0.03);
             unsafe {
                 AudioUnitUninitialize(self.unit);
             }

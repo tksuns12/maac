@@ -27,6 +27,107 @@ pub struct RackSlotRecord {
     pub params: BTreeMap<u32, f32>,
     #[serde(default)]
     pub state_b64: Option<String>,
+    /// Optional external preset/state file path (e.g. `.aupreset`, `.vstpreset`,
+    /// or raw saved state blob), resolved relative to the rack file directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_file: Option<PathBuf>,
+    /// Optional human-readable parameter overrides matched case-insensitively
+    /// against plugin parameter names (applied after state load and numeric `params`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub named_params: BTreeMap<String, f32>,
+    /// Optional articulation map binding (e.g. `"bbcso_strings"`,
+    /// `"bbcso_strings:spiccato"`, or a path to a `.maac-artic.json` file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub articulation_map: Option<String>,
+    /// When `true`, emit MIDI `CC1` (Modulation/Dynamics) tracking note velocity
+    /// before each note-on (essential for orchestral libraries like BBCSO).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc1_from_velocity: Option<bool>,
+    /// Per-slot asynchronous sample warmup duration in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_ms: Option<u64>,
+    /// Optional output trim in dB applied to this slot's rendered audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain_db: Option<f32>,
+    /// Optional musical role hint for analysis (e.g. `"lead"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// MIDI Pitch Bend range in semitones configured on the hosted instrument
+    /// (defaults to `2.0` per GM/MIDI; e.g. set `12.0` for SFZ patches with
+    /// `bend_up=1200 / bend_down=-1200`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_bend_range: Option<f32>,
+}
+
+impl RackSlotRecord {
+    /// Default values for the additive optional CLI fields (useful with struct update syntax).
+    pub fn default_extras() -> Self {
+        Self {
+            target: SlotTarget::MasterInsert,
+            plugin_id: String::new(),
+            plugin_name: String::new(),
+            format: PluginFormat::Clap,
+            bypassed: false,
+            params: BTreeMap::new(),
+            state_b64: None,
+            state_file: None,
+            named_params: BTreeMap::new(),
+            articulation_map: None,
+            cc1_from_velocity: None,
+            warmup_ms: None,
+            gain_db: None,
+            role: None,
+            pitch_bend_range: None,
+        }
+    }
+}
+
+/// Load a `RackFile` directly from an explicit JSON file path.
+pub fn load_rack_file_from_path(path: &Path) -> Result<RackFile, String> {
+    let bytes =
+        std::fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|err| format!("failed to parse {}: {err}", path.display()))
+}
+
+/// Extract the component state payload (`Comp` chunk) from a standard Steinberg
+/// `.vstpreset` container. Returns `None` if `bytes` is not a `.vstpreset` file
+/// so callers fall back cleanly to raw `load_state(bytes)`.
+pub fn extract_vst3_component_state(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 48 || &bytes[0..4] != b"VST3" {
+        return None;
+    }
+    let list_offset = i64::from_le_bytes(bytes[40..48].try_into().ok()?);
+    if list_offset < 48 {
+        return None;
+    }
+    let list_pos = usize::try_from(list_offset).ok()?;
+    if list_pos + 8 > bytes.len() || &bytes[list_pos..list_pos + 4] != b"List" {
+        return None;
+    }
+    let count = i32::from_le_bytes(bytes[list_pos + 4..list_pos + 8].try_into().ok()?);
+    if count <= 0 {
+        return None;
+    }
+    let mut cursor = list_pos + 8;
+    for _ in 0..count {
+        if cursor + 20 > bytes.len() {
+            return None;
+        }
+        let chunk_id = &bytes[cursor..cursor + 4];
+        let offset = i64::from_le_bytes(bytes[cursor + 4..cursor + 12].try_into().ok()?);
+        let size = i64::from_le_bytes(bytes[cursor + 12..cursor + 20].try_into().ok()?);
+        cursor += 20;
+        if chunk_id == b"Comp" && offset >= 0 && size >= 0 {
+            let start = usize::try_from(offset).ok()?;
+            let len = usize::try_from(size).ok()?;
+            let end = start.checked_add(len)?;
+            if end <= bytes.len() {
+                return Some(bytes[start..end].to_vec());
+            }
+        }
+    }
+    None
 }
 
 /// Return the sidecar rack path next to a `.maac` entry file:
@@ -191,6 +292,7 @@ mod tests {
                     bypassed: false,
                     params: params.clone(),
                     state_b64: Some(base64_encode(b"\x01\x02\x03preset")),
+                    ..RackSlotRecord::default_extras()
                 },
                 RackSlotRecord {
                     target: SlotTarget::MasterInsert,
@@ -200,6 +302,7 @@ mod tests {
                     bypassed: true,
                     params: BTreeMap::new(),
                     state_b64: None,
+                    ..RackSlotRecord::default_extras()
                 },
             ],
         };

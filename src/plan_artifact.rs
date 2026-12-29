@@ -291,6 +291,14 @@ impl PlanArtifact {
     pub fn tempo(&self) -> &TempoMap {
         self.view().tempo
     }
+    /// Return `(lane_id, target_port)` for every automation lane stored in this
+    /// plan (both score-clock and seconds-clock lanes).
+    pub fn automation_targets(&self) -> Vec<(String, PortRef)> {
+        self.view()
+            .automations()
+            .map(|lane| (lane.id.clone(), lane.target.clone()))
+            .collect()
+    }
     /// Return all score-clock automation lanes (with points in lane-local
     /// quarter-note coordinates anchored at `anchor_q`).
     pub fn score_automations(&self) -> Vec<PlanScoreAutomation> {

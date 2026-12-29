@@ -1,25 +1,19 @@
-mod analysis;
 mod app;
-mod audio;
-mod audio_clips;
-mod automation;
 mod code_view;
 mod collab;
-mod editor;
-mod harmony;
 mod midi;
 mod midi_file;
-mod mixer;
-mod plugins;
 mod preview;
-mod project;
 mod recent;
-mod routing;
 mod sampler_import;
-mod takes;
 mod timeline;
 mod updater;
 mod watcher;
+
+pub(crate) use maac_studio::{
+    analysis, audio, audio_clips, automation, editor, harmony, mixer, plugins, project, routing,
+    takes,
+};
 
 #[cfg(target_os = "macos")]
 use std::borrow::Cow;

@@ -38,7 +38,7 @@ import studio { builtin = "std/studio/1.2.0"; }
 | --- | --- | --- | --- |
 | `piano` | `259/100` (`2.59`) | `level`, `brightness` (`1500Hz`), `hammer`, `release`, `tuning_spread`, `width` | Acoustic piano; start near `2.0–2.6` |
 | `electric_piano` | `11/50` (`0.22`) | `level`, `brightness` (`900Hz`), `bark`, `tremolo_depth`, `tremolo_rate`, `pan`, `release` | **Watch scale!** Single-note lead sits well at `0.30–0.42`; avoid `> 1.0` |
-| `electric_guitar` | `53/50` (`1.06`) | `level`, `drive` (`4`), `tone` (`4500Hz`), `mute`, `pickup`, `vibrato` (`0`), `pan`, `release` | Good for riffs/leads; single notes may need `level = 1.5–2.5` |
+| `electric_guitar` | `53/50` (`1.06`) | `level`, `drive` (`4`), `tone` (`4500Hz`), `mute`, `pickup`, `vibrato` (`0`), `pan`, `release` | Good for riffs/leads; single notes may need `level = 1.5–4.0`. Plucked string decays faster on high sustained notes (`C5+`), and voices on one node share one amp (split overlapping dual leads across two nodes) |
 | `bass` | `139/100` (`1.39`) | `level`, `brightness` (`80Hz`), `growl`, `pan`, `release` | Warm electric bass; `brightness = 150–300Hz` adds presence |
 | `pad` | `399/1000` (`0.399`) | `level`, `brightness` (`500Hz`), `attack` (`450ms`), `motion`, `release` (`1600ms`) | Lush stereo bed; keep `0.25–0.40` under a mix |
 | `drums` (kit) | per piece | `<piece>_level`, `<piece>_pan`, `<piece>_brightness` | Plays `hit` leaves; exposes `:out` + per-piece ports below |
@@ -68,7 +68,10 @@ separate nodes.
 - **`std/acoustic/1.0.0`:** `steel_guitar`, `nylon_guitar`, `muted_guitar`.
 - **`std/basic/1.1.0`:** 24 lightweight synth sounds (`bell`, `flute`, `organ`,
   `synth_lead`, `synth_bass`, `sub_bass`, `warm_pad`, `bright_piano`, etc.) plus
-  a basic `drums` kit. Levels are not unified — check with `maac instruments`.
+  a basic `drums` kit. Levels are not unified — check with `maac instruments`
+  and verify in-mix with `maac analyze --lead` (e.g. `synth_lead` holds full
+  sustain for long vocal-guide notes at `brightness = 2800–3200Hz`, typically
+  needing `level = 1.5–2.0` against a full `std/studio` band).
 
 ## Harmony, Voicings & `harmony_offset` (`v0.10.0`)
 
@@ -98,7 +101,11 @@ arpeggios that automatically follow every chord change.
 - **`core.sum/1`:** `config = { channels = 2; };` — explicit summing bus.
 - **`core.gain/1`:** `config = { channels = 2; }; params = { gain = 0.5; };` — linear gain (`>= 0`).
 - **`core.fader/1`:** `config = { channels = 2; }; params = { level = -6dB; };` — dB fader.
-- **`fx.eq/1`:** `config = { channels = 2; mode = high_pass | low_pass | low_shelf | high_shelf | peaking; }; params = { frequency = 120Hz; q = 0.707; gain = 0dB; };`
+- **`fx.eq/1`:** `config = { channels = 2; mode = high_pass | low_pass | low_shelf | high_shelf | peak; };`
+  - **Strict mode-specific params (inapplicable params fail with `E_UNKNOWN_FIELD`):**
+    - `high_pass` / `low_pass`: `frequency`, `q` only (forbids `gain`).
+    - `low_shelf` / `high_shelf`: `frequency`, `gain` only (forbids `q`).
+    - `peak`: `frequency`, `q`, `gain` (note: mode is `peak`, never `peaking`).
 - **`fx.compressor/1`:**
   - Internal: `config = { channels = 2; detector = internal; };`
   - External sidechain: `config = { channels = 2; detector = external; sidechain_channels = 2; };` with `connect sc { from = &drums:kick; to = &comp:sidechain; }`

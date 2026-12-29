@@ -442,6 +442,11 @@ impl KitInstrumentRuntime {
         self.pieces.iter().position(|piece| piece.id == port)
     }
 
+    #[cfg(feature = "native")]
+    pub(crate) fn piece_id(&self, index: usize) -> &str {
+        &self.pieces[index].id
+    }
+
     pub(crate) fn piece_output(&self, index: usize) -> &[f64] {
         &self.piece_outputs[index][..self.channels]
     }

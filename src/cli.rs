@@ -38,6 +38,12 @@ pub struct Cli {
     /// Emit one structured JSON result or error on stdout.
     #[arg(long, global = true)]
     pub json: bool,
+    /// Disable the per-node incremental stem cache for this run (also `MAAC_NO_CACHE=1`).
+    #[arg(long, global = true)]
+    pub no_cache: bool,
+    /// Override the per-node incremental stem cache directory (also `MAAC_CACHE_DIR`).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub cache_dir: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -925,6 +931,8 @@ pub struct ArtifactCommandResult {
     init: Option<InitCliReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sync_imports: Option<crate::sync_imports::SyncImportsReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stem_cache: Option<crate::stem_cache::StemCacheStats>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1487,21 +1495,38 @@ fn selected_profile(command: &Command) -> Option<ProfileArg> {
     }
 }
 
-/// Under the default profile, a plan refused for its execution work that the
-/// `song` profile would allow gets a hint naming the option.
+/// Under the default profile, a plan refused for its execution work or plan
+/// JSON size that the `song` profile would allow gets a hint naming the option.
 fn profile_hint(error: &CliError, profile: Option<ProfileArg>) -> Option<String> {
     if profile != Some(ProfileArg::Default) || error.code != "E_RESOURCE_LIMIT" {
         return None;
     }
-    let (_, rest) = error.message.split_once("execution work ")?;
-    let (work, _) = rest.split_once(" exceeds the selected limit ")?;
-    let work = work.parse::<u64>().ok()?;
-    (work <= PlanLimits::MAX_SONG_EXECUTION_WORK).then(|| {
-        format!(
-            "--profile song allows up to {} units",
-            PlanLimits::MAX_SONG_EXECUTION_WORK
-        )
-    })
+    if let Some((_, rest)) = error.message.split_once("execution work ") {
+        let (work, _) = rest.split_once(" exceeds the selected limit ")?;
+        let work = work.parse::<u64>().ok()?;
+        return (work <= PlanLimits::MAX_SONG_EXECUTION_WORK).then(|| {
+            format!(
+                "--profile song allows up to {} units",
+                PlanLimits::MAX_SONG_EXECUTION_WORK
+            )
+        });
+    }
+    let default_json_err = format!("plan JSON exceeds {} bytes", PlanLimits::MAX_JSON_BYTES);
+    let default_ser_err = format!(
+        "serialized plan exceeds {} bytes",
+        PlanLimits::MAX_JSON_BYTES
+    );
+    if error.message.contains("artifact JSON exceeds byte limit")
+        || error.message.contains("plan JSON exceeds byte allowance")
+        || error.message.contains(&default_json_err)
+        || error.message.contains(&default_ser_err)
+    {
+        return Some(format!(
+            "--profile song allows up to {} bytes of plan JSON",
+            PlanLimits::MAX_SONG_JSON_BYTES
+        ));
+    }
+    None
 }
 
 /// A refused command's JSON error, with the hint the CLI adds.
@@ -1580,6 +1605,7 @@ pub fn execute_artifact_with_range(
         midi_import: counts.midi_import,
         init: counts.init,
         sync_imports: counts.sync_imports,
+        stem_cache: None,
     })
 }
 
@@ -1615,6 +1641,7 @@ fn execute_disk_media(
             midi_import: None,
             init: None,
             sync_imports: None,
+            stem_cache: None,
         });
     }
     let (input, project_root, profile) = match command {
@@ -1709,6 +1736,7 @@ fn execute_disk_media(
             midi_import: None,
             init: None,
             sync_imports: None,
+            stem_cache: None,
         });
     }
     let limits = profile.limits();
@@ -1892,6 +1920,7 @@ fn execute_disk_media(
         midi_import: None,
         init: None,
         sync_imports: None,
+        stem_cache: None,
     })
 }
 
@@ -2322,7 +2351,7 @@ fn execute_impl(
                 ));
             }
             let limits = profile.limits();
-            let plan = capability.decode(&read_bounded(input)?, &limits)?;
+            let plan = capability.decode(&read_bounded_plan(input, &limits)?, &limits)?;
             counts.record(&plan);
             if let Some(wav_format) = format.wav_format() {
                 let stats = match range {
@@ -2529,8 +2558,11 @@ fn execute_impl(
             let end_q = parse_query_rational(end_q, "--end-q")?;
             let limits = profile.limits();
             let (resolved_input, events) = if *plan {
-                let artifact = PlanArtifact::from_json_with_limits(&read_bounded(input)?, &limits)
-                    .map_err(CliError::from_plan)?;
+                let artifact = PlanArtifact::from_json_with_limits(
+                    &read_bounded_plan(input, &limits)?,
+                    &limits,
+                )
+                .map_err(CliError::from_plan)?;
                 let events = artifact
                     .query_events_score_window_with_limits(&start_q, &end_q, &limits)
                     .map_err(CliError::from_plan)?;
@@ -3000,9 +3032,11 @@ fn execute_impl(
                         "--plan requires an explicit performance-plan JSON input path",
                     ));
                 };
-                let artifact =
-                    PlanArtifact::from_json_with_limits(&read_bounded(plan_path)?, &limits)
-                        .map_err(CliError::from_plan)?;
+                let artifact = PlanArtifact::from_json_with_limits(
+                    &read_bounded_plan(plan_path, &limits)?,
+                    &limits,
+                )
+                .map_err(CliError::from_plan)?;
                 (
                     plan_path.to_path_buf(),
                     artifact,
@@ -4653,6 +4687,7 @@ fn execute_checked_patch(
         midi_import: None,
         init: None,
         sync_imports: None,
+        stem_cache: None,
     })
 }
 
@@ -4702,7 +4737,7 @@ pub fn read_plan(path: &Path) -> Result<Plan, CliError> {
 
 /// Read the same bounded strict plan wire under a caller-selected allowance.
 pub fn read_plan_with_limits(path: &Path, limits: &PlanLimits) -> Result<Plan, CliError> {
-    let bytes = read_bounded(path)?;
+    let bytes = read_bounded_plan(path, limits)?;
     Plan::from_json_with_limits(&bytes, limits).map_err(CliError::from_plan)
 }
 
@@ -4716,7 +4751,8 @@ pub fn read_plan_versioned_with_limits(
     path: &Path,
     limits: &PlanLimits,
 ) -> Result<VersionedPlan, CliError> {
-    VersionedPlan::from_json_with_limits(&read_bounded(path)?, limits).map_err(CliError::from_plan)
+    VersionedPlan::from_json_with_limits(&read_bounded_plan(path, limits)?, limits)
+        .map_err(CliError::from_plan)
 }
 
 /// Read and independently validate a standalone artifact, including native kits.
@@ -4728,7 +4764,8 @@ pub fn read_plan_artifact_with_limits(
     path: &Path,
     limits: &PlanLimits,
 ) -> Result<PlanArtifact, CliError> {
-    PlanArtifact::from_json_with_limits(&read_bounded(path)?, limits).map_err(CliError::from_plan)
+    PlanArtifact::from_json_with_limits(&read_bounded_plan(path, limits)?, limits)
+        .map_err(CliError::from_plan)
 }
 fn artifact_plan_stats(plan: &PlanArtifact) -> (usize, u64) {
     (
@@ -4740,24 +4777,37 @@ fn artifact_plan_stats(plan: &PlanArtifact) -> (usize, u64) {
     )
 }
 
-pub fn read_bounded(path: &Path) -> Result<Vec<u8>, CliError> {
+fn read_bounded_plan(path: &Path, limits: &PlanLimits) -> Result<Vec<u8>, CliError> {
+    let max_bytes = limits.bounded().max_json_bytes;
+    read_bounded_with_limit(path, max_bytes, "plan JSON")
+}
+
+fn read_bounded_with_limit(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, CliError> {
     let mut file = File::open(path).map_err(|error| {
         CliError::new("E_IO", format!("cannot read {}: {error}", path.display()))
     })?;
     let mut bytes = Vec::new();
     file.by_ref()
-        .take(MAX_INPUT_BYTES as u64 + 1)
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| {
             CliError::new("E_IO", format!("cannot read {}: {error}", path.display()))
         })?;
-    if bytes.len() > MAX_INPUT_BYTES {
+    if bytes.len() > max_bytes {
         return Err(CliError::new(
             "E_RESOURCE_LIMIT",
-            format!("input exceeds {MAX_INPUT_BYTES} bytes: {}", path.display()),
+            format!("{label} exceeds {max_bytes} bytes: {}", path.display()),
         ));
     }
     Ok(bytes)
+}
+
+pub fn read_bounded(path: &Path) -> Result<Vec<u8>, CliError> {
+    read_bounded_with_limit(path, MAX_INPUT_BYTES, "input")
 }
 
 fn read_module_artifact(path: &Path) -> Result<ModuleArtifact, CliError> {
@@ -5149,7 +5199,15 @@ pub fn format_human(result: &CommandResult) -> String {
 /// Format an artifact-aware result with actual note, hit, and audio clip counts.
 pub fn format_human_artifact(result: &ArtifactCommandResult) -> String {
     if let Some(report) = &result.analysis {
-        return format_analysis(&result.base().input, report);
+        let mut out = format_analysis(&result.base().input, report);
+        if let Some(stats) = result.stem_cache.filter(|s| s.hits > 0) {
+            out.push_str(&format!(
+                "\ncache: {}/{} instrument stems reused",
+                stats.hits,
+                stats.total()
+            ));
+        }
+        return out;
     }
     if let Some(mi) = &result.midi_import {
         let dest = result.base().output.as_deref().unwrap_or("-");
@@ -5450,6 +5508,9 @@ pub fn format_human_artifact(result: &ArtifactCommandResult) -> String {
         return message;
     }
     let mut message = format_human_with_counts(result.base(), result.hits(), result.audio_clips());
+    if let Some(stats) = result.stem_cache.filter(|s| s.hits > 0) {
+        message.push_str(&format!(" [cache: {}/{} stems]", stats.hits, stats.total()));
+    }
     if let Some(materialization) = result.materialization() {
         for diagnostic in &materialization.diagnostics {
             if diagnostic.code.starts_with('W') {
@@ -5825,6 +5886,8 @@ where
         }
     };
     let json = cli.json;
+    let cache_cfg =
+        crate::stem_cache::resolve_cli_cache_config(cli.no_cache, cli.cache_dir.as_deref());
     if let Command::Watch {
         input,
         output,
@@ -5925,7 +5988,10 @@ where
             max_rebuilds: *max_rebuilds,
             json,
         };
-        return crate::watch::run_watch_loop(&watch_opts, &profile.limits());
+        return crate::stem_cache::with_active_cache(cache_cfg, || {
+            crate::watch::run_watch_loop(&watch_opts, &profile.limits())
+        })
+        .0;
     }
     if let Command::Listen {
         session_dir,
@@ -5947,21 +6013,26 @@ where
     // The profile a patch compiles its candidate under: a disk-media patch
     // always compiles it, any other only with --check-compile.
     let patch_profile = options.disk_media_profile.unwrap_or(ProfileArg::Default);
-    let result = if options.disk_media_profile.is_some()
-        && !options.disk_media
-        && !options.check_compile
-    {
-        Err(CliError::new(
-            "E_USAGE",
-            "--profile on patch requires --disk-media or --check-compile; on import-wav or verify-import it requires --disk-media",
-        ))
-    } else if options.disk_media {
-        execute_disk_media(&cli.command, patch_profile)
-    } else if options.check_compile {
-        execute_checked_patch(&cli.command, patch_profile)
-    } else {
-        execute_artifact_with_range(&cli.command, options.range)
-    };
+    let (result, cache_stats) = crate::stem_cache::with_active_cache(cache_cfg, || {
+        if options.disk_media_profile.is_some() && !options.disk_media && !options.check_compile {
+            Err(CliError::new(
+                "E_USAGE",
+                "--profile on patch requires --disk-media or --check-compile; on import-wav or verify-import it requires --disk-media",
+            ))
+        } else if options.disk_media {
+            execute_disk_media(&cli.command, patch_profile)
+        } else if options.check_compile {
+            execute_checked_patch(&cli.command, patch_profile)
+        } else {
+            execute_artifact_with_range(&cli.command, options.range)
+        }
+    });
+    let result = result.map(|mut r| {
+        if !cache_stats.is_empty() {
+            r.stem_cache = Some(cache_stats);
+        }
+        r
+    });
     match result {
         Ok(result) => {
             if json {

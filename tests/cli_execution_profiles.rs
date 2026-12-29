@@ -329,3 +329,130 @@ fn a_checked_patch_compiles_under_its_profile() {
     );
     assert!(root.join("out.maac").exists());
 }
+
+fn dense_plan_json_source() -> String {
+    let mut src = String::from(
+        r#"maac 1;
+project dense_json { score = [0q, 2q]; rate = 48000Hz; tail = 0s; tempo = &clock; meter = &metre; output = &sound:out; }
+tempo clock { points = [(0q, 120bpm, step)]; }
+meter metre { points = [(0q, 4, 4)]; }
+node sound { type = "core.sine/1"; config = { voices = 4; }; params = { attack = 0s; release = 0s; }; }
+node ctrl { type = "core.constant/1"; params = { value = 0; }; }
+pattern p10 {
+  length = 1/1000q;
+"#,
+    );
+    for i in 0..10 {
+        src.push_str(&format!(
+            "  note n{i} {{ at = {i}/10000q; dur = 1/10000q; pitch = A4; velocity = 0.5; }}\n"
+        ));
+    }
+    src.push_str("}\npattern p100 { length = 1/100q;\n");
+    for i in 0..10 {
+        src.push_str(&format!(
+            "  use u{i} {{ pattern = &p10; at = {i}/1000q; }}\n"
+        ));
+    }
+    src.push_str("}\npattern p1000 { length = 1/10q;\n");
+    for i in 0..10 {
+        src.push_str(&format!(
+            "  use v{i} {{ pattern = &p100; at = {i}/100q; }}\n"
+        ));
+    }
+    src.push_str("}\ntrack t { target = &sound:events; }\n");
+    for i in 0..15 {
+        src.push_str(&format!(
+            "place pl_dense_section_{i:02} {{ pattern = &p1000; track = &t; at = {i}/10q; }}\n"
+        ));
+    }
+    src
+}
+
+#[test]
+fn large_plan_json_requires_song_profile_on_compile_render_and_query() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("main.maac"), dense_plan_json_source()).unwrap();
+    let expected_hint = format!(
+        "--profile song allows up to {} bytes of plan JSON",
+        maac::plan::PlanLimits::MAX_SONG_JSON_BYTES
+    );
+
+    let check_default = invoke(root, &["check"]);
+    assert!(!check_default.status.success());
+    let check_err = value(&check_default);
+    assert_eq!(check_err["code"], "E_RESOURCE_LIMIT");
+    assert_eq!(check_err["hint"], expected_hint);
+
+    let compile_default = invoke(root, &["compile", "-o", "bad.json"]);
+    assert!(!compile_default.status.success());
+    assert_eq!(value(&compile_default)["code"], "E_RESOURCE_LIMIT");
+    assert_eq!(value(&compile_default)["hint"], expected_hint);
+    assert!(!root.join("bad.json").exists());
+
+    success(root, &["check", "--profile", "song"]);
+    success(root, &["compile", "--profile", "song", "-o", "song.json"]);
+    let json_len = fs::metadata(root.join("song.json")).unwrap().len() as usize;
+    assert!(
+        json_len > maac::plan::PlanLimits::MAX_JSON_BYTES,
+        "expected compiled plan >4 MiB, got {json_len} bytes"
+    );
+
+    let render_default = invoke(root, &["render", "song.json", "-o", "bad.wav"]);
+    assert!(!render_default.status.success());
+    assert_eq!(value(&render_default)["code"], "E_RESOURCE_LIMIT");
+    assert_eq!(value(&render_default)["hint"], expected_hint);
+    assert!(!root.join("bad.wav").exists());
+
+    let query_default = invoke(
+        root,
+        &[
+            "query-events",
+            "song.json",
+            "--plan",
+            "--start-q",
+            "0",
+            "--end-q",
+            "0",
+        ],
+    );
+    assert!(!query_default.status.success());
+    assert_eq!(value(&query_default)["code"], "E_RESOURCE_LIMIT");
+    assert_eq!(value(&query_default)["hint"], expected_hint);
+
+    success(
+        root,
+        &[
+            "render",
+            "song.json",
+            "--profile",
+            "song",
+            "-o",
+            "ok.wav",
+            "--format",
+            "pcm16",
+        ],
+    );
+    assert!(root.join("ok.wav").exists());
+    let queried = success(
+        root,
+        &[
+            "query-events",
+            "song.json",
+            "--plan",
+            "--profile",
+            "song",
+            "--start-q",
+            "0",
+            "--end-q",
+            "0",
+        ],
+    );
+    assert_eq!(queried["events"], serde_json::json!([]));
+    let loaded = maac::cli::read_plan_artifact_with_limits(
+        &root.join("song.json"),
+        &maac::plan::PlanLimits::song(),
+    )
+    .unwrap();
+    assert_eq!(loaded.event_count(), 15_000);
+}

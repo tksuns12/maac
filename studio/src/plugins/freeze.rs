@@ -671,6 +671,7 @@ pub fn freeze_target_to_maac(
 
     let mut offline_rack = HostRack::new(f64::from(rate), FREEZE_CHUNK_FRAMES as usize);
     let warnings = offline_rack.load_rack_file(&filtered, catalog);
+    offline_rack.set_offline_render(true);
     let target_loaded = match target {
         SlotTarget::TrackInstrument(node) => offline_rack.has_instrument_override(node),
         SlotTarget::NodeInsert(node) => {

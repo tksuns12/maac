@@ -110,6 +110,8 @@ impl Default for PlanLimits {
 
 impl PlanLimits {
     pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
+    /// Hard plan JSON byte ceiling available through `PlanLimits::song()`.
+    pub const MAX_SONG_JSON_BYTES: usize = 32 * 1024 * 1024;
     pub const MAX_EVENTS: usize = 100_000;
     pub const MAX_NODES: usize = 256;
     pub const MAX_CONNECTIONS: usize = 4_096;
@@ -141,20 +143,22 @@ impl PlanLimits {
     pub const MAX_PRODUCTION_DELAY_CELLS: usize = 4_194_304;
     pub const MAX_PLUCK_DELAY_CELLS: usize = crate::graph::MAX_PLUCK_DELAY_CELLS;
 
-    /// Authorize song-sized execution work without changing any other limit.
+    /// Authorize song-sized execution work and plan JSON size without changing
+    /// any other limit.
     pub fn song() -> Self {
         Self {
+            max_json_bytes: Self::MAX_SONG_JSON_BYTES,
             max_execution_work: Self::MAX_SONG_EXECUTION_WORK,
             ..Self::default()
         }
     }
 
     /// Apply the published ceilings to a caller-supplied profile. Hosts may
-    /// tighten any limit; only explicit execution work can exceed the default
-    /// allowance, up to the finite song ceiling.
+    /// tighten any limit; only explicit execution work and plan JSON size can
+    /// exceed the default allowance, up to their finite song ceilings.
     pub(crate) fn bounded(self) -> Self {
         Self {
-            max_json_bytes: self.max_json_bytes.min(Self::MAX_JSON_BYTES),
+            max_json_bytes: self.max_json_bytes.min(Self::MAX_SONG_JSON_BYTES),
             max_events: self.max_events.min(Self::MAX_EVENTS),
             max_nodes: self.max_nodes.min(Self::MAX_NODES),
             max_connections: self.max_connections.min(Self::MAX_CONNECTIONS),

@@ -1425,6 +1425,107 @@ impl<'a> DspEngine<'a> {
         })
     }
 
+    /// Return the audio output channel count of a project node by ID.
+    pub fn node_channels(&self, node_id: &str) -> Option<usize> {
+        let &index = self.node_indices.get(node_id)?;
+        Some(self.nodes[index].output.len())
+    }
+
+    /// Return a node's position in topological execution order (`None` if the
+    /// node does not exist or is a delay feedback cut node).
+    pub fn node_topo_position(&self, node_id: &str) -> Option<usize> {
+        let &index = self.node_indices.get(node_id)?;
+        self.topo_order.iter().position(|&idx| idx == index)
+    }
+
+    /// Return `true` when `node_id` lies on a directed audio feedback cycle
+    /// (for example through a delay node).
+    pub fn node_in_cycle(&self, node_id: &str) -> bool {
+        let Some(&start) = self.node_indices.get(node_id) else {
+            return false;
+        };
+        let mut seen = vec![false; self.nodes.len()];
+        let mut pending: Vec<usize> = self
+            .connections
+            .iter()
+            .filter(|edge| edge.from == start)
+            .map(|edge| edge.to)
+            .collect();
+        while let Some(cur) = pending.pop() {
+            if cur == start {
+                return true;
+            }
+            if seen[cur] {
+                continue;
+            }
+            seen[cur] = true;
+            for edge in self.connections.iter().filter(|edge| edge.from == cur) {
+                pending.push(edge.to);
+            }
+        }
+        false
+    }
+
+    /// Render `span` and capture a single `port` while replacing the audio
+    /// output of every node in `node_ids` via `fill(position, frame_index, dst)`.
+    pub fn render_port_span_with_node_replacements<F, R>(
+        &mut self,
+        port: &PortRef,
+        span: RenderSpan,
+        node_ids: &[String],
+        mut fill: R,
+        mut callback: F,
+    ) -> Result<()>
+    where
+        R: FnMut(usize, u64, &mut [f64]) -> Result<()>,
+        F: FnMut(&[f64]) -> Result<()>,
+    {
+        let mut indices = Vec::with_capacity(node_ids.len());
+        for id in node_ids {
+            let index = *self.node_indices.get(id).ok_or_else(|| {
+                RenderError::RenderState(format!("replacement node `{id}` does not exist"))
+            })?;
+            indices.push(index);
+        }
+        let replacement = if indices.is_empty() {
+            None
+        } else {
+            Some(NodeReplacement {
+                indices,
+                fill: &mut fill,
+            })
+        };
+        self.render_ports_inner(
+            std::slice::from_ref(port),
+            &[],
+            false,
+            replacement,
+            Some(span),
+            |outputs, _| callback(&outputs[0]),
+        )
+    }
+
+    /// Render `span` while replacing the audio output of every node in `node_ids`
+    /// via `fill(position_in_node_ids, frame_index, dst)`.
+    ///
+    /// Replaced nodes skip built-in synthesis/event dispatch, while all other
+    /// independent MaaC instruments and kits continue to use the active per-node
+    /// stem cache when rendering from frame 0.
+    pub fn render_span_with_node_replacements<F, R>(
+        &mut self,
+        span: RenderSpan,
+        node_ids: &[String],
+        fill: R,
+        callback: F,
+    ) -> Result<()>
+    where
+        R: FnMut(usize, u64, &mut [f64]) -> Result<()>,
+        F: FnMut(&[f64]) -> Result<()>,
+    {
+        let output = self.plan.output.output.clone();
+        self.render_port_span_with_node_replacements(&output, span, node_ids, fill, callback)
+    }
+
     /// Capture selected ports from one complete graph execution. Buffers are reused each frame.
     pub fn render_ports<F>(&mut self, ports: &[PortRef], mut callback: F) -> Result<()>
     where
@@ -1462,8 +1563,46 @@ impl<'a> DspEngine<'a> {
     where
         F: FnMut(&[Vec<f64>], &[f64]) -> Result<()>,
     {
-        let taps = taps
-            .iter()
+        let tap_indices = self.resolve_tap_indices(taps)?;
+        self.render_ports_inner(ports, &tap_indices, true, None, span, callback)
+    }
+
+    /// Like [`Self::render_ports_tapped`], replacing the audio output of every
+    /// node in `node_ids` with external samples provided by `fill`.
+    pub(crate) fn render_ports_tapped_with_node_replacements<R, F>(
+        &mut self,
+        ports: &[PortRef],
+        taps: &[String],
+        span: Option<RenderSpan>,
+        node_ids: &[String],
+        mut fill: R,
+        callback: F,
+    ) -> Result<()>
+    where
+        R: FnMut(usize, u64, &mut [f64]) -> Result<()>,
+        F: FnMut(&[Vec<f64>], &[f64]) -> Result<()>,
+    {
+        let tap_indices = self.resolve_tap_indices(taps)?;
+        let mut indices = Vec::with_capacity(node_ids.len());
+        for id in node_ids {
+            let index = *self.node_indices.get(id).ok_or_else(|| {
+                RenderError::RenderState(format!("replacement node `{id}` does not exist"))
+            })?;
+            indices.push(index);
+        }
+        let replacement = if indices.is_empty() {
+            None
+        } else {
+            Some(NodeReplacement {
+                indices,
+                fill: &mut fill,
+            })
+        };
+        self.render_ports_inner(ports, &tap_indices, true, replacement, span, callback)
+    }
+
+    fn resolve_tap_indices(&self, taps: &[String]) -> Result<Vec<usize>> {
+        taps.iter()
             .map(|id| {
                 self.node_indices
                     .get(id)
@@ -1478,8 +1617,7 @@ impl<'a> DspEngine<'a> {
                         ))
                     })
             })
-            .collect::<Result<Vec<_>>>()?;
-        self.render_ports_inner(ports, &taps, true, None, span, callback)
+            .collect()
     }
 
     /// Check that a boundary is one project-level native effect's audio output.
@@ -1885,6 +2023,154 @@ impl<'a> DspEngine<'a> {
             ))
         });
 
+        let mut skip_synth: Vec<bool> = vec![false; self.nodes.len()];
+        let mut any_skipped = false;
+        if let Some(repl) = &replacement {
+            for &idx in &repl.indices {
+                if let Some(slot) = skip_synth.get_mut(idx) {
+                    *slot = true;
+                    any_skipped = true;
+                }
+            }
+        }
+
+        #[cfg(feature = "native")]
+        let stem_cache_cfg = if resume_frame.is_none()
+            && span.start == 0
+            && matches!(self.checkpoint_rule, CheckpointRule::Off)
+            && !self.has_live_mutes
+            && !self.live_tainted
+        {
+            crate::stem_cache::active_config()
+        } else {
+            None
+        };
+        #[cfg(feature = "native")]
+        let mut stem_readers: Vec<Option<crate::stem_cache::StemReader>> =
+            (0..self.nodes.len()).map(|_| None).collect();
+        #[cfg(feature = "native")]
+        let mut stem_writers: Vec<Option<crate::stem_cache::StemWriter>> =
+            (0..self.nodes.len()).map(|_| None).collect();
+        #[cfg(feature = "native")]
+        let mut kit_piece_readers: Vec<Vec<(usize, crate::stem_cache::StemReader)>> =
+            (0..self.nodes.len()).map(|_| Vec::new()).collect();
+        #[cfg(feature = "native")]
+        let mut kit_piece_writers: Vec<Vec<(usize, crate::stem_cache::StemWriter)>> =
+            (0..self.nodes.len()).map(|_| Vec::new()).collect();
+        #[cfg(feature = "native")]
+        let mut stem_protected: std::collections::BTreeSet<std::path::PathBuf> =
+            std::collections::BTreeSet::new();
+        #[cfg(feature = "native")]
+        let (mut stem_hits, mut stem_misses) = (0usize, 0usize);
+        #[cfg(feature = "native")]
+        if let Some(cfg) = &stem_cache_cfg {
+            for &node_index in &self.topo_order {
+                if skip_synth[node_index] {
+                    continue;
+                }
+                let node = &self.nodes[node_index];
+                if (node.instrument.is_none() && node.kit_instrument.is_none())
+                    || node.effect.is_some()
+                    || node.matrix.is_some()
+                    || node.control.is_some()
+                    || !self.incoming[node_index].is_empty()
+                    || !self.incoming_modulations[node_index].is_empty()
+                {
+                    continue;
+                }
+                let Some(key) = crate::stem_cache::compute_node_stem_key(self.plan, node_index)
+                else {
+                    continue;
+                };
+                let ch = node.output.len();
+                if let Some(kit) = &node.kit_instrument {
+                    // Collect only the piece sub-ports actually read by downstream connections,
+                    // project output, or render_ports selections so unused kit pieces take 0 bytes.
+                    let mut needed_pieces: Vec<usize> = self
+                        .connections
+                        .iter()
+                        .filter(|c| c.from == node_index)
+                        .filter_map(|c| c.from_piece)
+                        .chain(
+                            (output_node == node_index)
+                                .then_some(self.output_piece)
+                                .flatten(),
+                        )
+                        .chain(
+                            selections
+                                .iter()
+                                .filter(|&&(idx, _)| idx == node_index)
+                                .filter_map(|&(_, piece)| piece),
+                        )
+                        .collect();
+                    needed_pieces.sort_unstable();
+                    needed_pieces.dedup();
+
+                    let mut all_ok = true;
+                    let out_reader = crate::stem_cache::StemReader::open(&cfg.dir, &key, ch, total);
+                    if out_reader.is_none() {
+                        all_ok = false;
+                    }
+                    let mut p_readers = Vec::with_capacity(needed_pieces.len());
+                    let mut p_keys = Vec::with_capacity(needed_pieces.len());
+                    for &piece_idx in &needed_pieces {
+                        let pkey =
+                            crate::stem_cache::derive_kit_piece_key(&key, kit.piece_id(piece_idx));
+                        if all_ok {
+                            if let Some(r) =
+                                crate::stem_cache::StemReader::open(&cfg.dir, &pkey, ch, total)
+                            {
+                                p_readers.push((piece_idx, r));
+                            } else {
+                                all_ok = false;
+                            }
+                        }
+                        p_keys.push((piece_idx, pkey));
+                    }
+                    if all_ok {
+                        skip_synth[node_index] = true;
+                        any_skipped = true;
+                        stem_readers[node_index] = out_reader;
+                        kit_piece_readers[node_index] = p_readers;
+                        stem_protected.insert(cfg.dir.join(format!("{key}.maac-stem")));
+                        for (_, pkey) in p_keys {
+                            stem_protected.insert(cfg.dir.join(format!("{pkey}.maac-stem")));
+                        }
+                        stem_hits += 1;
+                    } else {
+                        stem_misses += 1;
+                        if span.end == total {
+                            stem_writers[node_index] =
+                                crate::stem_cache::StemWriter::create(&cfg.dir, &key, ch, total);
+                            for (piece_idx, pkey) in p_keys {
+                                if let Some(w) = crate::stem_cache::StemWriter::create(
+                                    &cfg.dir, &pkey, ch, total,
+                                ) {
+                                    kit_piece_writers[node_index].push((piece_idx, w));
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(reader) =
+                    crate::stem_cache::StemReader::open(&cfg.dir, &key, ch, total)
+                {
+                    skip_synth[node_index] = true;
+                    any_skipped = true;
+                    stem_readers[node_index] = Some(reader);
+                    stem_protected.insert(cfg.dir.join(format!("{key}.maac-stem")));
+                    stem_hits += 1;
+                } else {
+                    stem_misses += 1;
+                    // Only write complete full-length stems so partial `--window` renders
+                    // never publish truncated files under the full-song hash.
+                    if span.end == total {
+                        stem_writers[node_index] =
+                            crate::stem_cache::StemWriter::create(&cfg.dir, &key, ch, total);
+                    }
+                }
+            }
+        }
+
         for frame_index in span.start..span.end {
             if frame_index > span.start && self.checkpoint_rule.due(frame_index) {
                 self.take_checkpoint(frame_index)?;
@@ -1898,6 +2184,9 @@ impl<'a> DspEngine<'a> {
             if let Some(events) = self.off_events.get(&frame_index).cloned() {
                 for event_index in events {
                     let event = &self.events[event_index];
+                    if skip_synth[event.node] {
+                        continue;
+                    }
                     if preview && event.on_frame < origin && !carried_set.contains(&event_index) {
                         continue;
                     }
@@ -1908,17 +2197,26 @@ impl<'a> DspEngine<'a> {
             // nonzero envelope.  It must be retired before same-frame note-ons
             // so a voice whose envelope reaches zero at this frame is free for
             // the new event.
-            for node in &mut self.nodes {
+            for (idx, node) in self.nodes.iter_mut().enumerate() {
+                if skip_synth[idx] {
+                    continue;
+                }
                 node.prune_finished_voices(frame_index, self.rate)?;
             }
             if frame_index == span.start {
                 for event_index in std::mem::take(&mut carried) {
+                    if skip_synth[self.events[event_index].node] {
+                        continue;
+                    }
                     self.start_event(event_index, frame_index, true)?;
                 }
             }
             if let Some(events) = self.on_events.get(&frame_index).cloned() {
                 for event_index in events {
                     let event = &self.events[event_index];
+                    if skip_synth[event.node] {
+                        continue;
+                    }
                     let predecessor_missing = event
                         .join
                         .as_ref()
@@ -1928,10 +2226,43 @@ impl<'a> DspEngine<'a> {
             }
 
             if self.threads > 1 {
-                self.prefill_instruments(frame_index)?;
+                if any_skipped {
+                    self.prefill_instruments_skipping(frame_index, &skip_synth)?;
+                } else {
+                    self.prefill_instruments(frame_index)?;
+                }
             }
             for order_index in 0..self.topo_order.len() {
                 let node_index = self.topo_order[order_index];
+                #[cfg(feature = "native")]
+                if let Some(reader) = stem_readers[node_index].as_mut() {
+                    let node = &mut self.nodes[node_index];
+                    reader.next_frame(&mut node.output).map_err(|error| {
+                        RenderError::RenderState(format!(
+                            "stem cache read failed at frame {frame_index}: {error}"
+                        ))
+                    })?;
+                    if !kit_piece_readers[node_index].is_empty() {
+                        if let Some(kit) = &mut node.kit_instrument {
+                            let ch = node.output.len();
+                            let mut piece_buf = [0.0; 2];
+                            for (piece_idx, piece_reader) in &mut kit_piece_readers[node_index] {
+                                piece_reader
+                                    .next_frame(&mut piece_buf[..ch])
+                                    .map_err(|error| {
+                                        RenderError::RenderState(format!(
+                                        "kit stem cache read failed at frame {frame_index}: {error}"
+                                    ))
+                                    })?;
+                                kit.set_piece_output(*piece_idx, &piece_buf[..ch]);
+                            }
+                        }
+                    }
+                    if self.has_live_mutes {
+                        self.apply_live_mute_gain(node_index);
+                    }
+                    continue;
+                }
                 if let Some(replacement) = &mut replacement {
                     if let Some(position) = replacement
                         .indices
@@ -1953,6 +2284,18 @@ impl<'a> DspEngine<'a> {
                     }
                 }
                 self.process_node(node_index, frame_index)?;
+                #[cfg(feature = "native")]
+                if let Some(writer) = stem_writers[node_index].as_mut() {
+                    writer.push_frame(&self.nodes[node_index].output);
+                }
+                #[cfg(feature = "native")]
+                if !kit_piece_writers[node_index].is_empty() {
+                    if let Some(kit) = &self.nodes[node_index].kit_instrument {
+                        for (piece_idx, writer) in &mut kit_piece_writers[node_index] {
+                            writer.push_frame(kit.piece_output(*piece_idx));
+                        }
+                    }
+                }
                 if self.has_live_mutes {
                     self.apply_live_mute_gain(node_index);
                 }
@@ -1974,6 +2317,30 @@ impl<'a> DspEngine<'a> {
                 *reduction = self.nodes[index].gain_reduction();
             }
             callback(&outputs, &reductions)?;
+        }
+        #[cfg(feature = "native")]
+        if let Some(cfg) = &stem_cache_cfg {
+            let mut committed_any = false;
+            for writer in stem_writers.into_iter().flatten() {
+                if let Some(path) = writer.commit() {
+                    stem_protected.insert(path);
+                    committed_any = true;
+                }
+            }
+            for writers in kit_piece_writers {
+                for (_, writer) in writers {
+                    if let Some(path) = writer.commit() {
+                        stem_protected.insert(path);
+                        committed_any = true;
+                    }
+                }
+            }
+            if committed_any {
+                crate::stem_cache::evict_lru(&cfg.dir, cfg.max_bytes, &stem_protected);
+            }
+            if stem_hits > 0 || stem_misses > 0 {
+                crate::stem_cache::record_stats(stem_hits, stem_misses);
+            }
         }
         if self.has_live_mutes
             && !self.live_muted.iter().any(|&muted| muted)
@@ -3966,6 +4333,29 @@ impl<'a> DspEngine<'a> {
     fn prefill_instruments(&mut self, frame: u64) -> Result<()> {
         let mut work = Vec::new();
         for &node_index in &self.topo_order {
+            let node = &self.nodes[node_index];
+            let Some(runtime) = &node.instrument else {
+                continue;
+            };
+            if node.effect.is_some()
+                || node.matrix.is_some()
+                || !self.incoming_modulations[node_index].is_empty()
+                || node.control.is_some()
+                || !runtime.needs_refill(frame)
+            {
+                continue;
+            }
+            work.push((node_index, self.block_horizon(node_index, frame)));
+        }
+        self.run_prefill_batch(frame, work)
+    }
+
+    fn prefill_instruments_skipping(&mut self, frame: u64, skip: &[bool]) -> Result<()> {
+        let mut work = Vec::new();
+        for &node_index in &self.topo_order {
+            if skip.get(node_index).copied().unwrap_or(false) {
+                continue;
+            }
             let node = &self.nodes[node_index];
             let Some(runtime) = &node.instrument else {
                 continue;
@@ -6719,6 +7109,27 @@ where
 {
     DspEngine::new_artifact_with_limits(plan, limits)?
         .render_ports_tapped(ports, taps, span, callback)
+}
+
+/// Capture selected artifact ports with dynamics taps while replacing the audio
+/// output of `node_ids` via `fill(position, frame_index, dst)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_ports_artifact_tapped_with_node_replacements_and_limits<R, F>(
+    plan: &PlanArtifact,
+    limits: &PlanLimits,
+    ports: &[PortRef],
+    taps: &[String],
+    span: Option<RenderSpan>,
+    node_ids: &[String],
+    fill: R,
+    callback: F,
+) -> Result<()>
+where
+    R: FnMut(usize, u64, &mut [f64]) -> Result<()>,
+    F: FnMut(&[Vec<f64>], &[f64]) -> Result<()>,
+{
+    DspEngine::new_artifact_with_limits(plan, limits)?
+        .render_ports_tapped_with_node_replacements(ports, taps, span, node_ids, fill, callback)
 }
 
 /// Capture selected ports over a [`RenderSpan`] of a plan artifact.

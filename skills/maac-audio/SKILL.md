@@ -1,12 +1,13 @@
 ---
 name: maac-audio
 description: >-
-  Compose, iterate, tweak, mix, and export custom game BGM, interactive stems,
-  sound effects (SFX), and YouTube/video background music in plain-text MaaC
-  (.maac) using the offline maac CLI. Use when a user asks to write or modify
-  background music, seasonal/mood variations (e.g. adding sleigh bells, ducking
-  a narration section, creating night/combat variants), game audio stems, custom
-  synth SFX, or MIDI exports with MaaC.
+  Compose, arrange, co-produce around a user's fixed melody, iterate, mix, and
+  export custom songs, game BGM, interactive stems, sound effects (SFX), and
+  YouTube/video background music in plain-text MaaC (.maac) using the offline
+  maac CLI. Use when a user asks to arrange/produce around their own melody,
+  write or modify background music, seasonal/mood variations (e.g. adding sleigh
+  bells, ducking a narration section, creating night/combat variants), game
+  audio stems, custom synth SFX, or MIDI exports with MaaC.
 ---
 
 # MaaC Audio: Game BGM, Video Music & SFX Workflow
@@ -62,6 +63,22 @@ archive from `https://github.com/tksuns12/maac/releases/latest`.
   [sfx-recipes.md](./references/sfx-recipes.md).
 - **Editing an existing `.maac` track:** read the existing score first; never
   rewrite untouched parts from scratch.
+- **Co-producing around a user's own melody (Melody Guard workflow):**
+  1. **Verify bare melody first:** when the user provides a melody from notes,
+     solfège, or a rough recording, render a bare melody + gentle beat click
+     first so pitch, octave, rhythm, and BPM are confirmed before arranging (or
+     import directly via `maac import-midi` / `MaaC Arranger` `CAPTURE MELODY`).
+  2. **Keep the user's melody pattern strictly immutable:** leave `p_melody`
+     notes untouched across arrangement turns unless the user explicitly asks to
+     edit them. Put fills, counter-lines, and backing ostinatos on separate
+     tracks. For overlapping vocal/lead phrases, route the entering voice to a
+     separate lead node (`melody_overlap`) summed into the lead bus so distorted
+     amps never intermodulate.
+  3. **Match lead sustain to vocal intent:** `std/studio/1.2.0` `electric_guitar`
+     is plucked and decays quickly on long high notes (`C5+`); switch to a
+     sustained lead (`std/basic/1.1.0` `synth_lead` warmed to
+     `brightness = 2800–3200Hz` and calibrated via `maac analyze --lead`) when
+     long sustained notes must cut through dense accompaniment.
 
 To inspect exact control names, ranges, default levels, and drum kit output
 ports before editing:
@@ -226,9 +243,11 @@ maac analyze song.maac --window region:section_b --preroll 4 --lead lead:out --w
 - **Single top-level ID namespace:** imports, nodes, patterns, tracks, regions,
   and harmonies share one namespace (`node studio` beside `import studio` fails
   with `E_DUPLICATE_ID`). Name by role (`keys`, `t_keys`, `p_keys`, `v_c`).
-- **`fx.*` requires capability declaration:** any `fx.eq/1`, `fx.compressor/1`,
-  `fx.reverb/1`, or `fx.limiter/1` requires `requires = ["maac.production/1"];`
-  in `project`.
+- **`fx.*` requires capability declaration & strict EQ params:** any `fx.eq/1`,
+  `fx.compressor/1`, `fx.reverb/1`, or `fx.limiter/1` requires
+  `requires = ["maac.production/1"];` in `project`. On `fx.eq/1`, the bell mode
+  is `peak` (not `peaking`), `high_pass`/`low_pass` reject `gain`, and
+  `low_shelf`/`high_shelf` reject `q` (`E_UNKNOWN_FIELD`).
 - **`vary` with `timing` at `0q` fails (`E_INTERVAL`):** negative random timing
   jitter can push a bar-1 onset before `0q`. Use a velocity-only `vary` on bar 1
   (`at = 0q`) and apply timing jitter starting from bar 2 (`at = 4q`).

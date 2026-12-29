@@ -14,7 +14,9 @@ use maac::dsp::{HostBlockContext, HostNoteEvent};
 use super::clap_abi::*;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use super::native_window::NativePluginWindow;
-use super::{PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamDescriptor};
+use super::{
+    HostMidiCc, PluginDescriptor, PluginFormat, PluginInstance, PluginKind, PluginParamDescriptor,
+};
 
 /// Standard system and user directories containing `.clap` bundles/libraries.
 fn clap_search_dirs() -> Vec<PathBuf> {
@@ -463,19 +465,23 @@ unsafe extern "C" fn host_noop(_host: *const clap_host_t) {}
 enum QueuedEvent {
     Note(clap_event_note_t),
     Param(clap_event_param_value_t),
+    Midi(clap_event_midi_t),
 }
 
 impl QueuedEvent {
-    fn time(&self) -> u32 {
+    fn sort_key(&self) -> (u32, u8) {
         match self {
-            Self::Note(e) => e.header.time,
-            Self::Param(e) => e.header.time,
+            Self::Param(e) => (e.header.time, 0),
+            Self::Note(e) if e.header.type_ == CLAP_EVENT_NOTE_OFF => (e.header.time, 1),
+            Self::Midi(e) => (e.header.time, 2),
+            Self::Note(e) => (e.header.time, 3),
         }
     }
     fn as_header_ptr(&self) -> *const clap_event_header_t {
         match self {
             Self::Note(e) => &e.header as *const clap_event_header_t,
             Self::Param(e) => &e.header as *const clap_event_header_t,
+            Self::Midi(e) => &e.header as *const clap_event_header_t,
         }
     }
 }
@@ -634,6 +640,8 @@ pub struct ClapInstance {
     params_ext: *const clap_plugin_params_t,
     state_ext: *const clap_plugin_state_t,
     gui_ext: *const clap_plugin_gui_t,
+    render_ext: *const clap_plugin_render_t,
+    offline_render: bool,
     gui_created: bool,
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     native_ui: Option<NativePluginWindow>,
@@ -717,6 +725,9 @@ impl ClapInstance {
         let gui_ext = plugin.get_extension.map_or(ptr::null(), |f| unsafe {
             f(plugin_ptr, CLAP_EXT_GUI.as_ptr())
         }) as *const clap_plugin_gui_t;
+        let render_ext = plugin.get_extension.map_or(ptr::null(), |f| unsafe {
+            f(plugin_ptr, CLAP_EXT_RENDER.as_ptr())
+        }) as *const clap_plugin_render_t;
 
         let (host_state, host) = host_alloc.into_raw();
         let mut inst = Self {
@@ -728,6 +739,8 @@ impl ClapInstance {
             params_ext,
             state_ext,
             gui_ext,
+            render_ext,
+            offline_render: false,
             gui_created: false,
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             native_ui: None,
@@ -855,12 +868,15 @@ impl ClapInstance {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_clap_process_chunk(
         &mut self,
         start_frame: u64,
         tempo_bpm: f64,
         frames: usize,
         note_events: &[HostNoteEvent],
+        cc_events: &[HostMidiCc],
+        pitch_bends: &[super::HostMidiPitchBend],
         has_audio_in: bool,
     ) {
         if !self.activated || frames == 0 {
@@ -875,7 +891,9 @@ impl ClapInstance {
         self.out_right[..frames].fill(0.0);
 
         let queued_params = std::mem::take(&mut self.pending_params);
-        let mut events = Vec::with_capacity(note_events.len() + queued_params.len());
+        let mut events = Vec::with_capacity(
+            note_events.len() + cc_events.len() + pitch_bends.len() + queued_params.len(),
+        );
         for (param_id, value) in queued_params {
             let cookie = self
                 .param_cookies
@@ -900,6 +918,35 @@ impl ClapInstance {
             }));
         }
         let max_offset = frames.saturating_sub(1);
+        for cc in cc_events {
+            let clamped_time = u32::try_from(cc.frame_offset.min(max_offset)).unwrap_or(u32::MAX);
+            events.push(QueuedEvent::Midi(clap_event_midi_t {
+                header: clap_event_header_t {
+                    size: size_of::<clap_event_midi_t>() as u32,
+                    time: clamped_time,
+                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                    type_: CLAP_EVENT_MIDI,
+                    flags: 0,
+                },
+                port_index: 0,
+                data: [0xB0, cc.cc.min(127), cc.value.min(127)],
+            }));
+        }
+        for pb in pitch_bends {
+            let clamped_time = u32::try_from(pb.frame_offset.min(max_offset)).unwrap_or(u32::MAX);
+            let val = pb.value.min(16383);
+            events.push(QueuedEvent::Midi(clap_event_midi_t {
+                header: clap_event_header_t {
+                    size: size_of::<clap_event_midi_t>() as u32,
+                    time: clamped_time,
+                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                    type_: CLAP_EVENT_MIDI,
+                    flags: 0,
+                },
+                port_index: 0,
+                data: [0xE0, (val & 0x7F) as u8, ((val >> 7) & 0x7F) as u8],
+            }));
+        }
         for ev in note_events {
             let clamped_time = u32::try_from(ev.frame_offset.min(max_offset)).unwrap_or(u32::MAX);
             let clamped_key = i16::from(ev.midi_note.min(127));
@@ -927,7 +974,7 @@ impl ClapInstance {
                 velocity: clamped_vel,
             }));
         }
-        events.sort_by_key(QueuedEvent::time);
+        events.sort_by_key(QueuedEvent::sort_key);
 
         let in_events = clap_input_events_t {
             ctx: (&events as *const Vec<QueuedEvent>) as *mut c_void,
@@ -1029,10 +1076,49 @@ impl PluginInstance for ClapInstance {
         }
         self.max_block_frames = max_f;
         self.activated = true;
+        if self.offline_render && !self.render_ext.is_null() {
+            let ext = unsafe { &*self.render_ext };
+            if let Some(set) = ext.set {
+                unsafe {
+                    let _ = set(self.plugin, CLAP_RENDER_OFFLINE);
+                }
+            }
+        }
         if let Some(start) = plugin.start_processing {
             self.processing = unsafe { start(self.plugin) };
         }
         Ok(())
+    }
+
+    fn set_offline_render(&mut self, offline: bool) {
+        self.offline_render = offline;
+        if self.render_ext.is_null() {
+            return;
+        }
+        let plugin = unsafe { &*self.plugin };
+        let was_processing = self.processing;
+        if was_processing {
+            if let Some(stop) = plugin.stop_processing {
+                unsafe { stop(self.plugin) };
+            }
+            self.processing = false;
+        }
+        let ext = unsafe { &*self.render_ext };
+        if let Some(set) = ext.set {
+            let mode = if offline {
+                CLAP_RENDER_OFFLINE
+            } else {
+                CLAP_RENDER_REALTIME
+            };
+            unsafe {
+                let _ = set(self.plugin, mode);
+            }
+        }
+        if was_processing {
+            if let Some(start) = plugin.start_processing {
+                self.processing = unsafe { start(self.plugin) };
+            }
+        }
     }
 
     fn reset(&mut self) {
@@ -1085,6 +1171,29 @@ impl PluginInstance for ClapInstance {
         channels: usize,
         out: &mut [f64],
     ) {
+        self.process_instrument_with_cc(ctx, events, &[], channels, out);
+    }
+
+    fn process_instrument_with_cc(
+        &mut self,
+        ctx: HostBlockContext,
+        events: &[HostNoteEvent],
+        cc_events: &[HostMidiCc],
+        channels: usize,
+        out: &mut [f64],
+    ) {
+        self.process_instrument_with_midi(ctx, events, cc_events, &[], channels, out);
+    }
+
+    fn process_instrument_with_midi(
+        &mut self,
+        ctx: HostBlockContext,
+        events: &[HostNoteEvent],
+        cc_events: &[HostMidiCc],
+        pitch_bends: &[super::HostMidiPitchBend],
+        channels: usize,
+        out: &mut [f64],
+    ) {
         if channels == 0 || ctx.frames == 0 {
             return;
         }
@@ -1100,6 +1209,8 @@ impl PluginInstance for ClapInstance {
         let max_offset = total_frames.saturating_sub(1);
         let mut offset = 0usize;
         let mut chunk_notes = Vec::new();
+        let mut chunk_ccs = Vec::new();
+        let mut chunk_pbs = Vec::new();
         while offset < total_frames {
             let chunk = (total_frames - offset).min(max_chunk);
             chunk_notes.clear();
@@ -1111,11 +1222,31 @@ impl PluginInstance for ClapInstance {
                     chunk_notes.push(shifted);
                 }
             }
+            chunk_ccs.clear();
+            for cc in cc_events {
+                let clamped = cc.frame_offset.min(max_offset);
+                if clamped >= offset && clamped < offset + chunk {
+                    let mut shifted = *cc;
+                    shifted.frame_offset = clamped - offset;
+                    chunk_ccs.push(shifted);
+                }
+            }
+            chunk_pbs.clear();
+            for pb in pitch_bends {
+                let clamped = pb.frame_offset.min(max_offset);
+                if clamped >= offset && clamped < offset + chunk {
+                    let mut shifted = *pb;
+                    shifted.frame_offset = clamped - offset;
+                    chunk_pbs.push(shifted);
+                }
+            }
             self.run_clap_process_chunk(
                 ctx.start_frame + offset as u64,
                 ctx.tempo_bpm,
                 chunk,
                 &chunk_notes,
+                &chunk_ccs,
+                &chunk_pbs,
                 false,
             );
             for i in 0..chunk {
@@ -1167,6 +1298,8 @@ impl PluginInstance for ClapInstance {
                 ctx.start_frame + offset as u64,
                 ctx.tempo_bpm,
                 chunk,
+                &[],
+                &[],
                 &[],
                 true,
             );

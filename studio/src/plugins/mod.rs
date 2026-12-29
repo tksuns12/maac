@@ -12,7 +12,7 @@ pub mod clap;
 pub mod clap_abi;
 pub mod freeze;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub mod native_window;
+pub(crate) mod native_window;
 pub mod rack_file;
 pub mod vst3;
 
@@ -119,10 +119,52 @@ impl PluginParamDescriptor {
     }
 }
 
-/// Unified runtime trait for a loaded AU or CLAP plugin instance.
+/// Sample-accurate MIDI Control Change event delivered to a hosted instrument.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostMidiCc {
+    pub frame_offset: usize,
+    pub cc: u8,
+    pub value: u8,
+}
+
+/// Sample-accurate 14-bit MIDI Pitch Bend event (`0..=16383`, center `8192`)
+/// delivered to a hosted instrument on MIDI channel 1 (index 0).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostMidiPitchBend {
+    pub frame_offset: usize,
+    pub value: u16,
+}
+
+impl HostMidiPitchBend {
+    /// Neutral center pitch bend value (`0` cents offset).
+    pub const CENTER: u16 = 8192;
+
+    /// Map a pitch offset in cents to a 14-bit MIDI pitch bend value for a
+    /// receiver whose bend range is `±range_semitones` (standard GM MIDI is
+    /// `2.0`; SFZ instruments with `bend_up=1200 / bend_down=-1200` use `12.0`).
+    pub fn from_cents(frame_offset: usize, cents: f64, range_semitones: f64) -> Self {
+        let range_cents = (range_semitones * 100.0).max(1.0);
+        let norm = if cents.is_finite() {
+            (cents / range_cents).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let raw = (f64::from(Self::CENTER) + norm * 8191.0).round() as i32;
+        Self {
+            frame_offset,
+            value: raw.clamp(0, 16383) as u16,
+        }
+    }
+}
+
+/// Unified runtime trait for a loaded AU, CLAP, or VST3 plugin instance.
 pub trait PluginInstance: Send {
     fn descriptor(&self) -> &PluginDescriptor;
     fn activate(&mut self, sample_rate: f64, max_block_frames: usize) -> Result<(), String>;
+    /// Notify the plugin whether it is rendering offline (faster than real time)
+    /// vs. live real-time playback, so disk-streaming samplers (e.g. `sfizz`)
+    /// load sample tails synchronously instead of dropping out mid-note.
+    fn set_offline_render(&mut self, _offline: bool) {}
     fn reset(&mut self);
     fn params(&self) -> &[PluginParamDescriptor];
     fn get_param(&self, param_id: u32) -> Option<f32>;
@@ -134,6 +176,33 @@ pub trait PluginInstance: Send {
         channels: usize,
         out: &mut [f64],
     );
+    /// Render one instrument block with both Note and MIDI CC events (e.g.
+    /// CC1 Modulation/Dynamics, CC11 Expression, CC32 UACC). Defaults to
+    /// `process_instrument` for mock or CC-less backends.
+    fn process_instrument_with_cc(
+        &mut self,
+        ctx: HostBlockContext,
+        events: &[HostNoteEvent],
+        _cc_events: &[HostMidiCc],
+        channels: usize,
+        out: &mut [f64],
+    ) {
+        self.process_instrument(ctx, events, channels, out);
+    }
+    /// Render one instrument block with Note, MIDI CC, and 14-bit Pitch Bend
+    /// events (for bends, slides, and vibrato). Defaults to
+    /// `process_instrument_with_cc` for mock or pitch-bend-less backends.
+    fn process_instrument_with_midi(
+        &mut self,
+        ctx: HostBlockContext,
+        events: &[HostNoteEvent],
+        cc_events: &[HostMidiCc],
+        _pitch_bends: &[HostMidiPitchBend],
+        channels: usize,
+        out: &mut [f64],
+    ) {
+        self.process_instrument_with_cc(ctx, events, cc_events, channels, out);
+    }
     fn process_effect(&mut self, ctx: HostBlockContext, channels: usize, io: &mut [f64]);
     fn save_state(&self) -> Result<Vec<u8>, String>;
     fn load_state(&mut self, bytes: &[u8]) -> Result<(), String>;
@@ -194,15 +263,19 @@ struct HostedSlot {
     instance: Box<dyn PluginInstance>,
 }
 
-/// Scan all installed plugins (macOS AUv2 + CLAP + VST3) sorted cleanly by kind & name.
-pub fn scan_installed_plugins() -> Vec<PluginDescriptor> {
+/// Scan installed plugins for the specified subset of formats, sorted cleanly by kind & name.
+pub fn scan_installed_plugins_for(formats: &[PluginFormat]) -> Vec<PluginDescriptor> {
     let mut all = Vec::new();
     #[cfg(target_os = "macos")]
-    {
+    if formats.contains(&PluginFormat::Au) {
         all.extend(au::scan_audio_units());
     }
-    all.extend(clap::scan_clap_plugins());
-    all.extend(vst3::scan_vst3_plugins());
+    if formats.contains(&PluginFormat::Clap) {
+        all.extend(clap::scan_clap_plugins());
+    }
+    if formats.contains(&PluginFormat::Vst3) {
+        all.extend(vst3::scan_vst3_plugins());
+    }
     all.sort_by(|a, b| {
         (
             a.kind == PluginKind::Effect,
@@ -216,6 +289,11 @@ pub fn scan_installed_plugins() -> Vec<PluginDescriptor> {
             ))
     });
     all
+}
+
+/// Scan all installed plugins (macOS AUv2 + CLAP + VST3) sorted cleanly by kind & name.
+pub fn scan_installed_plugins() -> Vec<PluginDescriptor> {
+    scan_installed_plugins_for(&[PluginFormat::Au, PluginFormat::Clap, PluginFormat::Vst3])
 }
 
 /// Instantiate a discovered plugin descriptor and activate it for audio rendering.
@@ -236,6 +314,128 @@ pub fn instantiate_plugin(
     };
     instance.activate(sample_rate, max_block_frames)?;
     Ok(instance)
+}
+
+/// Pump silent audio blocks and platform runloops for `warmup_ms` so plugins
+/// that load sample libraries asynchronously (e.g. Spitfire BBCSO Discover,
+/// sfizz) complete preload before frame 0, then reset state cleanly.
+pub fn warmup_plugin(instance: &mut dyn PluginInstance, warmup_ms: u64, sample_rate: f64) {
+    if warmup_ms == 0 {
+        return;
+    }
+    let sr = sample_rate.max(8_000.0);
+    let block = 512usize;
+    let mut scratch = vec![0.0_f64; block * 2];
+    let is_inst = instance.descriptor().kind == PluginKind::Instrument;
+    let start = std::time::Instant::now();
+    let deadline = start + std::time::Duration::from_millis(warmup_ms);
+    // Some JUCE/Spitfire sample libraries (e.g. BBCSO Discover) defer loading
+    // their default factory preset until state is queried once worker threads
+    // have initialized (~350ms). Perform one read-only `save_state()` probe
+    // early in warmup so the remaining window finishes sample preloading.
+    let lazy_init_after = std::time::Duration::from_millis((warmup_ms / 3).clamp(150, 450));
+    let mut probed_lazy_init = false;
+    let mut cursor = 0u64;
+    while std::time::Instant::now() < deadline {
+        #[cfg(target_os = "macos")]
+        au::pump_cf_runloop_once(0.02);
+        let _ = instance.poll_main_thread();
+        scratch.fill(0.0);
+        let ctx = HostBlockContext {
+            start_frame: cursor,
+            frames: block,
+            sample_rate_hz: sr,
+            tempo_bpm: 120.0,
+        };
+        if is_inst {
+            instance.process_instrument(ctx, &[], 2, &mut scratch);
+        } else {
+            instance.process_effect(ctx, 2, &mut scratch);
+        }
+        cursor = cursor.saturating_add(block as u64);
+        if !probed_lazy_init && start.elapsed() >= lazy_init_after {
+            let _ = instance.save_state();
+            probed_lazy_init = true;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(15)));
+        }
+    }
+    instance.reset();
+}
+
+/// Resolve and apply human-readable `named_params` onto `instance`, returning
+/// warnings for any parameter name that did not match.
+pub fn apply_named_params(
+    instance: &mut dyn PluginInstance,
+    named_params: &BTreeMap<String, f32>,
+) -> Vec<String> {
+    if named_params.is_empty() {
+        return Vec::new();
+    }
+    let catalog: Vec<(u32, String, f32, f32)> = instance
+        .params()
+        .iter()
+        .map(|p| (p.id, p.name.clone(), p.min, p.max))
+        .collect();
+    let mut warnings = Vec::new();
+    for (needle, &value) in named_params {
+        if !value.is_finite() {
+            warnings.push(format!("ignored nonfinite param `{needle}`"));
+            continue;
+        }
+        let lower = needle.trim().to_ascii_lowercase();
+        let exact = catalog
+            .iter()
+            .find(|(_, name, _, _)| name.trim().eq_ignore_ascii_case(&lower));
+        let chosen = exact.or_else(|| {
+            catalog
+                .iter()
+                .find(|(_, name, _, _)| name.to_ascii_lowercase().contains(&lower))
+        });
+        if let Some(&(id, _, min, max)) = chosen {
+            instance.set_param(id, value.clamp(min, max));
+        } else {
+            warnings.push(format!(
+                "parameter `{needle}` not found on {}",
+                instance.descriptor().name
+            ));
+        }
+    }
+    warnings
+}
+
+/// Resolve raw plugin state bytes for a `RackSlotRecord` from `state_file`
+/// (preferred when set) or `state_b64`, automatically unwrapping Steinberg
+/// `.vstpreset` containers for VST3 slots.
+pub fn resolve_slot_state_bytes(
+    rec: &rack_file::RackSlotRecord,
+    base_dir: Option<&std::path::Path>,
+) -> Result<Option<Vec<u8>>, String> {
+    let raw = if let Some(rel_or_abs) = &rec.state_file {
+        let path = if rel_or_abs.is_absolute() {
+            rel_or_abs.clone()
+        } else if let Some(dir) = base_dir {
+            dir.join(rel_or_abs)
+        } else {
+            rel_or_abs.clone()
+        };
+        let bytes = std::fs::read(&path)
+            .map_err(|err| format!("failed to read state_file {}: {err}", path.display()))?;
+        Some(bytes)
+    } else if let Some(b64) = &rec.state_b64 {
+        Some(rack_file::base64_decode(b64)?)
+    } else {
+        None
+    };
+    Ok(raw.map(|bytes| {
+        if rec.format == PluginFormat::Vst3 {
+            rack_file::extract_vst3_component_state(&bytes).unwrap_or(bytes)
+        } else {
+            bytes
+        }
+    }))
 }
 
 /// Thread-safe plugin rack attached to `Playback` via `maac::dsp::HostProcessor`.
@@ -332,6 +532,13 @@ impl HostRack {
     pub fn clear(&mut self) {
         self.close_all_native_uis();
         self.slots.clear();
+    }
+
+    /// Notify every loaded plugin slot whether rendering is offline (non-realtime).
+    pub fn set_offline_render(&mut self, offline: bool) {
+        for slot in &mut self.slots {
+            slot.instance.set_offline_render(offline);
+        }
     }
 
     pub fn toggle_native_ui(&mut self, slot_id: u64) -> Result<bool, String> {
@@ -494,8 +701,8 @@ impl HostRack {
         self.slots.is_empty()
     }
 
-    #[cfg(test)]
-    pub(crate) fn push_test_instance(
+    #[doc(hidden)]
+    pub fn push_test_instance(
         &mut self,
         target: SlotTarget,
         instance: Box<dyn PluginInstance>,
@@ -538,6 +745,7 @@ impl HostRack {
                     bypassed: slot.bypassed,
                     params,
                     state_b64,
+                    ..rack_file::RackSlotRecord::default_extras()
                 }
             })
             .collect();
@@ -568,14 +776,13 @@ impl HostRack {
                 Ok(slot_id) => {
                     if let Some(slot) = self.slots.iter_mut().find(|s| s.slot_id == slot_id) {
                         slot.bypassed = rec.bypassed;
-                        if let Some(b64) = &rec.state_b64 {
-                            if let Ok(bytes) = rack_file::base64_decode(b64) {
-                                let _ = slot.instance.load_state(&bytes);
-                            }
+                        if let Ok(Some(bytes)) = resolve_slot_state_bytes(rec, None) {
+                            let _ = slot.instance.load_state(&bytes);
                         }
                         for (&pid, &val) in &rec.params {
                             slot.instance.set_param(pid, val);
                         }
+                        warnings.extend(apply_named_params(&mut *slot.instance, &rec.named_params));
                     }
                 }
                 Err(err) => warnings.push(format!("Failed to load {}: {err}", rec.plugin_name)),
