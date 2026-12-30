@@ -2711,7 +2711,7 @@ fn build_sf2_inline_bundle(
         };
         kept_zones.push(ImportedZone {
             sample_index: new_idx,
-            ..*z
+            ..z.clone()
         });
     }
 
