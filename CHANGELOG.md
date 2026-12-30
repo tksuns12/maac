@@ -5,6 +5,71 @@ promise of compatibility beyond the documented interfaces.
 
 ## [Unreleased]
 
+## [0.16.0] — 2026-12-30
+
+Major sampler and convolution engine release implementing all three phases of
+[`docs/design/sampler-convolution-proposal.md`](docs/design/sampler-convolution-proposal.md)
+with zero new external Cargo dependencies. Existing compositions that omit the
+new opt-in sampler and convolution fields remain backward-compatible on their
+original plan versions (V1–V7) with bit-identical renders.
+
+### Added
+
+- **Single-atlas PCM sampler & high-quality resampling (`synth.sample/1`, Phase 1):**
+  - Added document-private `asset { kind = audio; ... }` declarations inside
+    reusable `library` modules with path deduplication, plus `slice = [start frame,
+    end frame]` and `loop_crossfade = <N>frame` on `sample` declarations so
+    multi-sampled instruments pack into a single shared PCM bank (`--disk-media`
+    compatible, up to 2,048 samples/zones and 16 simultaneous active layers).
+  - Added deterministic `binary64` resampling kernels `config.interpolation =
+    linear | cubic | sinc8` (4-point Catmull-Rom and 8-tap 5-band Hann-windowed
+    sinc) and note-on `params.offset` (`0s..=3600s`, modulatable) on
+    `synth.sample/1`.
+  - Updated SF2 and SFZ importers (`src/sampler_import/`) to emit single-atlas
+    PCM banks with `slice` references instead of per-zone files.
+- **Sampler round-robin, release triggers & connected-note crossfade (`synth.sample/1`, Phase 2):**
+  - Added deterministic per-instance round-robin zone tags (`rr_group`,
+    `rr_index`, `rr_count` `2..=32`) advancing sequentially in canonical event
+    order.
+  - Added `config.trigger = attack | release` firing release-sample layers at
+    note-off with `release_velocity` and note-off `offset` capture.
+  - Added `config.on_join = pitch | crossfade` with `config.join_fade`
+    (`1ms..=500ms`, default `30ms`) for click-free connected-note transitions,
+    plus SFZ round-robin (`seq_length`/`seq_position`) and release-trigger
+    (`trigger=release`) import.
+- **Zero-latency partitioned convolution IR (`src/convolve.rs`, `synth.convolve/1`, `PlanV8` / `fx.convolve/1`, Phase 3):**
+  - Added a pure-Rust deterministic `binary64` non-uniform partitioned
+    convolution (NUPC) engine (`128`-frame direct FIR head + 4 overlap-save
+    Real-FFT stages up to 480,000 frames / 10 s, strict 0-sample latency,
+    `< 1e-12` max error vs direct FIR, ~978 ns/frame / 21.3× realtime on one
+    core in `--release` for a 4 s true-stereo IR).
+  - Added Copy-on-Write `Arc` frequency-domain delay line (FDL) slots and
+    content-addressed `PreparedIr` caching in `CompiledResources`, keeping
+    4 s true-stereo checkpoint clones under 510 KiB (`< 1 MiB`) with zero
+    re-FFT work across score edits.
+  - Added `impulse` declarations (48 kHz WAV or local audio `asset` + `slice`,
+    up to 8,192 frames, max 64) and `synth.convolve/1` (`shared` and `effect`
+    graphs only, with Cranelift JIT helper support).
+  - Added performance-plan version 8 (`PlanV8`) and top-level `fx.convolve/1`
+    under `maac.production/1` supporting mono, mono-broadcast, stereo, and
+    4-path true-stereo pairs (`ir_left`/`ir_right` + optional slices),
+    `predelay` (`0ms..=250ms`), sample-rate `mix` (`0..=1`) and `gain`
+    (`-48dB..=+24dB`), and `--disk-media` storage.
+  - Added `PlanLimits` bounds `max_synth_convolve_frames` (`8,192`),
+    `max_fx_convolve_frames` (`480,000`), and `max_convolution_ir_cells`
+    (`4,194,304`).
+  - Added non-fatal `convolve_tail_clipped` warnings in `maac analyze` when a
+    connected `fx.convolve/1` node's IR plus predelay exceeds `project.tail`.
+
+### Changed
+
+- **Processor catalog & plan version ceiling:**
+  - Registered `synth.convolve/1` as the 28th `synth.*/1` processor in
+    `src/processor.rs`, `tests/fixtures/processor_facts.txt`,
+    `tests/processor_wire.rs`, and `tests/processor_song.rs`.
+  - Boxed `PlanLimits` inside `studio/src/preview.rs`'s `WorkerMsg::SetProject`
+    to keep enum size compact after adding convolution resource limits.
+
 ## [0.15.0] — 2026-12-29
 
 Feature and performance release introducing a content-addressed per-node stem
