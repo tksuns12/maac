@@ -225,21 +225,21 @@ pub fn calibrate_bundle(
 
     // Preserve all supporting top-level declarations (imports, non-descriptor assets,
     // samples, wavetables, curves, tunings, effects, instruments) verbatim by byte span.
-    let mut kept_decls: Vec<&Object> =
-        doc.objects
-            .values()
-            .filter(|obj| match obj.kind.as_str() {
-                "import" | "sample" | "wavetable" | "curve" | "tuning" | "effect"
-                | "instrument" => true,
-                "asset" => {
-                    obj.field("kind").and_then(|f| match &f.value.kind {
-                        ValueKind::Symbol(sym) => Some(sym.as_str()),
-                        _ => None,
-                    }) != Some("descriptor")
-                }
-                _ => false,
-            })
-            .collect();
+    let mut kept_decls: Vec<&Object> = doc
+        .objects
+        .values()
+        .filter(|obj| match obj.kind.as_str() {
+            "import" | "sample" | "impulse" | "wavetable" | "curve" | "tuning" | "effect"
+            | "instrument" => true,
+            "asset" => {
+                obj.field("kind").and_then(|f| match &f.value.kind {
+                    ValueKind::Symbol(sym) => Some(sym.as_str()),
+                    _ => None,
+                }) != Some("descriptor")
+            }
+            _ => false,
+        })
+        .collect();
     kept_decls.sort_by_key(|obj| obj.span.start);
     let mut decls_src = String::new();
     for obj in kept_decls {

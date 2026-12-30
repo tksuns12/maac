@@ -502,8 +502,8 @@ fn scan_fallback_dependencies(canonical_entry: &Path, root: &Path) -> FallbackSc
                         queue.push_back((target, depth + 1));
                     }
                 }
-                "sample" if object.field("asset").is_some() => {}
-                "wavetable" | "sample" => {
+                "sample" | "impulse" if object.field("asset").is_some() => {}
+                "wavetable" | "sample" | "impulse" => {
                     if asset_count >= MAX_BUNDLE_ASSETS {
                         continue;
                     }
@@ -531,8 +531,12 @@ fn scan_fallback_dependencies(canonical_entry: &Path, root: &Path) -> FallbackSc
                     else {
                         continue;
                     };
-                    let Ok(target) = bundle::normalize_file_reference("package.maac", raw_path)
-                    else {
+                    let base = if document.objects.values().any(|o| o.kind == "library") {
+                        logical_path.as_str()
+                    } else {
+                        "package.maac"
+                    };
+                    let Ok(target) = bundle::normalize_file_reference(base, raw_path) else {
                         continue;
                     };
                     if let Some(target_disk) =

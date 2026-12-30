@@ -342,7 +342,7 @@ mod tests {
             "\"amount\":\"-2/1\",\"amount\":\"1/1\"",
         );
         assert!(crate::PlanArtifact::from_json(bytes.as_bytes()).is_err());
-        for version in [0, 1, 2, 3, 4, 5, 6, 8] {
+        for version in [0, 1, 2, 3, 4, 5, 6, 9] {
             let mut v = fixture();
             v["version"] = json!(version);
             assert!(load(&v).is_err());
@@ -490,11 +490,12 @@ mod tests {
         let mut plan = PlanV7::decode_wire(&serde_json::to_vec(&fixture()).unwrap()).unwrap();
         plan.modulations.clear();
         plan.nodes.retain(|node| node.id == "sound");
-        for version in 4..=7 {
-            let artifact = crate::PlanArtifact::lowered(plan.clone(), version).unwrap();
+        let plan_v8 = crate::plan_v8::PlanV8::from(plan);
+        for version in 4..=8 {
+            let artifact = crate::PlanArtifact::lowered(plan_v8.clone(), version).unwrap();
             assert_eq!(artifact.version(), version);
         }
-        let error = crate::PlanArtifact::lowered(plan, 3).unwrap_err();
+        let error = crate::PlanArtifact::lowered(plan_v8, 3).unwrap_err();
         assert_eq!(error.code, "E_VERSION");
     }
 }

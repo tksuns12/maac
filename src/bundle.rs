@@ -699,13 +699,14 @@ fn discover(source_path: &str, document: &Document) -> Result<DocumentReferences
     let mut imports = Vec::new();
     let mut assets = Vec::new();
     let mut schemas = Vec::new();
+    let is_library = document.objects.values().any(|o| o.kind == "library");
     for object in document.objects.values() {
         match object.kind.as_str() {
             "import" => imports.push(exact_import_reference(source_path, object)?),
-            // A sample that plays a composition audio asset pins no file of
-            // its own; the asset declaration pins it.
-            "sample" if object.field("asset").is_some() => {}
-            "wavetable" | "sample" => {
+            // A sample or impulse that plays a composition or library audio
+            // asset pins no file of its own; the asset declaration pins it.
+            "sample" | "impulse" if object.field("asset").is_some() => {}
+            "wavetable" | "sample" | "impulse" => {
                 assets.push(asset_reference(source_path, object)?);
             }
             "asset"
@@ -727,7 +728,11 @@ fn discover(source_path: &str, document: &Document) -> Result<DocumentReferences
                     return Err(diagnostics);
                 }
                 let mut reference = asset_reference(source_path, object)?;
-                reference.base = ReferenceBase::PackageRoot;
+                // Composition assets resolve from the package root; private
+                // library assets resolve relative to their declaring library.
+                if !is_library {
+                    reference.base = ReferenceBase::PackageRoot;
+                }
                 assets.push(reference);
             }
             _ => {}

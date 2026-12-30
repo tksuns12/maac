@@ -2298,6 +2298,7 @@ fn execute_impl(
                                 | "preset"
                                 | "wavetable"
                                 | "sample"
+                                | "impulse"
                                 | "pattern"
                                 | "curve"
                                 | "tuning"

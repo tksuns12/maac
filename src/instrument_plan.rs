@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::bundle::{DependencyIdentity, SourceIdentity, MAX_BUNDLE_SOURCES};
+use crate::convolve::{
+    ImpulseResponse, ImpulseSource, MAX_LIBRARY_IMPULSES, MAX_SYNTH_CONVOLVE_FRAMES,
+};
 use crate::graph::{
     GraphProcessor, InstrumentProgram, MAX_EMBEDDED_SAMPLES, MAX_GRAPH_PROGRAMS,
     MAX_TOTAL_GRAPH_EDGES, MAX_TOTAL_GRAPH_NODES,
@@ -27,6 +30,12 @@ pub struct InstrumentResources {
     pub samples: Vec<InstrumentSample>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sample_sources: Vec<SampleSource>,
+    /// Embedded or asset-backed `impulse` declarations for `synth.convolve/1`.
+    /// Absent in plans without impulses, so earlier resource payloads are byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impulses: Vec<ImpulseResponse>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impulse_sources: Vec<ImpulseSource>,
     /// Kit instruments, whose pieces are programs above. Absent in plans
     /// without kits, so earlier resource payloads are byte-identical.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -48,6 +57,7 @@ impl InstrumentResources {
             || self.source_files.len() > MAX_BUNDLE_SOURCES
             || self.wavetables.len() > crate::library::MAX_LIBRARY_WAVETABLES
             || self.samples.len() > crate::sample_instrument::MAX_LIBRARY_SAMPLE_DECLARATIONS
+            || self.impulses.len() > MAX_LIBRARY_IMPULSES
             || self
                 .programs
                 .len()
@@ -55,6 +65,8 @@ impl InstrumentResources {
                 .saturating_add(self.wavetable_sources.len())
                 .saturating_add(self.samples.len())
                 .saturating_add(self.sample_sources.len())
+                .saturating_add(self.impulses.len())
+                .saturating_add(self.impulse_sources.len())
                 .saturating_add(self.source_files.len())
                 .saturating_add(self.dependencies.len())
                 .saturating_add(self.libraries.len())
@@ -83,12 +95,13 @@ impl InstrumentResources {
                 .saturating_add(graph_edges(&program.voice))
                 .saturating_add(program.shared.as_ref().map_or(0, graph_edges))
         });
-        // Wavetables and pitched samples share one embedded-sample budget.
+        // Wavetables, pitched samples, and embedded WAV impulses share one budget.
         let raw_samples = self
             .wavetables
             .iter()
             .map(|table| table.samples.len())
             .chain(self.samples.iter().map(|sample| sample.samples.len()))
+            .chain(self.impulses.iter().map(|ir| ir.samples.len()))
             .fold(0usize, usize::saturating_add);
         if total_nodes > MAX_TOTAL_GRAPH_NODES
             || total_edges > MAX_TOTAL_GRAPH_EDGES
@@ -341,21 +354,103 @@ impl InstrumentResources {
                 "every embedded sample requires exactly one provenance record",
             ));
         }
+        let mut impulse_ids = BTreeSet::new();
+        for (index, impulse) in self.impulses.iter().enumerate() {
+            let path = format!("instruments.impulses[{index}]");
+            validate_identifier(&impulse.id, format!("{path}.id"))?;
+            if !impulse_ids.insert(impulse.id.as_str()) {
+                return Err(error(
+                    "E_DUPLICATE_ID",
+                    format!("{path}.id"),
+                    "duplicate impulse ID",
+                ));
+            }
+            impulse
+                .validate(MAX_SYNTH_CONVOLVE_FRAMES)
+                .map_err(|error| contextualize(error, &path))?;
+        }
+        let mut sourced_impulses = BTreeSet::new();
+        for (index, source) in self.impulse_sources.iter().enumerate() {
+            let path = format!("instruments.impulse_sources[{index}]");
+            validate_identifier(&source.impulse, format!("{path}.impulse"))?;
+            if !impulse_ids.contains(source.impulse.as_str())
+                || !sourced_impulses.insert(source.impulse.as_str())
+            {
+                return Err(error(
+                    "E_REFERENCE",
+                    format!("{path}.impulse"),
+                    "impulse provenance must name each embedded impulse exactly once",
+                ));
+            }
+            validate_path(&source.file, format!("{path}.file"))?;
+            if !source_by_path.contains_key(source.file.as_str()) {
+                return Err(error(
+                    "E_REFERENCE",
+                    format!("{path}.file"),
+                    "impulse declaring file has no source identity",
+                ));
+            }
+            validate_identifier(&source.object, format!("{path}.object"))?;
+            validate_path(&source.path, format!("{path}.path"))?;
+            validate_hash(&source.hash, format!("{path}.hash"))?;
+        }
+        if sourced_impulses.len() != impulse_ids.len() {
+            return Err(error(
+                "E_REFERENCE",
+                "instruments.impulse_sources",
+                "every embedded impulse requires exactly one provenance record",
+            ));
+        }
+        let validate_convolve_node =
+            |channels: u8, ir: &str, node_path: &str| -> Result<(), PlanError> {
+                let Some(impulse) = self.impulses.iter().find(|imp| imp.id == ir) else {
+                    return Err(error(
+                        "E_REFERENCE",
+                        format!("{node_path}.ir"),
+                        "graph refers to a missing impulse response",
+                    ));
+                };
+                if impulse.channels != 1 && impulse.channels != channels {
+                    return Err(error(
+                        "E_PORT_TYPE",
+                        format!("{node_path}.ir"),
+                        format!(
+                            "impulse has {} channels but synth.convolve/1 has {channels}",
+                            impulse.channels
+                        ),
+                    ));
+                }
+                if impulse.frames() > MAX_SYNTH_CONVOLVE_FRAMES {
+                    return Err(error(
+                        "E_RESOURCE_LIMIT",
+                        format!("{node_path}.ir"),
+                        format!(
+                            "impulse has {} frames, exceeding {MAX_SYNTH_CONVOLVE_FRAMES}",
+                            impulse.frames()
+                        ),
+                    ));
+                }
+                Ok(())
+            };
         for (program_index, program) in self.programs.iter().enumerate() {
             for (stage, graph) in std::iter::once(("voice", &program.voice))
                 .chain(program.shared.as_ref().map(|graph| ("shared", graph)))
             {
                 for (node_index, node) in graph.nodes.iter().enumerate() {
                     if let GraphProcessor::Sample {
-                        channels, zones, ..
+                        channels,
+                        zones,
+                        trigger,
+                        ..
                     } = &node.processor
                     {
+                        let node_path = format!(
+                            "instruments.programs[{program_index}].{stage}.nodes[{node_index}].processor"
+                        );
                         crate::sample_instrument::validate_zones(
                             zones,
                             *channels,
-                            &format!(
-                                "instruments.programs[{program_index}].{stage}.nodes[{node_index}].processor"
-                            ),
+                            &node_path,
                             |id| {
                                 self.samples
                                     .iter()
@@ -363,6 +458,22 @@ impl InstrumentResources {
                                     .map(|sample| sample.channels)
                             },
                         )?;
+                        if *trigger == crate::sample_instrument::SampleTrigger::Release {
+                            for (zone_index, zone) in zones.iter().enumerate() {
+                                if self
+                                    .samples
+                                    .iter()
+                                    .find(|sample| sample.id == zone.sample)
+                                    .is_some_and(|sample| sample.loop_frames.is_some())
+                                {
+                                    return Err(error(
+                                        "E_RANGE",
+                                        format!("{node_path}.zones[{zone_index}].sample"),
+                                        "release-trigger sample zones cannot use looped samples",
+                                    ));
+                                }
+                            }
+                        }
                     }
                     if let GraphProcessor::Wavetable { table } = &node.processor {
                         if !table_ids.contains(table.as_str()) {
@@ -375,6 +486,22 @@ impl InstrumentResources {
                             ));
                         }
                     }
+                    if let GraphProcessor::Convolve { channels, ir } = &node.processor {
+                        let node_path = format!(
+                            "instruments.programs[{program_index}].{stage}.nodes[{node_index}].processor"
+                        );
+                        validate_convolve_node(*channels, ir, &node_path)?;
+                    }
+                }
+            }
+        }
+        for (effect_index, effect) in self.effects.iter().enumerate() {
+            for (node_index, node) in effect.graph.nodes.iter().enumerate() {
+                if let GraphProcessor::Convolve { channels, ir } = &node.processor {
+                    let node_path = format!(
+                        "instruments.effects[{effect_index}].graph.nodes[{node_index}].processor"
+                    );
+                    validate_convolve_node(*channels, ir, &node_path)?;
                 }
             }
         }

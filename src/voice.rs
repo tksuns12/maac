@@ -8,7 +8,11 @@ use crate::graph::{
 };
 use crate::plan::{GainExpression, PitchExpression, PressureExpression, TimbreExpression};
 use crate::processor::Declaration;
-use crate::sample_instrument::{SampleFadeShape, SamplePlayback, SampleZone};
+use crate::sample_instrument::{
+    matched_rr_groups, zone_gains_with_rr, SampleFadeShape, SampleInterpolation, SampleJoin,
+    SamplePlayback, SampleTrigger, SampleZone, DEFAULT_SAMPLE_JOIN_FADE_SECONDS,
+    MAX_ACTIVE_SAMPLE_LAYERS,
+};
 use crate::synth::{Adsr, DriveState, Oscillator, SvfCoefficients, SvfMode, Waveform};
 use crate::wavetable::TableBank;
 use num_traits::ToPrimitive;
@@ -48,6 +52,9 @@ pub struct InstrumentRuntime {
     rate: f64,
     controls: Vec<f64>,
     controls_generation: u64,
+    /// Deterministic per-(node, rr_group) round-robin counters, advanced
+    /// sequentially on the main thread during `note_on`/`note_join`/`note_off`.
+    rr_counters: BTreeMap<(usize, String), u32>,
     voices: Vec<VoiceState>,
     shared: Option<GraphState>,
     shared_reset: Option<GraphState>,
@@ -168,16 +175,23 @@ enum ProcessorCode {
     /// Channels, whether the length counts quarter notes, and the frames
     /// the line holds.
     Delay(usize, bool, usize),
+    /// Zero-latency NUPC convolution (shared / effect graphs only).
+    Convolve(Arc<crate::convolve::PreparedIr>),
 }
 
-/// A `synth.sample/1` node's channels, zones, bound sample data, and fade
-/// curve.
+/// A `synth.sample/1` node's channels, zones, bound sample data, fade curve,
+/// interpolation kernel, trigger mode, and connected-note crossfade settings.
 #[derive(Debug)]
 struct CompiledSampleNode {
     channels: usize,
     zones: Vec<SampleZone>,
     playbacks: Vec<Arc<SamplePlayback>>,
     fade_shape: SampleFadeShape,
+    interpolation: SampleInterpolation,
+    trigger: SampleTrigger,
+    on_join: SampleJoin,
+    join_fade_seconds: f64,
+    has_rr: bool,
 }
 
 /// One sounding zone of a sample voice with its fixed gain and position.
@@ -186,6 +200,16 @@ struct SampleLayer {
     zone: usize,
     gain: f64,
     position: f64,
+}
+
+/// Outgoing layers during an `on_join = crossfade` transition, frozen at the
+/// departing note's pitch so they fade out cleanly without pitch-jumping.
+#[derive(Clone, Debug)]
+struct SampleCrossfade {
+    layers: Vec<SampleLayer>,
+    pitch_hz: f64,
+    elapsed: u64,
+    total: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -278,11 +302,15 @@ enum ProcessorState {
     Wavetable {
         phase: f64,
     },
-    /// Layers are chosen at the voice's first rendered frame from the note
-    /// frequency and the note-on velocity captured here.
+    /// Layers are chosen at the voice's trigger event from frequency, velocity,
+    /// note-on offset, and deterministic round-robin slots captured here.
     Sample {
         velocity: f64,
+        offset: f64,
+        selected_rr: BTreeMap<String, u8>,
+        armed: bool,
         layers: Option<Vec<SampleLayer>>,
+        fading: Option<SampleCrossfade>,
     },
     Adsr(Adsr),
     Lfo(Oscillator),
@@ -298,6 +326,7 @@ enum ProcessorState {
     /// velocity after a join.
     Random(f64, Option<(f64, u64)>),
     Delay(Box<crate::delay::DelayLine>),
+    Convolve(Box<crate::convolve::PartitionedConvolver>),
     Stateless,
 }
 
@@ -325,11 +354,22 @@ impl CompiledInstrument {
         tables: &BTreeMap<String, Arc<TableBank>>,
         samples: &BTreeMap<String, Arc<SamplePlayback>>,
     ) -> Result<Self> {
-        let mut voice = compile_graph(&program.voice, GraphStage::Voice, tables, samples)?;
+        Self::compile_with_resources(program, tables, samples, &BTreeMap::new())
+    }
+
+    /// Compile a validated program against prebuilt tables, samples, and prepared impulses.
+    pub(crate) fn compile_with_resources(
+        program: &InstrumentProgram,
+        tables: &BTreeMap<String, Arc<TableBank>>,
+        samples: &BTreeMap<String, Arc<SamplePlayback>>,
+        impulses: &BTreeMap<(String, u8), Arc<crate::convolve::PreparedIr>>,
+    ) -> Result<Self> {
+        let mut voice =
+            compile_graph(&program.voice, GraphStage::Voice, tables, samples, impulses)?;
         let mut shared = program
             .shared
             .as_ref()
-            .map(|graph| compile_graph(graph, GraphStage::Shared, tables, samples))
+            .map(|graph| compile_graph(graph, GraphStage::Shared, tables, samples, impulses))
             .transpose()?;
 
         let (controls, control_indices) = compile_controls(
@@ -450,6 +490,7 @@ impl InstrumentRuntime {
             rate,
             controls: resolved,
             controls_generation: 1,
+            rr_counters: BTreeMap::new(),
             voices,
             shared_reset: shared.clone(),
             shared,
@@ -602,6 +643,37 @@ impl InstrumentRuntime {
         if let Some(line) = &line {
             voice.graph.play_line(line)?;
         }
+        // Advance deterministic round-robin counters for attack-triggered
+        // sample nodes before note-on capture so previews and rendered frames
+        // see the exact same RR slot.
+        let needs_attack_rr = self.program.voice.nodes.iter().any(|node| {
+            matches!(
+                &node.processor,
+                ProcessorCode::Sample(sample)
+                    if sample.trigger == SampleTrigger::Attack && sample.has_rr
+            )
+        });
+        if needs_attack_rr {
+            let (init_pitch_hz, _, _) = voice.expression_inputs(frame, self.rate)?;
+            for (node_index, compiled) in self.program.voice.nodes.iter().enumerate() {
+                if let ProcessorCode::Sample(sample) = &compiled.processor {
+                    if sample.trigger == SampleTrigger::Attack && sample.has_rr {
+                        let selected = advance_rr_into(
+                            &mut self.rr_counters,
+                            node_index,
+                            sample,
+                            init_pitch_hz,
+                            velocity,
+                        );
+                        if let ProcessorState::Sample { selected_rr, .. } =
+                            &mut voice.graph.nodes[node_index].state
+                        {
+                            *selected_rr = selected;
+                        }
+                    }
+                }
+            }
+        }
         if self.program.voice.has_note_on_modulations {
             let (pitch_hz, timbre, pressure) = voice.expression_inputs(frame, self.rate)?;
             voice.graph.capture_note_on(
@@ -700,6 +772,19 @@ impl InstrumentRuntime {
             )));
         }
         let mut voice = self.voices.remove(position);
+        let has_crossfade_sample = self.program.voice.nodes.iter().any(|node| {
+            matches!(
+                &node.processor,
+                ProcessorCode::Sample(sample)
+                    if sample.trigger == SampleTrigger::Attack
+                        && sample.on_join == SampleJoin::Crossfade
+            )
+        });
+        let old_pitch_hz = if has_crossfade_sample {
+            voice.expression_inputs(frame, self.rate)?.0
+        } else {
+            0.0
+        };
         let previous = voice.velocity_at(frame);
         voice.velocity_glide = Some((previous, frame));
         voice.velocity = velocity;
@@ -723,6 +808,124 @@ impl InstrumentRuntime {
         voice.gain_expression = gain_expression;
         voice.timbre_expression = timbre_expression;
         voice.pressure_expression = pressure_expression;
+        if has_crossfade_sample {
+            let target_pitch_hz = if let Some(expression) = &voice.pitch_expression {
+                let cents = expression.eval_at(voice.on_frame, frame).ok_or_else(|| {
+                    RenderError::Nonfinite("pitch expression cents cannot be represented".into())
+                })?;
+                let frequency = voice.pitch_hz * 2.0_f64.powf(cents / 1200.0);
+                if !frequency.is_finite() || frequency <= 0.0 || frequency >= self.rate / 2.0 {
+                    return Err(RenderError::RenderState(format!(
+                        "pitch expression at {} is outside (0, Nyquist)",
+                        voice.address
+                    )));
+                }
+                frequency
+            } else {
+                voice.pitch_hz
+            };
+            let (_, timbre, pressure) = voice.expression_inputs(frame, self.rate)?;
+            let join_preview = if self.program.voice.has_note_on_modulations {
+                Some(voice.graph.preview_required(
+                    &self.program.voice,
+                    &self.controls,
+                    frame,
+                    self.rate,
+                    target_pitch_hz,
+                    timbre,
+                    pressure,
+                    &self.program.voice.note_on_required,
+                    PreviewCapture::None,
+                )?)
+            } else {
+                None
+            };
+            for (node_index, compiled) in self.program.voice.nodes.iter().enumerate() {
+                let ProcessorCode::Sample(sample) = &compiled.processor else {
+                    continue;
+                };
+                if sample.trigger != SampleTrigger::Attack
+                    || sample.on_join != SampleJoin::Crossfade
+                {
+                    continue;
+                }
+                let mut event_params = parameter_scratch(compiled);
+                apply_controls(
+                    compiled,
+                    &self.controls,
+                    ParameterRate::NoteOn,
+                    &mut event_params[..compiled.base_params.len()],
+                );
+                if let Some(outputs) = &join_preview {
+                    apply_event_modulations(
+                        compiled,
+                        ParameterRate::NoteOn,
+                        outputs,
+                        [0.0; 2],
+                        &mut event_params,
+                    )?;
+                }
+                validate_event_parameter(
+                    compiled,
+                    slot::SAMPLE_OFFSET,
+                    event_params[slot::SAMPLE_OFFSET],
+                )?;
+                let join_offset = event_params[slot::SAMPLE_OFFSET];
+                let selected = if sample.has_rr {
+                    advance_rr_into(
+                        &mut self.rr_counters,
+                        node_index,
+                        sample,
+                        target_pitch_hz,
+                        velocity,
+                    )
+                } else {
+                    BTreeMap::new()
+                };
+                let new_layers = resolve_sample_layers(
+                    compiled,
+                    sample,
+                    target_pitch_hz,
+                    velocity,
+                    join_offset,
+                    &selected,
+                )?;
+                let fade_total = (sample.join_fade_seconds * self.rate).round().max(1.0) as u64;
+                if let ProcessorState::Sample {
+                    velocity: st_vel,
+                    offset: st_off,
+                    selected_rr,
+                    armed,
+                    layers,
+                    fading,
+                } = &mut voice.graph.nodes[node_index].state
+                {
+                    if let Some(mut outgoing) = layers.take() {
+                        if let Some(prev_xfade) = fading.take() {
+                            let scale = crossfade_in_gain(
+                                prev_xfade.elapsed,
+                                prev_xfade.total,
+                                sample.fade_shape,
+                            );
+                            for layer in &mut outgoing {
+                                layer.gain *= scale;
+                            }
+                        }
+                        *fading = Some(SampleCrossfade {
+                            layers: outgoing,
+                            pitch_hz: old_pitch_hz,
+                            elapsed: 0,
+                            total: fade_total,
+                        });
+                    }
+                    *st_vel = velocity;
+                    *st_off = join_offset;
+                    *selected_rr = selected;
+                    *armed = true;
+                    *layers = Some(new_layers);
+                }
+            }
+        }
         let insertion = match self
             .voices
             .binary_search_by(|existing| existing.address.as_bytes().cmp(voice.address.as_bytes()))
@@ -740,6 +943,20 @@ impl InstrumentRuntime {
     }
 
     pub fn note_off(&mut self, address: &str, frame: u64) -> Result<()> {
+        self.note_off_with_velocity(address, frame, 0.5)
+    }
+
+    pub fn note_off_with_velocity(
+        &mut self,
+        address: &str,
+        frame: u64,
+        release_velocity: f64,
+    ) -> Result<()> {
+        if !release_velocity.is_finite() || !(0.0..=1.0).contains(&release_velocity) {
+            return Err(RenderError::Nonfinite(
+                "note-off release velocity must be finite and within 0..=1".into(),
+            ));
+        }
         self.check_nothing_ahead(frame)?;
         let position = self
             .voices
@@ -749,12 +966,77 @@ impl InstrumentRuntime {
                     "note-off for {address} has no allocated instrument voice"
                 ))
             })?;
-        let voice = &mut self.voices[position];
-        if voice.released {
+        if self.voices[position].released {
             return Err(RenderError::RenderState(format!(
                 "note-off for {address} was delivered twice"
             )));
         }
+        let has_release_sample = self.program.voice.nodes.iter().any(|node| {
+            matches!(
+                &node.processor,
+                ProcessorCode::Sample(sample) if sample.trigger == SampleTrigger::Release
+            )
+        });
+        let release_inputs = if has_release_sample {
+            let (rel_pitch_hz, timbre, pressure) =
+                self.voices[position].expression_inputs(frame, self.rate)?;
+            let needs_offset_preview = self.program.voice.nodes.iter().any(|node| {
+                matches!(
+                    &node.processor,
+                    ProcessorCode::Sample(sample) if sample.trigger == SampleTrigger::Release
+                ) && node.has_note_on_modulations
+            });
+            let rel_preview = if needs_offset_preview {
+                Some(self.voices[position].graph.preview_required(
+                    &self.program.voice,
+                    &self.controls,
+                    frame,
+                    self.rate,
+                    rel_pitch_hz,
+                    timbre,
+                    pressure,
+                    &self.program.voice.note_on_required,
+                    PreviewCapture::None,
+                )?)
+            } else {
+                None
+            };
+            let mut offsets = Vec::new();
+            for (node_index, compiled) in self.program.voice.nodes.iter().enumerate() {
+                if !matches!(
+                    &compiled.processor,
+                    ProcessorCode::Sample(sample) if sample.trigger == SampleTrigger::Release
+                ) {
+                    continue;
+                }
+                let mut event_params = parameter_scratch(compiled);
+                apply_controls(
+                    compiled,
+                    &self.controls,
+                    ParameterRate::NoteOn,
+                    &mut event_params[..compiled.base_params.len()],
+                );
+                if let Some(outputs) = &rel_preview {
+                    apply_event_modulations(
+                        compiled,
+                        ParameterRate::NoteOn,
+                        outputs,
+                        [0.0; 2],
+                        &mut event_params,
+                    )?;
+                }
+                validate_event_parameter(
+                    compiled,
+                    slot::SAMPLE_OFFSET,
+                    event_params[slot::SAMPLE_OFFSET],
+                )?;
+                offsets.push((node_index, event_params[slot::SAMPLE_OFFSET]));
+            }
+            Some((rel_pitch_hz, offsets))
+        } else {
+            None
+        };
+        let voice = &mut self.voices[position];
         if self.program.voice.has_note_off_modulations {
             let (pitch_hz, timbre, pressure) = voice.expression_inputs(frame, self.rate)?;
             voice.graph.release_modulated(
@@ -772,6 +1054,41 @@ impl InstrumentRuntime {
                 .release(&self.program.voice, &self.controls, frame, self.rate)?;
         }
         voice.graph.lift_bows(frame);
+        if let Some((rel_pitch_hz, offsets)) = release_inputs {
+            for (node_index, rel_offset) in offsets {
+                if let ProcessorCode::Sample(sample) =
+                    &self.program.voice.nodes[node_index].processor
+                {
+                    let selected = if sample.has_rr {
+                        advance_rr_into(
+                            &mut self.rr_counters,
+                            node_index,
+                            sample,
+                            rel_pitch_hz,
+                            release_velocity,
+                        )
+                    } else {
+                        BTreeMap::new()
+                    };
+                    if let ProcessorState::Sample {
+                        velocity,
+                        offset,
+                        selected_rr,
+                        armed,
+                        layers,
+                        fading,
+                    } = &mut voice.graph.nodes[node_index].state
+                    {
+                        *velocity = release_velocity;
+                        *offset = rel_offset;
+                        *selected_rr = selected;
+                        *armed = true;
+                        *layers = None;
+                        *fading = None;
+                    }
+                }
+            }
+        }
         voice.released = true;
         Ok(())
     }
@@ -1234,6 +1551,7 @@ impl InstrumentRuntime {
 
         self.controls = resolved;
         self.controls_generation += 1;
+        self.rr_counters.clear();
         self.voices.clear();
         self.output = [0.0; 2];
         self.shared = shared;
@@ -1243,6 +1561,7 @@ impl InstrumentRuntime {
     }
 
     pub(crate) fn reset_state(&mut self) {
+        self.rr_counters.clear();
         self.voices.clear();
         self.output = [0.0; 2];
         self.shared.clone_from(&self.shared_reset);
@@ -1267,12 +1586,22 @@ pub struct CompiledEffect {
 
 impl CompiledEffect {
     /// Compile a program already covered by the enclosing plan validation.
+    #[allow(dead_code)]
     pub(crate) fn compile_validated(program: &EffectProgram) -> Result<Self> {
+        Self::compile_with_impulses(program, &BTreeMap::new())
+    }
+
+    /// Compile a validated effect program with prepared impulse responses.
+    pub(crate) fn compile_with_impulses(
+        program: &EffectProgram,
+        impulses: &BTreeMap<(String, u8), Arc<crate::convolve::PreparedIr>>,
+    ) -> Result<Self> {
         let mut graph = compile_graph(
             &program.graph,
             GraphStage::Shared,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            impulses,
         )?;
         let (controls, control_indices) = compile_controls(
             "effect",
@@ -1632,9 +1961,13 @@ impl GraphState {
                 ProcessorCode::Wavetable(_) => ProcessorState::Wavetable {
                     phase: params[slot::WAVETABLE_PHASE],
                 },
-                ProcessorCode::Sample(_) => ProcessorState::Sample {
+                ProcessorCode::Sample(sample) => ProcessorState::Sample {
                     velocity,
+                    offset: params[slot::SAMPLE_OFFSET],
+                    selected_rr: BTreeMap::new(),
+                    armed: sample.trigger == SampleTrigger::Attack,
                     layers: None,
+                    fading: None,
                 },
                 ProcessorCode::Adsr(_) => ProcessorState::Adsr(Adsr::new_curved(
                     on_frame.unwrap_or(0),
@@ -1654,6 +1987,18 @@ impl GraphState {
                 ProcessorCode::Velocity => ProcessorState::Velocity(velocity, None),
                 ProcessorCode::Delay(_, _, frames) => {
                     ProcessorState::Delay(Box::new(crate::delay::DelayLine::new(*frames)))
+                }
+                ProcessorCode::Convolve(ir) => {
+                    if note.is_some() {
+                        return Err(RenderError::RenderState(format!(
+                            "convolve node {} is not allowed in a voice graph",
+                            node.id
+                        )));
+                    }
+                    ProcessorState::Convolve(Box::new(
+                        crate::convolve::PartitionedConvolver::new(Arc::clone(ir), 0)
+                            .map_err(RenderError::Plan)?,
+                    ))
                 }
                 ProcessorCode::Gain(_)
                 | ProcessorCode::Key
@@ -1972,6 +2317,14 @@ impl GraphState {
                             event_params[slot::WAVETABLE_PHASE],
                         )?;
                         *phase = canonical_event_phase(event_params[slot::WAVETABLE_PHASE]);
+                    }
+                    (ProcessorCode::Sample(_), ProcessorState::Sample { offset, .. }) => {
+                        validate_event_parameter(
+                            compiled,
+                            slot::SAMPLE_OFFSET,
+                            event_params[slot::SAMPLE_OFFSET],
+                        )?;
+                        *offset = event_params[slot::SAMPLE_OFFSET];
                     }
                     (ProcessorCode::Lfo, ProcessorState::Lfo(oscillator)) => {
                         validate_event_parameter(
@@ -2483,6 +2836,113 @@ fn sum_scratch_inputs(
     Ok(sum)
 }
 
+fn advance_rr_into(
+    rr_counters: &mut BTreeMap<(usize, String), u32>,
+    node_index: usize,
+    node: &CompiledSampleNode,
+    pitch_hz: f64,
+    velocity: f64,
+) -> BTreeMap<String, u8> {
+    let matched = matched_rr_groups(&node.zones, pitch_hz, velocity, node.fade_shape);
+    let mut selected = BTreeMap::new();
+    for (group, count) in matched {
+        let counter = rr_counters.entry((node_index, group.clone())).or_insert(0);
+        let slot = (*counter % u32::from(count)) as u8;
+        *counter = counter.wrapping_add(1);
+        selected.insert(group, slot);
+    }
+    selected
+}
+
+fn resolve_sample_layers(
+    compiled: &CompiledNode,
+    node: &CompiledSampleNode,
+    pitch_hz: f64,
+    velocity: f64,
+    offset: f64,
+    selected_rr: &BTreeMap<String, u8>,
+) -> Result<Vec<SampleLayer>> {
+    let gains = zone_gains_with_rr(
+        &node.zones,
+        pitch_hz,
+        velocity,
+        node.fade_shape,
+        selected_rr,
+    );
+    if gains.is_empty() {
+        return Err(crate::plan::err(
+            "E_RANGE",
+            format!("instrument.voice.nodes.{}.zones", compiled.id),
+            format!("no sample zone covers {pitch_hz:.3} Hz at velocity {velocity:.3}"),
+        )
+        .into());
+    }
+    if gains.len() > MAX_ACTIVE_SAMPLE_LAYERS {
+        return Err(crate::plan::err(
+            "E_RESOURCE_LIMIT",
+            format!("instrument.voice.nodes.{}.zones", compiled.id),
+            format!(
+                "sample node {} activates {} overlapping zones, exceeding the {MAX_ACTIVE_SAMPLE_LAYERS}-layer limit",
+                compiled.id,
+                gains.len()
+            ),
+        )
+        .into());
+    }
+    Ok(gains
+        .into_iter()
+        .map(|(zone, gain)| SampleLayer {
+            zone,
+            gain,
+            position: node.playbacks[zone].initial_position(offset),
+        })
+        .collect())
+}
+
+fn render_sample_layers(
+    node: &CompiledSampleNode,
+    layers: &mut [SampleLayer],
+    frequency: f64,
+    rate: f64,
+    commit: bool,
+) -> Result<[f64; 2]> {
+    let mut sums = [0.0; 2];
+    for layer in layers {
+        let playback = &node.playbacks[layer.zone];
+        let recorded = playback.sample();
+        let step = (frequency / recorded.root_hz()) * (f64::from(recorded.rate_hz) / rate);
+        for (channel, sum) in sums.iter_mut().enumerate().take(node.channels) {
+            *sum += layer.gain
+                * playback.value_with(
+                    layer.position,
+                    channel,
+                    node.interpolation,
+                    node.fade_shape,
+                    step,
+                )?;
+        }
+        if commit {
+            layer.position = playback.advance(layer.position, step);
+        }
+    }
+    Ok(sums)
+}
+
+fn crossfade_gains(elapsed: u64, total: u64, shape: SampleFadeShape) -> (f64, f64) {
+    let u = (elapsed as f64 / total.max(1) as f64).clamp(0.0, 1.0);
+    match shape {
+        SampleFadeShape::Linear => (1.0 - u, u),
+        SampleFadeShape::EqualPower => (
+            (std::f64::consts::FRAC_PI_2 * u).cos(),
+            (std::f64::consts::FRAC_PI_2 * u).sin(),
+        ),
+    }
+}
+
+fn crossfade_in_gain(elapsed: u64, total: u64, shape: SampleFadeShape) -> f64 {
+    crossfade_gains(elapsed, total, shape).1
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_graph_node(
     compiled: &CompiledNode,
@@ -2585,7 +3045,20 @@ fn process_graph_node(
                 *phase = (*phase + frequency / rate).rem_euclid(1.0);
             }
         }
-        (ProcessorCode::Sample(node), ProcessorState::Sample { velocity, layers }) => {
+        (
+            ProcessorCode::Sample(node),
+            ProcessorState::Sample {
+                velocity,
+                offset,
+                selected_rr,
+                armed,
+                layers,
+                fading,
+            },
+        ) => {
+            if !*armed {
+                return Ok([0.0; 2]);
+            }
             let frequency = pitch_hz * params[slot::SAMPLE_RATIO] + params[slot::SAMPLE_FREQUENCY];
             validate_frequency(frequency)?;
             if frequency <= 0.0 {
@@ -2597,53 +3070,44 @@ fn process_graph_node(
             let mut chosen = None;
             let current = match layers {
                 Some(current) => current,
-                None => {
-                    let gains = crate::sample_instrument::zone_gains(
-                        &node.zones,
-                        pitch_hz,
-                        *velocity,
-                        node.fade_shape,
-                    );
-                    if gains.is_empty() {
-                        return Err(RenderError::Plan(crate::plan::err(
-                            "E_RANGE",
-                            "instruments.sample",
-                            format!(
-                                "note at {pitch_hz} Hz and velocity {velocity} is outside every zone of sample node {}",
-                                compiled.id
-                            ),
-                        )));
-                    }
-                    chosen.insert(
-                        gains
-                            .into_iter()
-                            .map(|(zone, gain)| SampleLayer {
-                                zone,
-                                gain,
-                                position: 0.0,
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                }
+                None => chosen.insert(resolve_sample_layers(
+                    compiled,
+                    node,
+                    pitch_hz,
+                    *velocity,
+                    *offset,
+                    selected_rr,
+                )?),
             };
-            // Every channel reads the same position, so stereo images stay
-            // aligned through bends and loops.
-            let mut sums = [0.0; 2];
-            for layer in current.iter_mut() {
-                let playback = &node.playbacks[layer.zone];
-                for (channel, sum) in sums.iter_mut().enumerate().take(node.channels) {
-                    *sum += layer.gain
-                        * playback
-                            .value(layer.position, channel)
-                            .map_err(RenderError::Plan)?;
+            let active_sums = render_sample_layers(node, current, frequency, rate, commit)?;
+            let blended = if let Some(xfade) = fading.as_mut() {
+                let fading_freq =
+                    xfade.pitch_hz * params[slot::SAMPLE_RATIO] + params[slot::SAMPLE_FREQUENCY];
+                validate_frequency(fading_freq)?;
+                if fading_freq <= 0.0 {
+                    return Err(RenderError::Nonfinite(format!(
+                        "sample node {} crossfade playback frequency {fading_freq} Hz must be positive",
+                        compiled.id
+                    )));
+                }
+                let fading_sums =
+                    render_sample_layers(node, &mut xfade.layers, fading_freq, rate, commit)?;
+                let (g_out, g_in) = crossfade_gains(xfade.elapsed, xfade.total, node.fade_shape);
+                let mut mix = [0.0; 2];
+                for ch in 0..node.channels {
+                    mix[ch] = g_out * fading_sums[ch] + g_in * active_sums[ch];
                 }
                 if commit {
-                    let recorded = playback.sample();
-                    let step = frequency / recorded.root_hz() * f64::from(recorded.rate_hz) / rate;
-                    layer.position = playback.advance(layer.position, step);
+                    xfade.elapsed += 1;
+                    if xfade.elapsed >= xfade.total {
+                        *fading = None;
+                    }
                 }
-            }
-            for (output, sum) in output.iter_mut().zip(sums).take(node.channels) {
+                mix
+            } else {
+                active_sums
+            };
+            for (output, sum) in output.iter_mut().zip(blended).take(node.channels) {
                 *output = sum * params[slot::SAMPLE_LEVEL];
             }
             if commit {
@@ -2798,6 +3262,14 @@ fn process_graph_node(
             let _ = (audio_input, commit);
             output = line.read(frame, rate, *channels, *score, params[slot::DELAY_TIME])?;
         }
+        (ProcessorCode::Convolve(_), ProcessorState::Convolve(convolver)) => {
+            output = convolver.process_frame(
+                audio_input,
+                params[slot::CONVOLVE_MIX],
+                params[slot::CONVOLVE_GAIN],
+                commit,
+            )?;
+        }
         _ => {
             return Err(RenderError::RenderState(format!(
                 "instrument graph node {} has mismatched compiled state",
@@ -2819,6 +3291,7 @@ fn compile_graph(
     stage: GraphStage,
     tables: &BTreeMap<String, Arc<TableBank>>,
     samples: &BTreeMap<String, Arc<SamplePlayback>>,
+    impulses: &BTreeMap<(String, u8), Arc<crate::convolve::PreparedIr>>,
 ) -> Result<CompiledGraph> {
     let indices: HashMap<&str, usize> = graph
         .nodes
@@ -2829,7 +3302,7 @@ fn compile_graph(
     let mut nodes = Vec::with_capacity(graph.nodes.len());
     for node in &graph.nodes {
         let declaration = node.processor.declaration();
-        let processor = compile_processor(&node.processor, tables, samples)?;
+        let processor = compile_processor(&node.processor, tables, samples, impulses)?;
         if declaration.params.len() > MAX_PARAMETER_SLOTS {
             return Err(RenderError::RenderState(format!(
                 "graph node {} has {} parameter slots, more than {MAX_PARAMETER_SLOTS}",
@@ -2970,6 +3443,7 @@ fn compile_processor(
     processor: &GraphProcessor,
     tables: &BTreeMap<String, Arc<TableBank>>,
     samples: &BTreeMap<String, Arc<SamplePlayback>>,
+    impulses: &BTreeMap<(String, u8), Arc<crate::convolve::PreparedIr>>,
 ) -> Result<ProcessorCode> {
     Ok(match processor {
         GraphProcessor::Sine => ProcessorCode::Oscillator(Waveform::Sine),
@@ -2995,19 +3469,38 @@ fn compile_processor(
             channels,
             zones,
             fade_shape,
-        } => ProcessorCode::Sample(Arc::new(CompiledSampleNode {
-            channels: usize::from(*channels),
-            zones: zones.clone(),
-            playbacks: zones
-                .iter()
-                .map(|zone| {
-                    samples.get(&zone.sample).cloned().ok_or_else(|| {
-                        RenderError::RenderState(format!("sample {} is not embedded", zone.sample))
+            interpolation,
+            trigger,
+            on_join,
+            join_fade,
+        } => {
+            let join_fade_seconds = match join_fade {
+                Some(r) => rational_f64(r, "sample join_fade")?,
+                None => DEFAULT_SAMPLE_JOIN_FADE_SECONDS,
+            };
+            let has_rr = zones.iter().any(|zone| zone.rr_index.is_some());
+            ProcessorCode::Sample(Arc::new(CompiledSampleNode {
+                channels: usize::from(*channels),
+                zones: zones.clone(),
+                playbacks: zones
+                    .iter()
+                    .map(|zone| {
+                        samples.get(&zone.sample).cloned().ok_or_else(|| {
+                            RenderError::RenderState(format!(
+                                "sample {} is not embedded",
+                                zone.sample
+                            ))
+                        })
                     })
-                })
-                .collect::<Result<_>>()?,
-            fade_shape: *fade_shape,
-        })),
+                    .collect::<Result<_>>()?,
+                fade_shape: *fade_shape,
+                interpolation: *interpolation,
+                trigger: *trigger,
+                on_join: *on_join,
+                join_fade_seconds,
+                has_rr,
+            }))
+        }
         GraphProcessor::Adsr { on_join } => {
             ProcessorCode::Adsr(*on_join == crate::graph::AdsrJoin::Restart)
         }
@@ -3044,6 +3537,15 @@ fn compile_processor(
                 .ok_or_else(|| RenderError::RenderState("delay line length overflowed".into()))?
                 - 2,
         ),
+        GraphProcessor::Convolve { channels, ir } => {
+            let prepared = impulses
+                .get(&(ir.clone(), *channels))
+                .cloned()
+                .ok_or_else(|| {
+                    RenderError::RenderState(format!("impulse {ir} ({channels}ch) is not prepared"))
+                })?;
+            ProcessorCode::Convolve(prepared)
+        }
     })
 }
 
@@ -3380,6 +3882,7 @@ mod jit_bridge {
             ProcessorCode::Adsr(_) => jit_eval_adsr as *const () as usize,
             ProcessorCode::Lfo => jit_eval_lfo as *const () as usize,
             ProcessorCode::Drive(_) => jit_eval_drive as *const () as usize,
+            ProcessorCode::Convolve(_) => jit_eval_convolve as *const () as usize,
             _ => jit_eval_fallback as *const () as usize,
         }
     }
@@ -4047,6 +4550,25 @@ mod jit_bridge {
             true,
         )
     });
+
+    def_eval_fn!(
+        jit_eval_convolve,
+        |compiled, state, params, _frame, _rate, _pitch, _timbre, _pressure, in_l, in_r| {
+            if let ProcessorState::Convolve(convolver) = state {
+                convolver.process_frame(
+                    [in_l, in_r],
+                    params[slot::CONVOLVE_MIX],
+                    params[slot::CONVOLVE_GAIN],
+                    true,
+                )
+            } else {
+                Err(RenderError::RenderState(format!(
+                    "instrument graph node {} has mismatched compiled state",
+                    compiled.id
+                )))
+            }
+        }
+    );
 
     def_eval_fn!(
         jit_eval_fallback,
@@ -5289,6 +5811,549 @@ node sound { instrument = &swept; }
         assert_eq!(bits_of(&expected), bits_of(&actual));
     }
 
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_matches_interpreter_bit_for_bit_for_sample_phase1_features() {
+        let frames = 2_048usize;
+        let mut raw = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64 / 48_000.0;
+            raw.push((std::f64::consts::TAU * 520.0 * t).sin() as f32);
+            raw.push((std::f64::consts::TAU * 780.0 * t).cos() as f32);
+        }
+        let sample = crate::sample_instrument::InstrumentSample {
+            id: "s0".into(),
+            rate_hz: 48_000,
+            channels: 2,
+            root_key: 69,
+            loop_frames: Some([200, 1600]),
+            loop_crossfade_frames: 32,
+            samples: raw,
+            asset: None,
+        };
+        let playback = Arc::new(crate::sample_instrument::SamplePlayback::embedded(sample));
+        let samples = BTreeMap::from([("s0".to_owned(), playback)]);
+
+        for interpolation in [
+            SampleInterpolation::Linear,
+            SampleInterpolation::Cubic,
+            SampleInterpolation::Sinc8,
+        ] {
+            let program_def = InstrumentProgram {
+                id: format!("smp_{interpolation:?}"),
+                voice: GraphProgram {
+                    channels: 2,
+                    nodes: vec![
+                        crate::graph::GraphNode {
+                            id: "amp".into(),
+                            processor: GraphProcessor::ADSR,
+                            params: BTreeMap::from([
+                                (
+                                    "sustain".into(),
+                                    crate::plan::Rational::from_integer(1.into()),
+                                ),
+                                (
+                                    "release".into(),
+                                    crate::plan::Rational::new(1.into(), 20.into()),
+                                ),
+                            ]),
+                        },
+                        crate::graph::GraphNode {
+                            id: "vel".into(),
+                            processor: GraphProcessor::Velocity,
+                            params: BTreeMap::new(),
+                        },
+                        crate::graph::GraphNode {
+                            id: "smp".into(),
+                            processor: GraphProcessor::Sample {
+                                channels: 2,
+                                zones: vec![SampleZone {
+                                    sample: "s0".into(),
+                                    low_key: 0,
+                                    high_key: 127,
+                                    velocity: None,
+                                    key_fade: None,
+                                    velocity_fade: None,
+                                    rr_group: None,
+                                    rr_index: None,
+                                    rr_count: None,
+                                }],
+                                fade_shape: SampleFadeShape::EqualPower,
+                                interpolation,
+                                trigger: SampleTrigger::Attack,
+                                on_join: SampleJoin::Pitch,
+                                join_fade: None,
+                            },
+                            params: BTreeMap::from([(
+                                "offset".into(),
+                                crate::plan::Rational::new(1.into(), 200.into()),
+                            )]),
+                        },
+                    ],
+                    connections: Vec::new(),
+                    modulations: vec![crate::graph::Modulation {
+                        id: "skip".into(),
+                        from: crate::plan::PortRef::new("vel", "out").unwrap(),
+                        to: crate::graph::ParameterTarget {
+                            node: "smp".into(),
+                            parameter: "offset".into(),
+                        },
+                        depth: crate::plan::Rational::new(1.into(), 100.into()),
+                    }],
+                    output: crate::plan::PortRef::new("smp", "out").unwrap(),
+                    amplitude: Some("amp".into()),
+                    connected: false,
+                },
+                shared: None,
+                controls: BTreeMap::new(),
+                source: crate::graph::ProgramSource {
+                    file: "test.maac".into(),
+                    object: "smp".into(),
+                    span: None,
+                },
+            };
+
+            let jit = Arc::new(
+                CompiledInstrument::compile_with_samples(&program_def, &BTreeMap::new(), &samples)
+                    .unwrap(),
+            );
+            JIT_DISABLED.with(|flag| flag.set(true));
+            let interp = Arc::new(
+                CompiledInstrument::compile_with_samples(&program_def, &BTreeMap::new(), &samples)
+                    .unwrap(),
+            );
+            JIT_DISABLED.with(|flag| flag.set(false));
+
+            assert!(
+                jit.voice.jit.is_some(),
+                "{interpolation:?} not JIT-compiled"
+            );
+            let (expected, exp_err, _) = play(&interp, 4_096, false);
+            let (actual, act_err, _) = play(&jit, 4_096, false);
+            assert!(exp_err.is_none() && act_err.is_none());
+            assert_eq!(
+                bits_of(&expected),
+                bits_of(&actual),
+                "JIT/interpreter bit drift for {interpolation:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_matches_interpreter_bit_for_bit_for_sample_phase2_features() {
+        let make_sample = |id: &str, freq: f64, loop_frames: Option<[u64; 2]>| {
+            let mut raw = Vec::with_capacity(4_096);
+            for i in 0..2_048 {
+                let s = (std::f64::consts::TAU * freq * i as f64 / 48_000.0).sin() as f32;
+                raw.push(s * 0.6);
+                raw.push(-s * 0.4);
+            }
+            Arc::new(crate::sample_instrument::SamplePlayback::embedded(
+                crate::sample_instrument::InstrumentSample {
+                    id: id.into(),
+                    rate_hz: 48_000,
+                    channels: 2,
+                    root_key: 69,
+                    loop_frames,
+                    loop_crossfade_frames: 0,
+                    samples: raw,
+                    asset: None,
+                },
+            ))
+        };
+        let samples = BTreeMap::from([
+            ("a0".to_owned(), make_sample("a0", 440.0, Some([128, 1600]))),
+            (
+                "a1".to_owned(),
+                make_sample("a1", 554.37, Some([128, 1600])),
+            ),
+            ("r0".to_owned(), make_sample("r0", 880.0, None)),
+            ("r1".to_owned(), make_sample("r1", 1108.73, None)),
+        ]);
+
+        let program_def = InstrumentProgram {
+            id: "smp_phase2".into(),
+            voice: GraphProgram {
+                channels: 2,
+                nodes: vec![
+                    crate::graph::GraphNode {
+                        id: "amp".into(),
+                        processor: GraphProcessor::ADSR,
+                        params: BTreeMap::from([
+                            (
+                                "sustain".into(),
+                                crate::plan::Rational::from_integer(1.into()),
+                            ),
+                            (
+                                "release".into(),
+                                crate::plan::Rational::new(1.into(), 10.into()),
+                            ),
+                        ]),
+                    },
+                    crate::graph::GraphNode {
+                        id: "atk".into(),
+                        processor: GraphProcessor::Sample {
+                            channels: 2,
+                            zones: vec![
+                                SampleZone {
+                                    sample: "a0".into(),
+                                    low_key: 0,
+                                    high_key: 127,
+                                    velocity: None,
+                                    key_fade: None,
+                                    velocity_fade: None,
+                                    rr_group: Some("atk_rr".into()),
+                                    rr_index: Some(0),
+                                    rr_count: Some(2),
+                                },
+                                SampleZone {
+                                    sample: "a1".into(),
+                                    low_key: 0,
+                                    high_key: 127,
+                                    velocity: None,
+                                    key_fade: None,
+                                    velocity_fade: None,
+                                    rr_group: Some("atk_rr".into()),
+                                    rr_index: Some(1),
+                                    rr_count: Some(2),
+                                },
+                            ],
+                            fade_shape: SampleFadeShape::EqualPower,
+                            interpolation: SampleInterpolation::Cubic,
+                            trigger: SampleTrigger::Attack,
+                            on_join: SampleJoin::Crossfade,
+                            join_fade: Some(crate::plan::Rational::new(1.into(), 50.into())),
+                        },
+                        params: BTreeMap::from([(
+                            "offset".into(),
+                            crate::plan::Rational::new(1.into(), 500.into()),
+                        )]),
+                    },
+                    crate::graph::GraphNode {
+                        id: "rel".into(),
+                        processor: GraphProcessor::Sample {
+                            channels: 2,
+                            zones: vec![
+                                SampleZone {
+                                    sample: "r0".into(),
+                                    low_key: 0,
+                                    high_key: 127,
+                                    velocity: Some(crate::sample_instrument::SamplePair {
+                                        low: crate::plan::Rational::from_integer(0.into()),
+                                        high: crate::plan::Rational::new(1.into(), 2.into()),
+                                    }),
+                                    key_fade: None,
+                                    velocity_fade: None,
+                                    rr_group: None,
+                                    rr_index: None,
+                                    rr_count: None,
+                                },
+                                SampleZone {
+                                    sample: "r1".into(),
+                                    low_key: 0,
+                                    high_key: 127,
+                                    velocity: Some(crate::sample_instrument::SamplePair {
+                                        low: crate::plan::Rational::new(1.into(), 2.into()),
+                                        high: crate::plan::Rational::from_integer(1.into()),
+                                    }),
+                                    key_fade: None,
+                                    velocity_fade: None,
+                                    rr_group: None,
+                                    rr_index: None,
+                                    rr_count: None,
+                                },
+                            ],
+                            fade_shape: SampleFadeShape::Linear,
+                            interpolation: SampleInterpolation::Sinc8,
+                            trigger: SampleTrigger::Release,
+                            on_join: SampleJoin::Pitch,
+                            join_fade: None,
+                        },
+                        params: BTreeMap::new(),
+                    },
+                    crate::graph::GraphNode {
+                        id: "mix".into(),
+                        processor: GraphProcessor::Mix { channels: 2 },
+                        params: BTreeMap::new(),
+                    },
+                ],
+                connections: vec![
+                    crate::plan::Connection::new(
+                        "c1",
+                        crate::plan::PortRef::new("atk", "out").unwrap(),
+                        crate::plan::PortRef::new("mix", "in").unwrap(),
+                    )
+                    .unwrap(),
+                    crate::plan::Connection::new(
+                        "c2",
+                        crate::plan::PortRef::new("rel", "out").unwrap(),
+                        crate::plan::PortRef::new("mix", "in").unwrap(),
+                    )
+                    .unwrap(),
+                ],
+                modulations: Vec::new(),
+                output: crate::plan::PortRef::new("mix", "out").unwrap(),
+                amplitude: Some("amp".into()),
+                connected: true,
+            },
+            shared: None,
+            controls: BTreeMap::new(),
+            source: crate::graph::ProgramSource {
+                file: "test.maac".into(),
+                object: "smp_phase2".into(),
+                span: None,
+            },
+        };
+
+        let jit = Arc::new(
+            CompiledInstrument::compile_with_samples(&program_def, &BTreeMap::new(), &samples)
+                .unwrap(),
+        );
+        JIT_DISABLED.with(|flag| flag.set(true));
+        let interp = Arc::new(
+            CompiledInstrument::compile_with_samples(&program_def, &BTreeMap::new(), &samples)
+                .unwrap(),
+        );
+        JIT_DISABLED.with(|flag| flag.set(false));
+        assert!(jit.voice.jit.is_some(), "phase2 graph not JIT-compiled");
+
+        let run_seq = |compiled: &Arc<CompiledInstrument>| -> Vec<Vec<f64>> {
+            let mut rt =
+                InstrumentRuntime::new(Arc::clone(compiled), 4, 48_000.0, &BTreeMap::new())
+                    .unwrap();
+            let mut out = Vec::with_capacity(4_000);
+            let boundaries = [0u64, 500, 900, 2_000, 2_500, 3_500, 4_000];
+            for frame in 0..4_000u64 {
+                match frame {
+                    0 => rt.note_on("n0", 440.0, 0.8, 0).unwrap(),
+                    500 => rt
+                        .note_join(
+                            "n0",
+                            "n1".into(),
+                            523.25,
+                            0.7,
+                            500,
+                            (true, 0.0),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap(),
+                    900 => rt
+                        .note_join(
+                            "n1",
+                            "n2".into(),
+                            659.25,
+                            0.9,
+                            900,
+                            (true, 0.01),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap(),
+                    2_000 => rt.note_off_with_velocity("n2", 2_000, 0.85).unwrap(),
+                    2_500 => rt.note_on("n3", 440.0, 0.6, 2_500).unwrap(),
+                    3_500 => rt.note_off_with_velocity("n3", 3_500, 0.25).unwrap(),
+                    _ => {}
+                }
+                rt.prune_finished(frame).unwrap();
+                let horizon = boundaries
+                    .iter()
+                    .copied()
+                    .find(|&b| b > frame)
+                    .unwrap_or(4_000);
+                out.push(rt.render_until(frame, horizon).unwrap().to_vec());
+            }
+            out
+        };
+
+        let expected = run_seq(&interp);
+        let actual = run_seq(&jit);
+        assert_eq!(
+            bits_of(&expected),
+            bits_of(&actual),
+            "JIT/interpreter bit drift on Phase 2 RR + release + on_join crossfade"
+        );
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_matches_interpreter_bit_for_bit_for_synth_convolve() {
+        let mut ir_samples = Vec::with_capacity(600 * 2);
+        for k in 0..600usize {
+            let env = (-0.006 * k as f64).exp();
+            let l = (env * (k as f64 * 0.21).cos()) as f32 * 0.25;
+            let r = (env * (k as f64 * 0.17).sin()) as f32 * 0.25;
+            ir_samples.push(l);
+            ir_samples.push(r);
+        }
+        let ir =
+            Arc::new(crate::convolve::PreparedIr::from_interleaved_f32(2, 2, &ir_samples).unwrap());
+        let impulses = BTreeMap::from([(("cab".to_owned(), 2u8), ir)]);
+
+        let program_def = InstrumentProgram {
+            id: "convolve_jit".into(),
+            voice: GraphProgram {
+                channels: 2,
+                nodes: vec![
+                    crate::graph::GraphNode {
+                        id: "amp".into(),
+                        processor: GraphProcessor::ADSR,
+                        params: BTreeMap::from([
+                            (
+                                "sustain".into(),
+                                crate::plan::Rational::from_integer(1.into()),
+                            ),
+                            (
+                                "release".into(),
+                                crate::plan::Rational::new(1.into(), 20.into()),
+                            ),
+                        ]),
+                    },
+                    crate::graph::GraphNode {
+                        id: "osc".into(),
+                        processor: GraphProcessor::Saw,
+                        params: BTreeMap::from([(
+                            "level".into(),
+                            crate::plan::Rational::new(1.into(), 4.into()),
+                        )]),
+                    },
+                    crate::graph::GraphNode {
+                        id: "pan".into(),
+                        processor: GraphProcessor::Pan,
+                        params: BTreeMap::from([(
+                            "pan".into(),
+                            crate::plan::Rational::new((-1).into(), 5.into()),
+                        )]),
+                    },
+                ],
+                connections: vec![crate::plan::Connection::new(
+                    "c0",
+                    crate::plan::PortRef::new("osc", "out").unwrap(),
+                    crate::plan::PortRef::new("pan", "in").unwrap(),
+                )
+                .unwrap()],
+                modulations: Vec::new(),
+                output: crate::plan::PortRef::new("pan", "out").unwrap(),
+                amplitude: Some("amp".into()),
+                connected: false,
+            },
+            shared: Some(GraphProgram {
+                channels: 2,
+                nodes: vec![
+                    crate::graph::GraphNode {
+                        id: "lfo".into(),
+                        processor: GraphProcessor::Lfo,
+                        params: BTreeMap::from([
+                            (
+                                "frequency".into(),
+                                crate::plan::Rational::from_integer(2.into()),
+                            ),
+                            (
+                                "level".into(),
+                                crate::plan::Rational::new(1.into(), 4.into()),
+                            ),
+                        ]),
+                    },
+                    crate::graph::GraphNode {
+                        id: "cab".into(),
+                        processor: GraphProcessor::Convolve {
+                            channels: 2,
+                            ir: "cab".into(),
+                        },
+                        params: BTreeMap::from([
+                            ("mix".into(), crate::plan::Rational::new(3.into(), 5.into())),
+                            (
+                                "gain".into(),
+                                crate::plan::Rational::new(6.into(), 5.into()),
+                            ),
+                        ]),
+                    },
+                ],
+                connections: vec![crate::plan::Connection::new(
+                    "in_cab",
+                    crate::plan::PortRef::new("input", "out").unwrap(),
+                    crate::plan::PortRef::new("cab", "in").unwrap(),
+                )
+                .unwrap()],
+                modulations: vec![crate::graph::Modulation {
+                    id: "lfo_mix".into(),
+                    from: crate::plan::PortRef::new("lfo", "out").unwrap(),
+                    to: crate::graph::ParameterTarget {
+                        node: "cab".into(),
+                        parameter: "mix".into(),
+                    },
+                    depth: crate::plan::Rational::new(1.into(), 5.into()),
+                }],
+                output: crate::plan::PortRef::new("cab", "out").unwrap(),
+                amplitude: None,
+                connected: false,
+            }),
+            controls: BTreeMap::new(),
+            source: crate::graph::ProgramSource {
+                file: "test.maac".into(),
+                object: "convolve_jit".into(),
+                span: None,
+            },
+        };
+
+        let jit = Arc::new(
+            CompiledInstrument::compile_with_resources(
+                &program_def,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &impulses,
+            )
+            .unwrap(),
+        );
+        JIT_DISABLED.with(|flag| flag.set(true));
+        let interp = Arc::new(
+            CompiledInstrument::compile_with_resources(
+                &program_def,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &impulses,
+            )
+            .unwrap(),
+        );
+        JIT_DISABLED.with(|flag| flag.set(false));
+
+        assert!(
+            jit.shared.as_ref().unwrap().jit.is_some(),
+            "shared graph with synth.convolve/1 not JIT-compiled"
+        );
+
+        let run = |compiled: &Arc<CompiledInstrument>| -> Vec<Vec<f64>> {
+            let mut rt =
+                InstrumentRuntime::new(Arc::clone(compiled), 2, 48_000.0, &BTreeMap::new())
+                    .unwrap();
+            let mut out = Vec::with_capacity(2_048);
+            for frame in 0..2_048u64 {
+                if frame == 0 {
+                    rt.note_on("n0", 220.0, 0.8, 0).unwrap();
+                } else if frame == 900 {
+                    rt.note_off("n0", 900).unwrap();
+                }
+                rt.prune_finished(frame).unwrap();
+                let horizon = if frame < 900 { 900 } else { 2_048 };
+                out.push(rt.render_until(frame, horizon).unwrap().to_vec());
+            }
+            out
+        };
+
+        let expected = run(&interp);
+        let actual = run(&jit);
+        assert_eq!(
+            bits_of(&expected),
+            bits_of(&actual),
+            "JIT/interpreter bit drift on synth.convolve/1"
+        );
+    }
+
     #[test]
     fn a_change_inside_a_block_rendered_ahead_is_refused() {
         let source = r#"maac 1;
@@ -5345,9 +6410,9 @@ fn jit_disabled_for_test() -> bool {
 /// Each kernel's parameter slots, by name, from the declarations.
 mod slot {
     use crate::processor::{
-        ADSR, BALANCE as BALANCE_DECLARATION, BOW, DELAY_SCORE, DELAY_SECONDS, DRIVE, GAIN,
-        HIGHPASS, LFO, MODAL, NOISE, ONEPOLE, PAN as PAN_DECLARATION, PLUCK, SAMPLE, SINE, SVF,
-        WAVETABLE, WIDTH as WIDTH_DECLARATION,
+        ADSR, BALANCE as BALANCE_DECLARATION, BOW, CONVOLVE, DELAY_SCORE, DELAY_SECONDS, DRIVE,
+        GAIN, HIGHPASS, LFO, MODAL, NOISE, ONEPOLE, PAN as PAN_DECLARATION, PLUCK, SAMPLE, SINE,
+        SVF, WAVETABLE, WIDTH as WIDTH_DECLARATION,
     };
 
     // The fixed waveforms share their parameters.
@@ -5363,6 +6428,7 @@ mod slot {
     pub(super) const SAMPLE_RATIO: usize = SAMPLE.slot("ratio");
     pub(super) const SAMPLE_FREQUENCY: usize = SAMPLE.slot("frequency");
     pub(super) const SAMPLE_LEVEL: usize = SAMPLE.slot("level");
+    pub(super) const SAMPLE_OFFSET: usize = SAMPLE.slot("offset");
     pub(super) const NOISE_LEVEL: usize = NOISE.slot("level");
     pub(super) const PLUCK_RATIO: usize = PLUCK.slot("ratio");
     pub(super) const PLUCK_DECAY: usize = PLUCK.slot("decay");
@@ -5420,4 +6486,6 @@ mod slot {
             && DELAY_SCORE.slot("feedback") == DELAY_FEEDBACK
             && DELAY_SCORE.slot("damping") == DELAY_DAMPING
     );
+    pub(super) const CONVOLVE_MIX: usize = CONVOLVE.slot("mix");
+    pub(super) const CONVOLVE_GAIN: usize = CONVOLVE.slot("gain");
 }

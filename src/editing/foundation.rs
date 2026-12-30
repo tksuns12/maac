@@ -834,6 +834,7 @@ fn reject_unsupported_capabilities(document: &Document) -> EditResult<()> {
                 | "preset"
                 | "wavetable"
                 | "sample"
+                | "impulse"
         ) {
             return Err(EditError::new(
                 "E_CAPABILITY",

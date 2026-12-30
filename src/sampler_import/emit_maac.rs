@@ -21,9 +21,13 @@ use crate::syntax::MAX_IDENTIFIER_BYTES;
 
 use super::{sanitize_maac_ident, ImportSummary, ImportedInstrument, ImportedSample, ImportedZone};
 
-/// MaaC `synth.sample/1` limits (`docs/instruments.md`).
+/// MaaC `synth.sample/1` inline WAV caps (one `.wav` asset per sample).
 const MAX_MAAC_SAMPLES: usize = 64;
 const MAX_MAAC_ZONES: usize = 128;
+/// MaaC `synth.sample/1` disk-media single-atlas caps (samples sliced from one
+/// packed `.pcm` bank per distinct sample rate).
+const MAX_DISK_MEDIA_SAMPLES: usize = crate::sample_instrument::MAX_LIBRARY_SAMPLE_DECLARATIONS;
+const MAX_DISK_MEDIA_ZONES: usize = crate::sample_instrument::MAX_SAMPLE_ZONES;
 /// Shared embedded WAV value budget per composition (`262,144` scalar values).
 const EMBEDDED_SAMPLE_VALUE_BUDGET: usize = 262_144;
 /// Minimum sample rate maintained when decimating for the inline WAV budget.
@@ -183,6 +187,15 @@ fn decimate_sample(sample: &mut ImportedSample, factor: usize) {
         let a2 = (f64::from(a) / ratio).round() as u32;
         let b2 = ((f64::from(b) / ratio).round() as u32).min(sample.frames() as u32);
         sample.loop_range = (b2 > a2 + 1).then_some((a2, b2));
+        sample.loop_crossfade_frames = match sample.loop_range {
+            Some((la, lb)) if sample.loop_crossfade_frames > 0 => {
+                let scaled = (f64::from(sample.loop_crossfade_frames) / ratio).round() as u32;
+                scaled.min(la).min((lb - la) / 2)
+            }
+            _ => 0,
+        };
+    } else {
+        sample.loop_crossfade_frames = 0;
     }
 }
 
@@ -297,14 +310,131 @@ fn close_sorted_layer_gaps(layer: &mut [ImportedZone], orig_min: u8, orig_max: u
     }
 }
 
+fn format_loop_clauses(s: &ImportedSample) -> String {
+    match s.loop_range {
+        Some((a, b)) => {
+            let cf = s.loop_crossfade_frames.min(a).min((b - a) / 2);
+            if cf > 0 {
+                format!(" loop = [{a}frame, {b}frame]; loop_crossfade = {cf}frame;")
+            } else {
+                format!(" loop = [{a}frame, {b}frame];")
+            }
+        }
+        None => String::new(),
+    }
+}
+
+fn sanitize_rr_groups(zones: &mut [ImportedZone], warnings: &mut Vec<String>) {
+    let mut group_counts: BTreeMap<String, (Option<u8>, BTreeSet<u8>, bool)> = BTreeMap::new();
+    for z in zones.iter() {
+        let (Some(idx), Some(count)) = (z.rr_index, z.rr_count) else {
+            continue;
+        };
+        let group = z
+            .rr_group
+            .clone()
+            .unwrap_or_else(|| crate::sample_instrument::DEFAULT_RR_GROUP.to_owned());
+        let entry = group_counts
+            .entry(group)
+            .or_insert_with(|| (Some(count), BTreeSet::new(), true));
+        if entry.0 != Some(count)
+            || !(2..=crate::sample_instrument::MAX_RR_COUNT).contains(&count)
+            || idx >= count
+        {
+            entry.2 = false;
+        } else {
+            entry.1.insert(idx);
+        }
+    }
+    let invalid_groups: BTreeSet<String> = group_counts
+        .into_iter()
+        .filter_map(|(group, (count, seen, ok))| {
+            let complete = ok
+                && count.is_some_and(|c| {
+                    seen.len() == usize::from(c) && (0..c).all(|slot| seen.contains(&slot))
+                });
+            (!complete).then_some(group)
+        })
+        .collect();
+    if invalid_groups.is_empty() {
+        return;
+    }
+    for z in zones.iter_mut() {
+        if z.rr_index.is_some() != z.rr_count.is_some() {
+            z.rr_group = None;
+            z.rr_index = None;
+            z.rr_count = None;
+            continue;
+        }
+        if z.rr_index.is_some() {
+            let group = z
+                .rr_group
+                .as_deref()
+                .unwrap_or(crate::sample_instrument::DEFAULT_RR_GROUP);
+            if invalid_groups.contains(group) {
+                z.rr_group = None;
+                z.rr_index = None;
+                z.rr_count = None;
+            }
+        }
+    }
+    warnings.push(format!(
+        "Cleared incomplete round-robin tags on group(s): {}",
+        invalid_groups.into_iter().collect::<Vec<_>>().join(", ")
+    ));
+}
+
 fn thin_zones_to_cap(
     mut zones: Vec<ImportedZone>,
+    max_zones: usize,
     warnings: &mut Vec<String>,
 ) -> Vec<ImportedZone> {
-    if zones.len() <= MAX_MAAC_ZONES {
+    if zones.len() <= max_zones {
         return zones;
     }
     let orig_len = zones.len();
+    let has_rr = zones.iter().any(|z| z.rr_count.is_some());
+    if has_rr {
+        // Keep complete RR bundles together when thinning.
+        type RrBundleKey = (u8, u8, u8, u8, Option<String>);
+        let mut bundles: BTreeMap<RrBundleKey, Vec<ImportedZone>> = BTreeMap::new();
+        for z in zones {
+            bundles
+                .entry((
+                    z.low_vel,
+                    z.high_vel,
+                    z.low_key,
+                    z.high_key,
+                    z.rr_group.clone(),
+                ))
+                .or_default()
+                .push(z);
+        }
+        let bundle_list: Vec<Vec<ImportedZone>> = bundles.into_values().collect();
+        let avg_bundle = (orig_len / bundle_list.len().max(1)).max(1);
+        let bundle_cap = (max_zones / avg_bundle).max(1).min(bundle_list.len());
+        let last = bundle_list.len() - 1;
+        let mut out = Vec::with_capacity(max_zones);
+        for i in 0..bundle_cap {
+            let idx = if bundle_cap == 1 {
+                bundle_list.len() / 2
+            } else {
+                i * last / (bundle_cap - 1)
+            };
+            if out.len() + bundle_list[idx].len() <= max_zones {
+                out.extend(bundle_list[idx].clone());
+            }
+        }
+        if out.is_empty() {
+            out = bundle_list.into_iter().flatten().take(max_zones).collect();
+        }
+        warnings.push(format!(
+            "Thinned {orig_len} zones to {} to fit MaaC's {max_zones}-zone limit",
+            out.len()
+        ));
+        return out;
+    }
+
     let mut groups: BTreeMap<(u8, u8), Vec<ImportedZone>> = BTreeMap::new();
     for z in &zones {
         groups
@@ -313,14 +443,14 @@ fn thin_zones_to_cap(
             .push(z.clone());
     }
 
-    let thinned = if groups.len() <= MAX_MAAC_ZONES {
+    let thinned = if groups.len() <= max_zones {
         let mut group_vec: Vec<Vec<ImportedZone>> = groups.into_values().collect();
         let mut budgets: Vec<usize> = group_vec
             .iter()
-            .map(|g| (g.len() * MAX_MAAC_ZONES / orig_len).max(1).min(g.len()))
+            .map(|g| (g.len() * max_zones / orig_len).max(1).min(g.len()))
             .collect();
         let mut total: usize = budgets.iter().sum();
-        while total > MAX_MAAC_ZONES {
+        while total > max_zones {
             if let Some((idx, _)) = budgets
                 .iter()
                 .enumerate()
@@ -333,7 +463,7 @@ fn thin_zones_to_cap(
                 break;
             }
         }
-        while total < MAX_MAAC_ZONES {
+        while total < max_zones {
             if let Some((idx, _)) = budgets
                 .iter()
                 .enumerate()
@@ -347,7 +477,7 @@ fn thin_zones_to_cap(
             }
         }
 
-        let mut out = Vec::with_capacity(MAX_MAAC_ZONES);
+        let mut out = Vec::with_capacity(max_zones);
         for (group, cap) in group_vec.iter_mut().zip(budgets) {
             group.sort_by_key(|z| (z.low_key, z.high_key));
             let orig_min = group.iter().map(|z| z.low_key).min().unwrap_or(0);
@@ -361,14 +491,50 @@ fn thin_zones_to_cap(
         out
     } else {
         zones.sort_by_key(|z| (z.low_key, z.high_key, z.low_vel, z.high_vel));
-        pick_evenly_spaced(&zones, MAX_MAAC_ZONES)
+        pick_evenly_spaced(&zones, max_zones)
     };
 
     warnings.push(format!(
-        "Thinned {orig_len} zones to {} to fit MaaC's 128-zone limit",
+        "Thinned {orig_len} zones to {} to fit MaaC's {max_zones}-zone limit",
         thinned.len()
     ));
     thinned
+}
+
+/// Ensure continuous `0..=127` key coverage independently for every round-robin
+/// slot (and for non-RR zones), so no RR cycle hits an uncovered key.
+fn ensure_full_keyboard_coverage_by_rr(zones: &mut [ImportedZone]) {
+    if zones.is_empty() {
+        return;
+    }
+    let has_rr = zones.iter().any(|z| z.rr_index.is_some());
+    if !has_rr {
+        ensure_full_keyboard_coverage(zones);
+        return;
+    }
+    let mut buckets: BTreeMap<(Option<String>, Option<u8>), Vec<usize>> = BTreeMap::new();
+    for (idx, z) in zones.iter().enumerate() {
+        let key = if z.rr_index.is_some() {
+            (
+                Some(
+                    z.rr_group
+                        .clone()
+                        .unwrap_or_else(|| crate::sample_instrument::DEFAULT_RR_GROUP.to_owned()),
+                ),
+                z.rr_index,
+            )
+        } else {
+            (None, None)
+        };
+        buckets.entry(key).or_default().push(idx);
+    }
+    for indices in buckets.into_values() {
+        let mut slice: Vec<ImportedZone> = indices.iter().map(|&i| zones[i].clone()).collect();
+        ensure_full_keyboard_coverage(&mut slice);
+        for (idx, updated) in indices.into_iter().zip(slice) {
+            zones[idx] = updated;
+        }
+    }
 }
 
 /// Guarantee continuous `0..=127` key coverage across `zones`, extending outer
@@ -437,12 +603,14 @@ struct PreparedInstrument {
     lib_rel_path: String,
     comment_name: String,
     target_ch: u8,
+    disk_media: bool,
     attack_s: f32,
     decay_s: f32,
     sustain: f32,
     release_s: f32,
     kept_samples: Vec<ImportedSample>,
     kept_zones: Vec<ImportedZone>,
+    kept_release_zones: Vec<ImportedZone>,
     original_zones: usize,
     total_values: usize,
     warnings: Vec<String>,
@@ -455,52 +623,103 @@ fn prepare_instrument(
 ) -> PreparedInstrument {
     let original_zones = inst.zones.len();
     let mut warnings = std::mem::take(&mut inst.warnings);
+    let max_zones = if disk_media {
+        MAX_DISK_MEDIA_ZONES
+    } else {
+        MAX_MAAC_ZONES
+    };
+    let max_samples = if disk_media {
+        MAX_DISK_MEDIA_SAMPLES
+    } else {
+        MAX_MAAC_SAMPLES
+    };
 
     for z in &mut inst.zones {
         z.low_key = z.low_key.min(127);
         z.high_key = z.high_key.min(127).max(z.low_key);
     }
 
-    // 1. Thin zones if exceeding MaaC's 128-zone limit, preserving velocity
-    //    layers and closing internal keyboard holes.
-    inst.zones = thin_zones_to_cap(inst.zones, &mut warnings);
+    let (mut attack_zones, mut release_zones): (Vec<_>, Vec<_>) =
+        inst.zones.into_iter().partition(|z| !z.trigger_release);
+    if attack_zones.is_empty() && !release_zones.is_empty() {
+        warnings.push("Instrument had only release-trigger zones; promoted to attack zones".into());
+        for z in &mut release_zones {
+            z.trigger_release = false;
+        }
+        attack_zones = release_zones;
+        release_zones = Vec::new();
+    }
 
-    // 2. Collect referenced samples (capping at 64).
-    let mut used_old_to_new: BTreeMap<usize, usize> = BTreeMap::new();
+    // 1. Thin zones if exceeding MaaC's mode limit, preserving velocity layers
+    //    and complete round-robin sets, then validate RR completeness.
+    attack_zones = thin_zones_to_cap(attack_zones, max_zones, &mut warnings);
+    release_zones = thin_zones_to_cap(release_zones, max_zones, &mut warnings);
+    sanitize_rr_groups(&mut attack_zones, &mut warnings);
+    sanitize_rr_groups(&mut release_zones, &mut warnings);
+
+    // 2. Collect referenced samples up to the mode's cap. Release zones MUST
+    //    reference unlooped samples (`loop_range == None`).
+    let mut used_old_to_new: BTreeMap<(usize, bool), usize> = BTreeMap::new();
     let mut kept_samples: Vec<ImportedSample> = Vec::new();
-    let mut kept_zones: Vec<ImportedZone> = Vec::new();
-    for z in &inst.zones {
-        let new_idx = if let Some(&idx) = used_old_to_new.get(&z.sample_index) {
+    let mut remap_zone = |z: &ImportedZone, strip_loop: bool| -> ImportedZone {
+        let key = (z.sample_index, strip_loop);
+        let new_idx = if let Some(&idx) = used_old_to_new.get(&key) {
             idx
-        } else if kept_samples.len() < MAX_MAAC_SAMPLES {
+        } else if kept_samples.len() < max_samples {
             let idx = kept_samples.len();
-            kept_samples.push(inst.samples[z.sample_index].clone());
-            used_old_to_new.insert(z.sample_index, idx);
+            let mut smp = inst.samples[z.sample_index].clone();
+            if strip_loop {
+                smp.loop_range = None;
+                smp.loop_crossfade_frames = 0;
+            }
+            kept_samples.push(smp);
+            used_old_to_new.insert(key, idx);
             idx
         } else {
             let target_root = inst.samples[z.sample_index].root_midi;
             kept_samples
                 .iter()
                 .enumerate()
+                .filter(|(_, s)| !strip_loop || s.loop_range.is_none())
                 .min_by_key(|(_, s)| s.root_midi.abs_diff(target_root))
                 .map(|(i, _)| i)
                 .unwrap_or(0)
         };
-        kept_zones.push(ImportedZone {
-            sample_index: new_idx,
-            ..*z
-        });
+        let mut out = z.clone();
+        out.sample_index = new_idx;
+        out
+    };
+    let mut kept_zones: Vec<ImportedZone> =
+        attack_zones.iter().map(|z| remap_zone(z, false)).collect();
+    let mut kept_release_zones: Vec<ImportedZone> =
+        release_zones.iter().map(|z| remap_zone(z, true)).collect();
+    // If cap fallback matched a looped sample for a release zone, drop release zones cleanly.
+    if kept_release_zones
+        .iter()
+        .any(|z| kept_samples[z.sample_index].loop_range.is_some())
+    {
+        kept_release_zones.clear();
+        warnings.push(
+            "Omitted release-trigger zones after hitting sample cap with looped samples".into(),
+        );
     }
     if kept_samples.len() < inst.samples.len() {
         warnings.push(format!(
-            "Consolidated {} source samples into {} samples (64-sample cap)",
+            "Consolidated {} source samples into {} samples ({max_samples}-sample cap)",
             inst.samples.len(),
             kept_samples.len()
         ));
     }
 
-    // Ensure every emitted sample identifier is unique and within MAX_IDENTIFIER_BYTES.
+    // Reserve atlas asset ID prefix so generated sample IDs never collide with
+    // private library atlas `asset` declarations.
     let mut used_ids: BTreeSet<String> = BTreeSet::new();
+    if disk_media {
+        used_ids.insert("atlas_bank".into());
+        for s in &kept_samples {
+            used_ids.insert(format!("atlas_bank_{}hz", s.rate_hz));
+        }
+    }
     for (idx, s) in kept_samples.iter_mut().enumerate() {
         if !is_valid_maac_ident(&s.id) || used_ids.contains(&s.id) {
             s.id = format!("s{}_{}", idx + 1, sanitize_maac_ident(&s.id));
@@ -542,6 +761,10 @@ fn prepare_instrument(
                     if let Some((a, b)) = s.loop_range {
                         let b2 = b.min(max_frames as u32);
                         s.loop_range = (b2 > a + 1).then_some((a2_clamp(a, b2), b2));
+                        s.loop_crossfade_frames = match s.loop_range {
+                            Some((la, lb)) => s.loop_crossfade_frames.min(la).min((lb - la) / 2),
+                            None => 0,
+                        };
                     }
                 }
             }
@@ -553,7 +776,8 @@ fn prepare_instrument(
     }
 
     // Ensure continuous 0..=127 key coverage so no score note hits `E_RANGE`.
-    ensure_full_keyboard_coverage(&mut kept_zones);
+    ensure_full_keyboard_coverage_by_rr(&mut kept_zones);
+    ensure_full_keyboard_coverage_by_rr(&mut kept_release_zones);
 
     let slug = match slug_override {
         Some(raw) if !raw.trim().is_empty() => sanitize_maac_ident(raw),
@@ -568,31 +792,52 @@ fn prepare_instrument(
         lib_rel_path,
         comment_name: sanitize_comment_text(&inst.name),
         target_ch,
+        disk_media,
         attack_s: inst.attack_s,
         decay_s: inst.decay_s,
         sustain: inst.sustain,
         release_s: inst.release_s,
         kept_samples,
         kept_zones,
+        kept_release_zones,
         original_zones,
         total_values,
         warnings,
     }
 }
 
-fn render_library_source(prep: &PreparedInstrument, sample_decls: &str) -> String {
-    let mut zone_entries = Vec::with_capacity(prep.kept_zones.len());
-    for z in &prep.kept_zones {
-        let sid = &prep.kept_samples[z.sample_index].id;
+fn format_zone_entries(zones: &[ImportedZone], samples: &[ImportedSample]) -> String {
+    let mut entries = Vec::with_capacity(zones.len());
+    for z in zones {
+        let sid = &samples[z.sample_index].id;
         let vel_clause = format_velocity_clause(z.low_vel, z.high_vel);
-        zone_entries.push(format!(
-            "      {{ sample = &{sid}; low = key({}); high = key({});{vel_clause} }}",
+        let rr_clause = match (z.rr_index, z.rr_count) {
+            (Some(idx), Some(count)) => match &z.rr_group {
+                Some(group) => {
+                    format!(" rr_group = \"{group}\"; rr_index = {idx}; rr_count = {count};")
+                }
+                None => format!(" rr_index = {idx}; rr_count = {count};"),
+            },
+            _ => String::new(),
+        };
+        entries.push(format!(
+            "      {{ sample = &{sid}; low = key({}); high = key({});{vel_clause}{rr_clause} }}",
             z.low_key, z.high_key
         ));
     }
+    entries.join(",\n")
+}
+
+fn render_library_source(prep: &PreparedInstrument, sample_decls: &str) -> String {
+    let attack_zones_src = format_zone_entries(&prep.kept_zones, &prep.kept_samples);
 
     let ch_clause = if prep.target_ch == 2 {
         " channels = 2;"
+    } else {
+        ""
+    };
+    let interp_clause = if prep.disk_media {
+        " interpolation = cubic;"
     } else {
         ""
     };
@@ -613,34 +858,85 @@ fn render_library_source(prep: &PreparedInstrument, sample_decls: &str) -> Strin
         ("", "")
     };
     let slug = &prep.slug;
-    format!(
-        "maac 1;\n\
-         // Imported from \"{}\" by MaaC\n\
-         library {slug}_lib {{ version = \"1.0.0\"; }}\n\n\
-         {sample_decls}\n\
-         instrument {slug} {{\n\
-           channels = 2;\n\
-           control level {{ target = &v.smp.params.level; default = 8/10; }}\n\
-           control release {{ target = &v.amp.params.release; default = {release_str}; }}\n\
-         {pan_control}\
-           voice v {{\n\
-             channels = {};\n\
-             amplitude = &amp;\n\
-             output = &smp:out;\n\
-             node amp {{ type = \"synth.adsr/1\"; params = {{ attack = {}; decay = {}; sustain = {}; release = {release_str}; }}; }}\n\
-             node smp {{ type = \"synth.sample/1\"; config = {{{ch_clause} zones = [\n\
-         {}\n\
-             ]; }}; params = {{ level = 8/10; }}; }}\n\
-           }}\n\
-         {shared_stage}\
-         }}\n",
-        prep.comment_name,
-        prep.target_ch,
-        format_frac_seconds(prep.attack_s),
-        format_frac_seconds(prep.decay_s),
-        format_frac_unit(prep.sustain),
-        zone_entries.join(",\n")
-    )
+    if prep.kept_release_zones.is_empty() {
+        format!(
+            "maac 1;\n\
+             // Imported from \"{}\" by MaaC\n\
+             library {slug}_lib {{ version = \"1.0.0\"; }}\n\n\
+             {sample_decls}\n\
+             instrument {slug} {{\n\
+               channels = 2;\n\
+               control level {{ target = &v.smp.params.level; default = 8/10; }}\n\
+               control release {{ target = &v.amp.params.release; default = {release_str}; }}\n\
+             {pan_control}\
+               voice v {{\n\
+                 channels = {};\n\
+                 amplitude = &amp;\n\
+                 output = &smp:out;\n\
+                 node amp {{ type = \"synth.adsr/1\"; params = {{ attack = {}; decay = {}; sustain = {}; release = {release_str}; }}; }}\n\
+                 node smp {{ type = \"synth.sample/1\"; config = {{{ch_clause}{interp_clause} zones = [\n\
+             {attack_zones_src}\n\
+                 ]; }}; params = {{ level = 8/10; }}; }}\n\
+               }}\n\
+             {shared_stage}\
+             }}\n",
+            prep.comment_name,
+            prep.target_ch,
+            format_frac_seconds(prep.attack_s),
+            format_frac_seconds(prep.decay_s),
+            format_frac_unit(prep.sustain),
+        )
+    } else {
+        let release_zones_src = format_zone_entries(&prep.kept_release_zones, &prep.kept_samples);
+        let max_rel_secs = prep
+            .kept_release_zones
+            .iter()
+            .map(|z| {
+                let s = &prep.kept_samples[z.sample_index];
+                s.frames() as f32 / s.rate_hz.max(1) as f32
+            })
+            .fold(0.0_f32, f32::max);
+        let voice_release_str =
+            format_frac_seconds(max_rel_secs.max(prep.release_s).clamp(0.5, 10.0));
+        format!(
+            "maac 1;\n\
+             // Imported from \"{}\" by MaaC\n\
+             library {slug}_lib {{ version = \"1.0.0\"; }}\n\n\
+             {sample_decls}\n\
+             instrument {slug} {{\n\
+               channels = 2;\n\
+               control level {{ target = &v.smp.params.level; default = 8/10; }}\n\
+               control release {{ target = &v.damper.params.release; default = {release_str}; }}\n\
+               control release_level {{ target = &v.rel_smp.params.level; default = 6/10; }}\n\
+             {pan_control}\
+               voice v {{\n\
+                 channels = {ch};\n\
+                 amplitude = &amp;\n\
+                 output = &mix:out;\n\
+                 node amp {{ type = \"synth.adsr/1\"; params = {{ attack = 0s; decay = 0s; sustain = 1; release = {voice_release_str}; }}; }}\n\
+                 node damper {{ type = \"synth.adsr/1\"; params = {{ attack = {atk}; decay = {dec}; sustain = {sus}; release = {release_str}; }}; }}\n\
+                 node smp {{ type = \"synth.sample/1\"; config = {{{ch_clause}{interp_clause} zones = [\n\
+             {attack_zones_src}\n\
+                 ]; }}; params = {{ level = 8/10; }}; }}\n\
+                 node atk_gain {{ type = \"synth.gain/1\"; config = {{ channels = {ch}; }}; params = {{ level = 0; }}; }}\n\
+                 connect smp_to_atk {{ from = &smp:out; to = &atk_gain:in; }}\n\
+                 modulate damper_env {{ from = &damper:out; to = &atk_gain.params.level; depth = 1; }}\n\
+                 node rel_smp {{ type = \"synth.sample/1\"; config = {{{ch_clause}{interp_clause} trigger = release; zones = [\n\
+             {release_zones_src}\n\
+                 ]; }}; params = {{ level = 6/10; }}; }}\n\
+                 node mix {{ type = \"synth.mix/1\"; config = {{ channels = {ch}; }}; }}\n\
+                 connect atk_to_mix {{ from = &atk_gain:out; to = &mix:in; }}\n\
+                 connect rel_to_mix {{ from = &rel_smp:out; to = &mix:in; }}\n\
+               }}\n\
+             {shared_stage}\
+             }}\n",
+            prep.comment_name,
+            ch = prep.target_ch,
+            atk = format_frac_seconds(prep.attack_s),
+            dec = format_frac_seconds(prep.decay_s),
+            sus = format_frac_unit(prep.sustain),
+        )
+    }
 }
 
 pub type EmittedLibrary = (ImportSummary, String, BTreeMap<String, Vec<u8>>);
@@ -658,10 +954,7 @@ pub fn emit_inline_bundle_assets(
     let mut bundle_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut sample_decls = String::new();
     for s in &prep.kept_samples {
-        let loop_clause = match s.loop_range {
-            Some((a, b)) => format!(" loop = [{a}frame, {b}frame];"),
-            None => String::new(),
-        };
+        let loop_clause = format_loop_clauses(s);
         let wav = encode_float32_wav(&s.samples, s.rate_hz, s.channels)?;
         let hash = sha256_digest(&wav);
         let rel_from_lib = format!("samples/{}.wav", s.id);
@@ -695,7 +988,7 @@ pub fn emit_inline_bundle_assets(
             alias: prep.slug.clone(),
             instrument_name: prep.slug,
             emitted_samples: prep.kept_samples.len(),
-            emitted_zones: prep.kept_zones.len(),
+            emitted_zones: prep.kept_zones.len() + prep.kept_release_zones.len(),
             original_zones: prep.original_zones,
             total_values: prep.total_values,
             disk_media: false,
@@ -826,12 +1119,33 @@ pub fn emit_maac_library_with_options(
     ensure_not_symlink(&full_samples_dir)?;
     ensure_not_symlink(&full_lib_path)?;
 
-    let sample_ext = if disk_media { "pcm" } else { "wav" };
-    let target_sample_paths: Vec<PathBuf> = prep
-        .kept_samples
-        .iter()
-        .map(|s| full_samples_dir.join(format!("{}.{sample_ext}", s.id)))
-        .collect();
+    // Pack DiskMedia samples into one concatenated PCM atlas per distinct
+    // sample rate (typically a single `samples/bank.pcm` file and 1 FD).
+    let mut disk_rate_groups: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    if disk_media {
+        for (idx, s) in prep.kept_samples.iter().enumerate() {
+            disk_rate_groups.entry(s.rate_hz).or_default().push(idx);
+        }
+    }
+    let single_rate_bank = disk_rate_groups.len() <= 1;
+    let target_sample_paths: Vec<PathBuf> = if disk_media {
+        disk_rate_groups
+            .keys()
+            .map(|&rate| {
+                let filename = if single_rate_bank {
+                    "bank.pcm".to_owned()
+                } else {
+                    format!("bank_{rate}hz.pcm")
+                };
+                full_samples_dir.join(filename)
+            })
+            .collect()
+    } else {
+        prep.kept_samples
+            .iter()
+            .map(|s| full_samples_dir.join(format!("{}.wav", s.id)))
+            .collect()
+    };
     for p in &target_sample_paths {
         ensure_not_symlink(p)?;
     }
@@ -853,38 +1167,60 @@ pub fn emit_maac_library_with_options(
                 stage_samples_dir.display()
             )
         })?;
-        for (s, final_path) in prep.kept_samples.iter().zip(&target_sample_paths) {
-            let loop_clause = match s.loop_range {
-                Some((a, b)) => format!(" loop = [{a}frame, {b}frame];"),
-                None => String::new(),
+        let mut slice_decls: Vec<Option<String>> = vec![None; prep.kept_samples.len()];
+        for ((&rate_hz, sample_indices), final_path) in
+            disk_rate_groups.iter().zip(&target_sample_paths)
+        {
+            let asset_id = if single_rate_bank {
+                "atlas_bank".to_owned()
+            } else {
+                format!("atlas_bank_{rate_hz}hz")
             };
-            let pcm = encode_f32le_pcm(&s.samples);
-            let hash = sha256_digest(&pcm);
-            let rel_from_lib = format!("samples/{}.pcm", s.id);
-            let staged_path = stage_samples_dir.join(format!("{}.pcm", s.id));
-            std::fs::write(&staged_path, &pcm)
+            let filename = if single_rate_bank {
+                "bank.pcm".to_owned()
+            } else {
+                format!("bank_{rate_hz}hz.pcm")
+            };
+            let rel_from_lib = format!("samples/{filename}");
+            let total_frames: u64 = sample_indices
+                .iter()
+                .map(|&idx| prep.kept_samples[idx].frames() as u64)
+                .sum();
+            let total_bytes = (total_frames as usize)
+                .saturating_mul(usize::from(prep.target_ch))
+                .saturating_mul(4);
+            let mut bank_pcm = Vec::with_capacity(total_bytes);
+            let mut cursor_frames = 0u64;
+            for &idx in sample_indices {
+                let s = &prep.kept_samples[idx];
+                let frames = s.frames() as u64;
+                let start = cursor_frames;
+                let end = cursor_frames + frames;
+                bank_pcm.extend_from_slice(&encode_f32le_pcm(&s.samples));
+                cursor_frames = end;
+                let loop_clause = format_loop_clauses(s);
+                slice_decls[idx] = Some(format!(
+                    "sample {} {{ asset = &{asset_id}; slice = [{start}frame, {end}frame]; root = key({});{loop_clause} }}\n",
+                    s.id, s.root_midi
+                ));
+            }
+            let hash = sha256_digest(&bank_pcm);
+            let staged_path = stage_samples_dir.join(&filename);
+            std::fs::write(&staged_path, &bank_pcm)
                 .map_err(|err| format!("failed to stage {rel_from_lib}: {err}"))?;
             disk_staged_samples.push((staged_path, final_path.clone()));
-            let ch_field = if s.channels == 2 {
-                " channels = 2;"
-            } else {
-                ""
-            };
             sample_decls.push_str(&format!(
-                "sample {} {{ path = \"{rel_from_lib}\"; hash = \"{hash}\"; format = \"pcm_f32le_interleaved/1\"; rate = {}Hz;{ch_field} frames = {}; root = key({});{loop_clause} }}\n",
-                s.id,
-                s.rate_hz,
-                s.frames(),
-                s.root_midi
+                "asset {asset_id} {{ kind = audio; path = \"{rel_from_lib}\"; hash = \"{hash}\"; format = \"pcm_f32le_interleaved/1\"; rate = {rate_hz}Hz; channels = {}; frames = {total_frames}; }}\n",
+                prep.target_ch
             ));
+        }
+        for decl in slice_decls.into_iter().flatten() {
+            sample_decls.push_str(&decl);
         }
         disk_stage_dir = Some(stage);
     } else {
         for s in &prep.kept_samples {
-            let loop_clause = match s.loop_range {
-                Some((a, b)) => format!(" loop = [{a}frame, {b}frame];"),
-                None => String::new(),
-            };
+            let loop_clause = format_loop_clauses(s);
             let wav = encode_float32_wav(&s.samples, s.rate_hz, s.channels)?;
             let hash = sha256_digest(&wav);
             let rel_from_lib = format!("samples/{}.wav", s.id);
@@ -997,7 +1333,7 @@ pub fn emit_maac_library_with_options(
             alias: prep.slug.clone(),
             instrument_name: prep.slug,
             emitted_samples: prep.kept_samples.len(),
-            emitted_zones: prep.kept_zones.len(),
+            emitted_zones: prep.kept_zones.len() + prep.kept_release_zones.len(),
             original_zones: prep.original_zones,
             total_values: prep.total_values,
             disk_media,
@@ -1337,12 +1673,14 @@ mod tests {
             channels: 1,
             root_midi: 69,
             loop_range: Some((200, 3_600)),
+            loop_crossfade_frames: 40,
             samples: sine,
         };
         decimate_sample(&mut smp, 4);
         assert_eq!(smp.rate_hz, 11_025);
         assert_eq!(smp.frames(), 2_205);
         assert_eq!(smp.loop_range, Some((100, 1_800)));
+        assert_eq!(smp.loop_crossfade_frames, 20);
         let freq = estimate_sine_freq_hz(&smp.samples, smp.rate_hz);
         assert!(
             (freq - 440.0).abs() < 0.5,
@@ -1356,6 +1694,7 @@ mod tests {
             channels: 1,
             root_midi: 69,
             loop_range: None,
+            loop_crossfade_frames: 0,
             samples: (0..200)
                 .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
                 .collect(),
@@ -1380,6 +1719,7 @@ mod tests {
             channels: 1,
             root_midi: 69,
             loop_range: None,
+            loop_crossfade_frames: 0,
             samples: vec![0.5; 512],
         };
         decimate_sample(&mut low_rate, 4);
@@ -1396,6 +1736,7 @@ mod tests {
             channels: 1,
             root_midi: 69,
             loop_range: None,
+            loop_crossfade_frames: 0,
             samples: sine32,
         };
         decimate_sample(&mut smp32, 3);
@@ -1419,6 +1760,7 @@ mod tests {
             channels: 1,
             root_midi: 69,
             loop_range: Some((16, 200)),
+            loop_crossfade_frames: 0,
             samples: base_pcm,
         }];
 
@@ -1431,6 +1773,10 @@ mod tests {
                 high_key: key,
                 low_vel: 0,
                 high_vel: 63,
+                rr_group: None,
+                rr_index: None,
+                rr_count: None,
+                trigger_release: false,
             });
             zones.push(ImportedZone {
                 sample_index: 0,
@@ -1438,6 +1784,10 @@ mod tests {
                 high_key: key,
                 low_vel: 64,
                 high_vel: 127,
+                rr_group: None,
+                rr_index: None,
+                rr_count: None,
+                trigger_release: false,
             });
         }
         let inst = make_basic_instrument("Piano176", samples, zones);
@@ -1520,6 +1870,7 @@ mod tests {
             channels: 1,
             root_midi: 60,
             loop_range: None,
+            loop_crossfade_frames: 0,
             samples: base_pcm,
         }];
         // Include single-value layers 0..=0, 63..=63 (previously collapsed to [50/100, 50/100]),
@@ -1531,6 +1882,10 @@ mod tests {
                 high_key: 127,
                 low_vel: 0,
                 high_vel: 0,
+                rr_group: None,
+                rr_index: None,
+                rr_count: None,
+                trigger_release: false,
             },
             ImportedZone {
                 sample_index: 0,
@@ -1538,6 +1893,10 @@ mod tests {
                 high_key: 127,
                 low_vel: 1,
                 high_vel: 62,
+                rr_group: None,
+                rr_index: None,
+                rr_count: None,
+                trigger_release: false,
             },
             ImportedZone {
                 sample_index: 0,
@@ -1545,6 +1904,10 @@ mod tests {
                 high_key: 127,
                 low_vel: 63,
                 high_vel: 63,
+                rr_group: None,
+                rr_index: None,
+                rr_count: None,
+                trigger_release: false,
             },
             ImportedZone {
                 sample_index: 0,
@@ -1552,6 +1915,10 @@ mod tests {
                 high_key: 127,
                 low_vel: 64,
                 high_vel: 126,
+                rr_group: None,
+                rr_index: None,
+                rr_count: None,
+                trigger_release: false,
             },
             ImportedZone {
                 sample_index: 0,
@@ -1559,6 +1926,10 @@ mod tests {
                 high_key: 127,
                 low_vel: 127,
                 high_vel: 127,
+                rr_group: None,
+                rr_index: None,
+                rr_count: None,
+                trigger_release: false,
             },
         ];
         let inst = make_basic_instrument("NarrowVel", samples, zones);
@@ -1586,6 +1957,7 @@ mod tests {
             channels: 1,
             root_midi: 60,
             loop_range: None,
+            loop_crossfade_frames: 0,
             samples: vec![0.25_f32; 128],
         }];
         let zones = vec![ImportedZone {
@@ -1594,6 +1966,10 @@ mod tests {
             high_key: 127,
             low_vel: 0,
             high_vel: 127,
+            rr_group: None,
+            rr_index: None,
+            rr_count: None,
+            trigger_release: false,
         }];
         let evil_name = "Warm Pad\"\r\nproject hacked { score = [0q, 1q]; }\x07\n// tail";
         let inst = make_basic_instrument(evil_name, samples, zones);
@@ -1624,6 +2000,7 @@ mod tests {
             channels: 1,
             root_midi: 200,
             loop_range: None,
+            loop_crossfade_frames: 0,
             samples: vec![0.25_f32; 256],
         }];
         let zones = vec![ImportedZone {
@@ -1632,6 +2009,10 @@ mod tests {
             high_key: 127,
             low_vel: 0,
             high_vel: 127,
+            rr_group: None,
+            rr_index: None,
+            rr_count: None,
+            trigger_release: false,
         }];
         let inst = make_basic_instrument("AtomicFail", samples, zones);
         let limits = PlanLimits::song();
@@ -1699,6 +2080,7 @@ mod tests {
                 channels: 1,
                 root_midi: 60,
                 loop_range: None,
+                loop_crossfade_frames: 0,
                 samples: vec![0.25_f32; 128],
             }],
             vec![ImportedZone {
@@ -1707,6 +2089,10 @@ mod tests {
                 high_key: 127,
                 low_vel: 0,
                 high_vel: 127,
+                rr_group: None,
+                rr_index: None,
+                rr_count: None,
+                trigger_release: false,
             }],
         );
         let limits = PlanLimits::song();
@@ -1751,6 +2137,162 @@ mod tests {
         assert!(
             !outside_target.exists(),
             "dangling symlink target was created!"
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn disk_media_emits_256_stereo_samples_into_one_atlas_bank_with_cubic_interp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut samples = Vec::with_capacity(256);
+        let mut zones = Vec::with_capacity(256);
+        for key in 0u8..128 {
+            for layer in 0u8..2 {
+                let idx = usize::from(key) * 2 + usize::from(layer);
+                let amp = (idx as f32 + 1.0) / 512.0;
+                let pcm: Vec<f32> = (0..128).flat_map(|_| [amp, -amp * 0.5]).collect();
+                samples.push(ImportedSample {
+                    id: format!("k{key}_v{layer}"),
+                    rate_hz: 48_000,
+                    channels: 2,
+                    root_midi: key,
+                    loop_range: Some((16, 112)),
+                    loop_crossfade_frames: 0,
+                    samples: pcm,
+                });
+                zones.push(ImportedZone {
+                    sample_index: idx,
+                    low_key: key,
+                    high_key: key,
+                    low_vel: if layer == 0 { 0 } else { 64 },
+                    high_vel: if layer == 0 { 63 } else { 127 },
+                    rr_group: None,
+                    rr_index: None,
+                    rr_count: None,
+                    trigger_release: false,
+                });
+            }
+        }
+        let mut inst = make_basic_instrument("Grand256", samples, zones);
+        inst.channels = 2;
+        let limits = PlanLimits::song();
+        let (summary, lib_src, _) = emit_maac_library_with_options(
+            inst,
+            dir.path(),
+            &limits,
+            &EmitOptions {
+                mode: EmitMode::DiskMedia,
+                force: false,
+                slug_override: Some("grand256".into()),
+            },
+        )
+        .expect("emit 256-sample stereo disk-media atlas");
+
+        assert!(summary.disk_media);
+        assert_eq!(summary.emitted_samples, 256);
+        assert_eq!(summary.emitted_zones, 256);
+        assert!(lib_src.contains("asset atlas_bank {"), "{lib_src}");
+        assert!(lib_src.contains("interpolation = cubic;"), "{lib_src}");
+        assert!(lib_src.contains("slice = [0frame, 128frame];"), "{lib_src}");
+
+        // Exactly ONE .pcm bank file exists on disk (1 FD, not 256).
+        let samples_dir = dir.path().join("imported/grand256/samples");
+        let files: Vec<_> = std::fs::read_dir(&samples_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(files, vec![std::ffi::OsString::from("bank.pcm")]);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn sfz_with_round_robin_and_release_trigger_emits_and_renders_distinct_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
+
+        let write_dc_wav = |name: &str, value: f32, frames: usize| {
+            let wav = encode_float32_wav(&vec![value; frames], 48_000, 1).unwrap();
+            std::fs::write(tmp.join(name), wav).unwrap();
+        };
+        write_dc_wav("atk0.wav", 0.25, 16_000);
+        write_dc_wav("atk1.wav", 0.75, 16_000);
+        write_dc_wav("rel0.wav", -0.5, 4_800);
+
+        let sfz_path = tmp.join("rr_rel.sfz");
+        std::fs::write(
+            &sfz_path,
+            "<global> ampeg_attack=0.001 ampeg_decay=0.001 ampeg_sustain=100 ampeg_release=0.005\n\
+             <group> seq_length=2\n\
+             <region> sample=atk0.wav seq_position=1 lokey=48 hikey=72 pitch_keycenter=60\n\
+             <region> sample=atk1.wav seq_position=2 lokey=48 hikey=72 pitch_keycenter=60\n\
+             <group> trigger=release\n\
+             <region> sample=rel0.wav lokey=48 hikey=72 pitch_keycenter=60\n",
+        )
+        .unwrap();
+
+        let parsed = sfz::parse_sfz(&sfz_path).expect("parse rr+release sfz");
+        let limits = PlanLimits::song();
+        let (summary, lib_src, lib_assets) =
+            emit_maac_library(parsed, tmp, &limits).expect("emit rr+release library");
+        assert_eq!(summary.emitted_samples, 3);
+        assert_eq!(summary.emitted_zones, 3);
+        assert!(lib_src.contains("rr_group = \"rr2\";"), "{lib_src}");
+        assert!(lib_src.contains("trigger = release;"), "{lib_src}");
+
+        let song_src = format!(
+            "maac 1;\n\
+             project p {{ score = [0q, 2q]; rate = 48000Hz; tempo = &c; meter = &m; output = &k:out; }}\n\
+             tempo c {{ points = [(0q, 120bpm, step)]; }}\n\
+             meter m {{ points = [(0q, 4, 4)]; }}\n\
+             import rr {{ path = \"{}\"; hash = \"{}\"; }}\n\
+             node k {{ instrument = &rr.{}; }}\n\
+             pattern pat {{ length = 2q;\n\
+               note n1 {{ at = 0q; dur = 1/4q; pitch = C4; velocity = 1; }}\n\
+               note n2 {{ at = 1q; dur = 1/4q; pitch = C4; velocity = 1; }}\n\
+             }}\n\
+             track t {{ target = &k:events; }}\n\
+             place pl {{ pattern = &pat; track = &t; at = 0q; }}\n",
+            summary.library_rel_path, summary.library_hash, summary.instrument_name
+        );
+        let mut sources = BTreeMap::new();
+        sources.insert("main.maac".into(), song_src);
+        sources.insert(summary.library_rel_path, lib_src);
+        let bundle = SourceBundle {
+            entry: "main.maac".into(),
+            sources,
+            assets: lib_assets,
+        };
+        let plan = crate::compiler::compile_bundle_artifact_with_limits(&bundle, &limits)
+            .expect("compile");
+        let mut engine =
+            crate::dsp::DspEngine::new_artifact_with_limits(&plan, &limits).expect("engine");
+        let mut left = Vec::new();
+        engine
+            .render_span(
+                crate::dsp::RenderSpan {
+                    start: 0,
+                    end: 40_000,
+                },
+                |frame| {
+                    left.push(frame[0]);
+                    Ok(())
+                },
+            )
+            .expect("render rr+release");
+
+        // At 120 bpm: 1q = 24_000 frames, 1/4q = 6_000 frames.
+        // Note 1 attack (slot 0 = +0.25) at frame 1_000; Note 2 attack (slot 1 = +0.75) at frame 25_000.
+        let n1_atk = left[1_000];
+        let n2_atk = left[25_000];
+        assert!(
+            n1_atk > 0.05 && n2_atk > 2.5 * n1_atk,
+            "RR failed: n1={n1_atk}, n2={n2_atk}"
+        );
+        // After note 1 key-off (frame 6_000) + damper release (5ms = 240 frames), release sample (-0.5) dominates.
+        let n1_rel = left[6_500];
+        assert!(
+            n1_rel < -0.05,
+            "expected negative release sample at frame 6500, got {n1_rel}"
         );
     }
 }

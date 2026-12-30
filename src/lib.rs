@@ -18,6 +18,7 @@ pub mod calibrate;
 #[cfg(feature = "native")]
 pub mod cli;
 pub mod compiler;
+pub mod convolve;
 pub mod diagnostic;
 pub(crate) mod disk_media;
 pub mod dsp;
@@ -71,6 +72,7 @@ mod plan_v4;
 mod plan_v5;
 mod plan_v6;
 mod plan_v7;
+mod plan_v8;
 mod pluck;
 mod processor;
 pub mod production_analysis;

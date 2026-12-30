@@ -141,6 +141,8 @@ pub fn resources(programs: Vec<InstrumentProgram>) -> InstrumentResources {
         wavetable_sources: Vec::new(),
         samples: Vec::new(),
         sample_sources: Vec::new(),
+        impulses: Vec::new(),
+        impulse_sources: Vec::new(),
         source_files: vec![SourceIdentity {
             path: "score.maac".into(),
             hash: format!("sha256:{}", "1".repeat(64)),

@@ -19,7 +19,7 @@ use crate::plan::{Connection, PortRef};
 
 /// Every parameter name any processor has had, in order: the snapshot asks
 /// each processor for each, so a parameter a processor loses or gains shows.
-const PARAMETER_NAMES: [&str; 30] = [
+const PARAMETER_NAMES: [&str; 33] = [
     "attack",
     "balance",
     "bias",
@@ -32,8 +32,11 @@ const PARAMETER_NAMES: [&str; 30] = [
     "dynamics",
     "feedback",
     "frequency",
+    "gain",
     "hardness",
     "level",
+    "mix",
+    "offset",
     "pan",
     "phase",
     "pickup",
@@ -70,6 +73,10 @@ const INSTANCES: &[&str] = &[
     r#"{"kind":"synth.wavetable/1","table":"colors"}"#,
     r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}]}"#,
     r#"{"kind":"synth.sample/1","channels":2,"zones":[{"sample":"tone","low_key":0,"high_key":127}],"fade_shape":"equal_power"}"#,
+    r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"interpolation":"cubic"}"#,
+    r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"interpolation":"sinc8"}"#,
+    r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"trigger":"release"}"#,
+    r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"on_join":"crossfade","join_fade":"1/20"}"#,
     r#"{"kind":"synth.adsr/1"}"#,
     r#"{"kind":"synth.adsr/1","on_join":"restart"}"#,
     r#"{"kind":"synth.timbre/1"}"#,
@@ -94,6 +101,8 @@ const INSTANCES: &[&str] = &[
     r#"{"kind":"synth.width/1"}"#,
     r#"{"kind":"synth.delay/1","channels":1,"clock":"seconds","max":"1/2"}"#,
     r#"{"kind":"synth.delay/1","channels":2,"clock":"score","max":"4/1"}"#,
+    r#"{"kind":"synth.convolve/1","channels":1,"ir":"cab"}"#,
+    r#"{"kind":"synth.convolve/1","channels":2,"ir":"cab"}"#,
 ];
 
 fn yes(value: bool) -> &'static str {
@@ -166,7 +175,7 @@ fn facts(wire: &str, processor: &GraphProcessor) -> String {
     writeln!(
         out,
         "  placement: instrument voice {}, instrument shared {}, effect {}",
-        yes(!delay),
+        yes(!processor.forbidden_in_voice()),
         yes(!delay && !processor.forbidden_in_shared()),
         yes(!processor.forbidden_in_shared()),
     )
@@ -295,7 +304,7 @@ fn the_snapshot_covers_every_processor() {
         })
         .collect();
     kinds.dedup();
-    assert_eq!(kinds.len(), 27, "{kinds:?}");
+    assert_eq!(kinds.len(), 28, "{kinds:?}");
 }
 
 #[test]
@@ -367,6 +376,7 @@ fn a_config_key_is_a_field_of_the_plan_form() {
                 (Some(ConfigValue::Symbol(value)), Holds::Symbol(symbols)) => {
                     assert!(symbols.contains(&value))
                 }
+                (Some(ConfigValue::Seconds(_)), Holds::Seconds) => {}
                 (default, holds) => panic!(
                     "{} config.{}: {default:?} is no {holds:?}",
                     declaration.identity, key.key
@@ -557,6 +567,15 @@ fn check_config_default(declaration: &crate::processor::Declaration, key: &str, 
         ConfigValue::Number(value) => value.to_string(),
         ConfigValue::Boolean(value) => value.to_string(),
         ConfigValue::Symbol(value) => value.to_string(),
+        ConfigValue::Seconds(value) => {
+            assert_eq!(
+                quantity(text),
+                (value.rational(), GraphUnit::Seconds),
+                "{} config.{key}: the docs give {text}",
+                declaration.identity
+            );
+            return;
+        }
     };
     assert_eq!(
         text, declared,
@@ -636,6 +655,13 @@ fn the_capability_matrix_charges_as_declared() {
             crate::graph::BOW_PLAYER_WORK,
             crate::graph::BOW_BODY_WORK
         ),
+        format!(
+            "{} unit per sample visit for `synth.sample/1` with `linear` interpolation, {} with `cubic`, and {} with `sinc8`",
+            crate::sample_instrument::SampleInterpolation::Linear.sample_work(),
+            crate::sample_instrument::SampleInterpolation::Cubic.sample_work(),
+            crate::sample_instrument::SampleInterpolation::Sinc8.sample_work(),
+        ),
+        "partitioned convolution (`synth.convolve/1` and `fx.convolve/1`)".into(),
     ] {
         assert!(doc.contains(&expected), "docs/capabilities.md lacks {expected:?}");
     }
@@ -651,7 +677,11 @@ fn the_capability_matrix_charges_as_declared() {
             assert!(
                 matches!(
                     declaration.work,
-                    Work::Units(1) | Work::ModalBank | Work::BowSection
+                    Work::Units(1)
+                        | Work::ModalBank
+                        | Work::BowSection
+                        | Work::SampleInterpolation
+                        | Work::Convolve
                 ),
                 "{} costs {:?}",
                 declaration.identity,

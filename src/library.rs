@@ -7,6 +7,10 @@ use num_traits::{One, ToPrimitive};
 use serde::{Deserialize, Serialize};
 
 use crate::bundle::{normalize_file_reference, ResolvedBundle, MAX_BUNDLE_SOURCE_BYTES};
+use crate::convolve::{
+    ImpulseResponse, ImpulseSource, CONVOLVE_RATE_HZ, MAX_LIBRARY_IMPULSES,
+    MAX_SYNTH_CONVOLVE_FRAMES,
+};
 use crate::diagnostic::{Diagnostic, DiagnosticCode, Diagnostics, Span};
 use crate::exact::Rational;
 use crate::graph::{
@@ -42,6 +46,11 @@ struct ResourceExports {
     samples: BTreeMap<ExportKey, usize>,
     /// Channel count of each lowered sample, by export index.
     sample_channels: Vec<u8>,
+    /// Whether each lowered sample declares a sustain loop, by export index.
+    sample_looped: Vec<bool>,
+    impulses: BTreeMap<ExportKey, usize>,
+    impulse_channels: Vec<u8>,
+    impulse_frames: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -91,6 +100,8 @@ pub struct LibrarySet {
     pub wavetable_sources: Vec<WavetableSource>,
     pub samples: Vec<InstrumentSample>,
     pub sample_sources: Vec<SampleSource>,
+    pub impulses: Vec<ImpulseResponse>,
+    pub impulse_sources: Vec<ImpulseSource>,
     /// Plan audio assets holding asset-backed sample data.
     pub(crate) sample_assets: Vec<crate::audio_asset::AudioAsset>,
     pub metadata: Vec<LibraryMetadata>,
@@ -117,6 +128,7 @@ impl LibrarySet {
         let instrument_keys = export_keys(bundle, "instrument");
         let wavetable_keys = export_keys(bundle, "wavetable");
         let sample_keys = export_keys(bundle, "sample");
+        let impulse_keys = export_keys(bundle, "impulse");
         let effect_keys = export_keys(bundle, "effect");
         preflight(
             bundle,
@@ -130,6 +142,12 @@ impl LibrarySet {
                     "sample declarations exceed {}",
                     crate::sample_instrument::MAX_LIBRARY_SAMPLE_DECLARATIONS
                 ),
+            ));
+        }
+        if impulse_keys.len() > MAX_LIBRARY_IMPULSES {
+            return Err(simple_error(
+                DiagnosticCode::ResourceLimit,
+                format!("impulse declarations exceed {MAX_LIBRARY_IMPULSES}"),
             ));
         }
 
@@ -164,6 +182,10 @@ impl LibrarySet {
             tables: index_keys(&wavetable_keys),
             samples: index_keys(&sample_keys),
             sample_channels: Vec::with_capacity(sample_keys.len()),
+            sample_looped: Vec::with_capacity(sample_keys.len()),
+            impulses: index_keys(&impulse_keys),
+            impulse_channels: Vec::with_capacity(impulse_keys.len()),
+            impulse_frames: Vec::with_capacity(impulse_keys.len()),
         };
 
         let mut wavetables = Vec::with_capacity(wavetable_keys.len());
@@ -189,14 +211,17 @@ impl LibrarySet {
             wavetables.push(table);
             wavetable_sources.push(source);
         }
+        // Lower document-private library audio assets first, deduplicating
+        // identical backing PCM banks into a single plan AudioAsset.
+        let (lib_assets, mut sample_assets) = lower_library_assets(bundle)?;
+
         // Pitched samples share the embedded-sample budget with wavetables.
         let mut samples = Vec::with_capacity(sample_keys.len());
         let mut sample_sources = Vec::with_capacity(sample_keys.len());
-        let mut sample_assets = Vec::new();
         for (index, (file, object_id)) in sample_keys.iter().enumerate() {
             let object = &bundle.documents[file].objects[object_id];
             let (sample, source, asset) =
-                lower_sample(bundle, file, object, format!("sample_{index}"))?;
+                lower_sample(bundle, file, object, format!("sample_{index}"), &lib_assets)?;
             sample_assets.extend(asset);
             // Asset-backed samples are not embedded, so only embedded values
             // count against the shared budget.
@@ -208,8 +233,36 @@ impl LibrarySet {
                 ));
             }
             exports.sample_channels.push(sample.channels);
+            exports.sample_looped.push(sample.loop_frames.is_some());
             samples.push(sample);
             sample_sources.push(source);
+        }
+
+        // Embedded WAV impulses share the embedded-sample budget with wavetables and samples.
+        let mut impulses = Vec::with_capacity(impulse_keys.len());
+        let mut impulse_sources = Vec::with_capacity(impulse_keys.len());
+        for (index, (file, object_id)) in impulse_keys.iter().enumerate() {
+            let object = &bundle.documents[file].objects[object_id];
+            let (impulse, source) = lower_impulse(
+                bundle,
+                file,
+                object,
+                format!("impulse_{index}"),
+                &lib_assets,
+            )?;
+            sample_count = sample_count.saturating_add(impulse.samples.len());
+            if sample_count > MAX_LIBRARY_SAMPLES {
+                return Err(simple_error(
+                    DiagnosticCode::ResourceLimit,
+                    format!(
+                        "embedded wavetable, sample, and impulse frames exceed {MAX_LIBRARY_SAMPLES}"
+                    ),
+                ));
+            }
+            exports.impulse_channels.push(impulse.channels);
+            exports.impulse_frames.push(impulse.frames());
+            impulses.push(impulse);
+            impulse_sources.push(source);
         }
 
         let mut programs = Vec::with_capacity(instrument_keys.len());
@@ -287,6 +340,8 @@ impl LibrarySet {
             wavetable_sources,
             samples,
             sample_sources,
+            impulses,
+            impulse_sources,
             sample_assets,
             metadata,
             entry_document: documents.entry,
@@ -629,10 +684,11 @@ impl LibrarySet {
         self.resolved_document.clone()
     }
 
-    /// Whether any sample plays a plan audio asset, its own or a
+    /// Whether any sample or impulse plays a plan audio asset, its own or a
     /// composition's, so the plan must carry audio assets.
     pub(crate) fn has_asset_samples(&self) -> bool {
         self.samples.iter().any(|sample| sample.asset.is_some())
+            || self.impulses.iter().any(|impulse| impulse.asset.is_some())
     }
 
     pub(crate) fn pattern_source_paths(&self) -> &BTreeMap<String, Vec<String>> {
@@ -675,7 +731,14 @@ fn resolve_entry_document(bundle: &ResolvedBundle) -> Result<ResolvedEntryDocume
     entry_document.objects.retain(|_, object| {
         !matches!(
             object.kind.as_str(),
-            "library" | "import" | "instrument" | "effect" | "preset" | "wavetable" | "sample"
+            "library"
+                | "import"
+                | "instrument"
+                | "effect"
+                | "preset"
+                | "wavetable"
+                | "sample"
+                | "impulse"
         )
     });
 
@@ -1103,11 +1166,13 @@ fn validate_documents(bundle: &ResolvedBundle) -> Result<Vec<LibraryMetadata>, D
                     object.kind.as_str(),
                     "library"
                         | "import"
+                        | "asset"
                         | "instrument"
                         | "effect"
                         | "preset"
                         | "wavetable"
                         | "sample"
+                        | "impulse"
                         | "pattern"
                         | "curve"
                         | "tuning"
@@ -1118,6 +1183,36 @@ fn validate_documents(bundle: &ResolvedBundle) -> Result<Vec<LibraryMetadata>, D
                         object,
                         format!("library documents cannot contain `{}` objects", object.kind),
                     ));
+                }
+                if object.kind == "asset" {
+                    let kind_field = object.field("kind").ok_or_else(|| {
+                        object_error(
+                            DiagnosticCode::UnknownField,
+                            file,
+                            object,
+                            "library asset requires `kind = audio`",
+                        )
+                    })?;
+                    if kind_field.value.as_symbol() != Some("audio") {
+                        return Err(field_error(
+                            DiagnosticCode::Capability,
+                            file,
+                            object,
+                            kind_field,
+                            "library asset declarations support only `kind = audio`",
+                        ));
+                    }
+                    exact_fields(
+                        object,
+                        &[
+                            "channels", "format", "frames", "hash", "kind", "path", "rate",
+                        ],
+                        &[
+                            "channels", "format", "frames", "hash", "kind", "path", "rate",
+                        ],
+                        file,
+                    )?;
+                    no_children(object, file)?;
                 }
             }
         }
@@ -1262,6 +1357,238 @@ type LoweredSample = (
 
 /// Lower a `sample` declaration: a mono or stereo WAV, with `format` a mono
 /// or stereo core PCM file carried as a plan audio asset, or with `asset` a
+/// A validated, document-private library audio asset lowered into the plan's
+/// `audio_assets` table (deduplicated across libraries when path and metadata
+/// match).
+#[derive(Clone, Debug)]
+struct LibraryAudioAsset {
+    plan_id: String,
+    rate_hz: u32,
+    channels: u8,
+    frames: u64,
+    path: String,
+    hash: String,
+}
+
+fn lower_library_assets(
+    bundle: &ResolvedBundle,
+) -> Result<
+    (
+        BTreeMap<ExportKey, LibraryAudioAsset>,
+        Vec<crate::audio_asset::AudioAsset>,
+    ),
+    Diagnostics,
+> {
+    let mut by_key = BTreeMap::new();
+    let mut by_path: BTreeMap<String, (String, String, u32, u8, u64)> = BTreeMap::new();
+    let mut assets = Vec::new();
+    for (file, document) in &bundle.documents {
+        if !document.objects.values().any(|o| o.kind == "library") {
+            continue;
+        }
+        for object in document.objects.values().filter(|o| o.kind == "asset") {
+            let format = string_field(object, "format", file)?;
+            if format != crate::audio_asset::CORE_AUDIO_FORMAT {
+                return Err(field_error(
+                    DiagnosticCode::Asset,
+                    file,
+                    object,
+                    object.field("format").expect("required field checked"),
+                    format!(
+                        "library audio asset format must be `{}`",
+                        crate::audio_asset::CORE_AUDIO_FORMAT
+                    ),
+                ));
+            }
+            let rate_field = object.field("rate").expect("required field checked");
+            let rate_hz = match &rate_field.value.kind {
+                ValueKind::Quantity {
+                    value,
+                    unit: Unit::Hz,
+                } if value.is_integer() => value.to_integer().to_u32().filter(|rate| *rate > 0),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                field_error(
+                    DiagnosticCode::Unit,
+                    file,
+                    object,
+                    rate_field,
+                    "rate requires a positive integer Hz quantity",
+                )
+            })?;
+            let frames_field = object.field("frames").expect("required field checked");
+            let frames = match &frames_field.value.kind {
+                ValueKind::Number(value) if value.is_integer() => value.to_integer().to_u64(),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                field_error(
+                    DiagnosticCode::Range,
+                    file,
+                    object,
+                    frames_field,
+                    "frames requires a nonnegative integer",
+                )
+            })?;
+            let channels = integer_field(object, "channels", file, 1, 2)? as u8;
+            let declared_path = string_field(object, "path", file)?;
+            let asset_path = normalize_file_reference(file, &declared_path)?;
+            let hash = string_field(object, "hash", file)?;
+
+            let plan_id = if let Some((existing_id, ex_hash, ex_rate, ex_ch, ex_frames)) =
+                by_path.get(&asset_path)
+            {
+                if ex_hash != &hash
+                    || *ex_rate != rate_hz
+                    || *ex_ch != channels
+                    || *ex_frames != frames
+                {
+                    return Err(object_error(
+                        DiagnosticCode::Conflict,
+                        file,
+                        object,
+                        format!(
+                            "library audio asset `{asset_path}` conflicts with an earlier declaration's hash or format metadata"
+                        ),
+                    ));
+                }
+                existing_id.clone()
+            } else {
+                let bytes = bundle.assets.get(&asset_path);
+                let disk = bundle.disk_assets.get(&asset_path);
+                if bytes.is_none() && disk.is_none() {
+                    return Err(object_error(
+                        DiagnosticCode::Asset,
+                        file,
+                        object,
+                        format!("resolved asset `{asset_path}` is missing"),
+                    ));
+                }
+                let plan_id = format!("__lib_asset_{}", assets.len());
+                let audio_asset = crate::audio_asset::AudioAsset {
+                    id: plan_id.clone(),
+                    format,
+                    rate_hz,
+                    channels,
+                    frames,
+                    hash: hash.clone(),
+                    bytes: bytes.cloned().unwrap_or_default(),
+                    disk: disk.cloned(),
+                };
+                audio_asset.validate().map_err(|error| {
+                    let mut relocated = Diagnostics::new();
+                    for mut diagnostic in plan_diagnostics(error, file, object) {
+                        diagnostic.object_path = vec![object.id.clone()];
+                        diagnostic.field_path.clear();
+                        relocated.push(diagnostic);
+                    }
+                    relocated
+                })?;
+                assets.push(audio_asset);
+                by_path.insert(
+                    asset_path.clone(),
+                    (plan_id.clone(), hash.clone(), rate_hz, channels, frames),
+                );
+                plan_id
+            };
+
+            by_key.insert(
+                (file.clone(), object.id.clone()),
+                LibraryAudioAsset {
+                    plan_id,
+                    rate_hz,
+                    channels,
+                    frames,
+                    path: asset_path,
+                    hash,
+                },
+            );
+        }
+    }
+    Ok((by_key, assets))
+}
+
+fn parse_frame_pair(
+    field: &Field,
+    name: &str,
+    file: &str,
+    object: &Object,
+) -> Result<[u64; 2], Diagnostics> {
+    let ValueKind::List(items) = &field.value.kind else {
+        return Err(field_error(
+            DiagnosticCode::Unit,
+            file,
+            object,
+            field,
+            format!("{name} requires [start frame, end frame]"),
+        ));
+    };
+    let frame = |value: &Value| match &value.kind {
+        ValueKind::Quantity {
+            value,
+            unit: Unit::Frame,
+        } if value.is_integer() => value.to_integer().to_u64().ok_or_else(|| {
+            field_error(
+                DiagnosticCode::Range,
+                file,
+                object,
+                field,
+                format!("{name} frames must be nonnegative integers"),
+            )
+        }),
+        _ => Err(field_error(
+            DiagnosticCode::Unit,
+            file,
+            object,
+            field,
+            format!("{name} endpoints require integer frames"),
+        )),
+    };
+    match items.as_slice() {
+        [start, end] => Ok([frame(start)?, frame(end)?]),
+        _ => Err(field_error(
+            DiagnosticCode::Range,
+            file,
+            object,
+            field,
+            format!("{name} requires exactly two frame endpoints"),
+        )),
+    }
+}
+
+fn parse_optional_frame_count(
+    field: Option<&Field>,
+    name: &str,
+    file: &str,
+    object: &Object,
+) -> Result<u64, Diagnostics> {
+    let Some(field) = field else {
+        return Ok(0);
+    };
+    match &field.value.kind {
+        ValueKind::Quantity {
+            value,
+            unit: Unit::Frame,
+        } if value.is_integer() => value.to_integer().to_u64().ok_or_else(|| {
+            field_error(
+                DiagnosticCode::Range,
+                file,
+                object,
+                field,
+                format!("{name} must be a nonnegative integer number of frames"),
+            )
+        }),
+        _ => Err(field_error(
+            DiagnosticCode::Unit,
+            file,
+            object,
+            field,
+            format!("{name} requires an integer frame quantity"),
+        )),
+    }
+}
+
 /// composition audio asset. Each form adds a 12-TET root key and an optional
 /// forward sustain loop in sample frames.
 fn lower_sample(
@@ -1269,16 +1596,30 @@ fn lower_sample(
     file: &str,
     object: &Object,
     id: String,
+    lib_assets: &BTreeMap<ExportKey, LibraryAudioAsset>,
 ) -> Result<LoweredSample, Diagnostics> {
     let reused = object.field("asset").is_some();
     let native = !reused && object.field("format").is_some();
     if reused {
-        exact_fields(object, &["asset", "loop", "root"], &["asset", "root"], file)?;
+        exact_fields(
+            object,
+            &["asset", "loop", "loop_crossfade", "root", "slice"],
+            &["asset", "root"],
+            file,
+        )?;
     } else if native {
         exact_fields(
             object,
             &[
-                "channels", "format", "frames", "hash", "loop", "path", "rate", "root",
+                "channels",
+                "format",
+                "frames",
+                "hash",
+                "loop",
+                "loop_crossfade",
+                "path",
+                "rate",
+                "root",
             ],
             &["format", "frames", "hash", "path", "rate", "root"],
             file,
@@ -1286,7 +1627,7 @@ fn lower_sample(
     } else {
         exact_fields(
             object,
-            &["hash", "loop", "path", "root"],
+            &["hash", "loop", "loop_crossfade", "path", "root"],
             &["hash", "path", "root"],
             file,
         )?;
@@ -1296,51 +1637,30 @@ fn lower_sample(
     let root_key = key_value(&root.value, file, object, root)?;
     let loop_frames = object
         .field("loop")
-        .map(|field| {
-            let ValueKind::List(items) = &field.value.kind else {
-                return Err(field_error(
-                    DiagnosticCode::Unit,
-                    file,
-                    object,
-                    field,
-                    "loop requires [start frame, end frame]",
-                ));
-            };
-            let frame = |value: &Value| match &value.kind {
-                ValueKind::Quantity {
-                    value,
-                    unit: Unit::Frame,
-                } if value.is_integer() => value.to_integer().to_u64().ok_or_else(|| {
-                    field_error(
-                        DiagnosticCode::Range,
-                        file,
-                        object,
-                        field,
-                        "loop frames must be nonnegative integers",
-                    )
-                }),
-                _ => Err(field_error(
-                    DiagnosticCode::Unit,
-                    file,
-                    object,
-                    field,
-                    "loop endpoints require integer frames",
-                )),
-            };
-            match items.as_slice() {
-                [start, end] => Ok([frame(start)?, frame(end)?]),
-                _ => Err(field_error(
-                    DiagnosticCode::Range,
-                    file,
-                    object,
-                    field,
-                    "loop requires exactly two frame endpoints",
-                )),
-            }
-        })
+        .map(|field| parse_frame_pair(field, "loop", file, object))
         .transpose()?;
+    let loop_crossfade_frames = parse_optional_frame_count(
+        object.field("loop_crossfade"),
+        "loop_crossfade",
+        file,
+        object,
+    )?;
     if reused {
-        return lower_asset_sample(bundle, file, object, id, root_key, loop_frames);
+        let slice = object
+            .field("slice")
+            .map(|field| parse_frame_pair(field, "slice", file, object))
+            .transpose()?;
+        return lower_asset_sample(
+            bundle,
+            file,
+            object,
+            id,
+            root_key,
+            loop_frames,
+            loop_crossfade_frames,
+            slice,
+            lib_assets,
+        );
     }
     let declared_path = string_field(object, "path", file)?;
     let asset_path = normalize_file_reference(file, &declared_path)?;
@@ -1371,8 +1691,14 @@ fn lower_sample(
                 "WAV samples are embedded and cannot be disk media; declare a core PCM format",
             )
         })?;
-        let sample = InstrumentSample::from_wav(id, bytes, root_key, loop_frames)
-            .map_err(|error| plan_diagnostics(error, file, object))?;
+        let sample = InstrumentSample::from_wav_with_crossfade(
+            id,
+            bytes,
+            root_key,
+            loop_frames,
+            loop_crossfade_frames,
+        )
+        .map_err(|error| plan_diagnostics(error, file, object))?;
         return Ok((sample, source, None));
     }
 
@@ -1453,9 +1779,11 @@ fn lower_sample(
         channels,
         root_key,
         loop_frames,
+        loop_crossfade_frames,
         samples: Vec::new(),
         asset: Some(crate::sample_instrument::SampleAsset {
             id: asset_id,
+            offset_frames: None,
             frames,
         }),
     };
@@ -1466,9 +1794,10 @@ fn lower_sample(
 }
 
 /// Lower `sample { asset = &a; ... }`. The sample takes its rate, channels,
-/// frames and provenance from an audio asset declared in the same
-/// composition document and plays that asset's plan data, so the plan
-/// carries the recording once however many clips, kits and samples use it.
+/// frames and provenance from a local audio asset declared in the same
+/// composition or library document and plays that asset (or a slice of it),
+/// so the plan carries the backing recording once however many samples use it.
+#[allow(clippy::too_many_arguments)]
 fn lower_asset_sample(
     bundle: &ResolvedBundle,
     file: &str,
@@ -1476,94 +1805,146 @@ fn lower_asset_sample(
     id: String,
     root_key: i64,
     loop_frames: Option<[u64; 2]>,
+    loop_crossfade_frames: u64,
+    slice: Option<[u64; 2]>,
+    lib_assets: &BTreeMap<ExportKey, LibraryAudioAsset>,
 ) -> Result<LoweredSample, Diagnostics> {
     let field = object.field("asset").expect("required field checked");
     let reference = expect_reference(field, file, object)?;
-    let asset = match (reference.path.as_slice(), &reference.port) {
-        ([name], None) => bundle
-            .documents
-            .get(file)
-            .and_then(|document| document.objects.get(name)),
-        _ => None,
-    }
-    .filter(|asset| {
-        asset.kind == "asset"
-            && asset.field("kind").and_then(|kind| kind.value.as_symbol()) == Some("audio")
-    })
-    .ok_or_else(|| {
-        field_error(
-            DiagnosticCode::Reference,
-            file,
-            object,
-            field,
-            "sample asset must name an audio asset declared in the same composition document",
-        )
-    })?;
-    // The composition validates the asset itself; this reads only what the
-    // sample needs from it.
-    let required = |name: &str| {
-        asset.field(name).ok_or_else(|| {
-            object_error(
-                DiagnosticCode::UnknownField,
+    let local_name = match (reference.path.as_slice(), &reference.port) {
+        ([name], None) => name.as_str(),
+        _ => {
+            return Err(field_error(
+                DiagnosticCode::Reference,
                 file,
-                asset,
-                format!("audio asset requires field `{name}`"),
-            )
-        })
+                object,
+                field,
+                "sample asset must name an audio asset declared in the same document",
+            ));
+        }
     };
-    for name in ["path", "hash", "format", "rate", "channels", "frames"] {
-        required(name)?;
-    }
-    if string_field(asset, "format", file)? != crate::audio_asset::CORE_AUDIO_FORMAT {
-        return Err(field_error(
-            DiagnosticCode::Asset,
-            file,
-            object,
-            field,
-            format!(
-                "sample asset format must be `{}`",
-                crate::audio_asset::CORE_AUDIO_FORMAT
-            ),
-        ));
-    }
-    let rate_field = required("rate")?;
-    let rate_hz = match &rate_field.value.kind {
-        ValueKind::Quantity {
-            value,
-            unit: Unit::Hz,
-        } if value.is_integer() => value.to_integer().to_u32().filter(|rate| *rate > 0),
-        _ => None,
-    }
-    .ok_or_else(|| {
-        field_error(
-            DiagnosticCode::Unit,
-            file,
-            asset,
-            rate_field,
-            "rate requires a positive integer Hz quantity",
-        )
-    })?;
-    let frames_field = required("frames")?;
-    let frames = match &frames_field.value.kind {
-        ValueKind::Number(value) if value.is_integer() => value.to_integer().to_u64(),
-        _ => None,
-    }
-    .ok_or_else(|| {
-        field_error(
-            DiagnosticCode::Range,
-            file,
-            asset,
-            frames_field,
-            "frames requires a nonnegative integer",
-        )
-    })?;
-    let channels = integer_field(asset, "channels", file, 1, 2)? as u8;
+
+    let (plan_asset_id, rate_hz, channels, total_frames, source_path, hash) =
+        if let Some(lib_asset) = lib_assets.get(&(file.to_owned(), local_name.to_owned())) {
+            (
+                lib_asset.plan_id.clone(),
+                lib_asset.rate_hz,
+                lib_asset.channels,
+                lib_asset.frames,
+                lib_asset.path.clone(),
+                lib_asset.hash.clone(),
+            )
+        } else {
+            let asset = bundle
+                .documents
+                .get(file)
+                .and_then(|document| document.objects.get(local_name))
+                .filter(|asset| {
+                    asset.kind == "asset"
+                        && asset.field("kind").and_then(|kind| kind.value.as_symbol())
+                            == Some("audio")
+                })
+                .ok_or_else(|| {
+                    field_error(
+                        DiagnosticCode::Reference,
+                        file,
+                        object,
+                        field,
+                        "sample asset must name an audio asset declared in the same document",
+                    )
+                })?;
+            // The composition validates the asset itself; this reads only what the
+            // sample needs from it.
+            let required = |name: &str| {
+                asset.field(name).ok_or_else(|| {
+                    object_error(
+                        DiagnosticCode::UnknownField,
+                        file,
+                        asset,
+                        format!("audio asset requires field `{name}`"),
+                    )
+                })
+            };
+            for name in ["path", "hash", "format", "rate", "channels", "frames"] {
+                required(name)?;
+            }
+            if string_field(asset, "format", file)? != crate::audio_asset::CORE_AUDIO_FORMAT {
+                return Err(field_error(
+                    DiagnosticCode::Asset,
+                    file,
+                    object,
+                    field,
+                    format!(
+                        "sample asset format must be `{}`",
+                        crate::audio_asset::CORE_AUDIO_FORMAT
+                    ),
+                ));
+            }
+            let rate_field = required("rate")?;
+            let rate_hz = match &rate_field.value.kind {
+                ValueKind::Quantity {
+                    value,
+                    unit: Unit::Hz,
+                } if value.is_integer() => value.to_integer().to_u32().filter(|rate| *rate > 0),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                field_error(
+                    DiagnosticCode::Unit,
+                    file,
+                    asset,
+                    rate_field,
+                    "rate requires a positive integer Hz quantity",
+                )
+            })?;
+            let frames_field = required("frames")?;
+            let frames = match &frames_field.value.kind {
+                ValueKind::Number(value) if value.is_integer() => value.to_integer().to_u64(),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                field_error(
+                    DiagnosticCode::Range,
+                    file,
+                    asset,
+                    frames_field,
+                    "frames requires a nonnegative integer",
+                )
+            })?;
+            let channels = integer_field(asset, "channels", file, 1, 2)? as u8;
+            (
+                asset.id.clone(),
+                rate_hz,
+                channels,
+                frames,
+                normalize_file_reference(file, &string_field(asset, "path", file)?)?,
+                string_field(asset, "hash", file)?,
+            )
+        };
+
+    let (offset_frames, slice_frames) = match slice {
+        None => (None, total_frames),
+        Some([start, end]) => {
+            if start >= end || end > total_frames {
+                let slice_field = object.field("slice").expect("slice field checked");
+                return Err(field_error(
+                    DiagnosticCode::Range,
+                    file,
+                    object,
+                    slice_field,
+                    "slice must satisfy 0 <= start < end <= asset frames",
+                ));
+            }
+            (Some(start), end - start)
+        }
+    };
+
     let source = SampleSource {
         sample: id.clone(),
         file: file.to_owned(),
         object: object.id.clone(),
-        path: normalize_file_reference(file, &string_field(asset, "path", file)?)?,
-        hash: string_field(asset, "hash", file)?,
+        path: source_path,
+        hash,
     };
     let sample = InstrumentSample {
         id,
@@ -1571,16 +1952,231 @@ fn lower_asset_sample(
         channels,
         root_key,
         loop_frames,
+        loop_crossfade_frames,
         samples: Vec::new(),
         asset: Some(crate::sample_instrument::SampleAsset {
-            id: asset.id.clone(),
-            frames,
+            id: plan_asset_id,
+            offset_frames,
+            frames: slice_frames,
         }),
     };
     sample
         .validate()
         .map_err(|error| plan_diagnostics(error, file, object))?;
     Ok((sample, source, None))
+}
+
+/// Lower `impulse` declaration (either pinned mono/stereo 48 kHz WAV or a
+/// local `pcm_f32le_interleaved/1` audio asset with optional `slice`).
+fn lower_impulse(
+    bundle: &ResolvedBundle,
+    file: &str,
+    object: &Object,
+    id: String,
+    lib_assets: &BTreeMap<ExportKey, LibraryAudioAsset>,
+) -> Result<(ImpulseResponse, ImpulseSource), Diagnostics> {
+    let reused = object.field("asset").is_some();
+    if reused {
+        exact_fields(object, &["asset", "slice"], &["asset"], file)?;
+    } else {
+        exact_fields(object, &["hash", "path"], &["hash", "path"], file)?;
+    }
+    no_children(object, file)?;
+    if reused {
+        let slice = object
+            .field("slice")
+            .map(|field| parse_frame_pair(field, "slice", file, object))
+            .transpose()?;
+        let field = object.field("asset").expect("required field checked");
+        let reference = expect_reference(field, file, object)?;
+        let local_name = match (reference.path.as_slice(), &reference.port) {
+            ([name], None) => name.as_str(),
+            _ => {
+                return Err(field_error(
+                    DiagnosticCode::Reference,
+                    file,
+                    object,
+                    field,
+                    "impulse asset must name an audio asset declared in the same document",
+                ));
+            }
+        };
+        let (plan_asset_id, rate_hz, channels, total_frames, source_path, hash) =
+            if let Some(lib_asset) = lib_assets.get(&(file.to_owned(), local_name.to_owned())) {
+                (
+                    lib_asset.plan_id.clone(),
+                    lib_asset.rate_hz,
+                    lib_asset.channels,
+                    lib_asset.frames,
+                    lib_asset.path.clone(),
+                    lib_asset.hash.clone(),
+                )
+            } else {
+                let asset = bundle
+                    .documents
+                    .get(file)
+                    .and_then(|document| document.objects.get(local_name))
+                    .filter(|asset| {
+                        asset.kind == "asset"
+                            && asset.field("kind").and_then(|kind| kind.value.as_symbol())
+                                == Some("audio")
+                    })
+                    .ok_or_else(|| {
+                        field_error(
+                            DiagnosticCode::Reference,
+                            file,
+                            object,
+                            field,
+                            "impulse asset must name an audio asset declared in the same document",
+                        )
+                    })?;
+                let required = |name: &str| {
+                    asset.field(name).ok_or_else(|| {
+                        object_error(
+                            DiagnosticCode::UnknownField,
+                            file,
+                            asset,
+                            format!("audio asset requires field `{name}`"),
+                        )
+                    })
+                };
+                for name in ["path", "hash", "format", "rate", "channels", "frames"] {
+                    required(name)?;
+                }
+                if string_field(asset, "format", file)? != crate::audio_asset::CORE_AUDIO_FORMAT {
+                    return Err(field_error(
+                        DiagnosticCode::Asset,
+                        file,
+                        object,
+                        field,
+                        format!(
+                            "impulse asset format must be `{}`",
+                            crate::audio_asset::CORE_AUDIO_FORMAT
+                        ),
+                    ));
+                }
+                let rate_field = required("rate")?;
+                let rate_hz = match &rate_field.value.kind {
+                    ValueKind::Quantity {
+                        value,
+                        unit: Unit::Hz,
+                    } if value.is_integer() => value.to_integer().to_u32().filter(|rate| *rate > 0),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    field_error(
+                        DiagnosticCode::Unit,
+                        file,
+                        asset,
+                        rate_field,
+                        "rate requires a positive integer Hz quantity",
+                    )
+                })?;
+                let frames_field = required("frames")?;
+                let frames = match &frames_field.value.kind {
+                    ValueKind::Number(value) if value.is_integer() => value.to_integer().to_u64(),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    field_error(
+                        DiagnosticCode::Range,
+                        file,
+                        asset,
+                        frames_field,
+                        "frames requires a nonnegative integer",
+                    )
+                })?;
+                let channels = integer_field(asset, "channels", file, 1, 2)? as u8;
+                (
+                    asset.id.clone(),
+                    rate_hz,
+                    channels,
+                    frames,
+                    normalize_file_reference(file, &string_field(asset, "path", file)?)?,
+                    string_field(asset, "hash", file)?,
+                )
+            };
+        if rate_hz != CONVOLVE_RATE_HZ {
+            return Err(field_error(
+                DiagnosticCode::Range,
+                file,
+                object,
+                field,
+                format!(
+                    "impulse asset sample rate must be {CONVOLVE_RATE_HZ}Hz, found {rate_hz}Hz"
+                ),
+            ));
+        }
+        let (offset_frames, slice_frames) = match slice {
+            None => (None, total_frames),
+            Some([start, end]) => {
+                if start >= end || end > total_frames {
+                    let slice_field = object.field("slice").expect("slice field checked");
+                    return Err(field_error(
+                        DiagnosticCode::Range,
+                        file,
+                        object,
+                        slice_field,
+                        "slice must satisfy 0 <= start < end <= asset frames",
+                    ));
+                }
+                (Some(start), end - start)
+            }
+        };
+        let source = ImpulseSource {
+            impulse: id.clone(),
+            file: file.to_owned(),
+            object: object.id.clone(),
+            path: source_path,
+            hash,
+        };
+        let impulse = ImpulseResponse {
+            id,
+            rate_hz,
+            channels,
+            samples: Vec::new(),
+            asset: Some(crate::sample_instrument::SampleAsset {
+                id: plan_asset_id,
+                offset_frames,
+                frames: slice_frames,
+            }),
+        };
+        impulse
+            .validate(MAX_SYNTH_CONVOLVE_FRAMES)
+            .map_err(|error| plan_diagnostics(error, file, object))?;
+        return Ok((impulse, source));
+    }
+
+    let declared_path = string_field(object, "path", file)?;
+    let asset_path = normalize_file_reference(file, &declared_path)?;
+    let bytes = bundle.assets.get(&asset_path).ok_or_else(|| {
+        if bundle.disk_assets.contains_key(&asset_path) {
+            object_error(
+                DiagnosticCode::Capability,
+                file,
+                object,
+                "WAV impulses are embedded and cannot be disk media; declare an audio asset",
+            )
+        } else {
+            object_error(
+                DiagnosticCode::Asset,
+                file,
+                object,
+                format!("resolved asset `{asset_path}` is missing"),
+            )
+        }
+    })?;
+    let hash = string_field(object, "hash", file)?;
+    let source = ImpulseSource {
+        impulse: id.clone(),
+        file: file.to_owned(),
+        object: object.id.clone(),
+        path: asset_path,
+        hash,
+    };
+    let impulse = ImpulseResponse::from_wav(id, bytes)
+        .map_err(|error| plan_diagnostics(error, file, object))?;
+    Ok((impulse, source))
 }
 
 /// A 12-TET key given as a spelled pitch (`C4`) or `key(n)`.
@@ -1658,7 +2254,14 @@ fn lower_sample_zones(
             ));
         };
         let names = record.keys().map(String::as_str).collect::<BTreeSet<_>>();
-        let optional = BTreeSet::from(["key_fade", "velocity", "velocity_fade"]);
+        let optional = BTreeSet::from([
+            "key_fade",
+            "rr_count",
+            "rr_group",
+            "rr_index",
+            "velocity",
+            "velocity_fade",
+        ]);
         if !["high", "low", "sample"]
             .iter()
             .all(|name| names.contains(name))
@@ -1671,7 +2274,7 @@ fn lower_sample_zones(
                 file,
                 object,
                 field,
-                "zone records contain sample, low, and high, and optionally velocity, key_fade, and velocity_fade",
+                "zone records contain sample, low, and high, and optionally velocity, key_fade, velocity_fade, rr_group, rr_index, and rr_count",
             ));
         }
         let sample_field = &record["sample"];
@@ -1701,6 +2304,46 @@ fn lower_sample_zones(
                 .map(|pair_field| number_pair(pair_field, file, object))
                 .transpose()
         };
+        let rr_group = match record.get("rr_group") {
+            None => None,
+            Some(group_field) => Some(
+                group_field
+                    .value
+                    .as_string()
+                    .ok_or_else(|| {
+                        field_error(
+                            DiagnosticCode::Unit,
+                            file,
+                            object,
+                            group_field,
+                            "rr_group requires a string",
+                        )
+                    })?
+                    .to_owned(),
+            ),
+        };
+        let rr_index = match record.get("rr_index") {
+            None => None,
+            Some(idx_field) => Some(integer_value(
+                &idx_field.value,
+                file,
+                object,
+                idx_field,
+                0,
+                u32::from(crate::sample_instrument::MAX_RR_COUNT - 1),
+            )? as u8),
+        };
+        let rr_count = match record.get("rr_count") {
+            None => None,
+            Some(cnt_field) => Some(integer_value(
+                &cnt_field.value,
+                file,
+                object,
+                cnt_field,
+                2,
+                u32::from(crate::sample_instrument::MAX_RR_COUNT),
+            )? as u8),
+        };
         zones.push(SampleZone {
             sample: format!("sample_{index}"),
             low_key: key_value(&record["low"].value, file, object, &record["low"])?,
@@ -1708,6 +2351,9 @@ fn lower_sample_zones(
             velocity: pair("velocity")?,
             key_fade: pair("key_fade")?,
             velocity_fade: pair("velocity_fade")?,
+            rr_group,
+            rr_index,
+            rr_count,
         });
     }
     crate::sample_instrument::validate_zones(&zones, channels, "zones", |_| Some(channels))
@@ -2468,17 +3114,90 @@ fn lower_graph_node(
         }
         "synth.sample/1" => {
             let channels = config.count("channels");
-            GraphProcessor::Sample {
-                channels,
-                zones: lower_sample_zones(
-                    bundle,
+            let trigger: crate::sample_instrument::SampleTrigger = config.symbol("trigger");
+            let on_join: crate::sample_instrument::SampleJoin = config.symbol("on_join");
+            let explicit_join_fade =
+                object
+                    .field("config")
+                    .and_then(|field| match &field.value.kind {
+                        ValueKind::Record(record) => record.get("join_fade"),
+                        _ => None,
+                    });
+            if trigger == crate::sample_instrument::SampleTrigger::Release
+                && on_join == crate::sample_instrument::SampleJoin::Crossfade
+            {
+                return Err(object_error(
+                    DiagnosticCode::Range,
                     file,
                     object,
-                    config.field("zones"),
-                    channels,
-                    exports,
-                )?,
+                    "on_join = crossfade cannot be used with trigger = release",
+                ));
+            }
+            let join_fade = if let Some(fade_field) = explicit_join_fade {
+                if on_join != crate::sample_instrument::SampleJoin::Crossfade {
+                    return Err(field_error(
+                        DiagnosticCode::Range,
+                        file,
+                        object,
+                        fade_field,
+                        "join_fade is only allowed when on_join = crossfade",
+                    ));
+                }
+                let value = config.seconds("join_fade");
+                let min_fade = Rational::new(BigInt::from(1), BigInt::from(1_000));
+                let max_fade = Rational::new(BigInt::from(1), BigInt::from(2));
+                if value < min_fade || value > max_fade {
+                    return Err(field_error(
+                        DiagnosticCode::Range,
+                        file,
+                        object,
+                        fade_field,
+                        "join_fade must be from 1ms through 500ms",
+                    ));
+                }
+                let default_fade = Rational::new(BigInt::from(3), BigInt::from(100));
+                if value == default_fade {
+                    None
+                } else {
+                    Some(value)
+                }
+            } else {
+                None
+            };
+            let zones = lower_sample_zones(
+                bundle,
+                file,
+                object,
+                config.field("zones"),
+                channels,
+                exports,
+            )?;
+            if trigger == crate::sample_instrument::SampleTrigger::Release {
+                for zone in &zones {
+                    let index: usize = zone
+                        .sample
+                        .strip_prefix("sample_")
+                        .and_then(|s| s.parse().ok())
+                        .expect("lowered sample id");
+                    if exports.sample_looped[index] {
+                        return Err(field_error(
+                            DiagnosticCode::Range,
+                            file,
+                            object,
+                            config.field("zones"),
+                            "release-trigger sample zones cannot use looped samples",
+                        ));
+                    }
+                }
+            }
+            GraphProcessor::Sample {
+                channels,
+                zones,
                 fade_shape: config.symbol("fade_shape"),
+                interpolation: config.symbol("interpolation"),
+                trigger,
+                on_join,
+                join_fade,
             }
         }
         "synth.adsr/1" => GraphProcessor::Adsr {
@@ -2514,6 +3233,54 @@ fn lower_graph_node(
         "synth.pan/1" => GraphProcessor::Pan,
         "synth.balance/1" => GraphProcessor::Balance,
         "synth.width/1" => GraphProcessor::Width,
+        "synth.convolve/1" => {
+            if stage == GraphStage::Voice {
+                return Err(object_error(
+                    DiagnosticCode::Capability,
+                    file,
+                    object,
+                    "synth.convolve/1 is allowed only in a shared or effect graph",
+                ));
+            }
+            let channels = config.count("channels");
+            let field = config.field("ir");
+            let key = resolve_export_key(bundle, file, expect_reference(field, file, object)?)?;
+            let index = *exports.impulses.get(&key).ok_or_else(|| {
+                field_error(
+                    DiagnosticCode::Reference,
+                    file,
+                    object,
+                    field,
+                    "ir reference does not name an impulse export",
+                )
+            })?;
+            let ir_ch = exports.impulse_channels[index];
+            if ir_ch != 1 && ir_ch != channels {
+                return Err(field_error(
+                    DiagnosticCode::PortType,
+                    file,
+                    object,
+                    field,
+                    format!("impulse has {ir_ch} channels but synth.convolve/1 has {channels}"),
+                ));
+            }
+            let ir_frames = exports.impulse_frames[index];
+            if ir_frames > MAX_SYNTH_CONVOLVE_FRAMES {
+                return Err(field_error(
+                    DiagnosticCode::ResourceLimit,
+                    file,
+                    object,
+                    field,
+                    format!(
+                        "impulse has {ir_frames} frames, exceeding {MAX_SYNTH_CONVOLVE_FRAMES}"
+                    ),
+                ));
+            }
+            GraphProcessor::Convolve {
+                channels,
+                ir: format!("impulse_{index}"),
+            }
+        }
         "synth.delay/1" => GraphProcessor::Delay {
             channels: config.count("channels"),
             clock: config.symbol("clock"),
@@ -2935,6 +3702,7 @@ impl<'a> NodeConfig<'a> {
                 ),
                 (None, Some(ConfigValue::Boolean(value))) => Held::Boolean(value),
                 (None, Some(ConfigValue::Symbol(value))) => Held::Symbol(value),
+                (None, Some(ConfigValue::Seconds(value))) => Held::Seconds(value.rational()),
                 (Some(field), _) => match key.holds {
                     Holds::Integer { min, max } => {
                         Held::Integer(integer_value(&field.value, file, object, field, min, max)?)
@@ -2971,7 +3739,7 @@ impl<'a> NodeConfig<'a> {
                             field_error(DiagnosticCode::Unit, file, object, field, message)
                         })?,
                     ),
-                    Holds::Table | Holds::Zones => Held::Field(field),
+                    Holds::Table | Holds::Zones | Holds::Impulse => Held::Field(field),
                 },
             };
             held.insert(name, value);

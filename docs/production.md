@@ -735,3 +735,31 @@ Passing arithmetic checks establishes only their stated numerical properties.
 Acoustic realism, musical usefulness, and listening quality require separate
 listening evaluation. No professional sound-quality claim follows solely from
 this revision's specification or numerical fixtures.
+
+## 13. Partitioned convolution — `fx.convolve/1`
+
+`fx.convolve/1` applies zero-latency deterministic non-uniform partitioned
+convolution (`binary64` pure-Rust Real-FFT, 128-frame direct FIR head +
+overlap-save tail stages) to a mono or stereo mix bus under
+`project.requires = ["maac.production/1"]`. Plans containing `fx.convolve/1`
+encode as performance-plan version 8 (`PlanV8`); plans without it retain
+earlier versions.
+
+| Field | Evaluation | Default | Allowed range |
+| --- | --- | --- | --- |
+| `config.channels` | Immutable | required | `1` or `2` |
+| `config.ir` | Immutable | optional | `&audio_asset` (`pcm_f32le_interleaved/1`, `48000Hz`, 1…480,000 frames, `channels == 1` or `config.channels`); mutually exclusive with `ir_left`/`ir_right` |
+| `config.ir_left`, `config.ir_right` | Immutable | optional | Required together; requires `config.channels = 2`; both stereo (`2`-ch) `48000Hz` audio assets (`L->L/L->R` and `R->L/R->R`) |
+| `config.slice`, `config.slice_left`, `config.slice_right` | Immutable | optional | `[start frame, end frame]` within the corresponding asset, 1…480,000 frames (up to 10 s) |
+| `config.predelay` | Immutable | `0s` | 0 through 250 ms (`floor(48000*predelay + 1/2)` frames, 0…12,000) |
+| `params.mix` | Every sample | `1` | Dimensionless 0 through 1 (`(1 - mix) * dry + mix * wet`) |
+| `params.gain` | Every sample | `0dB` | −48 through +24 dB (`10^(gain/20)` applied to wet signal before `mix`) |
+
+Technical latency is strictly 0 frames. Predelay history
+(`channels * predelay_frames`) counts against
+`PlanLimits::max_production_delay_cells`; aggregate IR channel-frames across
+all `synth.convolve/1` and `fx.convolve/1` nodes count against
+`PlanLimits::max_convolution_ir_cells` (default 4,194,304). As with
+`fx.reverb/1`, `fx.convolve/1` never implicitly extends `project.tail`;
+`maac analyze` emits a non-fatal `convolve_tail_clipped` warning when a
+connected `fx.convolve/1` node's IR plus predelay exceeds `project.tail`.

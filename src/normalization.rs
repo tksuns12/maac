@@ -251,33 +251,50 @@ fn leave_out_late_defaults(kind: &str, fields: &mut Map<String, Value>) {
                 &json!({"t": "tuple", "items": [number(1), number(1)]}),
             );
         }
+        "sample" => {
+            remove_at(fields, "loop_crossfade", &quantity(0, 1, Unit::Frame));
+        }
         "node" => {
-            let Some(keys) = fields
+            let Some(declaration) = fields
                 .get("type")
                 .and_then(|value| value["v"].as_str())
                 .and_then(declaration_of)
-                .map(Declaration::config_keys)
             else {
                 return;
             };
-            if !keys.iter().any(|key| key.late) {
-                return;
-            }
-            let Some(config) = fields
-                .get_mut("config")
-                .and_then(|config| config.get_mut("fields"))
-                .and_then(Value::as_object_mut)
-            else {
-                return;
-            };
-            for key in keys.iter().filter(|key| key.late) {
-                if let Some(default) = key.default {
-                    remove_at(config, key.key, &config_value(default));
+            let keys = declaration.config_keys();
+            if keys.iter().any(|key| key.late) {
+                if let Some(config) = fields
+                    .get_mut("config")
+                    .and_then(|config| config.get_mut("fields"))
+                    .and_then(Value::as_object_mut)
+                {
+                    for key in keys.iter().filter(|key| key.late) {
+                        if let Some(default) = key.default {
+                            remove_at(config, key.key, &config_value(default));
+                        }
+                    }
+                    // A config made only of late keys was not written before them.
+                    if config.is_empty() && keys.iter().all(|key| key.late) {
+                        fields.remove("config");
+                    }
                 }
             }
-            // A config made only of late keys was not written before them.
-            if config.is_empty() && keys.iter().all(|key| key.late) {
-                fields.remove("config");
+            if declaration.params.iter().any(|param| param.late) {
+                if let Some(params) = fields
+                    .get_mut("params")
+                    .and_then(|params| params.get_mut("fields"))
+                    .and_then(Value::as_object_mut)
+                {
+                    for param in declaration.params.iter().filter(|param| param.late) {
+                        let spec = param.spec(GraphStage::Voice);
+                        remove_at(
+                            params,
+                            param.name,
+                            &rational(&spec.default, graph_unit(spec.unit)),
+                        );
+                    }
+                }
             }
         }
         _ => {}
@@ -330,6 +347,7 @@ const KINDS: &[&str] = &[
     "preset",
     "wavetable",
     "sample",
+    "impulse",
     "voice",
     "shared",
     "piece",
@@ -655,6 +673,16 @@ impl<'a> NormalizationContext<'a> {
             .get("type")
             .and_then(|value| value["v"].as_str())
             .ok_or_else(|| error("E_RANGE", "node.type is required"))?;
+        if processor == "fx.convolve/1" {
+            config
+                .entry("predelay")
+                .or_insert_with(|| quantity(0, 1, Unit::S));
+            params.entry("mix").or_insert_with(|| number(1));
+            params
+                .entry("gain")
+                .or_insert_with(|| quantity(0, 1, Unit::Db));
+            return Ok(());
+        }
         if processor.starts_with("fx.") {
             let node = crate::semantic::production_node(&syntax_object(path, object)?)
                 .map_err(NormalizationError::from_diagnostic)?;
@@ -907,6 +935,7 @@ fn config_value(value: ConfigValue) -> Value {
         ConfigValue::Number(value) => number(value),
         ConfigValue::Boolean(value) => boolean(value),
         ConfigValue::Symbol(value) => symbol(value),
+        ConfigValue::Seconds(exact) => rational(&exact.rational(), Some(Unit::S)),
     }
 }
 

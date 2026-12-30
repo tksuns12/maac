@@ -46,13 +46,25 @@ fn bundle() -> SourceBundle {
     let mut cycles = STEPS.to_vec();
     cycles.extend([1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0]);
     let colors = float_wav(&cycles, 48_000);
+    // Short 16-frame 48 kHz mono IR for `synth.convolve/1`.
+    let cab = float_wav(
+        &[
+            0.75, 0.25, -0.125, 0.0625, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ],
+        48_000,
+    );
     let source = SOURCE
         .replace("{tone}", &sha256_digest(&tone))
-        .replace("{colors}", &sha256_digest(&colors));
+        .replace("{colors}", &sha256_digest(&colors))
+        .replace("{cab}", &sha256_digest(&cab));
     SourceBundle {
         entry: "main.maac".into(),
         sources: BTreeMap::from([("main.maac".into(), source)]),
-        assets: BTreeMap::from([("tone.wav".into(), tone), ("colors.wav".into(), colors)]),
+        assets: BTreeMap::from([
+            ("tone.wav".into(), tone),
+            ("colors.wav".into(), colors),
+            ("cab.wav".into(), cab),
+        ]),
     }
 }
 
@@ -62,6 +74,7 @@ tempo clock { points = [(0q, 120bpm, step)]; }
 meter metre { points = [(0q, 4, 4)]; }
 sample tone { path = "tone.wav"; hash = "{tone}"; root = A4; }
 wavetable colors { path = "colors.wav"; hash = "{colors}"; cycle_length = 8; }
+impulse cab { path = "cab.wav"; hash = "{cab}"; }
 
 instrument every {
   channels = 2;
@@ -111,6 +124,7 @@ instrument every {
     node dark { type = "synth.onepole/1"; config = { channels = 1; }; params = { cutoff = 6kHz; }; }
     node thin { type = "synth.highpass/1"; config = { channels = 1; }; params = { cutoff = 80Hz; }; }
     node heat { type = "synth.drive/1"; config = { channels = 1; }; params = { drive = 2; bias = 1/10; }; }
+    node body { type = "synth.convolve/1"; config = { channels = 1; ir = &cab; }; params = { mix = 1/2; gain = 1; }; }
     node place { type = "synth.pan/1"; params = { pan = -1/4; }; }
     node lean { type = "synth.balance/1"; params = { balance = 1/5; }; }
     node field { type = "synth.width/1"; params = { width = 3/2; }; }
@@ -118,7 +132,8 @@ instrument every {
     connect in_dark { from = &input:out; to = &dark:in; }
     connect dark_thin { from = &dark:out; to = &thin:in; }
     connect thin_heat { from = &thin:out; to = &heat:in; }
-    connect heat_place { from = &heat:out; to = &place:in; }
+    connect heat_body { from = &heat:out; to = &body:in; }
+    connect body_place { from = &body:out; to = &place:in; }
     connect place_lean { from = &place:out; to = &lean:in; }
     connect lean_field { from = &lean:out; to = &field:in; }
     modulate sway_pan { from = &sway:out; to = &place.params.pan; depth = 1/10; }
@@ -214,14 +229,15 @@ fn the_song_of_every_processor_compiles_normalizes_and_is_charged_as_pinned() {
     assert_eq!(actual, PINNED, "{actual}");
 }
 
-/// Measured on the code before any processor fact moved (5a85b4e), with `N(A)`
-/// updated for F59 (`late("clamp", false)` on `synth.onepole/1`, `synth.highpass/1`,
-/// and `synth.svf/1`); `plan`, `execution`, and `work` are unchanged.
+/// Measured on the code before any processor fact moved (5a85b4e), updated
+/// for F59, sampler Phase 1 & Phase 2, and convolution Phase 3 (adding a
+/// 16-frame `impulse` and `synth.convolve/1` to `every.shared`, +2 units/frame
+/// × 72,000 frames = +144,000 work).
 const PINNED: &str = "\
-plan sha256:ad8279137b72e555f4a3641ddfc841d829e4dc233debb608d82237e69dec28e2
-execution sha256:d70e2a3f3921bc07037e8036fb36c19feef59edbdba49cb0ccbc3006bdbe627c
-N(A) sha256:346ea2eb46b76797e2a834cdab3ad158f24262dbdf5c56a511367616ced6e26e
-work 7354084
+plan sha256:d701cea8681d3cb6e8f148f827a4d6a7cd4af1d52cd89bed48cdc38ad51bc1ab
+execution sha256:2eac45e1d2f48c859d2890d6f1d6343a71d1e2dae8df533b15bef050c6af8040
+N(A) sha256:e675ae09cdf8ba3e0b5eb0ffa6ab899f620db5184f29d3ad6969fcdc078360ba
+work 7498084
 ";
 
 /// Every processor the facts snapshot names, which a unit test keeps equal
@@ -241,7 +257,7 @@ fn identities() -> Vec<String> {
 fn the_song_of_every_processor_uses_every_processor_and_renders() {
     let source = SOURCE;
     let identities = identities();
-    assert_eq!(identities.len(), 27, "{identities:?}");
+    assert_eq!(identities.len(), 28, "{identities:?}");
     let mut missing: Vec<&String> = identities
         .iter()
         .filter(|identity| !source.contains(&format!("\"{identity}\"")))

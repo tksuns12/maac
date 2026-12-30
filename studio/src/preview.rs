@@ -75,7 +75,7 @@ enum WorkerMsg {
     SetProject {
         plan_id: u64,
         plan_json: Option<Arc<serde_json::Value>>,
-        limits: PlanLimits,
+        limits: Box<PlanLimits>,
         sample_rate_hz: u32,
     },
     InvalidateCache,
@@ -136,7 +136,7 @@ impl TrackPreviewService {
                             } => {
                                 plan_id = pid;
                                 skeleton = pj.as_deref().map(build_preview_skeleton);
-                                limits = lim;
+                                limits = *lim;
                                 sample_rate_hz = sr.max(8_000);
                                 cache.clear();
                                 lru.clear();
@@ -279,7 +279,7 @@ impl TrackPreviewService {
         let _ = self.tx.send(WorkerMsg::SetProject {
             plan_id,
             plan_json,
-            limits,
+            limits: Box::new(limits),
             sample_rate_hz,
         });
     }
@@ -966,13 +966,13 @@ mod tests {
             WorkerMsg::SetProject {
                 plan_id: 1,
                 plan_json: None,
-                limits: PlanLimits::song(),
+                limits: Box::new(PlanLimits::song()),
                 sample_rate_hz: 48_000,
             },
             WorkerMsg::SetProject {
                 plan_id: 2,
                 plan_json: None,
-                limits: PlanLimits::song(),
+                limits: Box::new(PlanLimits::song()),
                 sample_rate_hz: 48_000,
             },
             WorkerMsg::RenderHit {

@@ -151,19 +151,61 @@
   channels: out 1, audio in none, many inputs no
   placement: instrument voice yes, instrument shared no, effect no
   sample work: 1
-  slots: ratio frequency level
-  N(A) config defaults: {"channels":{"d":"1","n":"1","t":"number"},"fade_shape":{"t":"symbol","v":"linear"}}
+  slots: ratio frequency level offset
+  N(A) config defaults: {"channels":{"d":"1","n":"1","t":"number"},"fade_shape":{"t":"symbol","v":"linear"},"interpolation":{"t":"symbol","v":"linear"},"join_fade":{"d":"100","n":"3","t":"quantity","u":"s"},"on_join":{"t":"symbol","v":"pitch"},"trigger":{"t":"symbol","v":"attack"}}
   frequency: Hz, sample, default 0, [-24000, 24000]
   level: 1, sample, default 1, [0, 16]
+  offset: s, note-on, default 0, [0, 3600]
   ratio: 1, sample, default 1, [-64, 64]
 {"kind":"synth.sample/1","channels":2,"zones":[{"sample":"tone","low_key":0,"high_key":127}],"fade_shape":"equal_power"}
   channels: out 2, audio in none, many inputs no
   placement: instrument voice yes, instrument shared no, effect no
   sample work: 1
-  slots: ratio frequency level
-  N(A) config defaults: {"channels":{"d":"1","n":"1","t":"number"},"fade_shape":{"t":"symbol","v":"linear"}}
+  slots: ratio frequency level offset
+  N(A) config defaults: {"channels":{"d":"1","n":"1","t":"number"},"fade_shape":{"t":"symbol","v":"linear"},"interpolation":{"t":"symbol","v":"linear"},"join_fade":{"d":"100","n":"3","t":"quantity","u":"s"},"on_join":{"t":"symbol","v":"pitch"},"trigger":{"t":"symbol","v":"attack"}}
   frequency: Hz, sample, default 0, [-24000, 24000]
   level: 1, sample, default 1, [0, 16]
+  offset: s, note-on, default 0, [0, 3600]
+  ratio: 1, sample, default 1, [-64, 64]
+{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"interpolation":"cubic"}
+  channels: out 1, audio in none, many inputs no
+  placement: instrument voice yes, instrument shared no, effect no
+  sample work: 2
+  slots: ratio frequency level offset
+  N(A) config defaults: {"channels":{"d":"1","n":"1","t":"number"},"fade_shape":{"t":"symbol","v":"linear"},"interpolation":{"t":"symbol","v":"linear"},"join_fade":{"d":"100","n":"3","t":"quantity","u":"s"},"on_join":{"t":"symbol","v":"pitch"},"trigger":{"t":"symbol","v":"attack"}}
+  frequency: Hz, sample, default 0, [-24000, 24000]
+  level: 1, sample, default 1, [0, 16]
+  offset: s, note-on, default 0, [0, 3600]
+  ratio: 1, sample, default 1, [-64, 64]
+{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"interpolation":"sinc8"}
+  channels: out 1, audio in none, many inputs no
+  placement: instrument voice yes, instrument shared no, effect no
+  sample work: 4
+  slots: ratio frequency level offset
+  N(A) config defaults: {"channels":{"d":"1","n":"1","t":"number"},"fade_shape":{"t":"symbol","v":"linear"},"interpolation":{"t":"symbol","v":"linear"},"join_fade":{"d":"100","n":"3","t":"quantity","u":"s"},"on_join":{"t":"symbol","v":"pitch"},"trigger":{"t":"symbol","v":"attack"}}
+  frequency: Hz, sample, default 0, [-24000, 24000]
+  level: 1, sample, default 1, [0, 16]
+  offset: s, note-on, default 0, [0, 3600]
+  ratio: 1, sample, default 1, [-64, 64]
+{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"trigger":"release"}
+  channels: out 1, audio in none, many inputs no
+  placement: instrument voice yes, instrument shared no, effect no
+  sample work: 1
+  slots: ratio frequency level offset
+  N(A) config defaults: {"channels":{"d":"1","n":"1","t":"number"},"fade_shape":{"t":"symbol","v":"linear"},"interpolation":{"t":"symbol","v":"linear"},"join_fade":{"d":"100","n":"3","t":"quantity","u":"s"},"on_join":{"t":"symbol","v":"pitch"},"trigger":{"t":"symbol","v":"attack"}}
+  frequency: Hz, sample, default 0, [-24000, 24000]
+  level: 1, sample, default 1, [0, 16]
+  offset: s, note-on, default 0, [0, 3600]
+  ratio: 1, sample, default 1, [-64, 64]
+{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"on_join":"crossfade","join_fade":"1/20"}
+  channels: out 1, audio in none, many inputs no
+  placement: instrument voice yes, instrument shared no, effect no
+  sample work: 1
+  slots: ratio frequency level offset
+  N(A) config defaults: {"channels":{"d":"1","n":"1","t":"number"},"fade_shape":{"t":"symbol","v":"linear"},"interpolation":{"t":"symbol","v":"linear"},"join_fade":{"d":"100","n":"3","t":"quantity","u":"s"},"on_join":{"t":"symbol","v":"pitch"},"trigger":{"t":"symbol","v":"attack"}}
+  frequency: Hz, sample, default 0, [-24000, 24000]
+  level: 1, sample, default 1, [0, 16]
+  offset: s, note-on, default 0, [0, 3600]
   ratio: 1, sample, default 1, [-64, 64]
 {"kind":"synth.adsr/1"}
   channels: out 1, audio in none, many inputs no
@@ -373,3 +415,21 @@
   damping: 1, sample, default 0, [0, 1]
   feedback: 1, sample, default 0, [0, 99/100]
   time: q, sample, default 1, (0, 256]
+{"kind":"synth.convolve/1","channels":1,"ir":"cab"}
+  channels: out 1, audio in 1, many inputs no
+  placement: instrument voice no, instrument shared yes, effect yes
+  audio input in the same sample: yes
+  sample work: 8
+  slots: mix gain
+  N(A) config defaults: {}
+  gain: 1, sample, default 1, [0, 16]
+  mix: 1, sample, default 1, [0, 1]
+{"kind":"synth.convolve/1","channels":2,"ir":"cab"}
+  channels: out 2, audio in 2, many inputs no
+  placement: instrument voice no, instrument shared yes, effect yes
+  audio input in the same sample: yes
+  sample work: 16
+  slots: mix gain
+  N(A) config defaults: {}
+  gain: 1, sample, default 1, [0, 16]
+  mix: 1, sample, default 1, [0, 1]

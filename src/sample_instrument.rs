@@ -8,8 +8,9 @@
 //! Playback uses the core linear interpolator; no resampler, crossfade, or
 //! normalization is inferred.
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,10 +19,21 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 use crate::exact::Rational;
 use crate::plan::PlanError;
 
-/// Declarations per library set, matching the wavetable declaration limit.
-pub const MAX_LIBRARY_SAMPLE_DECLARATIONS: usize = 64;
+/// Declarations per library set. Large multisample atlases share one backing
+/// audio asset so increasing this limit does not multiply file descriptors.
+pub const MAX_LIBRARY_SAMPLE_DECLARATIONS: usize = 2_048;
 /// Zones per `synth.sample/1` node.
-pub const MAX_SAMPLE_ZONES: usize = 128;
+pub const MAX_SAMPLE_ZONES: usize = 2_048;
+/// Maximum simultaneous overlapping zones activated by one `synth.sample/1` note.
+pub const MAX_ACTIVE_SAMPLE_LAYERS: usize = 16;
+/// Maximum round-robin cycle length per group (`2..=32`).
+pub const MAX_RR_COUNT: u8 = 32;
+/// Maximum byte length of a `rr_group` identifier.
+pub const MAX_RR_GROUP_BYTES: usize = 64;
+/// Default round-robin group name when `rr_index`/`rr_count` omits `rr_group`.
+pub const DEFAULT_RR_GROUP: &str = "__default";
+/// Default legato crossfade duration (`30ms`) for `on_join = crossfade`.
+pub const DEFAULT_SAMPLE_JOIN_FADE_SECONDS: f64 = 0.03;
 /// Encoded WAV bytes per declaration.
 pub const MAX_SAMPLE_WAV_BYTES: usize = 16 * 1024 * 1024;
 /// Root and zone keys use the 12-TET key numbers 0 through 127 (C-1..G9).
@@ -38,9 +50,13 @@ pub struct InstrumentSample {
     pub channels: u8,
     /// Key at which the sample plays at its recorded rate.
     pub root_key: i64,
-    /// Forward sustain loop `[start, end)` in sample frames.
+    /// Forward sustain loop `[start, end)` in slice-relative sample frames.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_frames: Option<[u64; 2]>,
+    /// Optional crossfade width at the loop tail, in frames. Absent/zero skips
+    /// crossfading so existing payloads and renders remain byte-identical.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub loop_crossfade_frames: u64,
     /// Embedded values, interleaved by channel; empty when the data is a plan
     /// audio asset.
     pub samples: Vec<f32>,
@@ -57,13 +73,27 @@ fn is_mono(channels: &u8) -> bool {
     *channels == 1
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Reference from an asset-backed sample to its plan audio asset, which has
-/// the sample's channel count.
+/// the sample's channel count. `offset_frames = None` selects the whole asset;
+/// `Some(offset)` selects a slice `[offset, offset + frames)` within a shared
+/// PCM atlas asset.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SampleAsset {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_frames: Option<u64>,
     pub frames: u64,
+}
+
+impl SampleAsset {
+    pub fn offset(&self) -> u64 {
+        self.offset_frames.unwrap_or(0)
+    }
 }
 
 /// Frames an asset-backed sample may declare: the disk-media byte ceiling.
@@ -81,7 +111,8 @@ pub struct SampleSource {
 }
 
 /// Inclusive key range `[low_key, high_key]` played by one sample, with an
-/// optional velocity layer and per-edge crossfade widths.
+/// optional velocity layer, per-edge crossfade widths, and optional round-robin
+/// slot assignment.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SampleZone {
@@ -98,6 +129,23 @@ pub struct SampleZone {
     /// Fade widths inward from the low and high velocity edges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub velocity_fade: Option<SamplePair>,
+    /// Optional round-robin group name (defaults to [`DEFAULT_RR_GROUP`] when
+    /// `rr_index`/`rr_count` are set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rr_group: Option<String>,
+    /// Optional 0-based round-robin slot index (`0..rr_count`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rr_index: Option<u8>,
+    /// Optional round-robin cycle length (`2..=32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rr_count: Option<u8>,
+}
+
+impl SampleZone {
+    pub fn effective_rr_group(&self) -> Option<&str> {
+        self.rr_index
+            .map(|_| self.rr_group.as_deref().unwrap_or(DEFAULT_RR_GROUP))
+    }
 }
 
 /// An exact `[low, high]` pair of dimensionless rationals.
@@ -119,7 +167,7 @@ impl SamplePair {
     }
 }
 
-/// Crossfade curve applied to each axis gain of a sample zone.
+/// Crossfade curve applied to each axis gain of a sample zone and loop crossfade.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SampleFadeShape {
@@ -131,6 +179,72 @@ pub enum SampleFadeShape {
 impl SampleFadeShape {
     pub fn is_linear(&self) -> bool {
         *self == Self::Linear
+    }
+}
+
+/// Resampling interpolation kernel used by `synth.sample/1`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleInterpolation {
+    #[default]
+    Linear,
+    Cubic,
+    Sinc8,
+}
+
+impl SampleInterpolation {
+    pub fn is_linear(&self) -> bool {
+        *self == Self::Linear
+    }
+
+    pub fn from_symbol(symbol: &str) -> Option<Self> {
+        match symbol {
+            "linear" => Some(Self::Linear),
+            "cubic" => Some(Self::Cubic),
+            "sinc8" => Some(Self::Sinc8),
+            _ => None,
+        }
+    }
+
+    pub const fn sample_work(self) -> u64 {
+        match self {
+            Self::Linear => 1,
+            Self::Cubic => 2,
+            Self::Sinc8 => 4,
+        }
+    }
+}
+
+/// When a `synth.sample/1` node triggers playback: at note-on (`attack`) or
+/// at note-off (`release`, consuming `release_velocity`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleTrigger {
+    #[default]
+    Attack,
+    Release,
+}
+
+impl SampleTrigger {
+    pub fn is_attack(&self) -> bool {
+        *self == Self::Attack
+    }
+}
+
+/// How a `synth.sample/1` node handles connected notes (`NoteJoin`): glide the
+/// existing layers' pitch (`pitch`) or crossfade into the joined note's zone
+/// (`crossfade`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleJoin {
+    #[default]
+    Pitch,
+    Crossfade,
+}
+
+impl SampleJoin {
+    pub fn is_pitch(&self) -> bool {
+        *self == Self::Pitch
     }
 }
 
@@ -239,9 +353,23 @@ impl InstrumentSample {
             channels,
             root_key,
             loop_frames,
+            loop_crossfade_frames: 0,
             samples,
             asset: None,
         };
+        sample.validate()?;
+        Ok(sample)
+    }
+
+    pub fn from_wav_with_crossfade(
+        id: impl Into<String>,
+        bytes: &[u8],
+        root_key: i64,
+        loop_frames: Option<[u64; 2]>,
+        loop_crossfade_frames: u64,
+    ) -> Result<Self, PlanError> {
+        let mut sample = Self::from_wav(id, bytes, root_key, loop_frames)?;
+        sample.loop_crossfade_frames = loop_crossfade_frames;
         sample.validate()?;
         Ok(sample)
     }
@@ -292,14 +420,15 @@ impl InstrumentSample {
             None => {}
             Some(asset) => {
                 crate::plan::validate_identifier(&asset.id, "sample.asset.id")?;
+                let end = asset.offset().checked_add(asset.frames);
                 if !self.samples.is_empty()
                     || asset.frames == 0
-                    || asset.frames > MAX_SAMPLE_ASSET_FRAMES
+                    || end.is_none_or(|end| end > MAX_SAMPLE_ASSET_FRAMES)
                 {
                     return Err(error(
                         "E_RANGE",
                         "sample.asset",
-                        "an asset-backed sample has no embedded values and 1 or more frames",
+                        "an asset-backed sample has no embedded values and a positive bounded frame slice",
                     ));
                 }
             }
@@ -326,6 +455,22 @@ impl InstrumentSample {
                     "loop must satisfy 0 <= start < end <= frames",
                 ));
             }
+            if self.loop_crossfade_frames > 0 {
+                let max_xfade = start.min((end - start) / 2);
+                if self.loop_crossfade_frames > max_xfade {
+                    return Err(error(
+                        "E_RANGE",
+                        "sample.loop_crossfade_frames",
+                        "loop_crossfade must satisfy 0 <= crossfade <= min(loop_start, (loop_end - loop_start) / 2)",
+                    ));
+                }
+            }
+        } else if self.loop_crossfade_frames > 0 {
+            return Err(error(
+                "E_RANGE",
+                "sample.loop_crossfade_frames",
+                "loop_crossfade requires a sustain loop",
+            ));
         }
         Ok(())
     }
@@ -343,12 +488,74 @@ impl InstrumentSample {
     }
 }
 
+/// Fixed 5-band × 257-phase × 8-tap Hann-windowed sinc interpolation table.
+/// Built deterministically once in binary64 with exact unity DC normalization.
+const SINC8_BANDS: [f64; 5] = [1.0, std::f64::consts::FRAC_1_SQRT_2, 0.5, 0.25, 0.125];
+const SINC8_PHASES: usize = 256;
+const SINC8_TAPS: usize = 8;
+
+struct Sinc8Table {
+    /// `[band][phase][tap]` with `phase ∈ 0..=256` (`phi = phase / 256.0`) and
+    /// `tap` corresponding to `k = -3..=4`.
+    weights: [[[f64; SINC8_TAPS]; SINC8_PHASES + 1]; 5],
+}
+
+static SINC8_TABLE: OnceLock<Sinc8Table> = OnceLock::new();
+
+impl Sinc8Table {
+    fn build() -> Self {
+        let mut weights = [[[0.0; SINC8_TAPS]; SINC8_PHASES + 1]; 5];
+        for (band_weights, &fc) in weights.iter_mut().zip(SINC8_BANDS.iter()) {
+            for (phase, phase_weights) in band_weights.iter_mut().enumerate() {
+                let phi = phase as f64 / SINC8_PHASES as f64;
+                let mut raw = [0.0; SINC8_TAPS];
+                let mut sum = 0.0;
+                for (tap_idx, slot) in raw.iter_mut().enumerate() {
+                    let k = tap_idx as i32 - 3;
+                    let u = f64::from(k) - phi;
+                    let window = if u.abs() < 4.0 {
+                        0.5 * (1.0 + (std::f64::consts::PI * u / 4.0).cos())
+                    } else {
+                        0.0
+                    };
+                    let sinc = if u == 0.0 {
+                        1.0
+                    } else {
+                        let x = std::f64::consts::PI * fc * u;
+                        x.sin() / x
+                    };
+                    let val = fc * sinc * window;
+                    *slot = val;
+                    sum += val;
+                }
+                for (slot, &val) in phase_weights.iter_mut().zip(raw.iter()) {
+                    *slot = val / sum;
+                }
+            }
+        }
+        Self { weights }
+    }
+
+    fn select_band(step: f64) -> usize {
+        let target_fc = if step <= 1.0 {
+            1.0
+        } else {
+            (0.9 / step).min(1.0)
+        };
+        SINC8_BANDS
+            .iter()
+            .position(|&fc| fc <= target_fc)
+            .unwrap_or(SINC8_BANDS.len() - 1)
+    }
+}
+
 /// Runtime sample data: embedded values or a shared, possibly disk-backed,
-/// audio buffer with the sample's channel count.
+/// audio buffer with the sample's channel count and optional atlas offset.
 #[derive(Debug)]
 pub(crate) struct SamplePlayback {
     sample: InstrumentSample,
     buffer: Option<Arc<crate::audio_buffer::AudioBuffer>>,
+    offset_frames: u64,
 }
 
 impl SamplePlayback {
@@ -356,17 +563,34 @@ impl SamplePlayback {
         Self {
             sample,
             buffer: None,
+            offset_frames: 0,
         }
     }
 
-    /// Bind an asset-backed sample to its validated buffer.
+    /// Bind an asset-backed sample (whole asset or atlas slice) to its
+    /// validated buffer.
     pub(crate) fn from_buffer(
         sample: InstrumentSample,
         buffer: Arc<crate::audio_buffer::AudioBuffer>,
     ) -> Result<Self, PlanError> {
-        if buffer.channels() != sample.channels
-            || buffer.rate_hz() != sample.rate_hz
-            || buffer.frames() != sample.frames()
+        let asset_ref = sample.asset.as_ref().ok_or_else(|| {
+            error(
+                "E_ASSET",
+                "instruments.samples.asset",
+                "asset-backed playback requires a sample asset reference",
+            )
+        })?;
+        let offset_frames = asset_ref.offset();
+        let frames_ok = match asset_ref.offset_frames {
+            None => buffer.frames() == asset_ref.frames,
+            Some(offset) => {
+                asset_ref.frames > 0
+                    && offset
+                        .checked_add(asset_ref.frames)
+                        .is_some_and(|end| end <= buffer.frames())
+            }
+        };
+        if buffer.channels() != sample.channels || buffer.rate_hz() != sample.rate_hz || !frames_ok
         {
             return Err(error(
                 "E_ASSET",
@@ -377,6 +601,7 @@ impl SamplePlayback {
         Ok(Self {
             sample,
             buffer: Some(buffer),
+            offset_frames,
         })
     }
 
@@ -384,19 +609,53 @@ impl SamplePlayback {
         &self.sample
     }
 
-    fn at_pair(&self, left: u64, right: u64, channel: usize) -> Result<(f64, f64), PlanError> {
-        let frames = self.sample.frames();
-        let left_idx = (left < frames).then_some(left);
-        let right_idx = (right < frames).then_some(right);
+    /// Compute the initial slice-relative sample position for a note-on
+    /// `offset_seconds`. Wraps inside the sustain loop when the offset lands at
+    /// or past the loop end; past the end of an unlooped sample yields silence.
+    pub(crate) fn initial_position(&self, offset_seconds: f64) -> f64 {
+        if offset_seconds == 0.0 {
+            return 0.0;
+        }
+        let pos = offset_seconds * f64::from(self.sample.rate_hz);
+        match self.sample.loop_frames {
+            Some([start, end]) if pos >= end as f64 => {
+                let (start, end) = (start as f64, end as f64);
+                start + (pos - start).rem_euclid(end - start)
+            }
+            _ => pos,
+        }
+    }
+
+    fn frame_index(&self, slice_frame: i64, wrap_loop: bool) -> Option<u64> {
+        if wrap_loop {
+            if let Some([start, end]) = self.sample.loop_frames {
+                let (a, b) = (start as i64, end as i64);
+                let wrapped = a + (slice_frame - a).rem_euclid(b - a);
+                return Some(self.offset_frames + wrapped as u64);
+            }
+        }
+        if slice_frame >= 0 && (slice_frame as u64) < self.sample.frames() {
+            Some(self.offset_frames + slice_frame as u64)
+        } else {
+            None
+        }
+    }
+
+    fn at_pair(
+        &self,
+        left: Option<u64>,
+        right: Option<u64>,
+        channel: usize,
+    ) -> Result<(f64, f64), PlanError> {
         match &self.buffer {
-            Some(buffer) => buffer.sample_pair(left_idx, right_idx, channel),
+            Some(buffer) => buffer.sample_pair(left, right, channel),
             None => {
                 let ch = usize::from(self.sample.channels);
-                let l = match left_idx {
+                let l = match left {
                     Some(i) => f64::from(self.sample.samples[i as usize * ch + channel]),
                     None => 0.0,
                 };
-                let r = match right_idx {
+                let r = match right {
                     Some(i) => f64::from(self.sample.samples[i as usize * ch + channel]),
                     None => 0.0,
                 };
@@ -405,20 +664,145 @@ impl SamplePlayback {
         }
     }
 
+    fn read_window<const N: usize>(
+        &self,
+        indices: [Option<u64>; N],
+        channel: usize,
+    ) -> Result<[f64; N], PlanError> {
+        match &self.buffer {
+            Some(buffer) => buffer.sample_window(indices, channel),
+            None => {
+                let ch = usize::from(self.sample.channels);
+                let mut out = [0.0; N];
+                for (slot, index) in out.iter_mut().zip(indices) {
+                    if let Some(i) = index {
+                        *slot = f64::from(self.sample.samples[i as usize * ch + channel]);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn read_kernel(
+        &self,
+        position: f64,
+        channel: usize,
+        interpolation: SampleInterpolation,
+        step: f64,
+        wrap_loop: bool,
+    ) -> Result<f64, PlanError> {
+        let floor = position.floor();
+        let frac = position - floor;
+        let base = floor as i64;
+        match interpolation {
+            SampleInterpolation::Linear => {
+                let left = self.frame_index(base, wrap_loop);
+                let right = self.frame_index(base + 1, wrap_loop);
+                let (l, r) = self.at_pair(left, right, channel)?;
+                Ok((1.0 - frac) * l + frac * r)
+            }
+            SampleInterpolation::Cubic => {
+                let indices = [
+                    self.frame_index(base - 1, wrap_loop),
+                    self.frame_index(base, wrap_loop),
+                    self.frame_index(base + 1, wrap_loop),
+                    self.frame_index(base + 2, wrap_loop),
+                ];
+                let v = self.read_window(indices, channel)?;
+                let c0 = v[1];
+                let c1 = 0.5 * (v[2] - v[0]);
+                let c2 = v[0] - 2.5 * v[1] + 2.0 * v[2] - 0.5 * v[3];
+                let c3 = 0.5 * (v[3] - v[0]) + 1.5 * (v[1] - v[2]);
+                Ok(((c3 * frac + c2) * frac + c1) * frac + c0)
+            }
+            SampleInterpolation::Sinc8 => {
+                let indices = [
+                    self.frame_index(base - 3, wrap_loop),
+                    self.frame_index(base - 2, wrap_loop),
+                    self.frame_index(base - 1, wrap_loop),
+                    self.frame_index(base, wrap_loop),
+                    self.frame_index(base + 1, wrap_loop),
+                    self.frame_index(base + 2, wrap_loop),
+                    self.frame_index(base + 3, wrap_loop),
+                    self.frame_index(base + 4, wrap_loop),
+                ];
+                let v = self.read_window(indices, channel)?;
+                let table = SINC8_TABLE.get_or_init(Sinc8Table::build);
+                let band = Sinc8Table::select_band(step);
+                let scaled = frac * SINC8_PHASES as f64;
+                let phase_idx = (scaled.floor() as usize).min(SINC8_PHASES - 1);
+                let phase_mix = scaled - phase_idx as f64;
+                let row0 = &table.weights[band][phase_idx];
+                let row1 = &table.weights[band][phase_idx + 1];
+                let mut sum = 0.0;
+                for tap in 0..SINC8_TAPS {
+                    let w = row0[tap] + (row1[tap] - row0[tap]) * phase_mix;
+                    sum += w * v[tap];
+                }
+                Ok(sum)
+            }
+        }
+    }
+
     /// Core linear interpolation of one channel at a nonnegative source
-    /// position. Inside a loop the right neighbour of the last loop frame is
-    /// the loop start; otherwise values past the sample are zero. Every
-    /// channel reads the same position.
+    /// position (preserved for existing callers and bit-identity tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn value(&self, position: f64, channel: usize) -> Result<f64, PlanError> {
-        let index = position.floor();
-        let fraction = position - index;
-        let index = index as u64;
-        let right = match self.sample.loop_frames {
-            Some([start, end]) if index + 1 == end => start,
-            _ => index + 1,
-        };
-        let (left_val, right_val) = self.at_pair(index, right, channel)?;
-        Ok((1.0 - fraction) * left_val + fraction * right_val)
+        self.value_with(
+            position,
+            channel,
+            SampleInterpolation::Linear,
+            SampleFadeShape::Linear,
+            1.0,
+        )
+    }
+
+    /// Interpolate one channel at `position` with the chosen kernel and loop
+    /// crossfade curve. `step` is the current playback increment in source
+    /// frames per engine frame (used by `Sinc8` anti-aliasing band selection).
+    pub(crate) fn value_with(
+        &self,
+        position: f64,
+        channel: usize,
+        interpolation: SampleInterpolation,
+        fade_shape: SampleFadeShape,
+        step: f64,
+    ) -> Result<f64, PlanError> {
+        let xfade = self.sample.loop_crossfade_frames;
+        if xfade > 0 {
+            if let Some([start, end]) = self.sample.loop_frames {
+                let tail_start = (end - xfade) as f64;
+                if position >= tail_start && position < end as f64 {
+                    let d = position - tail_start;
+                    let u = d / xfade as f64;
+                    let tail = self.read_kernel(position, channel, interpolation, step, false)?;
+                    let lead = self.read_kernel(
+                        (start - xfade) as f64 + d,
+                        channel,
+                        interpolation,
+                        step,
+                        false,
+                    )?;
+                    return Ok(match fade_shape {
+                        SampleFadeShape::Linear => (1.0 - u) * tail + u * lead,
+                        SampleFadeShape::EqualPower => {
+                            (std::f64::consts::FRAC_PI_2 * u).cos() * tail
+                                + (std::f64::consts::FRAC_PI_2 * u).sin() * lead
+                        }
+                    });
+                }
+                // With loop crossfade active, `[start - xfade, start)` smoothly
+                // feeds into `start`, so multi-tap kernels read actual pre-loop
+                // samples instead of wrapping across a raw discontinuity.
+                return self.read_kernel(position, channel, interpolation, step, false);
+            }
+        }
+        let wrap_loop = matches!(
+            self.sample.loop_frames,
+            Some([start, end]) if position >= start as f64 && position < end as f64
+        );
+        self.read_kernel(position, channel, interpolation, step, wrap_loop)
     }
 
     /// Advance a playback position by a positive step, wrapping inside the
@@ -463,6 +847,7 @@ pub fn validate_zones(
             format!("sample nodes require 1 through {MAX_SAMPLE_ZONES} zones"),
         ));
     }
+    let mut rr_groups: BTreeMap<&str, (u8, Vec<bool>)> = BTreeMap::new();
     for (index, zone) in zones.iter().enumerate() {
         let zone_path = format!("{path}.zones[{index}]");
         if !key_in_range(zone.low_key)
@@ -501,6 +886,65 @@ pub fn validate_zones(
                 }
             }
         }
+        if zone.rr_index.is_some() != zone.rr_count.is_some() {
+            return Err(error(
+                "E_RANGE",
+                format!("{zone_path}.rr_index"),
+                "rr_index and rr_count must be declared together",
+            ));
+        }
+        if zone.rr_group.is_some() && zone.rr_index.is_none() {
+            return Err(error(
+                "E_RANGE",
+                format!("{zone_path}.rr_group"),
+                "rr_group requires rr_index and rr_count",
+            ));
+        }
+        if let Some(group) = &zone.rr_group {
+            if group.is_empty()
+                || group.len() > MAX_RR_GROUP_BYTES
+                || !group
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(error(
+                    "E_RANGE",
+                    format!("{zone_path}.rr_group"),
+                    format!("rr_group must be 1..={MAX_RR_GROUP_BYTES} ASCII identifier bytes"),
+                ));
+            }
+        }
+        if let (Some(rr_index), Some(rr_count)) = (zone.rr_index, zone.rr_count) {
+            if !(2..=MAX_RR_COUNT).contains(&rr_count) {
+                return Err(error(
+                    "E_RANGE",
+                    format!("{zone_path}.rr_count"),
+                    format!("rr_count must be from 2 through {MAX_RR_COUNT}"),
+                ));
+            }
+            if rr_index >= rr_count {
+                return Err(error(
+                    "E_RANGE",
+                    format!("{zone_path}.rr_index"),
+                    format!("rr_index {rr_index} must be less than rr_count {rr_count}"),
+                ));
+            }
+            let group_name = zone.rr_group.as_deref().unwrap_or(DEFAULT_RR_GROUP);
+            let entry = rr_groups
+                .entry(group_name)
+                .or_insert_with(|| (rr_count, vec![false; usize::from(rr_count)]));
+            if entry.0 != rr_count {
+                return Err(error(
+                    "E_RANGE",
+                    format!("{zone_path}.rr_count"),
+                    format!(
+                        "rr_group `{group_name}` declares conflicting rr_count {} and {rr_count}",
+                        entry.0
+                    ),
+                ));
+            }
+            entry.1[usize::from(rr_index)] = true;
+        }
         match channels_of(&zone.sample) {
             None => {
                 return Err(error(
@@ -517,6 +961,15 @@ pub fn validate_zones(
                 ))
             }
             Some(_) => {}
+        }
+    }
+    for (group_name, (count, seen)) in rr_groups {
+        if let Some(missing) = seen.iter().position(|&present| !present) {
+            return Err(error(
+                "E_RANGE",
+                format!("{path}.zones"),
+                format!("rr_group `{group_name}` is missing rr_index {missing} of {count}"),
+            ));
         }
     }
     Ok(())
@@ -557,10 +1010,35 @@ fn axis_gain(
     }
 }
 
-/// Every zone that plays a note, with its gain. The key position is the
-/// nearest 12-TET position `69 + 12*log2(f/440)`; a zone's key axis covers
-/// `[low - 1/2, high + 1/2)` and its velocity axis `[v0, v1)`, including
-/// velocity 1 when `v1 = 1`. The gain is the product of both axis gains.
+/// Compute a single zone's positive gain at `(key_position, velocity)`.
+fn single_zone_gain(
+    zone: &SampleZone,
+    key_position: f64,
+    velocity: f64,
+    shape: SampleFadeShape,
+) -> f64 {
+    let (a, b) = (zone.low_key as f64 - 0.5, zone.high_key as f64 + 0.5);
+    let key_fades = zone.key_fade.as_ref().map_or((0.0, 0.0), SamplePair::f64s);
+    let key = axis_gain(
+        key_position,
+        a,
+        b,
+        key_position >= a && key_position < b,
+        key_fades,
+        shape,
+    );
+    let (v0, v1) = velocity_bounds(zone);
+    let (v0, top) = (v0.to_f64().unwrap_or(f64::NAN), v1.is_one());
+    let v1 = v1.to_f64().unwrap_or(f64::NAN);
+    let inside = velocity >= v0 && (velocity < v1 || (top && velocity == v1));
+    let velocity_fades = zone
+        .velocity_fade
+        .as_ref()
+        .map_or((0.0, 0.0), SamplePair::f64s);
+    key * axis_gain(velocity, v0, v1, inside, velocity_fades, shape)
+}
+
+/// Every zone that plays a note, with its gain (ignoring round-robin slots).
 pub fn zone_gains(
     zones: &[SampleZone],
     frequency_hz: f64,
@@ -572,25 +1050,53 @@ pub fn zone_gains(
         .iter()
         .enumerate()
         .filter_map(|(index, zone)| {
-            let (a, b) = (zone.low_key as f64 - 0.5, zone.high_key as f64 + 0.5);
-            let key_fades = zone.key_fade.as_ref().map_or((0.0, 0.0), SamplePair::f64s);
-            let key = axis_gain(
-                position,
-                a,
-                b,
-                position >= a && position < b,
-                key_fades,
-                shape,
-            );
-            let (v0, v1) = velocity_bounds(zone);
-            let (v0, top) = (v0.to_f64().unwrap_or(f64::NAN), v1.is_one());
-            let v1 = v1.to_f64().unwrap_or(f64::NAN);
-            let inside = velocity >= v0 && (velocity < v1 || (top && velocity == v1));
-            let velocity_fades = zone
-                .velocity_fade
-                .as_ref()
-                .map_or((0.0, 0.0), SamplePair::f64s);
-            let gain = key * axis_gain(velocity, v0, v1, inside, velocity_fades, shape);
+            let gain = single_zone_gain(zone, position, velocity, shape);
+            (gain > 0.0).then_some((index, gain))
+        })
+        .collect()
+}
+
+/// Distinct round-robin groups `(group_name -> rr_count)` that have at least
+/// one zone matching `(frequency_hz, velocity)` with positive gain.
+pub(crate) fn matched_rr_groups(
+    zones: &[SampleZone],
+    frequency_hz: f64,
+    velocity: f64,
+    shape: SampleFadeShape,
+) -> BTreeMap<String, u8> {
+    let position = 69.0 + 12.0 * (frequency_hz / 440.0).log2();
+    let mut matched = BTreeMap::new();
+    for zone in zones {
+        let (Some(group), Some(count)) = (zone.effective_rr_group(), zone.rr_count) else {
+            continue;
+        };
+        if !matched.contains_key(group) && single_zone_gain(zone, position, velocity, shape) > 0.0 {
+            matched.insert(group.to_owned(), count);
+        }
+    }
+    matched
+}
+
+/// Every zone that plays a note under the chosen round-robin slot per group.
+/// Zones without round-robin tags always participate normally.
+pub(crate) fn zone_gains_with_rr(
+    zones: &[SampleZone],
+    frequency_hz: f64,
+    velocity: f64,
+    shape: SampleFadeShape,
+    selected_rr: &BTreeMap<String, u8>,
+) -> Vec<(usize, f64)> {
+    let position = 69.0 + 12.0 * (frequency_hz / 440.0).log2();
+    zones
+        .iter()
+        .enumerate()
+        .filter_map(|(index, zone)| {
+            if let (Some(group), Some(rr_index)) = (zone.effective_rr_group(), zone.rr_index) {
+                if selected_rr.get(group).copied() != Some(rr_index) {
+                    return None;
+                }
+            }
+            let gain = single_zone_gain(zone, position, velocity, shape);
             (gain > 0.0).then_some((index, gain))
         })
         .collect()
@@ -675,6 +1181,7 @@ mod tests {
             rate_hz: 48_000,
             root_key: 60,
             loop_frames: Some([100, 3500]),
+            loop_crossfade_frames: 0,
             samples,
             asset: None,
         };
@@ -682,6 +1189,7 @@ mod tests {
             samples: Vec::new(),
             asset: Some(SampleAsset {
                 id: "stereo_loop".into(),
+                offset_frames: None,
                 frames: frames as u64,
             }),
             ..embedded_sample.clone()

@@ -571,6 +571,9 @@ fn deliver_concrete(
     if let Some(resources) = view.instruments.filter(|r| !r.sample_sources.is_empty()) {
         dependencies["sample_sources"] = json!(resources.sample_sources);
     }
+    if let Some(resources) = view.instruments.filter(|r| !r.impulse_sources.is_empty()) {
+        dependencies["impulse_sources"] = json!(resources.impulse_sources);
+    }
     if let Some(assets) = view.audio_assets {
         dependencies["audio_assets"] = json!(assets.iter().map(|asset| (asset.id.clone(),
             json!({"hash":asset.hash,"format":asset.format,"rate_hz":asset.rate_hz,"channels":asset.channels,"frames":asset.frames})))

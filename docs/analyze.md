@@ -129,8 +129,9 @@ finding gives:
 
 The proposed v1 kinds are `clipping`, `true_peak_over`, `loudness_jump`
 between adjacent sections, `stereo_imbalance`, `mono_cancellation`,
-`band_dominance` (one source dominates a band in the mix), and `silent_source`
-(a source that never sounds).
+`band_dominance` (one source dominates a band in the mix), `silent_source`
+(a source that never sounds), and `convolve_tail_clipped` (a connected
+`fx.convolve/1` IR plus predelay exceeds `project.tail`).
 
 Thresholds come from a named, versioned profile, `maac.analyze.default/1`.
 They are measurements against stated limits, not aesthetic judgments, which

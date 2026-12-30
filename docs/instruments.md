@@ -404,7 +404,7 @@ topological ties and connection/modulation IDs for reductions.
 | --- | --- | --- |
 | `synth.sine/1`, `synth.saw/1`, `synth.square/1`, `synth.triangle/1` | `ratio` (1; −64…64), `frequency` (0 Hz; −24000…24000 Hz), `phase` (0; 0…1), `level` (1; 0…16) | Mono |
 | `synth.wavetable/1` | Oscillator parameters plus `position` (0; 0…1); required `config.table = &wavetable` | Mono |
-| `synth.sample/1` | `ratio`, `frequency`, and `level` as for oscillators (no `phase`); required `config.zones`, optional `config.channels` (1) and `config.fade_shape` (`linear` or `equal_power`; `linear`) (see [Samples](#samples)) | Mono, or stereo with `channels = 2` |
+| `synth.sample/1` | `ratio`, `frequency`, and `level` as for oscillators (no `phase`), plus note-on `offset` (0 s; 0…3600 s); required `config.zones`, optional `config.channels` (1), `config.fade_shape` (`linear` or `equal_power`; `linear`), `config.interpolation` (`linear`, `cubic`, or `sinc8`; `linear`), `config.trigger` (`attack` or `release`; `attack`), `config.on_join` (`pitch` or `crossfade`; `pitch`), and `config.join_fade` (30 ms; 1…500 ms, only with `on_join = crossfade`) (see [Samples](#samples)) | Mono, or stereo with `channels = 2` |
 | `synth.noise/1` | `level` (1; 0…16); optional nonzero unsigned 32-bit `config.seed` (1831565813) and boolean `config.per_note` (false) | Mono |
 | `synth.random/1` | No inputs or parameters; optional nonzero unsigned 32-bit `config.seed` (1); voice-only | Mono per-note constant in −1…1 |
 | `synth.adsr/1` | `attack` (0 s), `decay` (0 s), `sustain` (1; 0…1), `release` (0 s); times 0…1800 s; `curve` (0; 0…16); optional `config.on_join` (`hold` or `restart`; `hold`), see [connected notes](#connected-notes) | Mono control signal |
@@ -425,6 +425,7 @@ topological ties and connection/modulation IDs for reductions.
 | `synth.balance/1` | `balance` (0; −1…1); stereo input | Stereo, the far side lowered (see [Stereo balance and width](#stereo-balance-and-width)) |
 | `synth.width/1` | `width` (1; −4…4); stereo input | Stereo, mid and side reweighted; a negative width mirrors the sides |
 | `synth.delay/1` | `time` (½ s, or 1 q on the score clock; above 0 up to 60 s or 256 q, and per frame one frame through `max`), `feedback` (0; 0…99/100), `damping` (0; 0…1); required `config.channels` and `config.max` (seconds, above 0 up to 60 s), optional `config.clock` (`seconds` or `score`; `seconds`); effects only (see [Delay line](#delay-line)) | Same channels as input |
+| `synth.convolve/1` | `mix` (1; 0…1), `gain` (1; 0…16); required `config.channels` (1…2) and `config.ir = &impulse`; shared graphs and effects only (see [Impulses and convolution](#impulses-and-convolution)) | Same channels as input |
 
 Numbers are dimensionless; seconds accept `s` and `ms`, hertz accept `Hz` and
 `kHz`, and a delay's length on the score clock accepts quarter notes, `q`. Parameters and controls use exact rationals until the DSP boundary.
@@ -1124,33 +1125,43 @@ The execution view expands the omitted `channels = 1`. Asset-backed samples:
 Their plan asset ID is reserved as `__<sample id>`, for example `__sample_0`. A
 composition asset that uses such an ID is `E_DUPLICATE_ID`.
 
-A sample declared in a composition document may instead play one of that
-document's audio assets:
+A sample declared in a composition or library document may instead play an
+audio asset declared in that same document (including a slice of a packed PCM
+atlas):
 
 ```maac
-asset piano_c4_pcm {
-  kind = audio; path = "piano-c4.pcm"; hash = "sha256:<64 lowercase hex digits>";
+asset piano_bank {
+  kind = audio; path = "piano-bank.pcm"; hash = "sha256:<64 lowercase hex digits>";
   format = "pcm_f32le_interleaved/1"; rate = 48000Hz; channels = 2; frames = 2400000;
 }
-sample piano_c4 { asset = &piano_c4_pcm; root = C4; }
+sample piano_c4 {
+  asset = &piano_bank;
+  slice = [0frame, 480000frame];
+  root = C4;
+  loop = [48000frame, 240000frame];
+  loop_crossfade = 512frame;
+}
 ```
 
-Its only fields are `asset`, `root` and the optional `loop`. It takes its rate,
-channels, frames and provenance from the asset, and the plan carries the
-recording once, under the asset's own ID, however many clips, kits and samples
-play it. The reference must be a local `&id` naming an `asset` with
-`kind = audio` in the same document; anything else is `E_REFERENCE`. A library
-document declares no assets, so its samples cannot use this form. Such a sample
-is asset-backed: it follows the rules above, including the version 4 plan
-requirement and `--disk-media`.
+Its fields are `asset`, `root`, and the optional `slice`, `loop`, and
+`loop_crossfade`. It takes its rate, channels, frames and provenance from the
+asset, and the plan carries the recording once however many clips, kits, and
+samples play it. Library `asset` declarations support only `kind = audio` with
+`pcm_f32le_interleaved/1`, are document-private (never exported), resolve paths
+relative to their declaring library, and deduplicate identical backing banks.
+When `slice = [start frame, end frame]` is given (`0 <= start < end <= asset
+frames`), `loop` endpoints are slice-relative. The optional `loop_crossfade =
+<N>frame` requires `loop` and satisfies `0 <= N <= min(loop_start, (loop_end -
+loop_start) / 2)`.
 `root` is a spelled pitch or `key(n)` with key 0 through 127. It names the key
 at which the sample plays at its recorded rate. The optional `loop = [a frame,
 b frame]` is a forward sustain loop with `0 <= a < b <= frames`. WAV samples
 share the embedded-sample budget with wavetables and are embedded in plans with
 their provenance. The budget is 262,144 values in total, so a stereo frame
-counts twice. At most 64 samples may be declared.
+counts twice. At most 2,048 samples may be declared.
 
-A voice-only `synth.sample/1` node selects samples with 1 through 128 zones:
+A voice-only `synth.sample/1` node selects samples with 1 through 2,048 zones
+(at most 16 simultaneous active zones per note):
 
 ```maac
 config = {
@@ -1173,6 +1184,14 @@ Each zone names a `sample` export, by the same reference rules as
   from the low and high key edges. Their sum is at most the zone's key count.
 - `velocity_fade = [l, h]`: the same for the velocity edges, with a sum of at
   most `v1 - v0`.
+- `rr_group`, `rr_index`, `rr_count`: optional deterministic round-robin tags.
+  `rr_index` (`0..rr_count`) and `rr_count` (`2..=32`) must be paired;
+  `rr_group` (nonempty ASCII identifier up to 64 bytes) requires `rr_index` and
+  `rr_count` and defaults to `"__default"`. All zones in one `rr_group` must
+  agree on `rr_count` and cover every slot `0..rr_count`. On each triggering
+  event (`note_on`, `note_join` crossfade, or `note_off` for `trigger = release`),
+  every matched group advances its instrument-instance counter sequentially in
+  canonical event order and plays only the zones for the chosen slot.
 
 The node's optional `channels` is 1 (the default) or 2 and is its output
 channel count. Every zone's sample must have exactly that many channels;
@@ -1180,15 +1199,31 @@ otherwise it is `E_PORT_TYPE`. Mono and stereo samples are never mixed, upmixed
 or downmixed in one node. Like every stereo voice-graph signal, a stereo node
 cannot be a modulation source.
 
+Optional `config.interpolation` selects the resampling kernel: `linear` (the
+default, 1 work unit), `cubic` (4-point Catmull-Rom, 2 work units), or `sinc8`
+(8-tap 5-band Hann-windowed sinc, 4 work units). Optional `config.trigger` is
+`attack` (the default) or `release`: a `trigger = release` node stays silent
+while held, fires at note-off using the note's `release_velocity` (default
+`1/2`) and `offset` captured at note-off, forbids looped zone samples
+(`E_RANGE`), and cannot combine with `on_join = crossfade`. Optional
+`config.on_join` is `pitch` (the default, gliding existing layers' pitch on
+connected notes) or `crossfade` (moving active layers at their departing pitch
+into a fade-out over `config.join_fade`, default `30ms`, range `1ms..=500ms`,
+while activating the joined note's zone layers at the join frame with zero
+lookahead; explicit `join_fade` requires `on_join = crossfade`).
+
 Fades default to `[0, 0]`, which is a hard edge. Zones may be listed in any
 order and may overlap. The node's optional `fade_shape` is `linear` (the
-default) or `equal_power`. The editing and execution views expand all of these
-defaults.
+default) or `equal_power`. The editing and execution views expand non-late
+defaults; omitting `interpolation`, `trigger`, `on_join`, `join_fade`, or
+`offset` (or writing their defaults) keeps the canonical execution identity
+unchanged.
 
-At the voice's first rendered frame, the note fixes the zones it plays. Its
+At the voice's first rendered frame (or at note-off for `trigger = release`, or
+at the join frame for `on_join = crossfade`), the note fixes the zones it plays. Its
 frequency `f` (including any initial pitch expression, before node `ratio` and
-`frequency`) gives the key position `k = 69 + 12*log2(f/440)`. Its note-on
-velocity is `v`. For each axis, a zone's gain is:
+`frequency`) gives the key position `k = 69 + 12*log2(f/440)`. Its velocity is
+the note-on velocity `v` (or `release_velocity` for `trigger = release`). For each axis, a zone's gain is:
 
 - zero outside the axis interval. On the key axis that interval is
   `[low - 1/2, high + 1/2)`;
@@ -1204,21 +1239,56 @@ whose zones all have zero gain fails with `E_RANGE`. It is never silently
 skipped or mapped to the nearest zone. Voice amplitude still multiplies by the
 note velocity, as for every instrument.
 
-Each playing zone starts at frame 0 of its sample. Each output frame reads
-the core linear interpolation at the zone's current position, weights it by the
-zone gain, and multiplies the sum by `level`. A stereo node does this for each
-channel with the same position and gain, so each output channel equals a mono
-node playing that channel of every sample. Each zone then advances its
-position by `(f*ratio + frequency) / root_hz * wav_rate / 48000`, using its own
-sample's root and recorded rate. Here `f` includes the current pitch expression, so bends
-stay continuous, and `root_hz = 440*2^((root-69)/12)`. The playback frequency
-must be positive. Inside a loop, reaching `b` wraps to `a + (position - a) mod
-(b - a)`, and the right neighbour of frame `b-1` is frame `a`, so the loop keeps
-sounding through release. Without a loop, values past the recording are zero.
-The voice still lives until its amplitude envelope finishes. No crossfade,
-layer, normalization, or resampling filter is inferred beyond the declared
-zones. See the
+Each playing zone starts at `offset * recorded_rate` (wrapping inside the
+sustain loop when `offset` lands at or past `loop_end`, or reading silence past
+an unlooped sample's end). Each output frame reads the chosen interpolation
+kernel at the zone's current position (blending `[loop_end - loop_crossfade,
+loop_end)` against `[loop_start - loop_crossfade, loop_start)` when
+`loop_crossfade > 0`), weights it by the zone gain, and multiplies the sum by
+`level`. A stereo node does this for each channel with the same position and
+gain, so each output channel equals a mono node playing that channel of every
+sample. Each zone then advances its position by `(f*ratio + frequency) /
+root_hz * wav_rate / 48000`, using its own sample's root and recorded rate.
+Here `f` includes the current pitch expression, so bends stay continuous, and
+`root_hz = 440*2^((root-69)/12)`. The playback frequency must be positive.
+Inside a loop, reaching `b` wraps to `a + (position - a) mod (b - a)`, so the
+loop keeps sounding through release. Without a loop, values past the recording
+are zero. The voice still lives until its amplitude envelope finishes. No
+crossfade, layer, normalization, or resampling filter is inferred beyond the
+declared zones and config. See the
 [sample vectors](../tests/sample_instrument.rs).
+
+## Impulses and convolution
+
+```maac
+impulse cab_4x12 {
+  path = "cab-4x12.wav";
+  hash = "sha256:<64 lowercase hex digits>";
+}
+```
+
+An `impulse` declaration pins a finite mono or stereo 48 kHz impulse response
+(1 through 8,192 frames, ~170.7 ms) for short body, speaker cabinet, or
+early-reflection convolution inside instrument `shared` graphs and reusable
+`effect` graphs. Like `sample`, an `impulse` may either pin a 48 kHz WAV file
+(embedded in plans, sharing the 262,144-value embedded-sample budget with
+wavetables and WAV samples) or reference a local `kind = audio` 48 kHz
+`pcm_f32le_interleaved/1` `asset` with an optional `slice = [start frame, end
+frame]` (requiring plan version 4 or later). Any sample rate other than 48 kHz
+is rejected with `E_RANGE` (no silent resampling). At most 64 `impulse`
+declarations are allowed per library closure.
+
+`synth.convolve/1` runs zero-latency deterministic non-uniform partitioned
+convolution (`binary64` pure-Rust Real-FFT, 128-frame direct FIR head +
+overlap-save tail stages) with `config.channels` (1 or 2) and
+`config.ir = &impulse`. The IR must have 1 channel (broadcast identically across
+each input channel) or match `config.channels` (`E_PORT_TYPE` otherwise). It is
+allowed only in instrument `shared` graphs and `effect` graphs; placing it in a
+`voice` graph is `E_CAPABILITY`. Sample-rate parameters are `mix` (default `1`,
+`0..=1`) and wet `gain` (default `1`, `0..=16`), computing
+`(1 - mix) * dry + mix * (gain * wet)` with 0 frames technical latency.
+For long room/hall IRs up to 10 s (including true-stereo pairs), see
+`fx.convolve/1` in the [native production contract](production.md).
 
 ## Rust and interchange boundaries
 

@@ -18,6 +18,7 @@ pub struct ImportedSample {
     pub channels: u8,
     pub root_midi: u8,
     pub loop_range: Option<(u32, u32)>,
+    pub loop_crossfade_frames: u32,
     /// Interleaved float32 PCM samples (`frames * channels`).
     pub samples: Vec<f32>,
 }
@@ -35,6 +36,10 @@ pub struct ImportedZone {
     pub high_key: u8,
     pub low_vel: u8,
     pub high_vel: u8,
+    pub rr_group: Option<String>,
+    pub rr_index: Option<u8>,
+    pub rr_count: Option<u8>,
+    pub trigger_release: bool,
 }
 
 #[derive(Clone, Debug)]

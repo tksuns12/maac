@@ -232,9 +232,10 @@ fn hash_instrument_program_and_resources(
     hash_json(hasher, "prog_shared", &inst_program.shared)?;
     hash_json(hasher, "prog_controls", &inst_program.controls)?;
 
-    // Referenced wavetables and pitched samples (including external audio asset hashes).
+    // Referenced wavetables, pitched samples, and impulses (including external audio asset hashes).
     let mut wavetable_ids: BTreeSet<&str> = BTreeSet::new();
     let mut sample_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut impulse_ids: BTreeSet<&str> = BTreeSet::new();
     for graph in std::iter::once(&inst_program.voice).chain(inst_program.shared.iter()) {
         for gnode in &graph.nodes {
             match &gnode.processor {
@@ -245,6 +246,9 @@ fn hash_instrument_program_and_resources(
                     for zone in zones {
                         sample_ids.insert(zone.sample.as_str());
                     }
+                }
+                GraphProcessor::Convolve { ir, .. } => {
+                    impulse_ids.insert(ir.as_str());
                 }
                 _ => {}
             }
@@ -266,6 +270,13 @@ fn hash_instrument_program_and_resources(
             hash_tagged(hasher, "sample_ch", &[sample.channels]);
             hash_tagged(hasher, "sample_root", &sample.root_key.to_le_bytes());
             hash_json(hasher, "sample_loop", &sample.loop_frames)?;
+            if sample.loop_crossfade_frames > 0 {
+                hash_tagged(
+                    hasher,
+                    "sample_loop_xfade",
+                    &sample.loop_crossfade_frames.to_le_bytes(),
+                );
+            }
             if !sample.samples.is_empty() {
                 let mut raw = Vec::with_capacity(sample.samples.len() * 4);
                 for &v in &sample.samples {
@@ -278,9 +289,50 @@ fn hash_instrument_program_and_resources(
                 let asset = assets.iter().find(|a| a.id == asset_ref.id)?;
                 hash_tagged(hasher, "sample_asset_id", asset.id.as_bytes());
                 hash_tagged(hasher, "sample_asset_hash", asset.hash.as_bytes());
+                if let Some(offset) = asset_ref.offset_frames {
+                    hash_tagged(hasher, "sample_asset_offset", &offset.to_le_bytes());
+                }
+                hash_tagged(
+                    hasher,
+                    "sample_slice_frames",
+                    &asset_ref.frames.to_le_bytes(),
+                );
                 hash_tagged(hasher, "sample_asset_frames", &asset.frames.to_le_bytes());
                 hash_tagged(hasher, "sample_asset_rate", &asset.rate_hz.to_le_bytes());
                 hash_tagged(hasher, "sample_asset_ch", &[asset.channels]);
+            }
+        }
+    }
+    if !impulse_ids.is_empty() {
+        let resources = plan.instruments?;
+        for iid in impulse_ids {
+            let impulse = resources.impulses.iter().find(|ir| ir.id == iid)?;
+            hash_tagged(hasher, "impulse_id", impulse.id.as_bytes());
+            hash_tagged(hasher, "impulse_rate", &impulse.rate_hz.to_le_bytes());
+            hash_tagged(hasher, "impulse_ch", &[impulse.channels]);
+            if !impulse.samples.is_empty() {
+                let mut raw = Vec::with_capacity(impulse.samples.len() * 4);
+                for &v in &impulse.samples {
+                    raw.extend_from_slice(&v.to_bits().to_le_bytes());
+                }
+                hash_tagged(hasher, "impulse_pcm", &raw);
+            }
+            if let Some(asset_ref) = &impulse.asset {
+                let assets = plan.audio_assets?;
+                let asset = assets.iter().find(|a| a.id == asset_ref.id)?;
+                hash_tagged(hasher, "impulse_asset_id", asset.id.as_bytes());
+                hash_tagged(hasher, "impulse_asset_hash", asset.hash.as_bytes());
+                if let Some(offset) = asset_ref.offset_frames {
+                    hash_tagged(hasher, "impulse_asset_offset", &offset.to_le_bytes());
+                }
+                hash_tagged(
+                    hasher,
+                    "impulse_slice_frames",
+                    &asset_ref.frames.to_le_bytes(),
+                );
+                hash_tagged(hasher, "impulse_asset_frames", &asset.frames.to_le_bytes());
+                hash_tagged(hasher, "impulse_asset_rate", &asset.rate_hz.to_le_bytes());
+                hash_tagged(hasher, "impulse_asset_ch", &[asset.channels]);
             }
         }
     }

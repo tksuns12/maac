@@ -59,7 +59,7 @@ it. See the [unknown-extension decision](design/unknown-extensions-proposal.md).
 | Local dependencies | Explicit namespace aliases, transitive declaring-file resolution, SHA-256 source/WAV pins, project containment |
 | Musical library reuse | Pinned pattern, curve, and tuning exports resolve in their declaring library and retain alias-qualified source provenance; caller tempo, placement, and global automation remain explicit. `maac.module-source/1` packages their source/asset closure. See the [musical contract](instruments.md#reusable-musical-declarations) and [scoped evidence](reports/musical-library-contract-validation.md). |
 | Wavetables | Explicit mono WAV cycles, cyclic interpolation, adjacent-frame morphing and harmonic-limited banks |
-| Pitched samples | `sample` declarations: mono or stereo WAV (embedded within the shared 262,144-value budget) or mono or stereo core PCM carried as a plan audio asset, inline or `--disk-media` up to 1 GiB, or a composition audio asset shared with clips and kits; mono or stereo `synth.sample/1` nodes whose zones match their channel count; recorded rate, 12-TET root key, optional forward sustain loop; overlapping key zones with velocity layers and linear or equal-power key/velocity crossfades |
+| Pitched samples | `sample` declarations (up to 2,048): mono or stereo WAV (embedded within the shared 262,144-value budget) or mono or stereo core PCM carried as a plan audio asset, inline or `--disk-media` up to 1 GiB, or a composition/library private PCM atlas asset with optional `slice = [start frame, end frame]`; mono or stereo `synth.sample/1` nodes (up to 2,048 zones, 16 simultaneous active layers per note) with `linear`, `cubic`, or band-limited `sinc8` interpolation, note-on `offset`, optional forward sustain loop with `loop_crossfade`, velocity layers, deterministic round-robin (`rr_group`/`rr_index`/`rr_count`), release-trigger samples (`trigger = release`), connected-note zone crossfade (`on_join = crossfade`, `join_fade`), and linear or equal-power crossfades |
 | Regions | Named score intervals retained as non-rendering metadata |
 | Render | Reset-state offline rendering at 48 kHz, score-end releases, explicit tail, and reset-correct WAV excerpts that still execute through the complete plan |
 | Export | Legacy build/render: Float32 WAV or overload-rejecting PCM16; `render` accepts paired reset-origin frame bounds for exact payload slices; production delivery also adds PCM24 and explicit seeded TPDF |
@@ -162,9 +162,11 @@ and disk-media paths.
 
 The [native production contract](production.md), required capability
 `maac.production/1`, has an **experimental implementation**. Native `fx.eq/1`,
-`fx.compressor/1`, `fx.reverb/1`, and the lookahead true-peak limiter
-`fx.limiter/1` support mono/stereo project-level nodes, sample automation,
-private reset state, and explicit tails. The limiter declares its lookahead as
+`fx.compressor/1`, `fx.reverb/1`, `fx.convolve/1` (zero-latency partitioned
+convolution IR up to 10 s, mono/stereo/true-stereo pair, plan version 8), and
+the lookahead true-peak limiter `fx.limiter/1` support mono/stereo project-level
+nodes, sample automation, private reset state, and explicit tails. The limiter
+declares its lookahead as technical latency; `fx.convolve/1` has 0 frames
 technical latency. Named master/stem
 outputs retain sidechain and shared-effect context. Delivery supports 44.1/48/96
 kHz, Float32/PCM24/PCM16 WAV, explicit none/seeded TPDF dither, and measurements
@@ -259,6 +261,8 @@ creator, and license metadata each have the same byte limit.
 | Effect execution charge | An effect's graph for every frame of the render, at the graph charges above plus 2 units per input channel; a `synth.delay/1` is 1 unit per sample visit, or 2 on the score clock, and its line of `ceil(48000 · max) + 2` frames per channel counts against the production delay-cell limit |
 | Modal bank execution charge | `ceil(modes × strings / 4)` units per sample visit for each `synth.modal/1` node; at most 64 modes and 3 strings |
 | Bowed section execution charge | 23 units per sample visit for each player of a `synth.bow/1` node, and 10 more for each player's body; at most 16 players, and 16,777,216 string cells per instance |
+| Pitched sample execution charge | 1 unit per sample visit for `synth.sample/1` with `linear` interpolation, 2 with `cubic`, and 4 with `sinc8`; at most 2,048 declarations/zones and 16 simultaneous active layers per note |
+| Convolution IR execution charge | Zero-latency partitioned convolution (`synth.convolve/1` and `fx.convolve/1`) charges `ceil(paths × min(L, 128) / 16) + 2 × paths × tail_partitions` units per frame (`paths` = 1 mono, 2 stereo/broadcast, 4 true-stereo); at most 64 `impulse` declarations, 8,192 frames per `synth.convolve/1`, 480,000 frames (10 s) per `fx.convolve/1`, and 4,194,304 aggregate IR channel-frames (`max_convolution_ir_cells`) |
 
 The filter and drive charges come from a release-build benchmark on an Apple
 M1: 40 chained nodes of one kind in 16 held voices for 20 s. Per added node
@@ -312,7 +316,11 @@ Native DSP uses the existing execution-work allowance. Per frame, EQ charges
 `96 + 40*C`, where `C` is the main width. Internal detection uses `C` detector
 channels. Charges include every node throughout the complete interval and tail.
 Reverb history is `15562 + C*(predelay_frames + 360) + 8` binary64 cells per
-node. Core delay adds `channels * frames` history cells and `2 * channels`
+node. `fx.convolve/1` predelay (`0..=12,000` frames per channel) also counts
+against `PlanLimits::max_production_delay_cells`, and aggregate IR storage
+across all `synth.convolve/1` and `fx.convolve/1` instances is bounded by
+`PlanLimits::max_convolution_ir_cells` (default 4,194,304 channel-frames). Core
+delay adds `channels * frames` history cells and `2 * channels`
 execution units per frame. `PlanLimits::max_production_delay_cells` defaults to
 at most 4,194,304 cells (32 MiB payload) across all reverbs and core delays and
 may be tightened by the caller.

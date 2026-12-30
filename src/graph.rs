@@ -6,7 +6,8 @@
 
 use crate::exact::MAX_RATIONAL_BITS;
 use crate::plan::{
-    rational_map_serde, rational_serde, Connection, PlanError, PortRef, Rational, SourceSpan,
+    optional_rational_serde, rational_map_serde, rational_serde, Connection, PlanError, PortRef,
+    Rational, SourceSpan,
 };
 use num_bigint::BigInt;
 
@@ -185,6 +186,27 @@ pub enum GraphProcessor {
             skip_serializing_if = "crate::sample_instrument::SampleFadeShape::is_linear"
         )]
         fade_shape: crate::sample_instrument::SampleFadeShape,
+        #[serde(
+            default,
+            skip_serializing_if = "crate::sample_instrument::SampleInterpolation::is_linear"
+        )]
+        interpolation: crate::sample_instrument::SampleInterpolation,
+        #[serde(
+            default,
+            skip_serializing_if = "crate::sample_instrument::SampleTrigger::is_attack"
+        )]
+        trigger: crate::sample_instrument::SampleTrigger,
+        #[serde(
+            default,
+            skip_serializing_if = "crate::sample_instrument::SampleJoin::is_pitch"
+        )]
+        on_join: crate::sample_instrument::SampleJoin,
+        #[serde(
+            default,
+            with = "optional_rational_serde",
+            skip_serializing_if = "Option::is_none"
+        )]
+        join_fade: Option<Rational>,
     },
     /// An envelope; `on_join` says whether a re-articulated connected note
     /// restarts it.
@@ -240,6 +262,10 @@ pub enum GraphProcessor {
     /// A stereo width, applied to the mid and side signals.
     #[serde(rename = "synth.width/1")]
     Width,
+    /// Zero-latency partitioned convolution against a short impulse response
+    /// (instrument `shared` and `effect` graphs only).
+    #[serde(rename = "synth.convolve/1")]
+    Convolve { channels: u8, ir: String },
     /// A delay line whose length is a parameter, with feedback inside the
     /// node; `max` seconds bounds the length and sets the line's memory.
     #[serde(rename = "synth.delay/1")]
@@ -290,6 +316,14 @@ enum GraphProcessorWire {
         zones: Vec<crate::sample_instrument::SampleZone>,
         #[serde(default)]
         fade_shape: crate::sample_instrument::SampleFadeShape,
+        #[serde(default)]
+        interpolation: crate::sample_instrument::SampleInterpolation,
+        #[serde(default)]
+        trigger: crate::sample_instrument::SampleTrigger,
+        #[serde(default)]
+        on_join: crate::sample_instrument::SampleJoin,
+        #[serde(default, with = "optional_rational_serde")]
+        join_fade: Option<Rational>,
     },
     #[serde(rename = "synth.adsr/1")]
     Adsr {
@@ -337,6 +371,8 @@ enum GraphProcessorWire {
     Balance {},
     #[serde(rename = "synth.width/1")]
     Width {},
+    #[serde(rename = "synth.convolve/1")]
+    Convolve { channels: u8, ir: String },
     #[serde(rename = "synth.delay/1")]
     Delay {
         channels: u8,
@@ -388,10 +424,18 @@ impl<'de> Deserialize<'de> for GraphProcessor {
                 channels,
                 zones,
                 fade_shape,
+                interpolation,
+                trigger,
+                on_join,
+                join_fade,
             } => Self::Sample {
                 channels,
                 zones,
                 fade_shape,
+                interpolation,
+                trigger,
+                on_join,
+                join_fade,
             },
             GraphProcessorWire::Adsr { on_join } => Self::Adsr { on_join },
             GraphProcessorWire::Timbre {} => Self::Timbre,
@@ -416,6 +460,7 @@ impl<'de> Deserialize<'de> for GraphProcessor {
             GraphProcessorWire::Pan {} => Self::Pan,
             GraphProcessorWire::Balance {} => Self::Balance,
             GraphProcessorWire::Width {} => Self::Width,
+            GraphProcessorWire::Convolve { channels, ir } => Self::Convolve { channels, ir },
             GraphProcessorWire::Delay {
                 channels,
                 clock,
@@ -1380,6 +1425,16 @@ fn validate_processor(
             format!("{} is allowed only in an effect", processor.identity()),
         ));
     }
+    if stage == GraphStage::Voice && processor.forbidden_in_voice() {
+        return Err(error(
+            "E_CAPABILITY",
+            path,
+            format!(
+                "{} is allowed only in a shared or effect graph",
+                processor.identity()
+            ),
+        ));
+    }
     // Every whole number of its config is in the range its declaration
     // gives the key.
     let declaration = processor.declaration();
@@ -1398,11 +1453,45 @@ fn validate_processor(
     }
     match processor {
         GraphProcessor::Wavetable { table } => validate_identifier(table, format!("{path}.table"))?,
+        GraphProcessor::Convolve { ir, .. } => validate_identifier(ir, format!("{path}.ir"))?,
         GraphProcessor::Sample {
-            channels, zones, ..
+            channels,
+            zones,
+            trigger,
+            on_join,
+            join_fade,
+            ..
         } => {
             for (index, zone) in zones.iter().enumerate() {
                 validate_identifier(&zone.sample, format!("{path}.zones[{index}].sample"))?;
+            }
+            if *trigger == crate::sample_instrument::SampleTrigger::Release
+                && *on_join == crate::sample_instrument::SampleJoin::Crossfade
+            {
+                return Err(error(
+                    "E_RANGE",
+                    format!("{path}.on_join"),
+                    "on_join = crossfade cannot be used with trigger = release",
+                ));
+            }
+            if let Some(fade) = join_fade {
+                if *on_join != crate::sample_instrument::SampleJoin::Crossfade {
+                    return Err(error(
+                        "E_RANGE",
+                        format!("{path}.join_fade"),
+                        "join_fade requires on_join = crossfade",
+                    ));
+                }
+                validate_rational(fade, &format!("{path}.join_fade"))?;
+                let min_fade = Rational::new(BigInt::from(1), BigInt::from(1_000));
+                let max_fade = Rational::new(BigInt::from(1), BigInt::from(2));
+                if fade < &min_fade || fade > &max_fade {
+                    return Err(error(
+                        "E_RANGE",
+                        format!("{path}.join_fade"),
+                        "join_fade must be from 1ms through 500ms",
+                    ));
+                }
             }
             // Sample channel counts are checked against the plan's resources.
             crate::sample_instrument::validate_zones(zones, *channels, &path, |_| Some(*channels))?;

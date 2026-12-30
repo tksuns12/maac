@@ -69,6 +69,12 @@ pub struct PlanLimits {
     pub max_pluck_delay_cells: usize,
     /// Aggregate native delay/reverb history storage, in binary64 cells.
     pub max_production_delay_cells: usize,
+    /// Maximum impulse frames per `synth.convolve/1` node.
+    pub max_synth_convolve_frames: u64,
+    /// Maximum impulse frames per `fx.convolve/1` node.
+    pub max_fx_convolve_frames: u64,
+    /// Aggregate convolution IR channel-frames across all convolver nodes.
+    pub max_convolution_ir_cells: u64,
 }
 
 impl Default for PlanLimits {
@@ -104,6 +110,9 @@ impl Default for PlanLimits {
             max_execution_work: crate::graph::MAX_EXECUTION_WORK,
             max_pluck_delay_cells: crate::graph::MAX_PLUCK_DELAY_CELLS,
             max_production_delay_cells: Self::MAX_PRODUCTION_DELAY_CELLS,
+            max_synth_convolve_frames: Self::MAX_SYNTH_CONVOLVE_FRAMES,
+            max_fx_convolve_frames: Self::MAX_FX_CONVOLVE_FRAMES,
+            max_convolution_ir_cells: Self::MAX_CONVOLUTION_IR_CELLS,
         }
     }
 }
@@ -142,6 +151,9 @@ impl PlanLimits {
     pub const MAX_SONG_EXECUTION_WORK: u64 = 100_000_000_000;
     pub const MAX_PRODUCTION_DELAY_CELLS: usize = 4_194_304;
     pub const MAX_PLUCK_DELAY_CELLS: usize = crate::graph::MAX_PLUCK_DELAY_CELLS;
+    pub const MAX_SYNTH_CONVOLVE_FRAMES: u64 = crate::convolve::MAX_SYNTH_CONVOLVE_FRAMES;
+    pub const MAX_FX_CONVOLVE_FRAMES: u64 = crate::convolve::MAX_FX_CONVOLVE_FRAMES;
+    pub const MAX_CONVOLUTION_IR_CELLS: u64 = crate::convolve::MAX_CONVOLUTION_IR_CELLS;
 
     /// Authorize song-sized execution work and plan JSON size without changing
     /// any other limit.
@@ -198,6 +210,15 @@ impl PlanLimits {
             max_production_delay_cells: self
                 .max_production_delay_cells
                 .min(Self::MAX_PRODUCTION_DELAY_CELLS),
+            max_synth_convolve_frames: self
+                .max_synth_convolve_frames
+                .min(Self::MAX_SYNTH_CONVOLVE_FRAMES),
+            max_fx_convolve_frames: self
+                .max_fx_convolve_frames
+                .min(Self::MAX_FX_CONVOLVE_FRAMES),
+            max_convolution_ir_cells: self
+                .max_convolution_ir_cells
+                .min(Self::MAX_CONVOLUTION_IR_CELLS),
         }
     }
 }
@@ -1793,6 +1814,7 @@ pub(crate) enum NodeSlice<'a> {
     V5(&'a [crate::plan_v5::NodeV5]),
     V6(&'a [crate::plan_v6::NodeV6]),
     V7(&'a [crate::plan_v7::NodeV7]),
+    V8(&'a [crate::plan_v8::NodeV8]),
 }
 impl<'a> NodeSlice<'a> {
     /// Whether both slices hold the same nodes of the same plan version.
@@ -1803,6 +1825,7 @@ impl<'a> NodeSlice<'a> {
             (Self::V5(a), Self::V5(b)) => a == b,
             (Self::V6(a), Self::V6(b)) => a == b,
             (Self::V7(a), Self::V7(b)) => a == b,
+            (Self::V8(a), Self::V8(b)) => a == b,
             _ => false,
         }
     }
@@ -1814,6 +1837,7 @@ impl<'a> NodeSlice<'a> {
             Self::V5(nodes) => nodes.len(),
             Self::V6(nodes) => nodes.len(),
             Self::V7(nodes) => nodes.len(),
+            Self::V8(nodes) => nodes.len(),
         }
     }
     pub(crate) fn iter(self) -> Box<dyn ExactSizeIterator<Item = NodeView<'a>> + 'a> {
@@ -1823,6 +1847,7 @@ impl<'a> NodeSlice<'a> {
             Self::V5(nodes) => Box::new(nodes.iter().map(NodeView::from)),
             Self::V6(nodes) => Box::new(nodes.iter().map(NodeView::from)),
             Self::V7(nodes) => Box::new(nodes.iter().map(NodeView::from)),
+            Self::V8(nodes) => Box::new(nodes.iter().map(NodeView::from)),
         }
     }
     pub(crate) fn get(self, index: usize) -> Option<NodeView<'a>> {
@@ -1832,6 +1857,7 @@ impl<'a> NodeSlice<'a> {
             Self::V5(nodes) => nodes.get(index).map(NodeView::from),
             Self::V6(nodes) => nodes.get(index).map(NodeView::from),
             Self::V7(nodes) => nodes.get(index).map(NodeView::from),
+            Self::V8(nodes) => nodes.get(index).map(NodeView::from),
         }
     }
 }
@@ -1859,6 +1885,11 @@ pub(crate) enum ProcessorView<'a> {
         channels: u8,
         voices: u32,
         samples: &'a [crate::plan_v4::KitSampleRef],
+    },
+    Convolve {
+        channels: u8,
+        ir: &'a crate::plan_v8::ConvolveIrRef,
+        predelay_frames: u32,
     },
 }
 struct AudioTransportView<'a> {
@@ -1971,7 +2002,8 @@ impl<'a> ProcessorView<'a> {
             | Self::Kit { .. }
             | Self::Audio(_)
             | Self::WarpRate(_)
-            | Self::Clips { .. } => Err(err(
+            | Self::Clips { .. }
+            | Self::Convolve { .. } => Err(err(
                 "E_CAPABILITY",
                 "nodes.processor",
                 "non-core processor is not supported at this boundary yet",
@@ -1986,6 +2018,7 @@ enum NodeWire<'a> {
     V5(&'a crate::plan_v5::NodeV5),
     V6(&'a crate::plan_v6::NodeV6),
     V7(&'a crate::plan_v7::NodeV7),
+    V8(&'a crate::plan_v8::NodeV8),
 }
 #[derive(Clone, Copy)]
 pub(crate) struct NodeView<'a> {
@@ -2111,6 +2144,45 @@ impl<'a> From<&'a crate::plan_v7::NodeV7> for NodeView<'a> {
         }
     }
 }
+impl<'a> From<&'a crate::plan_v8::NodeV8> for NodeView<'a> {
+    fn from(node: &'a crate::plan_v8::NodeV8) -> Self {
+        let processor = match &node.processor {
+            crate::plan_v8::ProcessorV8::Lfo { config } => ProcessorView::Lfo(config),
+            crate::plan_v8::ProcessorV8::Constant {} => ProcessorView::Constant,
+            crate::plan_v8::ProcessorV8::Core { processor } => ProcessorView::Core(processor),
+            crate::plan_v8::ProcessorV8::Kit {
+                channels,
+                voices,
+                samples,
+            } => ProcessorView::Kit {
+                channels: *channels,
+                voices: *voices,
+                samples,
+            },
+            crate::plan_v8::ProcessorV8::Audio { clip } => ProcessorView::Audio(clip),
+            crate::plan_v8::ProcessorV8::Clips { channels, clips } => ProcessorView::Clips {
+                channels: *channels,
+                clips,
+            },
+            crate::plan_v8::ProcessorV8::WarpRate { clip } => ProcessorView::WarpRate(clip),
+            crate::plan_v8::ProcessorV8::Convolve {
+                channels,
+                ir,
+                predelay_frames,
+            } => ProcessorView::Convolve {
+                channels: *channels,
+                ir,
+                predelay_frames: *predelay_frames,
+            },
+        };
+        Self {
+            id: &node.id,
+            processor,
+            params: &node.params,
+            wire: NodeWire::V8(node),
+        }
+    }
+}
 impl Serialize for NodeView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.wire {
@@ -2119,6 +2191,7 @@ impl Serialize for NodeView<'_> {
             NodeWire::V5(node) => node.serialize(serializer),
             NodeWire::V6(node) => node.serialize(serializer),
             NodeWire::V7(node) => node.serialize(serializer),
+            NodeWire::V8(node) => node.serialize(serializer),
         }
     }
 }
@@ -2272,7 +2345,7 @@ impl<'a> PlanView<'a> {
         &self,
         limits: &PlanLimits,
     ) -> Result<Option<crate::plan_v3::TimingContext>, PlanError> {
-        if !matches!(self.version, 3..=7) {
+        if !matches!(self.version, 3..=8) {
             self.validate_with_optional_timing(limits, None, true)?;
             return Ok(None);
         }
@@ -2288,7 +2361,7 @@ impl<'a> PlanView<'a> {
         &self,
         limits: &PlanLimits,
     ) -> Result<Option<crate::plan_v3::TimingContext>, PlanError> {
-        if !matches!(self.version, 3..=7) {
+        if !matches!(self.version, 3..=8) {
             self.validate_with_optional_timing(limits, None, false)?;
             return Ok(None);
         }
@@ -2305,11 +2378,11 @@ impl<'a> PlanView<'a> {
         limits: &PlanLimits,
         timing: &crate::plan_v3::TimingContext,
     ) -> Result<(), PlanError> {
-        if !matches!(self.version, 3..=7) {
+        if !matches!(self.version, 3..=8) {
             return Err(err(
                 "E_VERSION",
                 "version",
-                "a certified timing context requires plan version 3, 4, 5 or 6",
+                "a certified timing context requires plan version 3 through 8",
             ));
         }
         self.validate_with_optional_timing(limits, Some(timing), false)
@@ -2320,11 +2393,11 @@ impl<'a> PlanView<'a> {
         limits: &PlanLimits,
         timing: &crate::plan_v3::TimingContext,
     ) -> Result<(), PlanError> {
-        if !matches!(self.version, 3..=7) {
+        if !matches!(self.version, 3..=8) {
             return Err(err(
                 "E_VERSION",
                 "version",
-                "a certified timing context requires plan version 3 through 7",
+                "a certified timing context requires plan version 3 through 8",
             ));
         }
         self.validate_with_optional_timing(limits, Some(timing), true)
@@ -2339,7 +2412,7 @@ impl<'a> PlanView<'a> {
         if !matches!(
             (&self.events, &self.automation, self.version),
             (EventSlice::Legacy(_), AutomationSlice::Legacy(_), 1 | 2)
-                | (EventSlice::V3(_), AutomationSlice::V3(_), 3..=7)
+                | (EventSlice::V3(_), AutomationSlice::V3(_), 3..=8)
         ) {
             return Err(err(
                 "E_VERSION",
@@ -2354,6 +2427,7 @@ impl<'a> PlanView<'a> {
                 | (NodeSlice::V5(_), Some(_), 5)
                 | (NodeSlice::V6(_), Some(_), 6)
                 | (NodeSlice::V7(_), Some(_), 7)
+                | (NodeSlice::V8(_), Some(_), 8)
         ) {
             return Err(err(
                 "E_VERSION",
@@ -2383,7 +2457,7 @@ impl<'a> PlanView<'a> {
                     ));
                 }
             }
-            3..=7 => {
+            3..=8 => {
                 if self.instruments.is_none()
                     && self.nodes.iter().any(|n| {
                         matches!(
@@ -2420,7 +2494,7 @@ impl<'a> PlanView<'a> {
                 ));
             }
         }
-        if matches!(self.version, 3..=7) {
+        if matches!(self.version, 3..=8) {
             self.preflight_timing(&limits)?;
         } else {
             self.validate_counts(&limits)?;
@@ -2445,14 +2519,66 @@ impl<'a> PlanView<'a> {
                             "sample asset does not exist in audio_assets",
                         )
                     })?;
+                let frames_ok = match reference.offset_frames {
+                    None => asset.frames == reference.frames,
+                    Some(offset) => {
+                        reference.frames > 0
+                            && offset
+                                .checked_add(reference.frames)
+                                .is_some_and(|end| end <= asset.frames)
+                    }
+                };
                 if asset.channels != sample.channels
                     || asset.rate_hz != sample.rate_hz
-                    || asset.frames != reference.frames
+                    || !frames_ok
                 {
                     return Err(err(
                         "E_ASSET",
                         format!("instruments.samples[{index}].asset"),
                         "sample asset must have the declared channels, rate and frames",
+                    ));
+                }
+            }
+            for (index, impulse) in resources.impulses.iter().enumerate() {
+                if impulse.frames() > limits.max_synth_convolve_frames {
+                    return Err(err(
+                        "E_RESOURCE_LIMIT",
+                        format!("instruments.impulses[{index}].frames"),
+                        "impulse exceeds caller synth.convolve/1 frame limit",
+                    ));
+                }
+                let Some(reference) = &impulse.asset else {
+                    continue;
+                };
+                let asset = self
+                    .audio_assets
+                    .unwrap_or(&[])
+                    .iter()
+                    .find(|asset| asset.id == reference.id)
+                    .ok_or_else(|| {
+                        err(
+                            "E_REFERENCE",
+                            format!("instruments.impulses[{index}].asset.id"),
+                            "impulse asset does not exist in audio_assets",
+                        )
+                    })?;
+                let frames_ok = match reference.offset_frames {
+                    None => asset.frames == reference.frames,
+                    Some(offset) => {
+                        reference.frames > 0
+                            && offset
+                                .checked_add(reference.frames)
+                                .is_some_and(|end| end <= asset.frames)
+                    }
+                };
+                if asset.channels != impulse.channels
+                    || asset.rate_hz != impulse.rate_hz
+                    || !frames_ok
+                {
+                    return Err(err(
+                        "E_ASSET",
+                        format!("instruments.impulses[{index}].asset"),
+                        "impulse asset must have the declared channels, rate and frames",
                     ));
                 }
             }
@@ -2636,6 +2762,12 @@ impl<'a> PlanView<'a> {
         if let ProcessorView::Kit { .. } = node.processor {
             let mut params = node.params.clone();
             params.entry("level".into()).or_insert_with(one);
+            return Ok(params);
+        }
+        if let ProcessorView::Convolve { .. } = node.processor {
+            let mut params = node.params.clone();
+            params.entry("mix".into()).or_insert_with(one);
+            params.entry("gain".into()).or_insert_with(zero);
             return Ok(params);
         }
         if let Processor::KitInstrument { kit, .. } = node.processor.core()? {
@@ -3030,6 +3162,7 @@ impl<'a> PlanView<'a> {
                 .iter()
                 .map(|table| table.samples.len())
                 .chain(resources.samples.iter().map(|sample| sample.samples.len()))
+                .chain(resources.impulses.iter().map(|ir| ir.samples.len()))
                 .fold(0usize, usize::saturating_add);
             if resources
                 .programs
@@ -3138,6 +3271,8 @@ impl<'a> PlanView<'a> {
                 .saturating_add(resources.wavetable_sources.len())
                 .saturating_add(resources.samples.len())
                 .saturating_add(resources.sample_sources.len())
+                .saturating_add(resources.impulses.len())
+                .saturating_add(resources.impulse_sources.len())
                 .saturating_add(resources.source_files.len())
                 .saturating_add(resources.dependencies.len())
                 .saturating_add(resources.libraries.len())
@@ -3335,7 +3470,7 @@ impl<'a> PlanView<'a> {
             .saturating_add(path_component_count)
             .saturating_add(resource_objects)
             .saturating_add(production_usage.as_ref().map_or(0, |usage| usage.objects));
-        let timing_work = if matches!(self.version, 3..=7) {
+        let timing_work = if matches!(self.version, 3..=8) {
             self.timing_work()
         } else {
             0
@@ -3479,6 +3614,17 @@ impl<'a> PlanView<'a> {
                     count_string(&sample.asset, "nodes.processor.samples.asset".into())?;
                 }
             }
+            if let ProcessorView::Convolve { ir, .. } = node.processor {
+                match ir {
+                    crate::plan_v8::ConvolveIrRef::Single { asset, .. } => {
+                        count_string(asset, format!("nodes.{}.processor.ir.asset", node.id))?;
+                    }
+                    crate::plan_v8::ConvolveIrRef::TrueStereo { left, right, .. } => {
+                        count_string(left, format!("nodes.{}.processor.ir.left", node.id))?;
+                        count_string(right, format!("nodes.{}.processor.ir.right", node.id))?;
+                    }
+                }
+            }
             count_string(node.id, format!("nodes.{}", node.id))?;
             if let ProcessorView::Core(Processor::Instrument { program, .. }) = node.processor {
                 count_string(program, format!("nodes.{}.processor.program", node.id))?;
@@ -3595,6 +3741,14 @@ impl<'a> PlanView<'a> {
                                     &zone.sample,
                                     format!("{node_path}.processor.zones[{zone_index}].sample"),
                                 )?;
+                                if let Some(group) = &zone.rr_group {
+                                    count_string(
+                                        group,
+                                        format!(
+                                            "{node_path}.processor.zones[{zone_index}].rr_group"
+                                        ),
+                                    )?;
+                                }
                             }
                         }
                         for name in node.params.keys() {
@@ -3640,6 +3794,17 @@ impl<'a> PlanView<'a> {
             for (index, source) in resources.sample_sources.iter().enumerate() {
                 let prefix = format!("instruments.sample_sources[{index}]");
                 count_string(&source.sample, format!("{prefix}.sample"))?;
+                count_string(&source.file, format!("{prefix}.file"))?;
+                count_string(&source.object, format!("{prefix}.object"))?;
+                count_string(&source.path, format!("{prefix}.path"))?;
+                count_string(&source.hash, format!("{prefix}.hash"))?;
+            }
+            for (index, impulse) in resources.impulses.iter().enumerate() {
+                count_string(&impulse.id, format!("instruments.impulses[{index}].id"))?;
+            }
+            for (index, source) in resources.impulse_sources.iter().enumerate() {
+                let prefix = format!("instruments.impulse_sources[{index}]");
+                count_string(&source.impulse, format!("{prefix}.impulse"))?;
                 count_string(&source.file, format!("{prefix}.file"))?;
                 count_string(&source.object, format!("{prefix}.object"))?;
                 count_string(&source.path, format!("{prefix}.path"))?;
@@ -3886,7 +4051,7 @@ impl<'a> PlanView<'a> {
                 "tempo map must not be empty",
             ));
         }
-        let allow_jumps = matches!(self.version, 3..=7);
+        let allow_jumps = matches!(self.version, 3..=8);
         for (index, point) in self.tempo.points.iter().enumerate() {
             rational_bit_limit(&point.q, limits, format!("tempo.points[{index}].q"))?;
             rational_bit_limit(&point.bpm, limits, format!("tempo.points[{index}].bpm"))?;
@@ -3922,7 +4087,7 @@ impl<'a> PlanView<'a> {
                 }
             }
             if point.shape != Interpolation::Step
-                && (!matches!(self.version, 3..=7) || point.shape != Interpolation::Linear)
+                && (!matches!(self.version, 3..=8) || point.shape != Interpolation::Linear)
             {
                 return Err(err(
                     "E_CAPABILITY",
@@ -3931,7 +4096,7 @@ impl<'a> PlanView<'a> {
                 ));
             }
         }
-        if !matches!(self.version, 3..=7) {
+        if !matches!(self.version, 3..=8) {
             self.tempo.checked()?;
         } else if self
             .tempo
@@ -4151,6 +4316,99 @@ impl<'a> PlanView<'a> {
                         ));
                     }
                     validate_kit_level(value, limits, format!("nodes.{}.params.level", node.id))?;
+                }
+                continue;
+            }
+            if let ProcessorView::Convolve {
+                channels,
+                ir,
+                predelay_frames,
+            } = node.processor
+            {
+                if self.version < 8 {
+                    return Err(err(
+                        "E_VERSION",
+                        format!("nodes.{}.processor", node.id),
+                        "fx.convolve/1 requires plan version 8 or later",
+                    ));
+                }
+                validate_channel_count(
+                    channels,
+                    limits,
+                    format!("nodes.{}.processor.channels", node.id),
+                    "convolve channels",
+                )?;
+                if predelay_frames > crate::convolve::MAX_FX_CONVOLVE_PREDELAY_FRAMES {
+                    return Err(err(
+                        "E_RANGE",
+                        format!("nodes.{}.processor.predelay_frames", node.id),
+                        format!(
+                            "convolve predelay_frames exceeds {}",
+                            crate::convolve::MAX_FX_CONVOLVE_PREDELAY_FRAMES
+                        ),
+                    ));
+                }
+                let assets = self.audio_assets.unwrap_or(&[]);
+                match ir {
+                    crate::plan_v8::ConvolveIrRef::Single { asset, slice } => {
+                        let (resolved, _frames) = resolve_convolve_ir_asset(
+                            asset,
+                            *slice,
+                            assets,
+                            limits,
+                            &format!("nodes.{}.processor.ir", node.id),
+                        )?;
+                        if resolved.channels != 1 && resolved.channels != channels {
+                            return Err(err(
+                                "E_PORT_TYPE",
+                                format!("nodes.{}.processor.ir", node.id),
+                                "convolve IR asset channels must be 1 or match node channels",
+                            ));
+                        }
+                    }
+                    crate::plan_v8::ConvolveIrRef::TrueStereo {
+                        left,
+                        right,
+                        slice_left,
+                        slice_right,
+                    } => {
+                        if channels != 2 {
+                            return Err(err(
+                                "E_PORT_TYPE",
+                                format!("nodes.{}.processor.channels", node.id),
+                                "true-stereo fx.convolve/1 requires channels = 2",
+                            ));
+                        }
+                        let (left_asset, _) = resolve_convolve_ir_asset(
+                            left,
+                            *slice_left,
+                            assets,
+                            limits,
+                            &format!("nodes.{}.processor.ir.left", node.id),
+                        )?;
+                        let (right_asset, _) = resolve_convolve_ir_asset(
+                            right,
+                            *slice_right,
+                            assets,
+                            limits,
+                            &format!("nodes.{}.processor.ir.right", node.id),
+                        )?;
+                        if left_asset.channels != 2 || right_asset.channels != 2 {
+                            return Err(err(
+                                "E_PORT_TYPE",
+                                format!("nodes.{}.processor.ir", node.id),
+                                "true-stereo fx.convolve/1 requires stereo (2-channel) left and right IR assets",
+                            ));
+                        }
+                    }
+                }
+                for (parameter, value) in node.params {
+                    validate_fx_convolve_param(
+                        parameter,
+                        value,
+                        limits,
+                        format!("nodes.{}.params.{parameter}", node.id),
+                    )?;
                 }
                 continue;
             }
@@ -4498,6 +4756,7 @@ impl<'a> PlanView<'a> {
         match node.processor {
             ProcessorView::Constant if name == "value" => Ok(()),
             ProcessorView::Kit { .. } if name == "level" => Ok(()),
+            ProcessorView::Convolve { .. } if matches!(name, "mix" | "gain") => Ok(()),
             ProcessorView::Core(
                 Processor::Instrument { .. }
                 | Processor::KitInstrument { .. }
@@ -4591,18 +4850,19 @@ impl<'a> PlanView<'a> {
         for node in self.nodes {
             let requires_audio_input = matches!(
                 node.processor,
-                ProcessorView::Core(
-                    Processor::OnePole { .. }
-                        | Processor::Gain { .. }
-                        | Processor::Fader { .. }
-                        | Processor::Delay { .. }
-                        | Processor::Matrix { .. }
-                        | Processor::Eq { .. }
-                        | Processor::Compressor { .. }
-                        | Processor::Reverb { .. }
-                        | Processor::Pan
-                        | Processor::Effect { .. }
-                )
+                ProcessorView::Convolve { .. }
+                    | ProcessorView::Core(
+                        Processor::OnePole { .. }
+                            | Processor::Gain { .. }
+                            | Processor::Fader { .. }
+                            | Processor::Delay { .. }
+                            | Processor::Matrix { .. }
+                            | Processor::Eq { .. }
+                            | Processor::Compressor { .. }
+                            | Processor::Reverb { .. }
+                            | Processor::Pan
+                            | Processor::Effect { .. }
+                    )
             );
             if requires_audio_input
                 && !destinations.contains_key(&(node.id.clone(), "in".to_owned()))
@@ -4714,7 +4974,8 @@ impl<'a> PlanView<'a> {
                         | ProcessorView::Constant
                         | ProcessorView::Audio(_)
                         | ProcessorView::WarpRate(_)
-                        | ProcessorView::Clips { .. } => false,
+                        | ProcessorView::Clips { .. }
+                        | ProcessorView::Convolve { .. } => false,
                     }) && event.target.port == "events"
                 };
             if !target_accepts {
@@ -5271,6 +5532,22 @@ impl<'a> PlanView<'a> {
                         format!("automation[{index}].points.value"),
                     )?;
                 }
+            } else if let ProcessorView::Convolve { .. } = node.processor {
+                if !matches!(lane.target.port.as_str(), "mix" | "gain") {
+                    return Err(err(
+                        "E_REFERENCE",
+                        format!("automation[{index}].target"),
+                        "fx.convolve/1 supports only mix and gain",
+                    ));
+                }
+                for point in lane.points {
+                    validate_fx_convolve_param(
+                        &lane.target.port,
+                        &point.value,
+                        limits,
+                        format!("automation[{index}].points.value"),
+                    )?;
+                }
             } else if matches!(
                 node.processor.core()?,
                 Processor::Instrument { .. }
@@ -5317,7 +5594,7 @@ impl<'a> PlanView<'a> {
                     self.output.sample_rate_hz,
                 )?;
             }
-            if matches!(self.version, 3..=7)
+            if matches!(self.version, 3..=8)
                 && lane.clock == AutomationClock::Score
                 && matches!(lane.anchor, AutomationAnchorView::Seconds(_))
             {
@@ -5802,7 +6079,7 @@ impl<'a> PlanView<'a> {
                     )
                 })?;
                 if let Some(shared) = &program.shared {
-                    let shared_cost = graph_sample_cost(shared)
+                    let shared_cost = graph_sample_cost_with_resources(shared, self.instruments)
                         .saturating_add(shared.nodes.len() as u64)
                         .saturating_add(shared.modulations.len() as u64);
                     work = total
@@ -6019,7 +6296,97 @@ impl<'a> PlanView<'a> {
                 )
             })?;
         let mut cells = 0usize;
+        let mut convolution_ir_cells = 0u64;
         for node in self.nodes {
+            if let ProcessorView::Convolve {
+                channels,
+                ir,
+                predelay_frames,
+            } = node.processor
+            {
+                let pd_cells = usize::from(channels)
+                    .checked_mul(predelay_frames as usize)
+                    .ok_or_else(|| {
+                        err("E_RESOURCE_LIMIT", "production", "native storage overflow")
+                    })?;
+                cells = cells.checked_add(pd_cells).ok_or_else(|| {
+                    err("E_RESOURCE_LIMIT", "production", "native storage overflow")
+                })?;
+                let assets = self.audio_assets.unwrap_or(&[]);
+                let (ir_cells, cost) = match ir {
+                    crate::plan_v8::ConvolveIrRef::Single { asset, slice } => {
+                        let (resolved, frames) = resolve_convolve_ir_asset(
+                            asset,
+                            *slice,
+                            assets,
+                            limits,
+                            &format!("nodes.{}.processor.ir", node.id),
+                        )?;
+                        let ic = frames
+                            .checked_mul(u64::from(resolved.channels))
+                            .ok_or_else(|| {
+                                err(
+                                    "E_RESOURCE_LIMIT",
+                                    "convolve",
+                                    "convolution IR cell count overflow",
+                                )
+                            })?;
+                        (
+                            ic,
+                            crate::convolve::convolve_sample_work(frames, u64::from(channels)),
+                        )
+                    }
+                    crate::plan_v8::ConvolveIrRef::TrueStereo {
+                        left,
+                        right,
+                        slice_left,
+                        slice_right,
+                    } => {
+                        let (_, left_frames) = resolve_convolve_ir_asset(
+                            left,
+                            *slice_left,
+                            assets,
+                            limits,
+                            &format!("nodes.{}.processor.ir.left", node.id),
+                        )?;
+                        let (_, right_frames) = resolve_convolve_ir_asset(
+                            right,
+                            *slice_right,
+                            assets,
+                            limits,
+                            &format!("nodes.{}.processor.ir.right", node.id),
+                        )?;
+                        let ic = left_frames
+                            .checked_add(right_frames)
+                            .and_then(|s| s.checked_mul(2))
+                            .ok_or_else(|| {
+                                err(
+                                    "E_RESOURCE_LIMIT",
+                                    "convolve",
+                                    "convolution IR cell count overflow",
+                                )
+                            })?;
+                        (
+                            ic,
+                            crate::convolve::convolve_sample_work(left_frames.max(right_frames), 4),
+                        )
+                    }
+                };
+                convolution_ir_cells =
+                    convolution_ir_cells.checked_add(ir_cells).ok_or_else(|| {
+                        err(
+                            "E_RESOURCE_LIMIT",
+                            "convolve",
+                            "convolution IR cell count overflow",
+                        )
+                    })?;
+                work = work
+                    .checked_add(self.output.total_frames.checked_mul(cost).ok_or_else(|| {
+                        err("E_RESOURCE_LIMIT", "production", "native work overflow")
+                    })?)
+                    .ok_or_else(|| err("E_RESOURCE_LIMIT", "production", "native work overflow"))?;
+                continue;
+            }
             if matches!(
                 node.processor,
                 ProcessorView::Lfo(_)
@@ -6108,8 +6475,8 @@ impl<'a> PlanView<'a> {
                         )
                     })?;
                     let graph = &program.graph;
-                    let cost =
-                        graph_sample_cost(graph).saturating_add(2 * u64::from(*input_channels));
+                    let cost = graph_sample_cost_with_resources(graph, self.instruments)
+                        .saturating_add(2 * u64::from(*input_channels));
                     // Each delay line's history counts with the native
                     // delays and reverbs.
                     for graph_node in &graph.nodes {
@@ -6169,6 +6536,77 @@ impl<'a> PlanView<'a> {
                 "aggregate native delay/reverb history exceeds the caller limit",
             ));
         }
+        if let Some(resources) = self.instruments {
+            let add_graph_ir_cells = |graph: &crate::graph::GraphProgram,
+                                      total: &mut u64|
+             -> Result<(), PlanError> {
+                for graph_node in &graph.nodes {
+                    if let crate::graph::GraphProcessor::Convolve { ir, .. } = &graph_node.processor
+                    {
+                        let Some(impulse) = resources.impulses.iter().find(|c| c.id == *ir) else {
+                            return Err(err(
+                                "E_REFERENCE",
+                                format!("instruments.impulses.{ir}"),
+                                "convolve node references a missing impulse",
+                            ));
+                        };
+                        let node_cells = impulse
+                            .frames()
+                            .checked_mul(u64::from(impulse.channels))
+                            .ok_or_else(|| {
+                                err(
+                                    "E_RESOURCE_LIMIT",
+                                    "convolve",
+                                    "convolution IR cell count overflow",
+                                )
+                            })?;
+                        *total = total.checked_add(node_cells).ok_or_else(|| {
+                            err(
+                                "E_RESOURCE_LIMIT",
+                                "convolve",
+                                "convolution IR cell count overflow",
+                            )
+                        })?;
+                    }
+                }
+                Ok(())
+            };
+            for node in self.nodes {
+                match node.processor {
+                    ProcessorView::Core(Processor::Instrument { program, .. }) => {
+                        if let Some(prog) = self.instrument_program(program) {
+                            if let Some(shared) = &prog.shared {
+                                add_graph_ir_cells(shared, &mut convolution_ir_cells)?;
+                            }
+                        }
+                    }
+                    ProcessorView::Core(Processor::KitInstrument { kit, .. }) => {
+                        if let Some(kit_prog) = self.kit_program(kit) {
+                            for piece in &kit_prog.pieces {
+                                if let Some(prog) = self.instrument_program(&piece.program) {
+                                    if let Some(shared) = &prog.shared {
+                                        add_graph_ir_cells(shared, &mut convolution_ir_cells)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ProcessorView::Core(Processor::Effect { effect, .. }) => {
+                        if let Some(eff) = self.effect_program(effect) {
+                            add_graph_ir_cells(&eff.graph, &mut convolution_ir_cells)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if convolution_ir_cells > limits.max_convolution_ir_cells {
+            return Err(err(
+                "E_RESOURCE_LIMIT",
+                "convolve",
+                "aggregate convolution IR storage exceeds the plan limit",
+            ));
+        }
         for node in self.nodes {
             let ProcessorView::Core(Processor::Instrument { program, .. }) = node.processor else {
                 continue;
@@ -6180,9 +6618,8 @@ impl<'a> PlanView<'a> {
                     "instrument program does not exist",
                 )
             })?;
-            let graph_cost = graph_sample_cost;
             if let Some(shared) = &program.shared {
-                let shared_cost = graph_cost(shared);
+                let shared_cost = graph_sample_cost_with_resources(shared, self.instruments);
                 work = work.saturating_add(self.output.total_frames.saturating_mul(shared_cost));
 
                 // A reset-rate shared LFO phase edge is captured once while a
@@ -6368,7 +6805,7 @@ impl<'a> PlanView<'a> {
                             "instrument release duration cannot be represented as frames",
                         )
                     })?;
-            let voice_cost = graph_cost(&program.voice);
+            let voice_cost = graph_sample_cost_with_resources(&program.voice, self.instruments);
             let initialization_cost = (program.pluck_node_count() as u64)
                 .saturating_mul(crate::graph::PLUCK_DELAY_CELLS as u64);
             let capture_cost = voice_cost
@@ -6502,6 +6939,101 @@ fn validate_kit_level(
     Ok(())
 }
 
+fn validate_fx_convolve_param(
+    parameter: &str,
+    value: &Rational,
+    limits: &PlanLimits,
+    path: String,
+) -> Result<(), PlanError> {
+    rational_bit_limit(value, limits, &path)?;
+    finite_engine_rational(value, &path)?;
+    match parameter {
+        "mix" => {
+            if value.is_negative() || *value > one() {
+                return Err(err("E_RANGE", path, "fx.convolve/1 mix must be in [0, 1]"));
+            }
+            Ok(())
+        }
+        "gain" => {
+            let min = Rational::from_integer(BigInt::from(-48));
+            let max = Rational::from_integer(BigInt::from(24));
+            if *value < min || *value > max {
+                return Err(err(
+                    "E_RANGE",
+                    path,
+                    "fx.convolve/1 gain must be in [-48, 24] dB",
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(err(
+            "E_UNKNOWN_FIELD",
+            path,
+            "fx.convolve/1 supports only mix and gain",
+        )),
+    }
+}
+
+fn resolve_convolve_ir_asset<'a>(
+    asset_id: &str,
+    slice: Option<[u64; 2]>,
+    assets: &'a [crate::audio_asset::AudioAsset],
+    limits: &PlanLimits,
+    path: &str,
+) -> Result<(&'a crate::audio_asset::AudioAsset, u64), PlanError> {
+    let asset = assets
+        .iter()
+        .find(|candidate| candidate.id == asset_id)
+        .ok_or_else(|| {
+            err(
+                "E_REFERENCE",
+                path,
+                format!("convolve IR asset `{asset_id}` does not exist"),
+            )
+        })?;
+    if asset.format != crate::audio_asset::CORE_AUDIO_FORMAT {
+        return Err(err(
+            "E_ASSET",
+            path,
+            format!("convolve IR asset `{asset_id}` must use pcm_f32le_interleaved/1"),
+        ));
+    }
+    if asset.rate_hz != crate::convolve::CONVOLVE_RATE_HZ {
+        return Err(err(
+            "E_RANGE",
+            path,
+            format!(
+                "convolve IR asset `{asset_id}` must be {} Hz, got {} Hz",
+                crate::convolve::CONVOLVE_RATE_HZ,
+                asset.rate_hz
+            ),
+        ));
+    }
+    let (start, end) = match slice {
+        Some([start, end]) => (start, end),
+        None => (0, asset.frames),
+    };
+    if start >= end || end > asset.frames {
+        return Err(err(
+            "E_RANGE",
+            path,
+            "convolve IR slice must satisfy 0 <= start < end <= asset.frames",
+        ));
+    }
+    let frames = end - start;
+    if frames > limits.max_fx_convolve_frames {
+        return Err(err(
+            "E_RESOURCE_LIMIT",
+            path,
+            format!(
+                "convolve IR length {frames} frames exceeds {}",
+                limits.max_fx_convolve_frames
+            ),
+        ));
+    }
+    Ok((asset, frames))
+}
+
 pub(crate) fn validate_identifier(value: &str, path: impl Into<String>) -> Result<(), PlanError> {
     validate_identifier_limit(value, path, PlanLimits::default().max_id_bytes)
 }
@@ -6535,11 +7067,29 @@ fn validate_identifier_limit(
 /// resonant filter, drive, modal bank or bowed section costs more),
 /// connection, and modulation edge.
 pub(crate) fn graph_sample_cost(graph: &crate::graph::GraphProgram) -> u64 {
+    graph_sample_cost_with_resources(graph, None)
+}
+
+pub(crate) fn graph_sample_cost_with_resources(
+    graph: &crate::graph::GraphProgram,
+    resources: Option<&crate::instrument_plan::InstrumentResources>,
+) -> u64 {
     graph
         .nodes
         .iter()
         .fold(0u64, |cost, node| {
-            cost.saturating_add(node.processor.sample_work())
+            let node_cost = match (&node.processor, resources) {
+                (crate::graph::GraphProcessor::Convolve { channels, ir }, Some(res)) => {
+                    let frames = res
+                        .impulses
+                        .iter()
+                        .find(|imp| imp.id == *ir)
+                        .map_or(crate::convolve::HEAD_FIR_FRAMES as u64, |imp| imp.frames());
+                    crate::convolve::convolve_sample_work(frames, u64::from(*channels))
+                }
+                _ => node.processor.sample_work(),
+            };
+            cost.saturating_add(node_cost)
         })
         .saturating_add(graph.connections.len() as u64)
         .saturating_add(graph.modulations.len() as u64)
@@ -6871,6 +7421,16 @@ fn port_descriptor(node: NodeView<'_>, port: &str, input: bool) -> Option<PortDe
                 summing: true,
             }),
             (false, "out") => Some(PortDescriptor {
+                kind: PortKind::Audio,
+                channels,
+                summing: false,
+            }),
+            _ => None,
+        };
+    }
+    if let ProcessorView::Convolve { channels, .. } = node.processor {
+        return match (input, port) {
+            (true, "in") | (false, "out") => Some(PortDescriptor {
                 kind: PortKind::Audio,
                 channels,
                 summing: false,

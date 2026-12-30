@@ -10,6 +10,7 @@ use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 
 use crate::bundle::{sha256_digest, validate_hash_pin};
+use crate::convolve::ImpulseSource;
 use crate::diagnostic::{Diagnostic, DiagnosticCode, Diagnostics};
 use crate::disk_media::DiskMediaPlan;
 use crate::exact::{parse_rational, Rational};
@@ -20,6 +21,7 @@ use crate::plan_v4::KitSampleRef;
 use crate::plan_v5::AudioClip;
 use crate::plan_v6::WarpClip;
 use crate::plan_v7::LfoConfig;
+use crate::plan_v8::ConvolveIrRef;
 use crate::production_identity::canonical_json_bytes;
 use crate::sample_instrument::SampleSource;
 
@@ -100,6 +102,11 @@ enum NativeProcessor {
         voices: u32,
         samples: Vec<KitSampleRef>,
     },
+    Convolve {
+        channels: u8,
+        ir: ConvolveIrRef,
+        predelay_frames: u32,
+    },
 }
 
 impl NativeProcessor {
@@ -112,6 +119,7 @@ impl NativeProcessor {
             Self::WarpRate { .. } => "warp_rate",
             Self::Clips { .. } => "clips",
             Self::Kit { .. } => "kit",
+            Self::Convolve { .. } => "fx.convolve/1",
         }
     }
 
@@ -132,6 +140,21 @@ struct InstrumentBinding {
     /// context records are unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     samples: Vec<SampleBinding>,
+    /// Absent for instruments without `synth.convolve/1` nodes, so earlier
+    /// context records are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    impulses: Vec<ImpulseBinding>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImpulseBinding {
+    source: ImpulseSource,
+    rate_hz: u32,
+    channels: u8,
+    frames: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asset: Option<String>,
 }
 
 fn mono() -> u8 {
@@ -231,6 +254,15 @@ impl NativeProcessorContext {
                     channels,
                     voices,
                     samples: samples.to_vec(),
+                },
+                ProcessorView::Convolve {
+                    channels,
+                    ir,
+                    predelay_frames,
+                } => NativeProcessor::Convolve {
+                    channels,
+                    ir: ir.clone(),
+                    predelay_frames,
                 },
             };
             let mut params = defaults_for(node.processor);
@@ -481,10 +513,41 @@ fn bind_instrument(view: &PlanView<'_>, id: &str) -> Result<InstrumentBinding, D
             asset: sample.asset.as_ref().map(|asset| asset.id.clone()),
         });
     }
+    let impulse_ids: BTreeSet<&str> = program
+        .shared
+        .iter()
+        .flat_map(|graph| graph.nodes.iter())
+        .filter_map(|node| match &node.processor {
+            GraphProcessor::Convolve { ir, .. } => Some(ir.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut impulses = Vec::new();
+    for id in impulse_ids {
+        let impulse = resources.impulses.iter().find(|ir| ir.id == id);
+        let source = resources
+            .impulse_sources
+            .iter()
+            .find(|source| source.impulse == id);
+        let (Some(impulse), Some(source)) = (impulse, source) else {
+            return Err(fail(
+                DiagnosticCode::Reference,
+                format!("impulse `{id}` or its source is missing"),
+            ));
+        };
+        impulses.push(ImpulseBinding {
+            source: source.clone(),
+            rate_hz: impulse.rate_hz,
+            channels: impulse.channels,
+            frames: impulse.frames(),
+            asset: impulse.asset.as_ref().map(|asset| asset.id.clone()),
+        });
+    }
     Ok(InstrumentBinding {
         program,
         wavetables,
         samples,
+        impulses,
     })
 }
 
@@ -513,6 +576,10 @@ fn defaults_for(processor: ProcessorView<'_>) -> BTreeMap<String, Rational> {
             | Processor::Limiter { .. }),
         ) => crate::plan::production_defaults(processor),
         ProcessorView::Kit { .. } => BTreeMap::from([("level".into(), fraction(1, 1))]),
+        ProcessorView::Convolve { .. } => BTreeMap::from([
+            ("mix".into(), fraction(1, 1)),
+            ("gain".into(), fraction(0, 1)),
+        ]),
         ProcessorView::Constant => BTreeMap::from([("value".into(), fraction(0, 1))]),
         _ => BTreeMap::new(),
     }
@@ -571,6 +638,15 @@ fn validate_record(record: &ContextRecord) -> Result<(), Diagnostics> {
                 samples: &[],
             }),
             NativeProcessor::Constant {} => defaults_for(ProcessorView::Constant),
+            NativeProcessor::Convolve {
+                channels,
+                ir,
+                predelay_frames,
+            } => defaults_for(ProcessorView::Convolve {
+                channels: *channels,
+                ir,
+                predelay_frames: *predelay_frames,
+            }),
             _ => BTreeMap::new(),
         };
         if required

@@ -620,6 +620,7 @@ pub fn parse_sf2_preset_bytes(
                     channels,
                     root_midi: root,
                     loop_range,
+                    loop_crossfade_frames: 0,
                     samples: pcm,
                 });
                 sample_map.insert(cache_key, idx);
@@ -631,6 +632,10 @@ pub fn parse_sf2_preset_bytes(
                 high_key: key_hi,
                 low_vel: vel_lo,
                 high_vel: vel_hi,
+                rr_group: None,
+                rr_index: None,
+                rr_count: None,
+                trigger_release: false,
             });
         }
     }

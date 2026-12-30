@@ -8,7 +8,8 @@
 use crate::plan_v3::{
     AutomationAnchor, AutomationV3, PlanV3, ResolvedEventV3, TimingContext, VersionedPlan,
 };
-use crate::plan_v7::{ModulationV7, NodeV7, PlanV7, ProcessorV7};
+use crate::plan_v7::{ModulationV7, NodeV7, ProcessorV7};
+use crate::plan_v8::{NodeV8, PlanV8, ProcessorV8};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::TryFrom;
 use std::sync::Arc;
@@ -938,6 +939,7 @@ struct Compiler<'a> {
     places: Vec<PlaceDef>,
     nodes: Vec<Node>,
     kit_nodes: BTreeMap<String, NodeV7>,
+    convolve_nodes: BTreeMap<String, NodeV8>,
     audio_assets: Vec<AudioAsset>,
     /// Plan audio assets for asset-backed `sample` declarations.
     sample_assets: Vec<AudioAsset>,
@@ -1006,6 +1008,7 @@ impl<'a> Compiler<'a> {
             places: Vec::new(),
             nodes: Vec::new(),
             kit_nodes: BTreeMap::new(),
+            convolve_nodes: BTreeMap::new(),
             audio_assets: Vec::new(),
             sample_assets: Vec::new(),
             control_nodes: BTreeMap::new(),
@@ -1067,14 +1070,13 @@ impl<'a> Compiler<'a> {
         production: Option<crate::production_data::ProductionSettings>,
         original: &Document,
     ) -> CResult<VersionedPlan> {
-        if self
-            .instrument_resources
-            .as_ref()
-            .is_some_and(|resources| resources.samples.iter().any(|s| s.asset.is_some()))
-        {
+        if self.instrument_resources.as_ref().is_some_and(|resources| {
+            resources.samples.iter().any(|s| s.asset.is_some())
+                || resources.impulses.iter().any(|ir| ir.asset.is_some())
+        }) {
             return Err(diagnostics(
                 DiagnosticCode::Capability,
-                "asset-backed samples require a version 4 or later plan artifact",
+                "asset-backed samples and impulses require a version 4 or later plan artifact",
                 None,
             ));
         }
@@ -1176,6 +1178,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let has_audio = uses_audio_profile(self.document);
+        let has_convolve = uses_convolve_profile(self.document);
         fn warp(object: &Object) -> bool {
             (object.kind == "audio"
                 && crate::semantic::is_warp_mode(
@@ -1196,6 +1199,7 @@ impl<'a> Compiler<'a> {
         self.audio_clips = graph.audio_clips().clone();
         self.place_outputs = graph.place_outputs().clone();
         self.kit_nodes = graph.kit_nodes().clone();
+        self.convolve_nodes = graph.convolve_nodes().clone();
         for (id, source) in graph.audio_sources() {
             let path = crate::bundle::normalize_file_reference("package.maac", &source.path)?;
             let bytes = resolved.assets.get(&path);
@@ -1237,7 +1241,9 @@ impl<'a> Compiler<'a> {
         }
         self.read_composition(limits)?;
         // The earliest version that says everything the document uses.
-        let version = if has_controls {
+        let version = if has_convolve {
+            8
+        } else if has_controls {
             7
         } else if has_warp {
             6
@@ -1911,6 +1917,7 @@ impl<'a> Compiler<'a> {
         {
             if self.kit_nodes.contains_key(&object.id)
                 || self.control_nodes.contains_key(&object.id)
+                || self.convolve_nodes.contains_key(&object.id)
             {
                 continue;
             }
@@ -6539,7 +6546,7 @@ impl<'a> Compiler<'a> {
 
     /// The artifact of the document, written as `version`: 4 to 7, the
     /// earliest that says everything the document uses. The plan is built,
-    /// checked and scheduled in the version 7 shape whatever `version` is, and
+    /// checked and scheduled in the version 8 shape whatever `version` is, and
     /// lowered to it at the end.
     fn finish_artifact(
         &self,
@@ -6549,25 +6556,26 @@ impl<'a> Compiler<'a> {
         version: u32,
     ) -> CResult<PlanArtifact> {
         let used = self.check_point_budget(limits)?;
-        let mut nodes: Vec<NodeV7> = self
+        let mut nodes: Vec<NodeV8> = self
             .nodes
             .iter()
-            .map(|node| NodeV7 {
+            .map(|node| NodeV8 {
                 id: node.id.clone(),
-                processor: ProcessorV7::Core {
+                processor: ProcessorV8::Core {
                     processor: node.processor.clone(),
                 },
                 params: node.params.clone(),
             })
             .collect();
-        nodes.extend(self.kit_nodes.values().cloned());
-        nodes.extend(self.lower_audio_clips()?);
-        nodes.extend(self.lower_warp_clips()?);
-        nodes.extend(self.lower_pattern_clips()?);
-        nodes.extend(self.control_nodes.values().cloned());
+        nodes.extend(self.kit_nodes.values().cloned().map(NodeV8::from));
+        nodes.extend(self.lower_audio_clips()?.into_iter().map(NodeV8::from));
+        nodes.extend(self.lower_warp_clips()?.into_iter().map(NodeV8::from));
+        nodes.extend(self.lower_pattern_clips()?.into_iter().map(NodeV8::from));
+        nodes.extend(self.control_nodes.values().cloned().map(NodeV8::from));
+        nodes.extend(self.convolve_nodes.values().cloned());
         nodes.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut plan = PlanV7 {
-            version: 7,
+        let mut plan = PlanV8 {
+            version: 8,
             output: OutputSettings {
                 score_start_q: self.score_start.clone(),
                 score_end_q: self.score_end.clone(),
@@ -6625,7 +6633,7 @@ impl<'a> Compiler<'a> {
             Self::schedule_clip_sets(&mut plan, &timing)?;
         }
         for node in &mut plan.nodes {
-            if let ProcessorV7::Audio { clip } = &mut node.processor {
+            if let ProcessorV8::Audio { clip } = &mut node.processor {
                 let asset = plan
                     .audio_assets
                     .iter()
@@ -6644,7 +6652,7 @@ impl<'a> Compiler<'a> {
             }
         }
         for node in &mut plan.nodes {
-            if let ProcessorV7::WarpRate { clip } = &mut node.processor {
+            if let ProcessorV8::WarpRate { clip } = &mut node.processor {
                 let asset = plan
                     .audio_assets
                     .iter()
@@ -6672,9 +6680,9 @@ impl<'a> Compiler<'a> {
     }
 
     /// Schedule the occurrences of every clip set of `plan`.
-    fn schedule_clip_sets(plan: &mut PlanV7, timing: &TimingContext) -> CResult<()> {
+    fn schedule_clip_sets(plan: &mut PlanV8, timing: &TimingContext) -> CResult<()> {
         for node in &mut plan.nodes {
-            if let ProcessorV7::Clips { clips, .. } = &mut node.processor {
+            if let ProcessorV8::Clips { clips, .. } = &mut node.processor {
                 Self::schedule_clip_entries(clips, &plan.audio_assets, timing, &plan.output)?;
             }
         }
@@ -6893,6 +6901,11 @@ impl<'a> Compiler<'a> {
                 return Ok(channels);
             }
         }
+        if let Some(node) = self.convolve_nodes.get(&self.output.node) {
+            if let ProcessorV8::Convolve { channels, .. } = node.processor {
+                return Ok(channels);
+            }
+        }
         if let Some(&channels) = self.place_outputs.get(&self.output.node) {
             return Ok(channels);
         }
@@ -7039,6 +7052,8 @@ fn prepare_instrument_compiler<'a>(
         wavetable_sources: libraries.wavetable_sources,
         samples: libraries.samples,
         sample_sources: libraries.sample_sources,
+        impulses: libraries.impulses,
+        impulse_sources: libraries.impulse_sources,
         source_files: resolved.source_files.clone(),
         dependencies: resolved.dependencies.clone(),
         libraries: libraries.metadata,
@@ -7165,7 +7180,7 @@ fn has_library_syntax(document: &Document) -> bool {
     document.objects.values().any(|object| {
         matches!(
             object.kind.as_str(),
-            "library" | "instrument" | "effect" | "preset" | "wavetable" | "sample"
+            "library" | "instrument" | "effect" | "preset" | "wavetable" | "sample" | "impulse"
         ) || is_library_instance(object)
     })
 }
@@ -7343,6 +7358,15 @@ fn uses_message_profile(document: &Document) -> bool {
     }
     document.objects.values().any(has_message)
 }
+fn uses_convolve_profile(document: &Document) -> bool {
+    document.objects.values().any(|o| {
+        o.kind == "node"
+            && o.field("type")
+                .and_then(|f| f.value.as_string())
+                .is_some_and(|kind| kind == "fx.convolve/1")
+    })
+}
+
 fn uses_kit_profile(document: &Document) -> bool {
     fn visit(object: &Object) -> bool {
         object.kind == "hit"
@@ -7389,6 +7413,7 @@ fn compile_resolved_artifact(
         && !uses_audio_profile(&document)
         && !uses_control_profile(&document)
         && !uses_message_profile(&document)
+        && !uses_convolve_profile(&document)
         && !libraries.has_asset_samples()
     {
         return compile_resolved_versioned(resolved, libraries, limits, production, original)

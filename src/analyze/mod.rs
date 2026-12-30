@@ -4342,6 +4342,83 @@ fn severity_rank(severity: &str) -> u8 {
     }
 }
 
+fn convolve_tail_findings(view: &PlanView<'_>) -> Vec<Finding> {
+    let mut upstream = BTreeSet::from([view.output.output.node.as_str()]);
+    loop {
+        let before = upstream.len();
+        for connection in view.connections {
+            if upstream.contains(connection.to.node.as_str()) {
+                upstream.insert(connection.from.node.as_str());
+            }
+        }
+        if upstream.len() == before {
+            break;
+        }
+    }
+    let assets = view.audio_assets.unwrap_or(&[]);
+    let asset_frames = |id: &str, slice: Option<[u64; 2]>| -> Option<u64> {
+        match slice {
+            Some([start, end]) if end > start => Some(end - start),
+            Some(_) => None,
+            None => assets.iter().find(|a| a.id == id).map(|a| a.frames),
+        }
+    };
+    let rate = u64::from(view.output.sample_rate_hz);
+    let tail_s = view.output.tail_seconds.to_f64().unwrap_or(0.0);
+    let mut found = Vec::new();
+    for node in view.nodes {
+        if !upstream.contains(node.id.as_str()) {
+            continue;
+        }
+        let crate::plan::ProcessorView::Convolve {
+            ir,
+            predelay_frames,
+            ..
+        } = node.processor
+        else {
+            continue;
+        };
+        let Some(ir_frames) = (match ir {
+            crate::plan_v8::ConvolveIrRef::Single { asset, slice } => asset_frames(asset, *slice),
+            crate::plan_v8::ConvolveIrRef::TrueStereo {
+                left,
+                right,
+                slice_left,
+                slice_right,
+            } => Some(
+                asset_frames(left, *slice_left)
+                    .unwrap_or(0)
+                    .max(asset_frames(right, *slice_right).unwrap_or(0)),
+            ),
+        }) else {
+            continue;
+        };
+        let total_frames = ir_frames.saturating_add(u64::from(predelay_frames));
+        let needed = Rational::new(
+            num_bigint::BigInt::from(total_frames),
+            num_bigint::BigInt::from(rate),
+        );
+        if needed > view.output.tail_seconds {
+            let needed_s = total_frames as f64 / rate as f64;
+            found.push(Finding {
+                kind: "convolve_tail_clipped",
+                event: None,
+                severity: "warning",
+                source: format!("{}:out", node.id),
+                section: None,
+                at: None,
+                value: round3(needed_s),
+                threshold: round3(tail_s),
+                message: format!(
+                    "fx.convolve/1 `{}` needs {needed_s:.3}s (IR + predelay) which exceeds project tail {tail_s:.3}s; raise `tail` to avoid clipping the reverb tail",
+                    node.id
+                ),
+            });
+        }
+    }
+    found
+}
+
 fn findings(
     extra: Vec<Finding>,
     reports: &[SourceReport],
@@ -4352,6 +4429,7 @@ fn findings(
 ) -> (Vec<Finding>, usize) {
     let mut found = groove_findings(view, sections, positions, analysed);
     found.extend(extra);
+    found.extend(convolve_tail_findings(view));
     found.extend(unison_stereo_clone_findings(
         view, reports, positions, analysed,
     ));

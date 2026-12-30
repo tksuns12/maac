@@ -87,6 +87,7 @@ enum ArtifactVersion {
     V5(crate::plan_v5::PlanV5),
     V6(crate::plan_v6::PlanV6),
     V7(crate::plan_v7::PlanV7),
+    V8(crate::plan_v8::PlanV8),
 }
 impl PlanArtifact {
     pub fn from_json(bytes: &[u8]) -> Result<Self, PlanError> {
@@ -103,6 +104,11 @@ impl PlanArtifact {
         let inner = match version.version {
             1..=3 => {
                 ArtifactVersion::Existing(VersionedPlan::from_json_with_limits(bytes, &limits)?)
+            }
+            8 => {
+                let plan = crate::plan_v8::PlanV8::decode_wire(bytes).map_err(json_error)?;
+                plan.view().validate_performance_with_limits(&limits)?;
+                ArtifactVersion::V8(plan)
             }
             7 => {
                 let plan = crate::plan_v7::PlanV7::decode_wire(bytes).map_err(json_error)?;
@@ -147,6 +153,13 @@ impl PlanArtifact {
                 check_bytes(&bytes, &limits)?;
                 Ok(bytes)
             }
+            ArtifactVersion::V8(plan) => {
+                let limits = limits.bounded();
+                self.view().validate_performance_with_limits(&limits)?;
+                let bytes = serde_json::to_vec(plan).map_err(json_error)?;
+                check_bytes(&bytes, &limits)?;
+                Ok(bytes)
+            }
             ArtifactVersion::V7(plan) => {
                 let limits = limits.bounded();
                 self.view().validate_performance_with_limits(&limits)?;
@@ -183,6 +196,7 @@ impl PlanArtifact {
             ArtifactVersion::V5(plan) => plan.view().validate_performance_with_limits(limits),
             ArtifactVersion::V6(plan) => plan.view().validate_performance_with_limits(limits),
             ArtifactVersion::V7(plan) => plan.view().validate_performance_with_limits(limits),
+            ArtifactVersion::V8(plan) => plan.view().validate_performance_with_limits(limits),
         }
     }
     /// Resolve the finite Performance event timeline for an explicitly advertised
@@ -336,6 +350,11 @@ impl PlanArtifact {
             .map(|node| node.processor.clips().len())
             .sum()
     }
+    pub(crate) fn from_v8(plan: crate::plan_v8::PlanV8) -> Self {
+        Self {
+            inner: ArtifactVersion::V8(plan),
+        }
+    }
     pub(crate) fn from_v7(plan: crate::plan_v7::PlanV7) -> Self {
         Self {
             inner: ArtifactVersion::V7(plan),
@@ -484,6 +503,7 @@ impl PlanArtifact {
             ArtifactVersion::V5(plan) => plan.view(),
             ArtifactVersion::V6(plan) => plan.view(),
             ArtifactVersion::V7(plan) => plan.view(),
+            ArtifactVersion::V8(plan) => plan.view(),
         }
     }
     #[cfg(test)]
@@ -501,17 +521,18 @@ impl PlanArtifact {
         }
     }
 
-    /// The artifact that writes `plan` as `version`, one of 4 to 7. The
-    /// compiler builds such a plan in the version 7 shape whatever version
+    /// The artifact that writes `plan` as `version`, one of 4 to 8. The
+    /// compiler builds such a plan in the version 8 shape whatever version
     /// it writes, and this is the one place that lowers it. A plan that
     /// holds what `version` cannot say is refused. Like `from_v4`, the caller
     /// has validated the plan.
-    pub(crate) fn lowered(plan: crate::plan_v7::PlanV7, version: u32) -> Result<Self, PlanError> {
+    pub(crate) fn lowered(plan: crate::plan_v8::PlanV8, version: u32) -> Result<Self, PlanError> {
         Ok(match version {
-            7 => Self::from_v7(plan),
-            6 => Self::from_v6(plan.into_v6()?),
-            5 => Self::from_v5(plan.into_v6()?.into_v5()?),
-            4 => Self::from_v4(plan.into_v6()?.into_v5()?.into_v4()?),
+            8 => Self::from_v8(plan),
+            7 => Self::from_v7(plan.into_v7()?),
+            6 => Self::from_v6(plan.into_v7()?.into_v6()?),
+            5 => Self::from_v5(plan.into_v7()?.into_v6()?.into_v5()?),
+            4 => Self::from_v4(plan.into_v7()?.into_v6()?.into_v5()?.into_v4()?),
             _ => {
                 return Err(err(
                     "E_VERSION",
@@ -550,6 +571,7 @@ impl PlanArtifact {
             ArtifactVersion::V5(plan) => serde_json::to_writer(budget, plan),
             ArtifactVersion::V6(plan) => serde_json::to_writer(budget, plan),
             ArtifactVersion::V7(plan) => serde_json::to_writer(budget, plan),
+            ArtifactVersion::V8(plan) => serde_json::to_writer(budget, plan),
         }
     }
 }
@@ -1016,7 +1038,7 @@ mod tests {
                 .code,
             "E_VERSION"
         );
-        for version in [0, 8] {
+        for version in [0, 9] {
             let mut v = wire();
             v["version"] = json!(version);
             assert_eq!(load(&v).unwrap_err().code, "E_VERSION");

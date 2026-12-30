@@ -33,6 +33,36 @@ const WIRE: &[(&str, &str)] = &[
         r#"{"kind":"synth.sample/1","channels":1,"zones":[{"sample":"tone","low_key":0,"high_key":127}],"fade_shape":"linear"}"#,
         r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}]}"#,
     ),
+    same(
+        r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"interpolation":"cubic"}"#,
+    ),
+    same(
+        r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"interpolation":"sinc8"}"#,
+    ),
+    (
+        r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"interpolation":"linear"}"#,
+        r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}]}"#,
+    ),
+    same(
+        r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127,"rr_group":"staccato","rr_index":0,"rr_count":2},{"sample":"tone","low_key":0,"high_key":127,"rr_group":"staccato","rr_index":1,"rr_count":2}]}"#,
+    ),
+    same(
+        r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"trigger":"release"}"#,
+    ),
+    (
+        r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"trigger":"attack"}"#,
+        r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}]}"#,
+    ),
+    same(
+        r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"on_join":"crossfade"}"#,
+    ),
+    same(
+        r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"on_join":"crossfade","join_fade":"1/20"}"#,
+    ),
+    (
+        r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}],"on_join":"pitch"}"#,
+        r#"{"kind":"synth.sample/1","zones":[{"sample":"tone","low_key":0,"high_key":127}]}"#,
+    ),
     same(r#"{"kind":"synth.adsr/1"}"#),
     same(r#"{"kind":"synth.adsr/1","on_join":"restart"}"#),
     (
@@ -60,6 +90,8 @@ const WIRE: &[(&str, &str)] = &[
     same(r#"{"kind":"synth.width/1"}"#),
     same(r#"{"kind":"synth.delay/1","channels":1,"clock":"seconds","max":"1/2"}"#),
     same(r#"{"kind":"synth.delay/1","channels":2,"clock":"score","max":"4/1"}"#),
+    same(r#"{"kind":"synth.convolve/1","channels":1,"ir":"cab"}"#),
+    same(r#"{"kind":"synth.convolve/1","channels":2,"ir":"cab"}"#),
 ];
 
 /// Processors a plan may not hold: a required field missing, a field no
@@ -68,6 +100,8 @@ const REFUSED: &[&str] = &[
     r#"{"kind":"synth.gain/1"}"#,
     r#"{"kind":"synth.svf/1","channels":1}"#,
     r#"{"kind":"synth.delay/1","channels":1,"max":"1/2"}"#,
+    r#"{"kind":"synth.convolve/1","channels":1}"#,
+    r#"{"kind":"synth.convolve/1","ir":"cab"}"#,
     r#"{"kind":"synth.bow/1","players":1,"body":"violin","channels":1}"#,
     r#"{"kind":"synth.sine/1","channels":1}"#,
     r#"{"kind":"synth.timbre/1","seed":1}"#,
@@ -115,5 +149,5 @@ fn every_processor_is_pinned() {
         })
         .collect();
     kinds.dedup();
-    assert_eq!(kinds.len(), 27, "{kinds:?}");
+    assert_eq!(kinds.len(), 28, "{kinds:?}");
 }

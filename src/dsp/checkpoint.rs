@@ -66,7 +66,7 @@ impl Schedule {
     /// re-validation of an already-validated [`PlanArtifact`]).
     pub(super) fn from_plan(plan: &PlanArtifact, limits: &PlanLimits) -> Result<Self> {
         let view = plan.view();
-        let timing = if matches!(view.version, 3..=7) {
+        let timing = if matches!(view.version, 3..=8) {
             let limits = limits.bounded();
             Some(
                 crate::plan_v3::TimingContext::new_with_limits(view.tempo, view.output, &limits)
@@ -329,6 +329,7 @@ fn same_instruments(
                 program.source.span = None;
             }) && a.wavetables == b.wavetables
                 && a.samples == b.samples
+                && a.impulses == b.impulses
                 && same_ignoring_spans(&a.kits, &b.kits, |kit| kit.source.span = None)
                 && same_ignoring_spans(&a.effects, &b.effects, |effect| {
                     effect.source.span = None;

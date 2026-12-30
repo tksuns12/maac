@@ -43,6 +43,7 @@ pub(crate) use voicing::Voicing;
 pub(crate) use voicings::Voicings;
 
 use crate::plan_v7::{ControlClock, LfoConfig, LfoWave, ModulationV7, NodeV7, ProcessorV7};
+use crate::plan_v8::{ConvolveIrRef, NodeV8, ProcessorV8};
 use num_integer::Integer;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -219,6 +220,7 @@ pub enum ProcessorKind {
     Compressor(Option<u8>),
     Reverb,
     Limiter,
+    Convolve,
     Pan,
     Sum,
     Instrument,
@@ -239,6 +241,7 @@ impl ProcessorKind {
             Self::Compressor(_) => "fx.compressor/1",
             Self::Reverb => "fx.reverb/1",
             Self::Limiter => "fx.limiter/1",
+            Self::Convolve => "fx.convolve/1",
             Self::Pan => "core.pan/1",
             Self::Sum => "core.sum/1",
             Self::Instrument => "instrument",
@@ -405,6 +408,7 @@ pub struct SourceGraph {
     project_id: String,
     nodes: BTreeMap<String, NodeDescriptor>,
     kit_nodes: BTreeMap<String, NodeV7>,
+    convolve_nodes: BTreeMap<String, NodeV8>,
     audio_sources: BTreeMap<String, CoreAudioSource>,
     audio_clips: BTreeMap<String, AudioClipSource>,
     /// Placements whose patterns contain audio leaves: their `out` width.
@@ -433,6 +437,9 @@ impl SourceGraph {
     }
     pub(crate) fn kit_nodes(&self) -> &BTreeMap<String, NodeV7> {
         &self.kit_nodes
+    }
+    pub(crate) fn convolve_nodes(&self) -> &BTreeMap<String, NodeV8> {
+        &self.convolve_nodes
     }
     pub(crate) fn audio_sources(&self) -> &BTreeMap<String, CoreAudioSource> {
         &self.audio_sources
@@ -749,6 +756,7 @@ fn validate_source_profile(
         project_id,
         nodes: validator.nodes,
         kit_nodes: validator.kit_nodes,
+        convolve_nodes: validator.convolve_nodes,
         audio_sources: validator.audio_sources,
         audio_clips: validator.audio_clips,
         place_outputs: validator.place_outputs,
@@ -837,6 +845,7 @@ struct Validator<'a> {
     project_rate_hz: Option<BigRational>,
     nodes: BTreeMap<String, NodeDescriptor>,
     kit_nodes: BTreeMap<String, NodeV7>,
+    convolve_nodes: BTreeMap<String, NodeV8>,
     audio_sources: BTreeMap<String, CoreAudioSource>,
     audio_clips: BTreeMap<String, AudioClipSource>,
     place_outputs: BTreeMap<String, u8>,
@@ -877,6 +886,7 @@ impl<'a> Validator<'a> {
             project_rate_hz: None,
             nodes: BTreeMap::new(),
             kit_nodes: BTreeMap::new(),
+            convolve_nodes: BTreeMap::new(),
             audio_sources: BTreeMap::new(),
             audio_clips: BTreeMap::new(),
             place_outputs: BTreeMap::new(),
@@ -3041,6 +3051,11 @@ impl<'a> Validator<'a> {
             self.validate_kit_node(object, path);
             return;
         }
+        if processor_name == "fx.convolve/1" {
+            self.reject_children(object, path);
+            self.validate_convolve_node(object, type_field, path);
+            return;
+        }
         if matches!(
             processor_name,
             "fx.eq/1" | "fx.compressor/1" | "fx.reverb/1" | "fx.limiter/1"
@@ -3106,9 +3121,9 @@ impl<'a> Validator<'a> {
             let hint = if processor_name.starts_with("synth.") {
                 "synth.* processors are only valid inside an `instrument` or `effect` graph"
             } else if processor_name.starts_with("production.") {
-                "native production processors use the `fx.*` prefix: fx.eq/1, fx.compressor/1, fx.reverb/1, fx.limiter/1 (with requires = [\"maac.production/1\"] on the project)"
+                "native production processors use the `fx.*` prefix: fx.eq/1, fx.compressor/1, fx.reverb/1, fx.limiter/1, fx.convolve/1 (with requires = [\"maac.production/1\"] on the project)"
             } else {
-                "supported project processors are core.* (sine, kit, onepole, pan, sum, gain, fader, matrix, delay, noise) and fx.eq/1, fx.compressor/1, fx.reverb/1, fx.limiter/1 (with requires = [\"maac.production/1\"])"
+                "supported project processors are core.* (sine, kit, onepole, pan, sum, gain, fader, matrix, delay, noise) and fx.eq/1, fx.compressor/1, fx.reverb/1, fx.limiter/1, fx.convolve/1 (with requires = [\"maac.production/1\"])"
             };
             self.push(
                 DiagnosticCode::Capability,
@@ -3567,6 +3582,554 @@ impl<'a> Validator<'a> {
         }
     }
 
+    fn convolve_frame_pair(
+        &mut self,
+        field: &Field,
+        name: &str,
+        path: &[String],
+        asset_frames: u64,
+    ) -> Option<[u64; 2]> {
+        let ValueKind::List(items) = &field.value.kind else {
+            self.push(
+                DiagnosticCode::Unit,
+                format!("config.{name} requires [start frame, end frame]"),
+                Some(field.value.span),
+                path.to_vec(),
+                vec!["config".into(), name.into()],
+            );
+            return None;
+        };
+        if items.len() != 2 {
+            self.push(
+                DiagnosticCode::Range,
+                format!("config.{name} requires [start frame, end frame]"),
+                Some(field.value.span),
+                path.to_vec(),
+                vec!["config".into(), name.into()],
+            );
+            return None;
+        }
+        let mut out = [0u64; 2];
+        for (idx, item) in items.iter().enumerate() {
+            match &item.kind {
+                ValueKind::Quantity {
+                    value,
+                    unit: Unit::Frame,
+                } if value.is_integer() => match value.to_integer().to_u64() {
+                    Some(v) => out[idx] = v,
+                    None => {
+                        self.push(
+                            DiagnosticCode::Range,
+                            format!("config.{name} frames must be nonnegative integers"),
+                            Some(item.span),
+                            path.to_vec(),
+                            vec!["config".into(), name.into()],
+                        );
+                        return None;
+                    }
+                },
+                _ => {
+                    self.push(
+                        DiagnosticCode::Unit,
+                        format!("config.{name} endpoints require integer frames"),
+                        Some(item.span),
+                        path.to_vec(),
+                        vec!["config".into(), name.into()],
+                    );
+                    return None;
+                }
+            }
+        }
+        let [start, end] = out;
+        if start >= end || end > asset_frames {
+            self.push(
+                DiagnosticCode::Range,
+                format!("config.{name} must satisfy 0 <= start < end <= {asset_frames} frames"),
+                Some(field.value.span),
+                path.to_vec(),
+                vec!["config".into(), name.into()],
+            );
+            return None;
+        }
+        let len = end - start;
+        if len > crate::convolve::MAX_FX_CONVOLVE_FRAMES {
+            self.push(
+                DiagnosticCode::ResourceLimit,
+                format!(
+                    "config.{name} length {len} frames exceeds {}",
+                    crate::convolve::MAX_FX_CONVOLVE_FRAMES
+                ),
+                Some(field.value.span),
+                path.to_vec(),
+                vec!["config".into(), name.into()],
+            );
+            return None;
+        }
+        Some(out)
+    }
+
+    fn validate_convolve_node(&mut self, object: &Object, type_field: &Field, path: &[String]) {
+        let required = self
+            .project_id
+            .as_ref()
+            .and_then(|id| self.document.object(id))
+            .and_then(|project| project.field("requires"))
+            .is_some_and(|field| {
+                matches!(
+                    &field.value.kind,
+                    ValueKind::List(items)
+                        if items.iter().any(|item| item.as_string() == Some("maac.production/1"))
+                )
+            });
+        if !required {
+            self.push(
+                DiagnosticCode::Capability,
+                "native production processors require maac.production/1; hint: add requires = [\"maac.production/1\"]; to the project",
+                Some(type_field.value.span),
+                path.to_vec(),
+                vec!["type".into()],
+            );
+        }
+        for name in ["implementation", "state"] {
+            if let Some(field) = object.field(name) {
+                self.push(
+                    DiagnosticCode::Capability,
+                    "native processors cannot declare implementation or state",
+                    Some(field.span),
+                    path.to_vec(),
+                    vec![name.into()],
+                );
+            }
+        }
+        let Some(config_field) = object.field("config") else {
+            self.push(
+                DiagnosticCode::Range,
+                "fx.convolve/1 requires config",
+                Some(object.span),
+                path.to_vec(),
+                vec!["config".into()],
+            );
+            return;
+        };
+        let ValueKind::Record(config) = &config_field.value.kind else {
+            self.push_type(config_field, path, "config", "a record");
+            return;
+        };
+        let allowed_config = [
+            "channels",
+            "ir",
+            "slice",
+            "ir_left",
+            "ir_right",
+            "slice_left",
+            "slice_right",
+            "predelay",
+        ];
+        for (name, field) in config {
+            if !allowed_config.contains(&name.as_str()) {
+                self.push(
+                    DiagnosticCode::UnknownField,
+                    format!("unknown fx.convolve/1 config field `{name}`"),
+                    Some(field.span),
+                    path.to_vec(),
+                    vec!["config".into(), name.clone()],
+                );
+            }
+        }
+        let config_path = field_path(path, "config");
+        let channels = match config.get("channels") {
+            Some(field) => self
+                .bounded_integer(field, &config_path, "channels", 1, 2)
+                .map(|c| c as u8),
+            None => {
+                self.push(
+                    DiagnosticCode::Range,
+                    "fx.convolve/1 requires config.channels",
+                    Some(config_field.span),
+                    path.to_vec(),
+                    vec!["config".into(), "channels".into()],
+                );
+                None
+            }
+        };
+
+        // Optional predelay: 0ms..=250ms, exact round(48000 * predelay).
+        let predelay_frames = if let Some(field) = config.get("predelay") {
+            let at = ["config".to_owned(), "predelay".to_owned()];
+            if let Some(seconds) =
+                self.quantity_at(&field.value, &[Unit::S, Unit::Ms], path, &at, "predelay")
+            {
+                if seconds < BigRational::zero() || seconds > BigRational::new(1.into(), 4.into()) {
+                    self.push(
+                        DiagnosticCode::Range,
+                        "fx.convolve/1 config.predelay must be within 0ms..=250ms",
+                        Some(field.value.span),
+                        path.to_vec(),
+                        vec!["config".into(), "predelay".into()],
+                    );
+                    None
+                } else {
+                    (seconds * BigRational::from_integer(48_000.into())
+                        + BigRational::new(1.into(), 2.into()))
+                    .floor()
+                    .to_integer()
+                    .to_u32()
+                }
+            } else {
+                None
+            }
+        } else {
+            Some(0u32)
+        };
+
+        let has_single = config.contains_key("ir") || config.contains_key("slice");
+        let has_pair = config.contains_key("ir_left")
+            || config.contains_key("ir_right")
+            || config.contains_key("slice_left")
+            || config.contains_key("slice_right");
+
+        let ir_ref = if has_single && has_pair {
+            self.push(
+                DiagnosticCode::Conflict,
+                "fx.convolve/1 config.ir and config.ir_left/ir_right are mutually exclusive",
+                Some(config_field.span),
+                path.to_vec(),
+                vec!["config".into()],
+            );
+            None
+        } else if has_single {
+            let Some(ir_field) = config.get("ir") else {
+                self.push(
+                    DiagnosticCode::Range,
+                    "fx.convolve/1 config.slice requires config.ir",
+                    Some(config_field.span),
+                    path.to_vec(),
+                    vec!["config".into(), "ir".into()],
+                );
+                return;
+            };
+            let target = self.expect_object_ref(ir_field, "ir", &["asset"], &config_path);
+            if let Some(ReferenceTarget::Object { id, .. }) = target {
+                if let Some(asset) = self.audio_sources.get(&id).cloned() {
+                    let mut ok = true;
+                    if asset.rate_hz != crate::convolve::CONVOLVE_RATE_HZ {
+                        self.push(
+                            DiagnosticCode::Range,
+                            format!(
+                                "fx.convolve/1 IR asset `{id}` must be {} Hz, got {} Hz",
+                                crate::convolve::CONVOLVE_RATE_HZ,
+                                asset.rate_hz
+                            ),
+                            Some(ir_field.value.span),
+                            path.to_vec(),
+                            vec!["config".into(), "ir".into()],
+                        );
+                        ok = false;
+                    }
+                    if let Some(ch) = channels {
+                        if asset.channels != 1 && asset.channels != ch {
+                            self.push(
+                                DiagnosticCode::PortType,
+                                format!(
+                                    "fx.convolve/1 IR asset `{id}` has {} channels, incompatible with channels = {ch}",
+                                    asset.channels
+                                ),
+                                Some(ir_field.value.span),
+                                path.to_vec(),
+                                vec!["config".into(), "ir".into()],
+                            );
+                            ok = false;
+                        }
+                    }
+                    let slice = if let Some(slice_field) = config.get("slice") {
+                        match self.convolve_frame_pair(slice_field, "slice", path, asset.frames) {
+                            Some(pair) => Some(pair),
+                            None => {
+                                ok = false;
+                                None
+                            }
+                        }
+                    } else {
+                        if asset.frames == 0 {
+                            self.push(
+                                DiagnosticCode::Range,
+                                format!(
+                                    "fx.convolve/1 IR asset `{id}` must contain at least 1 frame"
+                                ),
+                                Some(ir_field.value.span),
+                                path.to_vec(),
+                                vec!["config".into(), "ir".into()],
+                            );
+                            ok = false;
+                        } else if asset.frames > crate::convolve::MAX_FX_CONVOLVE_FRAMES {
+                            self.push(
+                                DiagnosticCode::ResourceLimit,
+                                format!(
+                                    "fx.convolve/1 IR asset `{id}` has {} frames, exceeding {}",
+                                    asset.frames,
+                                    crate::convolve::MAX_FX_CONVOLVE_FRAMES
+                                ),
+                                Some(ir_field.value.span),
+                                path.to_vec(),
+                                vec!["config".into(), "ir".into()],
+                            );
+                            ok = false;
+                        }
+                        None
+                    };
+                    ok.then_some(ConvolveIrRef::Single { asset: id, slice })
+                } else {
+                    self.push(
+                        DiagnosticCode::Reference,
+                        format!("fx.convolve/1 IR asset `{id}` must be an audio asset"),
+                        Some(ir_field.value.span),
+                        path.to_vec(),
+                        vec!["config".into(), "ir".into()],
+                    );
+                    None
+                }
+            } else {
+                None
+            }
+        } else if has_pair {
+            let mut ok = true;
+            if channels.is_some_and(|ch| ch != 2) {
+                self.push(
+                    DiagnosticCode::PortType,
+                    "true-stereo fx.convolve/1 (ir_left/ir_right) requires config.channels = 2",
+                    Some(config_field.span),
+                    path.to_vec(),
+                    vec!["config".into(), "channels".into()],
+                );
+                ok = false;
+            }
+            let Some(left_field) = config.get("ir_left") else {
+                self.push(
+                    DiagnosticCode::Range,
+                    "true-stereo fx.convolve/1 requires both config.ir_left and config.ir_right",
+                    Some(config_field.span),
+                    path.to_vec(),
+                    vec!["config".into(), "ir_left".into()],
+                );
+                return;
+            };
+            let Some(right_field) = config.get("ir_right") else {
+                self.push(
+                    DiagnosticCode::Range,
+                    "true-stereo fx.convolve/1 requires both config.ir_left and config.ir_right",
+                    Some(config_field.span),
+                    path.to_vec(),
+                    vec!["config".into(), "ir_right".into()],
+                );
+                return;
+            };
+            let left_target =
+                self.expect_object_ref(left_field, "ir_left", &["asset"], &config_path);
+            let right_target =
+                self.expect_object_ref(right_field, "ir_right", &["asset"], &config_path);
+            let mut check_stereo_ir = |target: Option<ReferenceTarget>,
+                                       field: &Field,
+                                       field_name: &str,
+                                       slice_name: &str|
+             -> Option<(String, Option<[u64; 2]>)> {
+                let ReferenceTarget::Object { id, .. } = target? else {
+                    return None;
+                };
+                let Some(asset) = self.audio_sources.get(&id).cloned() else {
+                    self.push(
+                        DiagnosticCode::Reference,
+                        format!("fx.convolve/1 IR asset `{id}` must be an audio asset"),
+                        Some(field.value.span),
+                        path.to_vec(),
+                        vec!["config".into(), field_name.into()],
+                    );
+                    return None;
+                };
+                let mut side_ok = true;
+                if asset.rate_hz != crate::convolve::CONVOLVE_RATE_HZ {
+                    self.push(
+                        DiagnosticCode::Range,
+                        format!(
+                            "fx.convolve/1 IR asset `{id}` must be {} Hz, got {} Hz",
+                            crate::convolve::CONVOLVE_RATE_HZ,
+                            asset.rate_hz
+                        ),
+                        Some(field.value.span),
+                        path.to_vec(),
+                        vec!["config".into(), field_name.into()],
+                    );
+                    side_ok = false;
+                }
+                if asset.channels != 2 {
+                    self.push(
+                        DiagnosticCode::PortType,
+                        format!(
+                            "true-stereo fx.convolve/1 config.{field_name} asset `{id}` must be stereo (2 channels), got {}",
+                            asset.channels
+                        ),
+                        Some(field.value.span),
+                        path.to_vec(),
+                        vec!["config".into(), field_name.into()],
+                    );
+                    side_ok = false;
+                }
+                let slice = if let Some(slice_field) = config.get(slice_name) {
+                    match self.convolve_frame_pair(slice_field, slice_name, path, asset.frames) {
+                        Some(pair) => Some(pair),
+                        None => {
+                            side_ok = false;
+                            None
+                        }
+                    }
+                } else {
+                    if asset.frames == 0 {
+                        self.push(
+                            DiagnosticCode::Range,
+                            format!("fx.convolve/1 IR asset `{id}` must contain at least 1 frame"),
+                            Some(field.value.span),
+                            path.to_vec(),
+                            vec!["config".into(), field_name.into()],
+                        );
+                        side_ok = false;
+                    } else if asset.frames > crate::convolve::MAX_FX_CONVOLVE_FRAMES {
+                        self.push(
+                            DiagnosticCode::ResourceLimit,
+                            format!(
+                                "fx.convolve/1 IR asset `{id}` has {} frames, exceeding {}",
+                                asset.frames,
+                                crate::convolve::MAX_FX_CONVOLVE_FRAMES
+                            ),
+                            Some(field.value.span),
+                            path.to_vec(),
+                            vec!["config".into(), field_name.into()],
+                        );
+                        side_ok = false;
+                    }
+                    None
+                };
+                side_ok.then_some((id, slice))
+            };
+            let left_res = check_stereo_ir(left_target, left_field, "ir_left", "slice_left");
+            let right_res = check_stereo_ir(right_target, right_field, "ir_right", "slice_right");
+            match (ok, left_res, right_res) {
+                (true, Some((left, slice_left)), Some((right, slice_right))) => {
+                    Some(ConvolveIrRef::TrueStereo {
+                        left,
+                        right,
+                        slice_left,
+                        slice_right,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            self.push(
+                DiagnosticCode::Range,
+                "fx.convolve/1 requires config.ir or both config.ir_left and config.ir_right",
+                Some(config_field.span),
+                path.to_vec(),
+                vec!["config".into()],
+            );
+            None
+        };
+
+        // Optional params: mix in [0, 1] (default 1), gain in [-48dB, 24dB] (default 0dB).
+        let mut params = BTreeMap::from([
+            ("mix".into(), BigRational::one()),
+            ("gain".into(), BigRational::zero()),
+        ]);
+        let mut param_types = BTreeMap::new();
+        if let Some(params_field) = object.field("params") {
+            if let ValueKind::Record(fields) = &params_field.value.kind {
+                for (name, field) in fields {
+                    param_types.insert(name.clone(), value_type(&field.value));
+                    let at = ["params".to_owned(), name.clone()];
+                    match name.as_str() {
+                        "mix" => match &field.value.kind {
+                            ValueKind::Number(n) => {
+                                if *n < BigRational::zero() || *n > BigRational::one() {
+                                    self.push(
+                                        DiagnosticCode::Range,
+                                        "fx.convolve/1 params.mix must be in [0, 1]",
+                                        Some(field.value.span),
+                                        path.to_vec(),
+                                        vec!["params".into(), "mix".into()],
+                                    );
+                                } else {
+                                    params.insert("mix".into(), n.clone());
+                                }
+                            }
+                            _ => self.push(
+                                DiagnosticCode::Unit,
+                                "fx.convolve/1 params.mix must be a dimensionless number",
+                                Some(field.value.span),
+                                path.to_vec(),
+                                vec!["params".into(), "mix".into()],
+                            ),
+                        },
+                        "gain" => {
+                            if let Some(db) =
+                                self.quantity_at(&field.value, &[Unit::Db], path, &at, "gain")
+                            {
+                                let min = BigRational::from_integer(BigInt::from(-48));
+                                let max = BigRational::from_integer(BigInt::from(24));
+                                if db < min || db > max {
+                                    self.push(
+                                        DiagnosticCode::Range,
+                                        "fx.convolve/1 params.gain must be in [-48dB, 24dB]",
+                                        Some(field.value.span),
+                                        path.to_vec(),
+                                        vec!["params".into(), "gain".into()],
+                                    );
+                                } else {
+                                    params.insert("gain".into(), db);
+                                }
+                            }
+                        }
+                        _ => self.push(
+                            DiagnosticCode::UnknownField,
+                            format!("unknown fx.convolve/1 parameter `{name}`"),
+                            Some(field.span),
+                            path.to_vec(),
+                            vec!["params".into(), name.clone()],
+                        ),
+                    }
+                }
+            } else {
+                self.push_type(params_field, path, "params", "a record");
+            }
+        }
+
+        if let Some(ch) = channels {
+            self.nodes.insert(
+                object.id.clone(),
+                NodeDescriptor {
+                    id: object.id.clone(),
+                    processor: ProcessorKind::Convolve,
+                    config: BTreeMap::from([(
+                        "channels".into(),
+                        BigRational::from_integer(ch.into()),
+                    )]),
+                    params: param_types,
+                },
+            );
+            if let (Some(ir), Some(predelay_frames)) = (ir_ref, predelay_frames) {
+                self.convolve_nodes.insert(
+                    object.id.clone(),
+                    NodeV8 {
+                        id: object.id.clone(),
+                        processor: ProcessorV8::Convolve {
+                            channels: ch,
+                            ir,
+                            predelay_frames,
+                        },
+                        params,
+                    },
+                );
+            }
+        }
+    }
+
     fn validate_generic_node_records(&mut self, object: &Object, path: &[String]) {
         for name in ["config", "params"] {
             if let Some(field) = object.field(name) {
@@ -3596,7 +4159,8 @@ impl<'a> Validator<'a> {
             | ProcessorKind::Eq(_)
             | ProcessorKind::Compressor(_)
             | ProcessorKind::Reverb
-            | ProcessorKind::Limiter => &[],
+            | ProcessorKind::Limiter
+            | ProcessorKind::Convolve => &[],
         };
         let mut result = BTreeMap::new();
         for (name, field) in fields {
@@ -3827,7 +4391,8 @@ impl<'a> Validator<'a> {
             | ProcessorKind::Eq(_)
             | ProcessorKind::Compressor(_)
             | ProcessorKind::Reverb
-            | ProcessorKind::Limiter => &[],
+            | ProcessorKind::Limiter
+            | ProcessorKind::Convolve => &[],
         };
         let mut result = BTreeMap::new();
         for (name, field) in fields {
@@ -6610,7 +7175,8 @@ fn ports_for(
         ProcessorKind::OnePole
         | ProcessorKind::Gain
         | ProcessorKind::Fader
-        | ProcessorKind::Delay => {
+        | ProcessorKind::Delay
+        | ProcessorKind::Convolve => {
             let channels = config
                 .get("channels")
                 .and_then(|value| value.to_u32())
@@ -6811,6 +7377,20 @@ fn parameters_for(processor: ProcessorKind) -> Vec<ParameterDescriptor> {
         | ProcessorKind::Limiter => {
             unreachable!()
         }
+        ProcessorKind::Convolve => vec![
+            ParameterDescriptor {
+                name: "mix",
+                unit: ParameterUnit::Dimensionless,
+                range: RangePolicy::Error,
+                rate: ParameterRate::Sample,
+            },
+            ParameterDescriptor {
+                name: "gain",
+                unit: ParameterUnit::Decibels,
+                range: RangePolicy::Error,
+                rate: ParameterRate::Sample,
+            },
+        ],
         ProcessorKind::Sine => vec![
             ParameterDescriptor {
                 name: "attack",

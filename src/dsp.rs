@@ -7,6 +7,7 @@
 
 use crate::audio_buffer::OwnedAudioSlice;
 use crate::audio_clip::{prepare_clip, PreparedAudioClip};
+use crate::convolve::{PartitionedConvolver, PreparedIr};
 use crate::expression::ExpressionRuntime;
 use crate::graph::ParameterRate;
 use crate::kit::{KitRuntime, KitSample};
@@ -379,8 +380,30 @@ pub(crate) struct CompiledResources {
     kit_samples: BTreeMap<String, (AudioAssetKey, Arc<KitSample>)>,
     table_banks: BTreeMap<String, ([u8; 32], Arc<TableBank>)>,
     samples: BTreeMap<String, ([u8; 32], Arc<crate::sample_instrument::SamplePlayback>)>,
+    prepared_irs: BTreeMap<PreparedIrKey, Arc<PreparedIr>>,
     instruments: BTreeMap<String, (ProgramKey, Arc<CompiledInstrument>)>,
     effects: BTreeMap<String, (EffectKey, Arc<CompiledEffect>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PreparedIrKey {
+    Synth {
+        digest: [u8; 32],
+        node_channels: u8,
+    },
+    FxSingle {
+        asset_hash: String,
+        rate_hz: u32,
+        asset_channels: u8,
+        slice: [u64; 2],
+        node_channels: u8,
+    },
+    FxTrueStereo {
+        left_hash: String,
+        left_slice: [u64; 2],
+        right_hash: String,
+        right_slice: [u64; 2],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -402,6 +425,7 @@ struct ProgramKey {
     jit_enabled: bool,
     table_digests: Vec<(String, [u8; 32])>,
     sample_digests: Vec<(String, [u8; 32])>,
+    impulse_digests: Vec<(String, [u8; 32])>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -410,6 +434,7 @@ struct EffectKey {
     input_channels: u8,
     graph: crate::graph::GraphProgram,
     controls: BTreeMap<String, crate::graph::Control>,
+    impulse_digests: Vec<(String, [u8; 32])>,
 }
 
 fn wavetable_digest(wavetable: &crate::wavetable::Wavetable) -> [u8; 32] {
@@ -444,6 +469,7 @@ fn sample_digest(
         }
         None => hasher.update([0]),
     }
+    hasher.update(sample.loop_crossfade_frames.to_le_bytes());
     hasher.update((sample.samples.len() as u64).to_le_bytes());
     for &value in &sample.samples {
         hasher.update(value.to_bits().to_le_bytes());
@@ -453,6 +479,39 @@ fn sample_digest(
             hasher.update([1]);
             hasher.update(asset.id.as_bytes());
             hasher.update([0]);
+            hasher.update(asset.offset().to_le_bytes());
+            hasher.update(asset.frames.to_le_bytes());
+            hasher.update(key.hash.as_bytes());
+            hasher.update([0]);
+            hasher.update(key.rate_hz.to_le_bytes());
+            hasher.update([key.channels]);
+            hasher.update(key.frames.to_le_bytes());
+        }
+        _ => hasher.update([0]),
+    }
+    hasher.finalize().into()
+}
+
+fn impulse_digest(
+    ir: &crate::convolve::ImpulseResponse,
+    asset_key: Option<&AudioAssetKey>,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"maac-ir-1\0");
+    hasher.update(ir.id.as_bytes());
+    hasher.update([0]);
+    hasher.update(ir.rate_hz.to_le_bytes());
+    hasher.update([ir.channels]);
+    hasher.update((ir.samples.len() as u64).to_le_bytes());
+    for &value in &ir.samples {
+        hasher.update(value.to_bits().to_le_bytes());
+    }
+    match (&ir.asset, asset_key) {
+        (Some(asset), Some(key)) => {
+            hasher.update([1]);
+            hasher.update(asset.id.as_bytes());
+            hasher.update([0]);
+            hasher.update(asset.offset().to_le_bytes());
             hasher.update(asset.frames.to_le_bytes());
             hasher.update(key.hash.as_bytes());
             hasher.update([0]);
@@ -469,6 +528,7 @@ fn collect_graph_dependencies(
     graph: &crate::graph::GraphProgram,
     tables: &mut BTreeSet<String>,
     samples: &mut BTreeSet<String>,
+    impulses: &mut BTreeSet<(String, u8)>,
 ) {
     for node in &graph.nodes {
         match &node.processor {
@@ -479,6 +539,9 @@ fn collect_graph_dependencies(
                 for zone in zones {
                     samples.insert(zone.sample.clone());
                 }
+            }
+            crate::graph::GraphProcessor::Convolve { channels, ir } => {
+                impulses.insert((ir.clone(), *channels));
             }
             _ => {}
         }
@@ -783,6 +846,8 @@ impl<'a> DspEngine<'a> {
         let mut table_banks = BTreeMap::new();
         let mut table_digests = BTreeMap::new();
         let mut instrument_programs = BTreeMap::new();
+        let mut prepared_synth_irs: BTreeMap<(String, u8), Arc<PreparedIr>> = BTreeMap::new();
+        let mut impulse_digests: BTreeMap<String, [u8; 32]> = BTreeMap::new();
         if let Some(resources) = &plan.instruments {
             for wavetable in &resources.wavetables {
                 let digest = wavetable_digest(wavetable);
@@ -836,14 +901,113 @@ impl<'a> DspEngine<'a> {
                     .insert(sample.id.clone(), (digest, Arc::clone(&playback)));
                 samples.insert(sample.id.clone(), playback);
             }
+            let mut needed_impulses: BTreeSet<(String, u8)> = BTreeSet::new();
+            for program in &resources.programs {
+                if let Some(shared) = &program.shared {
+                    let mut dummy_t = BTreeSet::new();
+                    let mut dummy_s = BTreeSet::new();
+                    collect_graph_dependencies(
+                        shared,
+                        &mut dummy_t,
+                        &mut dummy_s,
+                        &mut needed_impulses,
+                    );
+                }
+            }
+            for effect in &resources.effects {
+                let mut dummy_t = BTreeSet::new();
+                let mut dummy_s = BTreeSet::new();
+                collect_graph_dependencies(
+                    &effect.graph,
+                    &mut dummy_t,
+                    &mut dummy_s,
+                    &mut needed_impulses,
+                );
+            }
+            let impulse_map: BTreeMap<&str, &crate::convolve::ImpulseResponse> = resources
+                .impulses
+                .iter()
+                .map(|ir| (ir.id.as_str(), ir))
+                .collect();
+            for ir in &resources.impulses {
+                let asset_key = ir
+                    .asset
+                    .as_ref()
+                    .and_then(|asset| asset_keys.get(&asset.id));
+                impulse_digests.insert(ir.id.clone(), impulse_digest(ir, asset_key));
+            }
+            for (ir_id, node_channels) in needed_impulses {
+                let ir = impulse_map.get(ir_id.as_str()).copied().ok_or_else(|| {
+                    RenderError::RenderState(format!("impulse {ir_id} is missing"))
+                })?;
+                let digest = impulse_digests[&ir.id];
+                let cache_key = PreparedIrKey::Synth {
+                    digest,
+                    node_channels,
+                };
+                let prepared = match prev_cache
+                    .and_then(|cache| cache.prepared_irs.get(&cache_key))
+                    .or_else(|| next_cache.prepared_irs.get(&cache_key))
+                {
+                    Some(cached) => Arc::clone(cached),
+                    None => {
+                        let built = match &ir.asset {
+                            None => PreparedIr::from_interleaved_f32(
+                                node_channels,
+                                ir.channels,
+                                &ir.samples,
+                            )
+                            .map_err(RenderError::Plan)?,
+                            Some(asset) => {
+                                let buffer = kit_samples.get(&asset.id).ok_or_else(|| {
+                                    RenderError::RenderState(format!(
+                                        "impulse {} asset {} is missing",
+                                        ir.id, asset.id
+                                    ))
+                                })?;
+                                let start = asset.offset();
+                                let end = start.checked_add(asset.frames).ok_or_else(|| {
+                                    RenderError::RenderState(format!(
+                                        "impulse {} asset slice overflow",
+                                        ir.id
+                                    ))
+                                })?;
+                                let slice = buffer
+                                    .read_interleaved_f32(start, end)
+                                    .map_err(RenderError::Plan)?;
+                                PreparedIr::from_interleaved_f32(node_channels, ir.channels, &slice)
+                                    .map_err(RenderError::Plan)?
+                            }
+                        };
+                        Arc::new(built)
+                    }
+                };
+                next_cache
+                    .prepared_irs
+                    .insert(cache_key, Arc::clone(&prepared));
+                prepared_synth_irs.insert((ir_id, node_channels), prepared);
+            }
             let jit_enabled = crate::voice::jit_enabled();
             for program in &resources.programs {
                 let mut ref_tables = BTreeSet::new();
                 let mut ref_samples = BTreeSet::new();
-                collect_graph_dependencies(&program.voice, &mut ref_tables, &mut ref_samples);
+                let mut ref_impulses = BTreeSet::new();
+                collect_graph_dependencies(
+                    &program.voice,
+                    &mut ref_tables,
+                    &mut ref_samples,
+                    &mut ref_impulses,
+                );
                 if let Some(shared) = &program.shared {
-                    collect_graph_dependencies(shared, &mut ref_tables, &mut ref_samples);
+                    collect_graph_dependencies(
+                        shared,
+                        &mut ref_tables,
+                        &mut ref_samples,
+                        &mut ref_impulses,
+                    );
                 }
+                let ref_impulse_ids: BTreeSet<String> =
+                    ref_impulses.into_iter().map(|(id, _)| id).collect();
                 let program_key = ProgramKey {
                     id: program.id.clone(),
                     voice: program.voice.clone(),
@@ -858,15 +1022,20 @@ impl<'a> DspEngine<'a> {
                         .into_iter()
                         .filter_map(|id| sample_digests.get(&id).copied().map(|d| (id, d)))
                         .collect(),
+                    impulse_digests: ref_impulse_ids
+                        .into_iter()
+                        .filter_map(|id| impulse_digests.get(&id).copied().map(|d| (id, d)))
+                        .collect(),
                 };
                 let compiled = match usable_prev
                     .and_then(|cache| cache.instruments.get(&program.id))
                 {
                     Some((cached_key, cached)) if *cached_key == program_key => Arc::clone(cached),
-                    _ => Arc::new(CompiledInstrument::compile_with_samples(
+                    _ => Arc::new(CompiledInstrument::compile_with_resources(
                         program,
                         &table_banks,
                         &samples,
+                        &prepared_synth_irs,
                     )?),
                 };
                 next_cache
@@ -987,6 +1156,122 @@ impl<'a> DspEngine<'a> {
                         None,
                     )
                 }
+                ProcessorView::Convolve {
+                    channels,
+                    ir,
+                    predelay_frames,
+                } => {
+                    let prepared = match ir {
+                        crate::plan_v8::ConvolveIrRef::Single { asset, slice } => {
+                            let key = asset_keys.get(asset).ok_or_else(|| {
+                                RenderError::RenderState(format!(
+                                    "convolve node {} IR asset {asset} missing",
+                                    node.id
+                                ))
+                            })?;
+                            let range = slice.unwrap_or([0, key.frames]);
+                            let cache_key = PreparedIrKey::FxSingle {
+                                asset_hash: key.hash.clone(),
+                                rate_hz: key.rate_hz,
+                                asset_channels: key.channels,
+                                slice: range,
+                                node_channels: channels,
+                            };
+                            let ir = match prev_cache
+                                .and_then(|cache| cache.prepared_irs.get(&cache_key))
+                                .or_else(|| next_cache.prepared_irs.get(&cache_key))
+                            {
+                                Some(cached) => Arc::clone(cached),
+                                None => {
+                                    let buffer = kit_samples.get(asset).ok_or_else(|| {
+                                        RenderError::RenderState(format!(
+                                            "convolve node {} IR buffer {asset} missing",
+                                            node.id
+                                        ))
+                                    })?;
+                                    let pcm = buffer
+                                        .read_interleaved_f32(range[0], range[1])
+                                        .map_err(RenderError::Plan)?;
+                                    Arc::new(
+                                        PreparedIr::from_interleaved_f32(
+                                            channels,
+                                            buffer.channels(),
+                                            &pcm,
+                                        )
+                                        .map_err(RenderError::Plan)?,
+                                    )
+                                }
+                            };
+                            next_cache.prepared_irs.insert(cache_key, Arc::clone(&ir));
+                            ir
+                        }
+                        crate::plan_v8::ConvolveIrRef::TrueStereo {
+                            left,
+                            right,
+                            slice_left,
+                            slice_right,
+                        } => {
+                            let left_key = asset_keys.get(left).ok_or_else(|| {
+                                RenderError::RenderState(format!(
+                                    "convolve node {} IR asset {left} missing",
+                                    node.id
+                                ))
+                            })?;
+                            let right_key = asset_keys.get(right).ok_or_else(|| {
+                                RenderError::RenderState(format!(
+                                    "convolve node {} IR asset {right} missing",
+                                    node.id
+                                ))
+                            })?;
+                            let l_range = slice_left.unwrap_or([0, left_key.frames]);
+                            let r_range = slice_right.unwrap_or([0, right_key.frames]);
+                            let cache_key = PreparedIrKey::FxTrueStereo {
+                                left_hash: left_key.hash.clone(),
+                                left_slice: l_range,
+                                right_hash: right_key.hash.clone(),
+                                right_slice: r_range,
+                            };
+                            let ir = match prev_cache
+                                .and_then(|cache| cache.prepared_irs.get(&cache_key))
+                                .or_else(|| next_cache.prepared_irs.get(&cache_key))
+                            {
+                                Some(cached) => Arc::clone(cached),
+                                None => {
+                                    let l_buf = kit_samples.get(left).ok_or_else(|| {
+                                        RenderError::RenderState(format!(
+                                            "convolve node {} IR buffer {left} missing",
+                                            node.id
+                                        ))
+                                    })?;
+                                    let r_buf = kit_samples.get(right).ok_or_else(|| {
+                                        RenderError::RenderState(format!(
+                                            "convolve node {} IR buffer {right} missing",
+                                            node.id
+                                        ))
+                                    })?;
+                                    let l_pcm = l_buf
+                                        .read_interleaved_f32(l_range[0], l_range[1])
+                                        .map_err(RenderError::Plan)?;
+                                    let r_pcm = r_buf
+                                        .read_interleaved_f32(r_range[0], r_range[1])
+                                        .map_err(RenderError::Plan)?;
+                                    Arc::new(
+                                        PreparedIr::from_true_stereo_f32(&l_pcm, &r_pcm)
+                                            .map_err(RenderError::Plan)?,
+                                    )
+                                }
+                            };
+                            next_cache.prepared_irs.insert(cache_key, Arc::clone(&ir));
+                            ir
+                        }
+                    };
+                    let convolver = PartitionedConvolver::new(prepared, predelay_frames as usize)
+                        .map_err(RenderError::Plan)?;
+                    (
+                        NodeState::new_convolve(node.id.clone(), channels, convolver),
+                        None,
+                    )
+                }
             };
             let resolved_params = plan.resolved_node_params(node).map_err(RenderError::Plan)?;
             for (parameter, value) in &resolved_params {
@@ -1031,15 +1316,33 @@ impl<'a> DspEngine<'a> {
                 let compiled = if let Some((_, cached)) = next_cache.effects.get(effect) {
                     Arc::clone(cached)
                 } else {
+                    let mut dummy_t = BTreeSet::new();
+                    let mut dummy_s = BTreeSet::new();
+                    let mut ref_impulses = BTreeSet::new();
+                    collect_graph_dependencies(
+                        &program.graph,
+                        &mut dummy_t,
+                        &mut dummy_s,
+                        &mut ref_impulses,
+                    );
+                    let ref_impulse_ids: BTreeSet<String> =
+                        ref_impulses.into_iter().map(|(id, _)| id).collect();
                     let key = EffectKey {
                         id: program.id.clone(),
                         input_channels: program.input_channels,
                         graph: program.graph.clone(),
                         controls: program.controls.clone(),
+                        impulse_digests: ref_impulse_ids
+                            .into_iter()
+                            .filter_map(|id| impulse_digests.get(&id).copied().map(|d| (id, d)))
+                            .collect(),
                     };
                     let compiled = match prev_cache.and_then(|cache| cache.effects.get(effect)) {
                         Some((cached_key, cached)) if *cached_key == key => Arc::clone(cached),
-                        _ => Arc::new(CompiledEffect::compile_validated(program)?),
+                        _ => Arc::new(CompiledEffect::compile_with_impulses(
+                            program,
+                            &prepared_synth_irs,
+                        )?),
                     };
                     next_cache
                         .effects
@@ -3495,7 +3798,7 @@ impl<'a> DspEngine<'a> {
             }
         }
 
-        let control_count = if self.plan.version == 7 {
+        let control_count = if self.plan.version >= 7 {
             self.control_order.len()
         } else {
             0
@@ -3928,7 +4231,7 @@ impl<'a> DspEngine<'a> {
     }
 
     fn evaluate_parameters_masked(&mut self, frame: u64, mask: Option<&[bool]>) -> Result<()> {
-        if self.plan.version == 7 {
+        if self.plan.version >= 7 {
             return self.evaluate_modulated_parameters_masked(frame, mask);
         }
         for (index, node) in self.nodes.iter_mut().enumerate() {
@@ -4155,7 +4458,7 @@ impl<'a> DspEngine<'a> {
         {
             return Ok(());
         }
-        if self.plan.version == 7 {
+        if self.plan.version >= 7 {
             {
                 let node = &mut self.nodes[index];
                 for (name, value) in &node.base_params {
@@ -4331,6 +4634,7 @@ impl<'a> DspEngine<'a> {
             EventData::Note {
                 pitch_hz,
                 velocity,
+                release_velocity: _,
                 pitch_expression,
                 gain_expression,
                 timbre_expression,
@@ -4450,13 +4754,16 @@ impl<'a> DspEngine<'a> {
             .nodes
             .get_mut(event.node)
             .ok_or_else(|| RenderError::RenderState("event node index is invalid".into()))?;
-        if !matches!(event.data, EventData::Note { .. }) {
+        let EventData::Note {
+            release_velocity, ..
+        } = event.data
+        else {
             return Err(RenderError::RenderState(
                 "hit cannot receive note-off".into(),
             ));
-        }
+        };
         if let Some(instrument) = &mut node.instrument {
-            return instrument.note_off(&event.address, frame);
+            return instrument.note_off_with_velocity(&event.address, frame, release_velocity);
         }
         let position = node
             .voices
@@ -4877,6 +5184,7 @@ impl<'a> DspEngine<'a> {
             Compressor(u8),
             Reverb(u8),
             Limiter(u8),
+            Convolve(u8),
             Pan,
             Sum(u8),
             Noise(u8),
@@ -4910,6 +5218,7 @@ impl<'a> DspEngine<'a> {
                 node.output.copy_from_slice(&output[..channels]);
                 return Ok(());
             }
+            RuntimeProcessor::Convolve { channels } => StepProcessor::Convolve(*channels),
             RuntimeProcessor::Core(Processor::Sine { .. }) => StepProcessor::Sine,
             RuntimeProcessor::Core(Processor::OnePole { channels }) => {
                 StepProcessor::OnePole(*channels)
@@ -5029,7 +5338,8 @@ impl<'a> DspEngine<'a> {
             StepProcessor::Eq(channels)
             | StepProcessor::Compressor(channels)
             | StepProcessor::Reverb(channels)
-            | StepProcessor::Limiter(channels) => {
+            | StepProcessor::Limiter(channels)
+            | StepProcessor::Convolve(channels) => {
                 let channels = usize::from(channels);
                 let main = incoming
                     .iter()
@@ -5101,6 +5411,17 @@ impl<'a> DspEngine<'a> {
                                 RenderError::RenderState("limiter state missing".into())
                             })?
                             .process(&input[..channels], params)?
+                    }
+                    StepProcessor::Convolve(_) => {
+                        let mix = node.current_param("mix");
+                        let gain_db = node.current_param("gain");
+                        let wet_gain = 10.0_f64.powf(gain_db / 20.0);
+                        node.convolve
+                            .as_mut()
+                            .ok_or_else(|| {
+                                RenderError::RenderState("convolve state missing".into())
+                            })?
+                            .process_frame(input, mix, wet_gain, true)?
                     }
                     _ => unreachable!(),
                 };
@@ -5544,6 +5865,7 @@ enum RuntimeProcessor {
     Core(Processor),
     Kit,
     Audio,
+    Convolve { channels: u8 },
 }
 
 #[derive(Debug, Clone)]
@@ -5718,6 +6040,7 @@ struct NodeState {
     compressor: Option<Compressor>,
     reverb: Option<Reverb>,
     limiter: Option<Limiter>,
+    convolve: Option<Box<PartitionedConvolver>>,
     noise: Option<NoiseRuntime>,
     matrix: Option<MatrixRuntime>,
     delay: Option<DelayRuntime>,
@@ -5883,6 +6206,7 @@ impl NodeState {
             compressor,
             reverb,
             limiter,
+            convolve: None,
             noise,
             matrix,
             delay,
@@ -5914,11 +6238,46 @@ impl NodeState {
             compressor: None,
             reverb: None,
             limiter: None,
+            convolve: None,
             noise: None,
             matrix: None,
             delay: None,
             native_bounds: BTreeMap::new(),
         })
+    }
+
+    fn new_convolve(id: String, channels: u8, convolver: PartitionedConvolver) -> Self {
+        let base_params = BTreeMap::from([("mix".into(), 1.0), ("gain".into(), 0.0)]);
+        let native_bounds = BTreeMap::from([
+            ("mix".into(), (0.0, 1.0, false)),
+            ("gain".into(), (-48.0, 24.0, false)),
+        ]);
+        Self {
+            id,
+            processor: RuntimeProcessor::Convolve { channels },
+            control: None,
+            control_value: 0.,
+            kit: None,
+            audio: None,
+            current_params: base_params.clone(),
+            base_params,
+            automations: BTreeMap::new(),
+            output: vec![0.0; usize::from(channels)],
+            onepole_previous: Vec::new(),
+            voices: Vec::new(),
+            instrument: None,
+            kit_instrument: None,
+            effect: None,
+            eq: None,
+            compressor: None,
+            reverb: None,
+            limiter: None,
+            convolve: Some(Box::new(convolver)),
+            noise: None,
+            matrix: None,
+            delay: None,
+            native_bounds,
+        }
     }
 
     fn new_audio(id: String, audio: TransportRuntime) -> Self {
@@ -5943,6 +6302,7 @@ impl NodeState {
             compressor: None,
             reverb: None,
             limiter: None,
+            convolve: None,
             noise: None,
             matrix: None,
             delay: None,
@@ -5976,6 +6336,7 @@ impl NodeState {
             compressor: None,
             reverb: None,
             limiter: None,
+            convolve: None,
             noise: None,
             matrix: None,
             delay: None,
@@ -6054,6 +6415,9 @@ impl NodeState {
         }
         if let Some(limiter) = &mut self.limiter {
             limiter.reset();
+        }
+        if let Some(convolve) = &mut self.convolve {
+            convolve.reset();
         }
         if let Some(delay) = &mut self.delay {
             delay.reset();
@@ -6326,6 +6690,7 @@ enum EventData {
     Note {
         pitch_hz: f64,
         velocity: f64,
+        release_velocity: f64,
         pitch_expression: Option<ExpressionRuntime<PitchExpression>>,
         gain_expression: Option<ExpressionRuntime<GainExpression>>,
         timbre_expression: Option<ExpressionRuntime<TimbreExpression>>,
@@ -6432,7 +6797,11 @@ impl EventRuntime {
                 event.address
             ))
         })?;
-        if !velocity.is_finite() || !pitch_hz.is_finite() {
+        if !velocity.is_finite()
+            || !pitch_hz.is_finite()
+            || !event.release_velocity.is_finite()
+            || !(0.0..=1.0).contains(&event.release_velocity)
+        {
             return Err(RenderError::Nonfinite(format!(
                 "event {} has a nonfinite value",
                 event.address
@@ -6444,6 +6813,7 @@ impl EventRuntime {
             data: EventData::Note {
                 pitch_hz: *pitch_hz,
                 velocity,
+                release_velocity: event.release_velocity,
                 timbre_expression: timbre_expression.as_ref().map(|curve| {
                     ExpressionRuntime::new(
                         Arc::new(curve.clone()),
@@ -6594,7 +6964,7 @@ struct TempoRuntimePoint {
 
 impl TempoRuntime {
     fn new(plan: &PlanView<'_>, timing: Option<&TimingContext>) -> Result<Self> {
-        if matches!(plan.version, 3..=7) {
+        if matches!(plan.version, 3..=8) {
             let timing = timing.ok_or_else(|| {
                 RenderError::RenderState("certified plan validation omitted timing".into())
             })?;
@@ -7022,6 +7392,11 @@ fn build_automations(
                     default_parameter(processor, &automation.target.port)
                 }
                 ProcessorView::Kit { .. } => 1.0,
+                ProcessorView::Convolve { .. } => match automation.target.port.as_str() {
+                    "mix" => 1.0,
+                    "gain" => 0.0,
+                    _ => 0.0,
+                },
                 ProcessorView::Constant => 0.0,
                 ProcessorView::Lfo(_)
                 | ProcessorView::Audio(_)

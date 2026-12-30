@@ -198,6 +198,86 @@ impl AudioBuffer {
             }
         }
     }
+
+    /// Read up to `N` frames for one channel with a single disk-cache lock.
+    /// `None` entries return `0.0`.
+    pub(crate) fn sample_window<const N: usize>(
+        &self,
+        indices: [Option<u64>; N],
+        channel: usize,
+    ) -> Result<[f64; N], PlanError> {
+        debug_assert!(channel < usize::from(self.channels));
+        match &self.storage {
+            SampleStorage::Memory(samples) => {
+                let ch = usize::from(self.channels);
+                let mut out = [0.0; N];
+                for (slot, index) in out.iter_mut().zip(indices) {
+                    if let Some(frame) = index {
+                        debug_assert!(frame < self.frames);
+                        *slot = f64::from(samples[frame as usize * ch + channel]);
+                    }
+                }
+                Ok(out)
+            }
+            SampleStorage::Disk(storage) => storage.sample_window(indices, channel),
+        }
+    }
+
+    /// Read an interleaved `f32` slice `[start, end)` from either memory or
+    /// disk storage, validating bounds and finiteness.
+    pub(crate) fn read_interleaved_f32(&self, start: u64, end: u64) -> Result<Vec<f32>, PlanError> {
+        if start >= end || end > self.frames {
+            return Err(PlanError {
+                code: "E_RANGE".into(),
+                path: "audio.source".into(),
+                message: "source slice must satisfy 0 <= start < end <= asset frames".into(),
+                span: None,
+            });
+        }
+        let ch = usize::from(self.channels);
+        let frames = usize::try_from(end - start).map_err(|_| PlanError {
+            code: "E_RESOURCE_LIMIT".into(),
+            path: "audio.source".into(),
+            message: "audio slice length overflow".into(),
+            span: None,
+        })?;
+        let count = frames.checked_mul(ch).ok_or_else(|| PlanError {
+            code: "E_RESOURCE_LIMIT".into(),
+            path: "audio.source".into(),
+            message: "audio slice sample count overflow".into(),
+            span: None,
+        })?;
+        match &self.storage {
+            SampleStorage::Memory(samples) => {
+                let first = (start as usize).checked_mul(ch).ok_or_else(|| PlanError {
+                    code: "E_RESOURCE_LIMIT".into(),
+                    path: "audio.source".into(),
+                    message: "audio slice offset overflow".into(),
+                    span: None,
+                })?;
+                Ok(samples[first..first + count].to_vec())
+            }
+            SampleStorage::Disk(storage) => {
+                let mut out = Vec::new();
+                out.try_reserve_exact(count).map_err(|_| PlanError {
+                    code: "E_RESOURCE_LIMIT".into(),
+                    path: "audio.source".into(),
+                    message: "cannot allocate interleaved audio slice".into(),
+                    span: None,
+                })?;
+                let mut state = storage
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for frame in start..end {
+                    for channel in 0..ch {
+                        out.push(storage.read_sample_locked(&mut state, frame, channel)?);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
 }
 
 fn allocate_cache_pages(
@@ -401,6 +481,26 @@ impl DiskStorage {
         let left_val = self.read_sample_locked(&mut state, left, channel)?;
         let right_val = self.read_sample_locked(&mut state, right, channel)?;
         Ok((left_val, right_val))
+    }
+
+    fn sample_window<const N: usize>(
+        &self,
+        indices: [Option<u64>; N],
+        channel: usize,
+    ) -> Result<[f64; N], PlanError> {
+        let mut state = self.state.lock().map_err(|_| {
+            disk_error(
+                &self.asset_id,
+                "cannot lock the private PCM page cache after poisoning",
+            )
+        })?;
+        let mut out = [0.0; N];
+        for (slot, index) in out.iter_mut().zip(indices) {
+            if let Some(frame) = index {
+                *slot = f64::from(self.read_sample_locked(&mut state, frame, channel)?);
+            }
+        }
+        Ok(out)
     }
 }
 

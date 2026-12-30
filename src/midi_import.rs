@@ -807,6 +807,7 @@ fn is_maac_reserved_ident(ident: &str) -> bool {
             | "instrument"
             | "kit"
             | "sample"
+            | "impulse"
             | "wavetable"
             | "asset"
             | "audio"

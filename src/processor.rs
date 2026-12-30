@@ -85,6 +85,9 @@ pub(crate) struct Param {
     min: Bound,
     max: Bound,
     in_shared: InShared,
+    /// The language gained the parameter after the execution hash was defined,
+    /// so the execution view leaves it out while it holds its default.
+    pub(crate) late: bool,
 }
 
 impl Param {
@@ -104,6 +107,7 @@ impl Param {
             min,
             max,
             in_shared: InShared::Same,
+            late: false,
         }
     }
 
@@ -112,6 +116,10 @@ impl Param {
             in_shared: change,
             ..self
         }
+    }
+
+    pub(crate) const fn late(self) -> Self {
+        Self { late: true, ..self }
     }
 
     /// The parameter as a node in a `stage` graph has it.
@@ -140,6 +148,8 @@ pub(crate) enum Placement {
     InstrumentVoice,
     /// Any graph, voice or shared, of an instrument or an effect.
     AnyGraph,
+    /// An instrument's shared graph or an effect's graph (never per-voice).
+    SharedOrEffect,
     /// An effect's graph only.
     Effect,
 }
@@ -180,6 +190,10 @@ pub(crate) enum Work {
     ModalBank,
     /// Per player, a string and, unless `body = none`, a body.
     BowSection,
+    /// Depends on `synth.sample/1`'s interpolation kernel (1 / 2 / 4).
+    SampleInterpolation,
+    /// Depends on `synth.convolve/1`'s impulse length and channel count.
+    Convolve,
 }
 
 /// The storage a node holds beyond its parameters.
@@ -200,6 +214,7 @@ pub(crate) enum ConfigValue {
     Number(i64),
     Boolean(bool),
     Symbol(&'static str),
+    Seconds(Exact),
 }
 
 /// What a config key holds.
@@ -219,6 +234,8 @@ pub(crate) enum Holds {
     Table,
     /// A sample player's zones.
     Zones,
+    /// An impulse response a library or composition exports.
+    Impulse,
 }
 
 /// A key of a processor's `config` record.
@@ -356,7 +373,7 @@ const fn same(left: &str, right: &str) -> bool {
 }
 
 /// Every declaration. A `synth.delay/1` has one per clock.
-pub(crate) const ALL: [&Declaration; 28] = [
+pub(crate) const ALL: [&Declaration; 29] = [
     &SINE,
     &SAW,
     &SQUARE,
@@ -383,6 +400,7 @@ pub(crate) const ALL: [&Declaration; 28] = [
     &PAN,
     &BALANCE,
     &WIDTH,
+    &CONVOLVE,
     &DELAY_SECONDS,
     &DELAY_SCORE,
 ];
@@ -424,6 +442,7 @@ impl GraphProcessor {
             Self::Pan => &PAN,
             Self::Balance => &BALANCE,
             Self::Width => &WIDTH,
+            Self::Convolve { .. } => &CONVOLVE,
             Self::Delay {
                 clock: DelayClock::Seconds,
                 ..
@@ -464,6 +483,7 @@ impl GraphProcessor {
             | Self::Svf { channels, .. }
             | Self::Drive { channels }
             | Self::Mix { channels }
+            | Self::Convolve { channels, .. }
             | Self::Delay { channels, .. } => [Some(("channels", *channels as u32)), None, None],
             Self::Sine
             | Self::Saw
@@ -531,6 +551,14 @@ impl GraphProcessor {
         self.declaration().placement == Placement::InstrumentVoice
     }
 
+    /// Whether a voice graph may not hold it (shared/effect-only or effect-only).
+    pub(crate) fn forbidden_in_voice(&self) -> bool {
+        matches!(
+            self.declaration().placement,
+            Placement::SharedOrEffect | Placement::Effect
+        )
+    }
+
     /// Whether only an effect's graph may hold it.
     pub(crate) fn only_in_effects(&self) -> bool {
         self.declaration().placement == Placement::Effect
@@ -544,6 +572,15 @@ impl GraphProcessor {
                 modal_sample_work(*modes, *strings)
             }
             (Work::BowSection, Self::Bow { players, body, .. }) => bow_sample_work(*players, *body),
+            (Work::SampleInterpolation, Self::Sample { interpolation, .. }) => {
+                interpolation.sample_work()
+            }
+            (Work::Convolve, Self::Convolve { channels, .. }) => {
+                crate::convolve::convolve_sample_work(
+                    crate::convolve::HEAD_FIR_FRAMES as u64,
+                    u64::from(*channels),
+                )
+            }
             (work, _) => unreachable!("{} is not charged as {work:?}", self.identity()),
         }
     }
@@ -1012,11 +1049,20 @@ pub(crate) const SAMPLE: Declaration = Declaration {
             closed(int(0)),
             closed(int(16)),
         ),
+        Param::new(
+            "offset",
+            Unit::Seconds,
+            Rate::NoteOn,
+            int(0),
+            closed(int(0)),
+            closed(int(3_600)),
+        )
+        .late(),
     ],
     placement: Placement::InstrumentVoice,
     output: Channels::Config,
     input: Input::None,
-    work: Work::Units(1),
+    work: Work::SampleInterpolation,
     memory: Memory::None,
     config: Config::Keys(&[
         optional("channels", CHANNELS, ConfigValue::Number(1)),
@@ -1024,6 +1070,26 @@ pub(crate) const SAMPLE: Declaration = Declaration {
             "fade_shape",
             Holds::Symbol(&["linear", "equal_power"]),
             ConfigValue::Symbol("linear"),
+        ),
+        late(
+            "interpolation",
+            Holds::Symbol(&["linear", "cubic", "sinc8"]),
+            ConfigValue::Symbol("linear"),
+        ),
+        late(
+            "join_fade",
+            Holds::Seconds,
+            ConfigValue::Seconds(exact(3, 100)),
+        ),
+        late(
+            "on_join",
+            Holds::Symbol(&["pitch", "crossfade"]),
+            ConfigValue::Symbol("pitch"),
+        ),
+        late(
+            "trigger",
+            Holds::Symbol(&["attack", "release"]),
+            ConfigValue::Symbol("attack"),
         ),
         required("zones", Holds::Zones),
     ]),
@@ -1374,6 +1440,37 @@ pub(crate) const WIDTH: Declaration = Declaration {
     work: Work::Units(1),
     memory: Memory::None,
     config: Config::None,
+};
+
+pub(crate) const CONVOLVE: Declaration = Declaration {
+    identity: "synth.convolve/1",
+    params: &[
+        Param::new(
+            "mix",
+            Unit::Dimensionless,
+            Rate::Sample,
+            int(1),
+            closed(int(0)),
+            closed(int(1)),
+        ),
+        Param::new(
+            "gain",
+            Unit::Dimensionless,
+            Rate::Sample,
+            int(1),
+            closed(int(0)),
+            closed(int(16)),
+        ),
+    ],
+    placement: Placement::SharedOrEffect,
+    output: Channels::Config,
+    input: Input::One(Channels::Config, Read::Now),
+    work: Work::Convolve,
+    memory: Memory::None,
+    config: Config::Keys(&[
+        required("channels", CHANNELS),
+        required("ir", Holds::Impulse),
+    ]),
 };
 
 pub(crate) const DELAY_SECONDS: Declaration = Declaration {

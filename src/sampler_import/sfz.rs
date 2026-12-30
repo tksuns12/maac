@@ -601,7 +601,7 @@ pub fn parse_sfz(path: &Path) -> Result<ImportedInstrument, String> {
         ));
     }
 
-    type SampleCacheKey = (PathBuf, u8, Option<(u32, u32)>);
+    type SampleCacheKey = (PathBuf, u8, Option<(u32, u32)>, u64);
     let mut samples_out: Vec<ImportedSample> = Vec::new();
     let mut sample_cache: BTreeMap<SampleCacheKey, usize> = BTreeMap::new();
     let mut zones_out: Vec<ImportedZone> = Vec::new();
@@ -621,6 +621,15 @@ pub fn parse_sfz(path: &Path) -> Result<ImportedInstrument, String> {
         else {
             warnings.push(format!("Skipped missing sample: {sample_rel}"));
             continue;
+        };
+        let trigger_release = match reg.get("trigger").map(|s| s.to_ascii_lowercase()) {
+            None => false,
+            Some(ref t) if t == "attack" || t == "first" || t == "legato" => false,
+            Some(ref t) if t == "release" || t == "release_key" => true,
+            Some(other) => {
+                warnings.push(format!("Skipped unsupported SFZ trigger={other}"));
+                continue;
+            }
         };
         let key_single = reg.get("key").and_then(|s| parse_key_token(s));
         let low_key = reg
@@ -652,38 +661,68 @@ pub fn parse_sfz(path: &Path) -> Result<ImportedInstrument, String> {
             continue;
         }
 
-        if let Some(v) = reg
-            .get("ampeg_attack")
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-        {
-            attack_s = v.clamp(0.001, 10.0);
-        }
-        if let Some(v) = reg
-            .get("ampeg_decay")
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-        {
-            decay_s = v.clamp(0.001, 10.0);
-        }
-        if let Some(v) = reg
-            .get("ampeg_sustain")
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-        {
-            sustain = (v / 100.0).clamp(0.0, 1.0);
-        }
-        if let Some(v) = reg
-            .get("ampeg_release")
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-        {
-            release_s = v.clamp(0.005, 10.0);
+        let (rr_group, rr_index, rr_count) =
+            match reg.get("seq_length").and_then(|s| s.parse::<u8>().ok()) {
+                Some(len) if (2..=crate::sample_instrument::MAX_RR_COUNT).contains(&len) => {
+                    let pos = reg
+                        .get("seq_position")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(1);
+                    if (1..=len).contains(&pos) {
+                        (Some(format!("rr{len}")), Some(pos - 1), Some(len))
+                    } else {
+                        warnings.push(format!(
+                            "Ignored out-of-range seq_position={pos} for seq_length={len}"
+                        ));
+                        (None, None, None)
+                    }
+                }
+                Some(len) if len > crate::sample_instrument::MAX_RR_COUNT => {
+                    warnings.push(format!(
+                        "Ignored seq_length={len} exceeding MaaC's {}-slot round-robin limit",
+                        crate::sample_instrument::MAX_RR_COUNT
+                    ));
+                    (None, None, None)
+                }
+                _ => (None, None, None),
+            };
+
+        if !trigger_release {
+            if let Some(v) = reg
+                .get("ampeg_attack")
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+            {
+                attack_s = v.clamp(0.001, 10.0);
+            }
+            if let Some(v) = reg
+                .get("ampeg_decay")
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+            {
+                decay_s = v.clamp(0.001, 10.0);
+            }
+            if let Some(v) = reg
+                .get("ampeg_sustain")
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+            {
+                sustain = (v / 100.0).clamp(0.0, 1.0);
+            }
+            if let Some(v) = reg
+                .get("ampeg_release")
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+            {
+                release_s = v.clamp(0.005, 10.0);
+            }
         }
 
-        let looped = reg.get("loop_mode").is_some_and(|m| {
-            m.eq_ignore_ascii_case("loop_continuous") || m.eq_ignore_ascii_case("loop_sustain")
-        });
+        // MaaC forbids sustain loops on release-trigger zones (`E_RANGE`).
+        let looped = !trigger_release
+            && reg.get("loop_mode").is_some_and(|m| {
+                m.eq_ignore_ascii_case("loop_continuous") || m.eq_ignore_ascii_case("loop_sustain")
+            });
         let loop_range = if looped {
             let ls = reg.get("loop_start").and_then(|s| s.parse::<u32>().ok());
             let le = reg.get("loop_end").and_then(|s| s.parse::<u32>().ok());
@@ -694,8 +733,21 @@ pub fn parse_sfz(path: &Path) -> Result<ImportedInstrument, String> {
         } else {
             None
         };
+        let loop_crossfade_s = if loop_range.is_some() {
+            reg.get("loop_crossfade")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
 
-        let cache_key = (wav_path.clone(), root_midi, loop_range);
+        let cache_key = (
+            wav_path.clone(),
+            root_midi,
+            loop_range,
+            loop_crossfade_s.to_bits(),
+        );
         let sample_index = if let Some(&idx) = sample_cache.get(&cache_key) {
             idx
         } else {
@@ -708,6 +760,14 @@ pub fn parse_sfz(path: &Path) -> Result<ImportedInstrument, String> {
                 let b2 = b.min(total_frames);
                 (b2 > a + 1).then_some((a, b2))
             });
+            let loop_crossfade_frames = match clamped_loop {
+                Some((a, b)) if loop_crossfade_s > 0.0 => {
+                    let raw = (loop_crossfade_s * f64::from(rate_hz)).round();
+                    let clamped = raw.clamp(0.0, f64::from(u32::MAX)) as u32;
+                    clamped.min(a).min((b - a) / 2)
+                }
+                _ => 0,
+            };
             let idx = samples_out.len();
             let stem = wav_path
                 .file_stem()
@@ -719,6 +779,7 @@ pub fn parse_sfz(path: &Path) -> Result<ImportedInstrument, String> {
                 channels,
                 root_midi,
                 loop_range: clamped_loop,
+                loop_crossfade_frames,
                 samples,
             });
             sample_cache.insert(cache_key, idx);
@@ -731,6 +792,10 @@ pub fn parse_sfz(path: &Path) -> Result<ImportedInstrument, String> {
             high_key,
             low_vel,
             high_vel,
+            rr_group,
+            rr_index,
+            rr_count,
+            trigger_release,
         });
     }
 
@@ -1028,5 +1093,49 @@ mod tests {
         let inf_wav = dir.path().join("inf.wav");
         write_test_float_wav(&inf_wav, &[0.1, f32::INFINITY, 0.2, 0.3]);
         assert!(load_wav_f32(&inf_wav).is_err());
+    }
+
+    #[test]
+    fn sfz_parses_round_robin_release_trigger_and_loop_crossfade() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_test_float_wav(&dir.path().join("rr1.wav"), &[0.2; 1024]);
+        write_test_float_wav(&dir.path().join("rr2.wav"), &[0.4; 1024]);
+        write_test_float_wav(&dir.path().join("rr3.wav"), &[0.6; 1024]);
+        write_test_float_wav(&dir.path().join("rel.wav"), &[-0.3; 512]);
+
+        let sfz = dir.path().join("piano_rr_rel.sfz");
+        std::fs::write(
+            &sfz,
+            "<global>\n\
+             ampeg_release=0.15\n\
+             <group>\n\
+             seq_length=3 loop_mode=loop_continuous loop_start=200 loop_end=800 loop_crossfade=0.005\n\
+             <region> sample=rr1.wav seq_position=1 lokey=48 hikey=72 pitch_keycenter=60\n\
+             <region> sample=rr2.wav seq_position=2 lokey=48 hikey=72 pitch_keycenter=60\n\
+             <region> sample=rr3.wav seq_position=3 lokey=48 hikey=72 pitch_keycenter=60\n\
+             <group>\n\
+             trigger=release loop_mode=loop_continuous loop_start=10 loop_end=200\n\
+             <region> sample=rel.wav lokey=48 hikey=72 pitch_keycenter=60\n",
+        )
+        .unwrap();
+
+        let inst = parse_sfz(&sfz).expect("parse RR + release + loop_crossfade SFZ");
+        assert_eq!(inst.zones.len(), 4);
+        for (slot, zone) in inst.zones[..3].iter().enumerate() {
+            assert!(!zone.trigger_release);
+            assert_eq!(zone.rr_group.as_deref(), Some("rr3"));
+            assert_eq!(zone.rr_index, Some(slot as u8));
+            assert_eq!(zone.rr_count, Some(3));
+            let smp = &inst.samples[zone.sample_index];
+            assert_eq!(smp.loop_range, Some((200, 800)));
+            // 0.005 s * 24_000 Hz = 120 frames <= min(200, 300)
+            assert_eq!(smp.loop_crossfade_frames, 120);
+        }
+        let rel_zone = &inst.zones[3];
+        assert!(rel_zone.trigger_release);
+        assert_eq!(rel_zone.rr_index, None);
+        // Release trigger must strip sustain loop.
+        assert_eq!(inst.samples[rel_zone.sample_index].loop_range, None);
+        assert_eq!(inst.samples[rel_zone.sample_index].loop_crossfade_frames, 0);
     }
 }
