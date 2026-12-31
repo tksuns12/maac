@@ -19,14 +19,18 @@ expressive Format 1 MIDI.
 
 ## Prerequisites
 
-Verify `maac` is installed (latest release recommended for `maac init`
+Verify `maac` is installed (latest `0.16.0+` release recommended for `maac init`
 embedded starter templates, `maac sync-imports` multi-variant SHA-256 pin sync,
 `maac watch` live auto-rebuild & telemetry,
-`maac import-midi` `.mid` -> `.maac` import, `maac import-soundfont`
-`.sf2`/`.sfz` CLI import, `maac export-sfx` batch region slicing/trimming/variations,
+`maac import-midi` `.mid` -> `.maac` import, `maac import-soundfont` single-atlas
+`.sf2`/`.sfz` CLI import with round-robin & release triggers,
+zero-latency `fx.convolve/1` & `synth.convolve/1` IR convolution,
+incremental per-node stem cache (`--cache-dir`),
+`maac export-sfx` batch region slicing/trimming/variations,
 pure-Rust `--format ogg` with `LOOPSTART`/`LOOPLENGTH` loop tags, `--loop-wrap`
 seamless game-loop export with RIFF `smpl` metadata, single-pass
-`maac analyze --write-wav`, built-in/external unified `articulation` presets,
+`maac analyze --write-wav` with arrangement/M-S/low-end diagnostics,
+built-in/external unified `articulation` presets,
 `velocity_ramp`, `maac build --window/--preroll`, `maac calibrate`,
 keyswitch/UACC articulation maps, per-piece drum kit outputs, `harmony_offset`,
 filter `config.clamp`, and tempo jumps):
@@ -46,6 +50,17 @@ archive from `https://github.com/tksuns12/maac/releases/latest`.
 
 ## Core Workflow
 
+### Route by Task Scope
+
+Pick the lightest workflow that fits the request — do not force full-song
+ceremony onto quick SFX or short loop edits:
+
+| Request Type | Workflow to Follow |
+| --- | --- |
+| **Game / UI SFX or one-shot pack** | Write directly using [sfx-recipes.md](./references/sfx-recipes.md) + `maac export-sfx` |
+| **Short BGM loop (8–32 bars) or surgical tweak to an existing `.maac`** | Follow Steps 1–4 below directly (`maac check` → `maac analyze --write-wav` → export) |
+| **Full-length song, user-melody co-production, multi-section arrangement, or hybrid plugin/mastering delivery** | Read [production-workflow.md](./references/production-workflow.md) first and follow its 6 staged exit gates (Bare Melody → Hook Prototype → Full Form & Expression → Optional Sound Upgrade → Mix/Diagnostics A/B → Final Master) |
+
 ### 1. Choose a starting point
 
 - **Scaffold directly from the binary (works anywhere, no repo clone needed):**
@@ -63,22 +78,10 @@ archive from `https://github.com/tksuns12/maac/releases/latest`.
   [sfx-recipes.md](./references/sfx-recipes.md).
 - **Editing an existing `.maac` track:** read the existing score first; never
   rewrite untouched parts from scratch.
-- **Co-producing around a user's own melody (Melody Guard workflow):**
-  1. **Verify bare melody first:** when the user provides a melody from notes,
-     solfège, or a rough recording, render a bare melody + gentle beat click
-     first so pitch, octave, rhythm, and BPM are confirmed before arranging (or
-     import directly via `maac import-midi` / `MaaC Arranger` `CAPTURE MELODY`).
-  2. **Keep the user's melody pattern strictly immutable:** leave `p_melody`
-     notes untouched across arrangement turns unless the user explicitly asks to
-     edit them. Put fills, counter-lines, and backing ostinatos on separate
-     tracks. For overlapping vocal/lead phrases, route the entering voice to a
-     separate lead node (`melody_overlap`) summed into the lead bus so distorted
-     amps never intermodulate.
-  3. **Match lead sustain to vocal intent:** `std/studio/1.2.0` `electric_guitar`
-     is plucked and decays quickly on long high notes (`C5+`); switch to a
-     sustained lead (`std/basic/1.1.0` `synth_lead` warmed to
-     `brightness = 2800–3200Hz` and calibrated via `maac analyze --lead`) when
-     long sustained notes must cut through dense accompaniment.
+- **Full-song / user-melody co-production:** follow
+  [production-workflow.md](./references/production-workflow.md) — verify the
+  bare melody + tempo first, keep `p_melody` strictly immutable once approved,
+  and lock the chorus/hook prototype before expanding to full form.
 
 To inspect exact control names, ranges, default levels, and drum kit output
 ports before editing:
@@ -167,7 +170,9 @@ render.)
 Check these numbers first:
 1. **`findings`:** resolve every `error` and `warning` (`silent_note`,
    `pitch_mismatch`, `lead_under`, `true_peak_over`, `groove_mismatch`,
-   `exposed_noise`). See the triage table in
+   `exposed_noise`, `pump_unheard`, `automation_cuts_note`,
+   `unison_stereo_clone`, `low_end_stereo`, `convolve_tail_clipped`) and check
+   `climax_below_peak`. See the triage table in
    [syntax-and-instruments.md](./references/syntax-and-instruments.md).
 2. **Loudness & headroom:** target `-16` to `-13 LUFS` integrated (or `-18` to
    `-15 LUFS` for calm/vlog beds) with `true_peak <= -1.0 dBTP`. Set
@@ -219,15 +224,21 @@ maac analyze song.maac --window region:section_b --preroll 4 --lead lead:out --w
   ```
   Confirm the manifest reports `artifacts: complete, checks: pass`.
 - **Upgrade timbres with real external instrument plugins (no MIDI export
-  needed):** load the **`MaaC Arranger`** DAW plugin (CLAP / VST3 / macOS AUv2,
-  available in the GitHub Releases plugin archive) in REAPER, Logic Pro, Ableton
-  Live, FL Studio, Bitwig, or Cubase, point it at `song.maac`, and route its
-  live 16-channel MIDI + `CC1`/`CC11`/`CC74`/Pitch Bend + keyswitch/UACC `CC32`
-  output (`ARTIC / KS` deck selector with built-in **BBCSO Strings/Winds**,
-  **UACC**, and **General Strings** presets, or custom `<song>.maac-artic.json`)
-  straight into BBC Symphony Orchestra Discover, Kontakt, Serum, Vital, or any
-  installed synth. Every text edit hot-reloads on the next loop without stopping
-  playback.
+  needed):**
+  - *Live DAW routing:* load the **`MaaC Arranger`** DAW plugin (CLAP / VST3 /
+    macOS AUv2, available in the GitHub Releases plugin archive) in REAPER,
+    Logic Pro, Ableton Live, FL Studio, Bitwig, or Cubase, point it at
+    `song.maac`, and route its live 16-channel MIDI + `CC1`/`CC11`/`CC74`/Pitch
+    Bend + keyswitch/UACC `CC32` output (`ARTIC / KS` deck selector with
+    built-in **BBCSO Strings/Winds**, **UACC**, and **General Strings** presets,
+    or custom `<song>.maac-artic.json`) straight into BBC Symphony Orchestra
+    Discover, Kontakt, Serum, Vital, or any installed synth. Every text edit
+    hot-reloads on the next loop without stopping playback.
+  - *Headless offline hybrid render & mastering (optional, requires `maac-rack`
+    from `studio/` and local AUv2/CLAP/VST3 plugins):* scan/probe plugins and
+    render `<song>.maac-rack.json` directly inside MaaC's mix graph with
+    `--analyze` and `--format pcm24 --target-lufs ... --ceiling-dbtp ...`; see
+    [production-workflow.md](./references/production-workflow.md#stage-4-sound-source-upgrade-optional-tiered-step).
 - **Offline MIDI export (optional, when working without the DAW plugin):**
   ```sh
   maac export-midi song.maac --articulation violins=bbcso_strings --profile song --force -o song.mid
@@ -243,14 +254,18 @@ maac analyze song.maac --window region:section_b --preroll 4 --lead lead:out --w
 - **Single top-level ID namespace:** imports, nodes, patterns, tracks, regions,
   and harmonies share one namespace (`node studio` beside `import studio` fails
   with `E_DUPLICATE_ID`). Name by role (`keys`, `t_keys`, `p_keys`, `v_c`).
-- **`fx.*` requires capability declaration & strict EQ params:** any `fx.eq/1`,
-  `fx.compressor/1`, `fx.reverb/1`, or `fx.limiter/1` requires
-  `requires = ["maac.production/1"];` in `project`. On `fx.eq/1`, the bell mode
-  is `peak` (not `peaking`), `high_pass`/`low_pass` reject `gain`, and
-  `low_shelf`/`high_shelf` reject `q` (`E_UNKNOWN_FIELD`).
-- **`vary` with `timing` at `0q` fails (`E_INTERVAL`):** negative random timing
-  jitter can push a bar-1 onset before `0q`. Use a velocity-only `vary` on bar 1
-  (`at = 0q`) and apply timing jitter starting from bar 2 (`at = 4q`).
+- **`fx.*` requires capability declaration, strict EQ params & tail margin:**
+  any `fx.eq/1`, `fx.compressor/1`, `fx.reverb/1`, `fx.limiter/1`, or
+  `fx.convolve/1` requires `requires = ["maac.production/1"];` in `project`. On
+  `fx.eq/1`, the bell mode is `peak` (not `peaking`), `high_pass`/`low_pass`
+  reject `gain`, and `low_shelf`/`high_shelf` reject `q` (`E_UNKNOWN_FIELD`).
+  For `fx.convolve/1`, set `project.tail` >= IR length + `predelay` so tails
+  are not clipped (`convolve_tail_clipped`).
+- **`vary` with `timing` right after `0q` can fail (`E_INTERVAL`):** negative
+  `timing` draws at `0q` (`score_start`) clamp safely to `0s` (`v0.15.0+`), but
+  notes placed slightly after `0q` (within `timing` ms of `0s`) can still be
+  pulled before `0s` and fail with `E_INTERVAL`. Keep `timing` smaller than the
+  earliest non-zero onset (or apply velocity-only `vary` on bar 1).
 - **Modulated custom filters:** set `config = { ...; clamp = true; }` on
   `synth.svf/1`, `synth.onepole/1`, or `synth.highpass/1` whenever an LFO or
   envelope modulates `cutoff`, so extreme swings clamp safely to

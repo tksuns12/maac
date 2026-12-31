@@ -1,6 +1,6 @@
 # MaaC 1 Syntax, Built-In Libraries & Analysis Reference
 
-Compact reference for `maac 0.12.0+`. For full language rules, run
+Compact reference for `maac 0.16.0+`. For full language rules, run
 `maac instruments <name> --library <id>` or consult `MaaC-1-Specification.md`.
 
 ## Minimal Project Skeleton
@@ -111,8 +111,32 @@ arpeggios that automatically follow every chord change.
   - External sidechain: `config = { channels = 2; detector = external; sidechain_channels = 2; };` with `connect sc { from = &drums:kick; to = &comp:sidechain; }`
   - Params: `threshold` (`-60..0dB`), `ratio` (`1..20`), `knee` (`0..24dB`), `attack` (`0.1..200ms`), `release` (`5..2000ms`), `makeup` (`-12..24dB`).
 - **`fx.reverb/1`:** `config = { channels = 2; }; params = { decay = 1.5s; mix = 1.0; };` (use `mix = 1.0` on a parallel send bus + return gain).
+- **`fx.convolve/1` (`v0.16.0+`, `PlanV8`):** zero-latency partitioned convolution for room/hall/plate IRs up to 10 s (`480,000` frames at `48000Hz`).
+  - Mono/stereo IR: `config = { channels = 2; ir = &hall_ir; predelay = 20ms; };` (optional `slice = [start frame, end frame]`)
+  - True-stereo 4-path pair: `config = { channels = 2; ir_left = &hall_l; ir_right = &hall_r; predelay = 20ms; };` (both 2-ch `48000Hz` assets; optional `slice_left` / `slice_right`)
+  - Params: `mix` (`0..=1`, default `1`), `gain` (`-48..+24dB`, default `0dB`). Ensure `project.tail` covers IR duration + `predelay`.
 - **`fx.limiter/1`:** `config = { channels = 2; }; params = { gain = 0dB; ceiling = -1.2dB; release = 100ms; };`
   - `v0.10.0`: `gain` accepts **`-24..+24dB`** (negative values attenuate a hot bus cleanly before limiting).
+
+## Sampler & Short Convolution IRs (`v0.16.0+`)
+
+- **Single-atlas PCM samplers (`synth.sample/1`):** libraries can declare
+  private `asset { kind = audio; ... }` banks referenced via `sample { asset = &bank; slice = [start frame, end frame]; loop_crossfade = 512frame; }`
+  (`maac import-soundfont` emits single-atlas banks automatically).
+  - Resampling & start offset: `config.interpolation = linear | cubic | sinc8`
+    and modulatable note-on `params.offset` (`0s..=3600s`).
+  - Round-robin zones: tag zones with `rr_group`, `rr_index`, `rr_count`
+    (`2..=32`) for deterministic sequential rotation.
+  - Release triggers & connected crossfade: `config.trigger = attack | release`
+    (fires on note-off with `release_velocity`) and
+    `config.on_join = pitch | crossfade` with `config.join_fade` (`1ms..=500ms`,
+    default `30ms`).
+- **Cabinet / body IR convolution (`synth.convolve/1`):** declare
+  `impulse cab { path = "cab.wav"; hash = "sha256:..."; }` (48 kHz, 1–8,192
+  frames, or local audio `asset` + `slice`) and place `synth.convolve/1`
+  (`config = { channels = 1; ir = &cab; }; params = { mix = 1; gain = 1; };`)
+  inside an instrument `shared` graph or reusable `effect` graph (disallowed in
+  per-note `voice` graphs).
 
 ## Custom Voice/Effect Graph Filter Clamping (`v0.10.0`)
 
@@ -166,6 +190,8 @@ with `E_NONFINITE`.
   maac watch song.maac -o assets/audio/bgm.ogg --loop-wrap --analyze --profile song
   maac import-soundfont library.sf2 --list-presets
   maac import-soundfont library.sf2 --bank 0 --program 0 --disk-media -o .
+  maac analyze song.maac --cache-dir .maac-cache --lead lead:out --section regions --profile song
+  maac render plan.json -o out.wav --no-cache
   ```
 
 ## `maac analyze` Findings Triage
@@ -180,3 +206,9 @@ with `E_NONFINITE`.
 | `groove_mismatch` | Mixed swung and straight placements | Share the same `groove = &g;` across all rhythmic placements |
 | `stereo_imbalance` | Heavy L/R pan skew | Balance complementary `pan` values (e.g. keys `-1/6`, lead `+1/8`) |
 | `exposed_noise` | Audible steady noise floor in quiet bars | Reduce steady noise oscillators or gate noise with `synth.adsr/1` |
+| `pump_unheard` | Sidechain pump dips `< 8 dB` in mix | Route more sustaining parts (including lead/pads) through the keyed compressor or lower threshold |
+| `automation_cuts_note` | Downstream gain automation mutes a sustaining note abruptly | Shorten the note, move the mute after release, or smooth the fade ramp |
+| `unison_stereo_clone` | Opposite-panned tracks play identical notes at 0 ms spread (collapses to mono) | Differentiate L/R timing, voicing, or instrument timbre instead of cloning notes |
+| `low_end_stereo` | Excess sub-120 Hz side energy or weak low-end phase correlation | Center sub-bass and kick (`pan = 0`) and high-pass wide stereo pads/guitars |
+| `convolve_tail_clipped` | Connected `fx.convolve/1` IR + `predelay` exceeds `project.tail` | Increase `project.tail` to cover the IR length plus predelay |
+| `climax_below_peak` (info) | Final chorus measures quieter than an earlier chorus | Build final-chorus density/level unless an anti-climax ending is intended |
